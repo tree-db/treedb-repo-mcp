@@ -487,10 +487,6 @@ func findBestMatchAnchor(body string, spans []lineSpan, query string, spec store
 	if len(want) == 0 {
 		return 0, 0, false, nil
 	}
-	docToks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, body)
-	if err != nil || len(docToks) == 0 {
-		return 0, 0, false, nil
-	}
 	type matchTok struct {
 		term      string
 		start     int
@@ -499,51 +495,56 @@ func findBestMatchAnchor(body string, spans []lineSpan, query string, spec store
 		startRune int
 		endRune   int
 	}
-	matches := make([]matchTok, 0, 16)
+	var matches []matchTok
 	var matchedSet map[string]struct{}
-	if collectTerms {
-		matchedSet = make(map[string]struct{}, len(want))
-	}
 	ordered := true
 	prevStart := -1
 	prevEnd := -1
-	for _, dt := range docToks {
-		if _, ok := want[dt.Term]; ok {
-			s := dt.StartOffset
-			e := dt.EndOffset
-			if s < 0 {
-				s = 0
+	err = collections.AnalyzeTextToSinkWithOptions(spec.Analyzer, spec.Options, body, collections.TextTokenSinkFunc(func(dt collections.TextToken) error {
+		if _, ok := want[dt.Term]; !ok {
+			return nil
+		}
+		s := dt.StartOffset
+		e := dt.EndOffset
+		if s < 0 {
+			s = 0
+		}
+		if e > len(body) {
+			e = len(body)
+		}
+		if s <= e {
+			if s < prevStart || (s == prevStart && e < prevEnd) {
+				ordered = false
 			}
-			if e > len(body) {
-				e = len(body)
+			prevStart = s
+			prevEnd = e
+			ln := lineIndexForOffset(spans, s)
+			sp := spans[ln]
+			sClamped := min(max(s, sp.start), sp.end)
+			eClamped := min(max(e, sClamped), sp.end)
+			sRune := sp.startRune + utf8.RuneCountInString(body[sp.start:sClamped])
+			eRune := sRune + utf8.RuneCountInString(body[sClamped:eClamped])
+			if matches == nil {
+				matches = make([]matchTok, 0, 16)
 			}
-			if s <= e {
-				if s < prevStart || (s == prevStart && e < prevEnd) {
-					ordered = false
+			matches = append(matches, matchTok{
+				term:      dt.Term,
+				start:     s,
+				end:       e,
+				line:      ln,
+				startRune: sRune,
+				endRune:   eRune,
+			})
+			if collectTerms {
+				if matchedSet == nil {
+					matchedSet = make(map[string]struct{}, len(want))
 				}
-				prevStart = s
-				prevEnd = e
-				ln := lineIndexForOffset(spans, s)
-				sp := spans[ln]
-				sClamped := min(max(s, sp.start), sp.end)
-				eClamped := min(max(e, sClamped), sp.end)
-				sRune := sp.startRune + utf8.RuneCountInString(body[sp.start:sClamped])
-				eRune := sRune + utf8.RuneCountInString(body[sClamped:eClamped])
-				matches = append(matches, matchTok{
-					term:      dt.Term,
-					start:     s,
-					end:       e,
-					line:      ln,
-					startRune: sRune,
-					endRune:   eRune,
-				})
-				if collectTerms {
-					matchedSet[dt.Term] = struct{}{}
-				}
+				matchedSet[dt.Term] = struct{}{}
 			}
 		}
-	}
-	if len(matches) == 0 {
+		return nil
+	}))
+	if err != nil || len(matches) == 0 {
 		return 0, 0, false, nil
 	}
 	if !ordered {

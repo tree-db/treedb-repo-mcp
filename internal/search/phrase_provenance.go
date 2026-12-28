@@ -13,8 +13,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
-	"treedb.dev/collections"
 	"github.com/zeebo/xxh3"
+	"treedb.dev/collections"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
@@ -23,6 +23,8 @@ import (
 )
 
 const phrasePositionMatchBudget = 4096
+
+var errPhraseSpanFound = errors.New("phrase span found")
 
 // findTokenizedPhraseSpan matches queryTokens in order against text using
 // the collection's persisted analyzer tokenization and cumulative slop semantics
@@ -34,17 +36,55 @@ func findTokenizedPhraseSpan(text string, queryTokens []collections.TextToken, s
 	if slop < 0 {
 		slop = 0
 	}
-	docTokens, err := collections.AnalyzeTextWithOptions(analyzer, analyzerOpts, text)
-	if err != nil || len(docTokens) < len(queryTokens) {
-		return 0, 0, false
-	}
 	if len(queryTokens) == 1 {
 		want := queryTokens[0].Term
-		for _, dt := range docTokens {
+		var found bool
+		err := collections.AnalyzeTextToSinkWithOptions(analyzer, analyzerOpts, text, collections.TextTokenSinkFunc(func(dt collections.TextToken) error {
 			if dt.Term == want {
-				return dt.StartOffset, dt.EndOffset, true
+				startByte = dt.StartOffset
+				endByte = dt.EndOffset
+				found = true
+				return errPhraseSpanFound
+			}
+			return nil
+		}))
+		if err != nil && !errors.Is(err, errPhraseSpanFound) {
+			return 0, 0, false
+		}
+		if found {
+			return startByte, endByte, true
+		}
+		return 0, 0, false
+	}
+	var want map[string]struct{}
+	if len(queryTokens) > 8 {
+		want = make(map[string]struct{}, len(queryTokens))
+		for _, qt := range queryTokens {
+			want[qt.Term] = struct{}{}
+		}
+	}
+	var docTokens []collections.TextToken
+	err := collections.AnalyzeTextToSinkWithOptions(analyzer, analyzerOpts, text, collections.TextTokenSinkFunc(func(dt collections.TextToken) error {
+		if want != nil {
+			if _, ok := want[dt.Term]; !ok {
+				return nil
+			}
+		} else {
+			matched := false
+			for _, qt := range queryTokens {
+				if dt.Term == qt.Term {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return nil
 			}
 		}
+		docTokens = append(docTokens, dt)
+		return nil
+	}))
+	if err != nil || len(docTokens) < len(queryTokens) {
 		return 0, 0, false
 	}
 	first := queryTokens[0].Term

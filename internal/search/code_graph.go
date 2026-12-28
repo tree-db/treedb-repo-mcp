@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -1402,6 +1403,32 @@ func (e *Engine) queryEdgesByIndex(ctx context.Context, eqc *edgeQueryCtx, v2Idx
 	return out, err
 }
 
+type callerDedupKey struct {
+	callerQual string
+	path       string
+	line       int
+}
+
+const (
+	maxPooledCallerSeenEntries = 8192
+	maxPooledCallerStageCap    = 4096
+	defaultCallerSeenCap       = 64
+	defaultCallerStageCap      = 64
+)
+
+var callerSeenPool = sync.Pool{
+	New: func() any {
+		return make(map[callerDedupKey]struct{}, defaultCallerSeenCap)
+	},
+}
+
+var callerStagePool = sync.Pool{
+	New: func() any {
+		buf := make([]CodeGraphEdgeHit, 0, defaultCallerStageCap)
+		return &buf
+	},
+}
+
 func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests bool, maxResults int, eqc *edgeQueryCtx) ([]CodeGraphEdgeHit, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1427,13 +1454,22 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 		}
 	}
 
-	type dedupKey struct {
-		callerQual string
-		path       string
-		line       int
-	}
-	seen := make(map[dedupKey]struct{}, 32)
-	var out []CodeGraphEdgeHit
+	seen := callerSeenPool.Get().(map[callerDedupKey]struct{})
+	defer func() {
+		if len(seen) <= maxPooledCallerSeenEntries {
+			clear(seen)
+			callerSeenPool.Put(seen)
+		}
+	}()
+	stagePtr := callerStagePool.Get().(*[]CodeGraphEdgeHit)
+	staging := (*stagePtr)[:0]
+	defer func() {
+		if cap(staging) <= maxPooledCallerStageCap {
+			clear(staging)
+			*stagePtr = staging[:0]
+			callerStagePool.Put(stagePtr)
+		}
+	}()
 	appendFiltered := func(docs []storedEdgeDoc) {
 		for _, d := range docs {
 			if d.Kind != "calls" {
@@ -1454,12 +1490,12 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 			if !includeTests && isTest {
 				continue
 			}
-			dk := dedupKey{callerQual: d.CallerQualifiedName, path: d.Path, line: d.Line}
+			dk := callerDedupKey{callerQual: d.CallerQualifiedName, path: d.Path, line: d.Line}
 			if _, dup := seen[dk]; dup {
 				continue
 			}
 			seen[dk] = struct{}{}
-			out = append(out, CodeGraphEdgeHit{
+			staging = append(staging, CodeGraphEdgeHit{
 				CallerName:          d.CallerName,
 				CallerQualifiedName: d.CallerQualifiedName,
 				CallerKind:          d.CallerKind,
@@ -1513,12 +1549,12 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 			if !includeTests && ed.IsTest {
 				return true
 			}
-			dk := dedupKey{callerQual: ed.CallerQualifiedName, path: ed.Path, line: ed.Line}
+			dk := callerDedupKey{callerQual: ed.CallerQualifiedName, path: ed.Path, line: ed.Line}
 			if _, dup := seen[dk]; dup {
 				return true
 			}
 			seen[dk] = struct{}{}
-			out = append(out, CodeGraphEdgeHit{
+			staging = append(staging, CodeGraphEdgeHit{
 				CallerName:          ed.CallerName,
 				CallerQualifiedName: ed.CallerQualifiedName,
 				CallerKind:          ed.CallerKind,
@@ -1543,7 +1579,7 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 			return nil, err
 		}
 		appendFiltered(ovNonTest)
-		if includeTests && (maxResults <= 0 || len(out) < maxResults) {
+		if includeTests && (maxResults <= 0 || len(staging) < maxResults) {
 			if err := eqc.nativeView.ScanTestCallers(lowerBare, eqc.maskedIDs, appendNativeEdge); err != nil {
 				return nil, err
 			}
@@ -1589,7 +1625,7 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 				appendFiltered(nonTestDocs)
 			}
 			appendFiltered(ovNonTest)
-			if includeTests && (maxResults <= 0 || len(out) < maxResults) {
+			if includeTests && (maxResults <= 0 || len(staging) < maxResults) {
 				if len(testIDs) > 0 {
 					callerDocs, err := e.fetchPackedCallerDocs(ctx, eqc, testIDs)
 					if err != nil {
@@ -1602,7 +1638,7 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 			}
 		} else {
 			appendFiltered(ovNonTest)
-			if includeTests && (maxResults <= 0 || len(out) < maxResults) {
+			if includeTests && (maxResults <= 0 || len(staging) < maxResults) {
 				appendFiltered(ovTest)
 			}
 		}
@@ -1618,21 +1654,26 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 		}
 	}
 
-	sort.SliceStable(out, func(i, j int) bool {
-		// Non-test callers before test callers; exact qualified match before bare match.
-		if out[i].IsTest != out[j].IsTest {
-			return !out[i].IsTest
-		}
-		iExact := strings.EqualFold(out[i].CalleeQualifiedName, sym)
-		jExact := strings.EqualFold(out[j].CalleeQualifiedName, sym)
-		if iExact != jExact {
-			return iExact
-		}
-		if out[i].Path != out[j].Path {
-			return out[i].Path < out[j].Path
-		}
-		return out[i].Line < out[j].Line
-	})
+	var out []CodeGraphEdgeHit
+	if len(staging) > 0 {
+		sort.SliceStable(staging, func(i, j int) bool {
+			// Non-test callers before test callers; exact qualified match before bare match.
+			if staging[i].IsTest != staging[j].IsTest {
+				return !staging[i].IsTest
+			}
+			iExact := strings.EqualFold(staging[i].CalleeQualifiedName, sym)
+			jExact := strings.EqualFold(staging[j].CalleeQualifiedName, sym)
+			if iExact != jExact {
+				return iExact
+			}
+			if staging[i].Path != staging[j].Path {
+				return staging[i].Path < staging[j].Path
+			}
+			return staging[i].Line < staging[j].Line
+		})
+		out = make([]CodeGraphEdgeHit, len(staging))
+		copy(out, staging)
+	}
 	if useMemo && ctx.Err() == nil && len(eqc.callerMemo) < maxCallerMemoEntries {
 		out = out[:len(out):len(out)]
 		entryBytes := estimateCallerMemoEntryBytes(memoKey, out)
