@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { ADMIN_DISABLED_TIP, formatApiErr } from '../../rules/repos-rules';
 import {
   type AutoReviewsResponse,
+  describeAutoReviewRunResult,
   filterReviews,
   REVIEW_STATUSES,
   type ReviewItem,
@@ -90,12 +91,10 @@ export function ReviewPanel({
       body: { repo, pr, ...(mode && { mode }) },
       failed: formatApiErr,
       after: (answer) => {
-        const status = (answer?.status || 'queued').toLowerCase();
-        const what = `${answer?.repo || repo}#${answer?.pr || pr} (${answer?.mode || mode || 'default'})`;
-        const done = status === 'already_queued' ? `Review already queued for ${what}.` : `Review queued (${status}) for ${what}.`;
-        setSaid({ tone: 'ok', text: done });
-        ui.emitToast(done, 'ok');
-        if (unchanged()) {
+        const out = describeAutoReviewRunResult(answer, repo, pr, mode, false);
+        setSaid({ tone: out.tone, text: out.text });
+        ui.emitToast(out.text, out.tone);
+        if (out.resetForm && unchanged()) {
           form.reset();
           target.current!.value = offered.current.slug;
           follow();

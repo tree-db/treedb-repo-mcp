@@ -209,9 +209,17 @@ describe('top-level Reviews page', () => {
 
     api.post.mockResolvedValueOnce({ status: 'queued', repo: 'tree-db/treedb', pr: 42 });
     await press($('[data-action="retry-review"][data-review-id="r1"]'));
-    expect(api.post).toHaveBeenCalledWith('/api/auto-reviews/run', { repo: 'tree-db/treedb', pr: 42, mode: 'comment' });
-    expect(ui.emitToast).toHaveBeenCalledWith('Review re-run queued (queued) for tree-db/treedb#42.', 'ok');
+    expect(api.post).toHaveBeenCalledWith('/api/auto-reviews/run', { repo: 'tree-db/treedb', pr: 42, force: true, mode: 'comment' });
+    expect(ui.emitToast).toHaveBeenCalledWith('Review re-run queued (queued) for tree-db/treedb#42 (comment).', 'ok');
     expect(t.root().innerHTML).not.toContain('onclick=');
+  });
+
+  test('reports existing record without claiming a new run was queued', async () => {
+    await show({ items: [review('r1', { status: 'failed' })], total: 1 }, { overview: { allow_repo_admin: true }, params: {} });
+    await press($('[data-action="toggle-review-detail"][data-review-id="r1"]'));
+    api.post.mockResolvedValueOnce({ status: 'failed', repo: 'tree-db/treedb', pr: 42, mode: 'comment' });
+    await press($('[data-action="retry-review"][data-review-id="r1"]'));
+    expect(ui.emitToast).toHaveBeenCalledWith('Existing review returned (failed) for tree-db/treedb#42 (comment); no new run was queued.', 'warn');
   });
 
   test('disables trigger and retry actions when allow_repo_admin is false', async () => {

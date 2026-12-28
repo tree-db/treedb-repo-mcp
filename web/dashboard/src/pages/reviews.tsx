@@ -7,6 +7,7 @@ import {
   type AutoReviewsResponse,
   buildAutoReviewsPath,
   DEFAULT_REVIEW_LIMIT,
+  describeAutoReviewRunResult,
   normalizeReviewLimit,
   normalizeReviewOffset,
   normalizeReviewSince,
@@ -157,12 +158,10 @@ function ReviewsContent({
       body: { repo, pr, ...(mode && { mode }) },
       failed: formatApiErr,
       after: (answer) => {
-        const status = (answer?.status || 'queued').toLowerCase();
-        const what = `${answer?.repo || repo}#${answer?.pr || pr} (${answer?.mode || mode || 'default'})`;
-        const done = status === 'already_queued' ? `Review already queued for ${what}.` : `Review queued (${status}) for ${what}.`;
-        setSaid({ tone: 'ok', text: done });
-        ui.emitToast(done, 'ok');
-        if (unchanged()) {
+        const out = describeAutoReviewRunResult(answer, repo, pr, mode, false);
+        setSaid({ tone: out.tone, text: out.text });
+        ui.emitToast(out.text, out.tone);
+        if (out.resetForm && unchanged()) {
           form.reset();
           if (target.current) target.current.value = defaultSlug;
         }
@@ -172,21 +171,19 @@ function ReviewsContent({
   };
 
   const retryReview = (review: ReviewItem) => {
-    if (!admin || !review.repo || !Number.isInteger(review.pr_number) || review.pr_number <= 0) return;
+    if (!admin || retryingId || !review.repo || !Number.isInteger(review.pr_number) || review.pr_number <= 0) return;
     setRetryingId(review.id);
     const mode = review.mode && review.mode !== 'default' ? review.mode : '';
     void act({
       about: 'review-retry',
       path: '/api/auto-reviews/run',
-      body: { repo: review.repo, pr: review.pr_number, ...(mode && { mode }) },
+      body: { repo: review.repo, pr: review.pr_number, force: true, ...(mode && { mode }) },
       failed: formatApiErr,
       after: (answer) => {
         setRetryingId('');
-        const status = (answer?.status || 'queued').toLowerCase();
-        const what = `${answer?.repo || review.repo}#${answer?.pr || review.pr_number}`;
-        const done = status === 'already_queued' ? `Review already queued for ${what}.` : `Review re-run queued (${status}) for ${what}.`;
-        setSaid({ tone: 'ok', text: done });
-        ui.emitToast(done, 'ok');
+        const out = describeAutoReviewRunResult(answer, review.repo, review.pr_number, mode, true);
+        setSaid({ tone: out.tone, text: out.text });
+        ui.emitToast(out.text, out.tone);
       },
       onError: (reason) => {
         setRetryingId('');
@@ -342,6 +339,7 @@ function ReviewsContent({
                   onToggleExpand={(id) => setExpandedId((prev) => (prev === id ? '' : id))}
                   onRetry={retryReview}
                   retryingId={retryingId}
+                  retryBusy={Boolean(retryingId)}
                 />
               )}
               <ReviewPager

@@ -226,6 +226,32 @@ export function reviewRunnerModelOptions(
   return out;
 }
 
+export function describeAutoReviewRunResult(
+  answer: { status?: string; repo?: string; pr?: number; mode?: string } | null | undefined,
+  fallbackRepo: string,
+  fallbackPR: number,
+  fallbackMode = '',
+  isRetry = false,
+): { tone: 'ok' | 'warn'; text: string; resetForm: boolean } {
+  const status = String(answer?.status || '').trim().toLowerCase();
+  const what = `${answer?.repo || fallbackRepo}#${answer?.pr || fallbackPR} (${answer?.mode || fallbackMode || 'default'})`;
+  if (!status || status === 'queued' || status === 'started') {
+    return {
+      tone: 'ok',
+      text: isRetry ? `Review re-run queued (${status || 'queued'}) for ${what}.` : `Review queued (${status || 'queued'}) for ${what}.`,
+      resetForm: true,
+    };
+  }
+  if (status === 'already_queued') {
+    return { tone: 'ok', text: `Review already queued for ${what}.`, resetForm: true };
+  }
+  return {
+    tone: 'warn',
+    text: `Existing review returned (${status}) for ${what}; no new run was queued.`,
+    resetForm: false,
+  };
+}
+
 export function reviewPagination(
   data: AutoReviewsResponse,
   requestedOffset = 0,

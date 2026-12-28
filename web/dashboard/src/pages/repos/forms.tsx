@@ -3,7 +3,7 @@ import { ADMIN_DISABLED_TIP } from '../../rules/repos-rules';
 import type { ReactNode } from 'react';
 import { ActButton } from '../../shared/act';
 
-export interface Said { tone: 'ok' | 'danger'; text: string }
+export interface Said { tone: 'ok' | 'warn' | 'danger'; text: string }
 
 export function Feedback({ said, ...rest }: { said: Said | null; id?: string }) {
   return <div {...rest} className={said ? `repos-feedback tone-${said.tone}` : 'repos-feedback'} hidden={!said} role={said?.tone === 'danger' ? 'alert' : 'status'}>{said?.text}</div>;

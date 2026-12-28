@@ -179,11 +179,13 @@ export function ReviewDetail({
   review: r,
   admin,
   retrying = false,
+  retryDisabled = false,
   onRetry,
 }: {
   review: ReviewItem;
   admin: boolean;
   retrying?: boolean;
+  retryDisabled?: boolean;
   onRetry?: (review: ReviewItem) => void;
 }) {
   const { label, href } = pullRequest(r.repo, r.pr_number);
@@ -232,7 +234,7 @@ export function ReviewDetail({
             className="btn btn-primary btn-sm"
             data-action="retry-review"
             data-review-id={r.id}
-            disabled={!admin || retrying}
+            disabled={!admin || retrying || retryDisabled}
             title={admin ? `Force retry / re-run review for ${label}` : ADMIN_DISABLED_TIP}
             onClick={() => onRetry?.(r)}
           >
@@ -291,6 +293,7 @@ export function ReviewsTable({
   onToggleExpand,
   onRetry,
   retryingId = '',
+  retryBusy = false,
 }: {
   reviews: ReviewItem[];
   admin?: boolean;
@@ -299,6 +302,7 @@ export function ReviewsTable({
   onToggleExpand?: (id: string) => void;
   onRetry?: (review: ReviewItem) => void;
   retryingId?: string;
+  retryBusy?: boolean;
 }) {
   const names = namesOf(reviews, (r) => r.id);
   const colCount = expandable ? 9 : 8;
@@ -397,6 +401,7 @@ export function ReviewsTable({
                         review={r}
                         admin={admin}
                         retrying={retryingId === r.id}
+                        retryDisabled={retryBusy || Boolean(retryingId)}
                         onRetry={onRetry}
                       />
                     </td>

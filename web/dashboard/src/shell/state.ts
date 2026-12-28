@@ -276,8 +276,15 @@ export function createStore(initial: Partial<DashboardState> = {}): DashboardSto
     return update({ subview: (subview || '').trim().toLowerCase(), anchor: '' });
   }
 
+  function clearReviewsOffset(): Record<string, string> | undefined {
+    if (state.view !== 'reviews' || !state.params.offset) return undefined;
+    const { offset: _offset, ...rest } = state.params;
+    return rest;
+  }
+
   function setRepo(repo: string): DashboardState {
-    return update({ repo: (repo || '').trim() });
+    const nextParams = clearReviewsOffset();
+    return update({ repo: (repo || '').trim(), ...(nextParams ? { params: nextParams } : {}) });
   }
 
   function setWindow(win: string): DashboardState {
@@ -286,7 +293,8 @@ export function createStore(initial: Partial<DashboardState> = {}): DashboardSto
   }
 
   function setSearch(q: string): DashboardState {
-    return update({ search: String(q ?? '') });
+    const nextParams = clearReviewsOffset();
+    return update({ search: String(q ?? ''), ...(nextParams ? { params: nextParams } : {}) });
   }
 
   function toggleAutoRefresh(): DashboardState {
