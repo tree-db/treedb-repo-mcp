@@ -1,4 +1,4 @@
-export const VALID_VIEWS = ['home', 'agents', 'runs', 'compute', 'messages', 'knowledge', 'repos', 'reviews', 'telemetry', 'issues', 'settings'] as const;
+export const VALID_VIEWS = ['home', 'agents', 'runs', 'compute', 'messages', 'messages_beta', 'knowledge', 'repos', 'reviews', 'telemetry', 'issues', 'settings'] as const;
 export type ViewId = (typeof VALID_VIEWS)[number];
 export type NavId = ViewId | 'traces';
 
@@ -13,6 +13,7 @@ const VIEW_HEADINGS: Record<string, string> = {
   settings: 'Settings',
   compute: 'Compute & Leases',
   messages: 'Messages',
+  messages_beta: 'Messages Beta',
   knowledge: 'Knowledge',
   repos: 'Repos',
   reviews: 'Reviews',

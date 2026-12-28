@@ -1,0 +1,1235 @@
+// Messages Beta: msgboard-inspired 3-pane human + agent message board view.
+// Completely independent of ?view=messages (never imports messages.css or messages.tsx).
+import './messages_beta.css';
+import {
+  cloneElement,
+  createElement,
+  type FormEvent,
+  isValidElement,
+  type KeyboardEvent,
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { isSubOK } from '../api/client';
+import {
+  ackAgent,
+  buildAgentsPath,
+  dedupeAgents,
+  deliveryOf,
+  formatSendReceipt,
+  isAgentLive,
+  replySubject,
+} from '../rules/message-rules';
+import {
+  avatarToneIndex,
+  type BetaFilters,
+  type BoardAgent,
+  type BoardMessage,
+  type BoardThread,
+  buildBetaMessagesPath,
+  buildChannels,
+  COMPACT_BODY_PREVIEW_MAX,
+  composerTargetFor,
+  type DensityMode,
+  draftKeyFor,
+  filterThreads,
+  groupThreads,
+  isBroadcastMessage,
+  loadDensity,
+  loadPinnedIds,
+  pinnedMetaOf,
+  type PinnedThreadMeta,
+  presenceDotClass,
+  presenceLabel,
+  presenceOf,
+  replyRecipientFor,
+  saveDensity,
+  savePinnedIds,
+  senderKind,
+  senderMonogram,
+  sortAgentsByPresence,
+  sortPinnedThreads,
+} from '../rules/messages-beta-rules';
+import { renderRich } from '../rules/rich-text';
+import { copyToClipboard, fmtLocalTime, relTime } from '../shared/format';
+import { definePage, type Frame, type Loaded, type Loading, type PageProps, useFrame, withoutSearch } from '../shared/page';
+import { EmptyState, ErrorBar, ErrorState, RefLink, Skeleton } from '../shared/parts';
+
+interface FeedData {
+  messages: BoardMessage[] | null;
+  agents: BoardAgent[];
+  error: string;
+}
+
+interface DraftState {
+  subject: string;
+  body: string;
+  priority: string;
+  toOverride: string;
+  from: string;
+  taskRef: string;
+}
+
+const EMPTY_DRAFT: DraftState = {
+  subject: '',
+  body: '',
+  priority: 'normal',
+  toOverride: '',
+  from: 'owner',
+  taskRef: '',
+};
+
+const DEFAULT_FILTERS: BetaFilters = { priority: 'all', includeExpired: false };
+
+let filters: BetaFilters = DEFAULT_FILTERS;
+let currentFrame: Frame;
+let lastLink = { to: '', thread: '', agent: '' };
+let pendingOpenThread = '';
+let pendingDmAgent = '';
+
+function followParams(frame: Frame) {
+  currentFrame = frame;
+  const { to = '', thread_id: thread = '', agent = '', agent_id = '' } = frame.state.params || {};
+  const next = { to: to.trim(), thread: thread.trim(), agent: (agent || agent_id).trim() };
+  if (next.to === lastLink.to && next.thread === lastLink.thread && next.agent === lastLink.agent) return;
+  lastLink = next;
+  if (next.thread) pendingOpenThread = next.thread;
+  if (next.agent || next.to) pendingDmAgent = next.agent || (next.to !== '*' ? next.to : '');
+}
+
+const keyOf = (frame: Frame): string => buildBetaMessagesPath(frame, filters);
+
+function still(loaded: Loaded<FeedData> | null, frame: Frame): FeedData {
+  const same = loaded !== null && withoutSearch(loaded.key) === withoutSearch(keyOf(frame));
+  return {
+    messages: same ? loaded.data.messages : null,
+    agents: loaded?.frame.state.repo === frame.state.repo ? loaded.data.agents : [],
+    error: same ? loaded.data.error : '',
+  };
+}
+
+async function load(frame: Frame, { signal, shown }: Loading<FeedData>): Promise<FeedData> {
+  const path = keyOf(frame);
+  const { messages: kept, agents } = still(shown, frame);
+  try {
+    const { results } = await frame.api.batch(
+      [
+        { id: 'messages', path },
+        { id: 'agents', path: buildAgentsPath(frame) },
+      ],
+      { signal },
+    );
+    const [found, people] = [results.messages, results.agents];
+    const read = isSubOK(found);
+    return {
+      messages: read ? found.body?.messages || [] : kept,
+      agents: isSubOK(people) ? people.body?.agents || [] : agents,
+      error: read ? '' : found?.body?.error || `HTTP ${found?.status || 503}`,
+    };
+  } catch (err) {
+    return { messages: kept, agents, error: (err as Error)?.message || 'Unable to load messages' };
+  }
+}
+
+// React element factory for rules/rich-text.ts (zero dangerouslySetInnerHTML).
+function reactEl(tag: string, attrs: Record<string, any> | null, ...children: any[]): ReactNode {
+  const props: Record<string, any> = {};
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'class') props.className = v;
+      else props[k] = v;
+    }
+  }
+  const flat = children.flat(Infinity).map((child, idx) => (
+    isValidElement(child) && child.key == null ? cloneElement(child, { key: idx }) : child
+  ));
+  return createElement(tag, props, ...flat);
+}
+
+function RichBody({ text, maxLen }: { text: string; maxLen?: number }) {
+  const raw = String(text || '');
+  const truncated = Boolean(maxLen && raw.length > maxLen);
+  const shown = truncated ? `${raw.slice(0, maxLen)}…` : raw;
+  const nodes = useMemo(
+    () => renderRich(reactEl, shown).map((node, idx) => (
+      isValidElement(node) && node.key == null ? cloneElement(node, { key: idx }) : node
+    )),
+    [shown],
+  );
+  return (
+    <div className="msgb-body">
+      {nodes}
+      {truncated && <div className="msgb-truncated-note">Open thread to view full message</div>}
+    </div>
+  );
+}
+
+function PriorityBadge({ priority }: { priority?: string }) {
+  const clean = String(priority || 'normal').toLowerCase();
+  if (clean === 'urgent') return <span className="badge badge-danger">urgent</span>;
+  if (clean === 'high') return <span className="badge badge-warn">high</span>;
+  return <span className="badge">normal</span>;
+}
+
+function DeliveryPill({ message }: { message: BoardMessage }) {
+  const { tone, text, title, queued } = deliveryOf(message);
+  return (
+    <span className="msgb-delivery-pill" title={title}>
+      <span className={`sdot ${queued ? 'warn' : (tone || 'info')}`} aria-hidden="true" />
+      <span>{queued ? `queued · ${text}` : text}</span>
+    </span>
+  );
+}
+
+function Avatar({ id }: { id?: string }) {
+  const label = senderMonogram(id);
+  const tone = avatarToneIndex(id);
+  return (
+    <span className={`msgb-avatar tone-${tone}`} aria-hidden="true">
+      {label}
+    </span>
+  );
+}
+
+interface FeedCardProps {
+  thread: BoardThread;
+  agentMap: Map<string, BoardAgent>;
+  selected: boolean;
+  pinned: boolean;
+  density: DensityMode;
+  onOpenThread: (thread: BoardThread) => void;
+  onTogglePin: (thread: BoardThread) => void;
+  onFilterSender: (sender: string) => void;
+  onSelectRepo: (repo: string) => void;
+  onCopyId: (id: string) => void;
+}
+
+function FeedCard({
+  thread,
+  agentMap,
+  selected,
+  pinned,
+  density,
+  onOpenThread,
+  onTogglePin,
+  onFilterSender,
+  onSelectRepo,
+  onCopyId,
+}: FeedCardProps) {
+  const m = thread.root;
+  const sender = String(m.from_agent_id || 'unknown');
+  const recipient = isBroadcastMessage(m) ? '* Broadcast' : (m.to_agent_id || '—');
+  const agent = agentMap.get(sender);
+  const kind = senderKind(sender, agent);
+  const presence = agent ? presenceOf(agent) : 'offline';
+  const at = m.created_at_iso || m.created_at;
+  const isUrgent = thread.hasUrgent;
+  const cardClasses = [
+    'msgb-card',
+    selected ? 'is-selected' : '',
+    isUrgent ? 'is-urgent' : '',
+  ].filter(Boolean).join(' ');
+
+  return (
+    <article className={cardClasses} data-thread-card={thread.id} data-message-id={m.id}>
+      <Avatar id={sender} />
+      <div className="msgb-card-main">
+        <div className="msgb-meta-row">
+          <span className={presenceDotClass(presence)} title={`Presence: ${presenceLabel(presence)}`} aria-hidden="true" />
+          <strong className="msgb-sender-id">{sender}</strong>
+          <span className={`msgb-kind-tag${kind === 'human' ? ' is-human' : ''}`}>{kind}</span>
+          <span className="msgb-recipient">{`→ ${recipient}`}</span>
+          <PriorityBadge priority={m.priority} />
+          <span className="msgb-time" title={fmtLocalTime(at)}>{relTime(at)}</span>
+        </div>
+
+        {m.subject && <h3 className="msgb-subject">{m.subject}</h3>}
+
+        <RichBody
+          text={m.body || ''}
+          maxLen={density === 'compact' ? COMPACT_BODY_PREVIEW_MAX : undefined}
+        />
+
+        <div className="msgb-chips-row">
+          {m.repo && (
+            <button
+              type="button"
+              className="msgb-chip"
+              title={`Open channel #${m.repo}`}
+              onClick={() => onSelectRepo(m.repo!)}
+            >
+              {`#${m.repo}`}
+            </button>
+          )}
+          {m.task_ref?.trim() && (
+            <span className="msgb-chip">
+              <RefLink repo={m.repo} text={m.task_ref} />
+            </span>
+          )}
+          <DeliveryPill message={m} />
+        </div>
+
+        <div className="msgb-actions-row">
+          {thread.replyCount > 0 ? (
+            <button
+              type="button"
+              className="msgb-reply-pill"
+              data-open-thread={thread.id}
+              onClick={() => onOpenThread(thread)}
+            >
+              {`${thread.replyCount} ${thread.replyCount === 1 ? 'reply' : 'replies'} →`}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="msgb-act-btn"
+              data-open-thread={thread.id}
+              onClick={() => onOpenThread(thread)}
+            >
+              Reply in thread
+            </button>
+          )}
+          <button
+            type="button"
+            className="msgb-act-btn"
+            data-pin-thread={thread.id}
+            aria-pressed={pinned}
+            onClick={() => onTogglePin(thread)}
+          >
+            {pinned ? 'Unpin' : 'Pin'}
+          </button>
+          <button
+            type="button"
+            className="msgb-act-btn"
+            data-filter-sender={sender}
+            onClick={() => onFilterSender(sender)}
+          >
+            Filter sender
+          </button>
+          <button
+            type="button"
+            className="msgb-act-btn"
+            data-copy-id={m.id}
+            onClick={() => onCopyId(m.id)}
+          >
+            Copy ID
+          </button>
+          {thread.replyCount > 0 && thread.participants.length > 1 && (
+            <span className="msgb-thread-participants" title={thread.participants.join(', ')}>
+              {thread.participants.join(', ')}
+            </span>
+          )}
+        </div>
+      </div>
+    </article>
+  );
+}
+
+interface ThreadPanelProps {
+  thread: BoardThread | null;
+  threadId: string;
+  loading: boolean;
+  error: string;
+  pinned: boolean;
+  agentMap: Map<string, BoardAgent>;
+  agents: BoardAgent[];
+  onClose: () => void;
+  onTogglePin: () => void;
+  onCopyId: (id: string) => void;
+  onAck: (m: BoardMessage) => Promise<void>;
+  onReplySent: () => Promise<void>;
+}
+
+function ThreadPanel({
+  thread,
+  threadId,
+  loading,
+  error,
+  pinned,
+  agentMap,
+  agents,
+  onClose,
+  onTogglePin,
+  onCopyId,
+  onAck,
+  onReplySent,
+}: ThreadPanelProps) {
+  const { api, ui } = useFrame();
+  const [replyBody, setReplyBody] = useState('');
+  const [replyTo, setReplyTo] = useState('');
+  const [replyPriority, setReplyPriority] = useState('normal');
+  const [replyStatus, setReplyStatus] = useState<{ text: string; tone: string }>({ text: '', tone: 'neutral' });
+  const [sending, setSending] = useState(false);
+  const busy = useRef(false);
+  const here = useRef(true);
+  const replyInputRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => () => { here.current = false; }, []);
+
+  useEffect(() => {
+    setReplyBody('');
+    setReplyPriority('normal');
+    setReplyStatus({ text: '', tone: 'neutral' });
+    setReplyTo(thread ? replyRecipientFor(thread) : '');
+  }, [threadId]);
+
+  useEffect(() => {
+    if (thread && !replyTo) setReplyTo(replyRecipientFor(thread));
+  }, [thread, replyTo]);
+
+  const submitReply = async (ev?: FormEvent) => {
+    ev?.preventDefault();
+    if (!thread || busy.current) return;
+    const text = replyBody.trim();
+    if (!text) {
+      setReplyStatus({ text: 'Reply body is required.', tone: 'danger' });
+      replyInputRef.current?.focus();
+      return;
+    }
+    const target = replyTo.trim() || replyRecipientFor(thread);
+    busy.current = true;
+    setSending(true);
+    setReplyStatus({ text: 'Sending…', tone: 'neutral' });
+    try {
+      const payload: Record<string, unknown> = {
+        from_agent_id: 'owner',
+        to_agent_id: target,
+        priority: replyPriority,
+        body: text,
+        subject: replySubject(thread.root),
+        thread_id: thread.id,
+      };
+      if (thread.root.repo) payload.repo = thread.root.repo;
+      if (thread.root.task_ref) payload.task_ref = thread.root.task_ref;
+      const receipt = formatSendReceipt(await api.post('/api/messages', payload));
+      if (!here.current) return;
+      setReplyBody('');
+      setReplyStatus({ text: receipt, tone: 'ok' });
+      ui.emitToast(receipt, 'ok');
+      await onReplySent();
+    } catch (err) {
+      if (here.current) setReplyStatus({ text: (err as Error)?.message || 'Reply failed', tone: 'danger' });
+    } finally {
+      busy.current = false;
+      setSending(false);
+    }
+  };
+
+  const onKeyDown = (ev: KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+      ev.preventDefault();
+      void submitReply();
+    }
+  };
+
+  return (
+    <aside id="msgBetaThread" className="msgb-thread" aria-label="Thread detail">
+      <div className="msgb-thread-head">
+        <div className="msgb-thread-head-top">
+          <button type="button" className="btn btn-sm btn-ghost msgb-back-btn" onClick={onClose}>
+            ← Back
+          </button>
+          <h2 className="msgb-thread-title">{thread?.root.subject || `Thread ${threadId}`}</h2>
+          <div className="msgb-thread-controls">
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              data-thread-pin=""
+              aria-pressed={pinned}
+              onClick={onTogglePin}
+            >
+              {pinned ? 'Unpin' : 'Pin'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              aria-label="Close thread"
+              data-close-thread=""
+              onClick={onClose}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+        {thread && (
+          <div className="msgb-participants">
+            <span className="msgb-chip">{thread.channel.startsWith('#') ? thread.channel : `#${thread.channel}`}</span>
+            {thread.participants.map((p) => (
+              <span key={p} className="msgb-chip">{p}</span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="msgb-thread-timeline">
+        {loading && !thread && <Skeleton rows={3} />}
+        {error && !thread && <ErrorState message={error} retry={() => void onReplySent()} />}
+        {thread && thread.all.map((m, idx) => {
+          const sender = String(m.from_agent_id || 'unknown');
+          const agent = agentMap.get(sender);
+          const kind = senderKind(sender, agent);
+          const presence = agent ? presenceOf(agent) : 'offline';
+          const at = m.created_at_iso || m.created_at;
+          const isRoot = idx === 0 && m.id === thread.root.id;
+          return (
+            <div key={m.id} className={`msgb-thread-post${isRoot ? ' is-root' : ''}`} data-thread-post={m.id}>
+              <Avatar id={sender} />
+              <div className="msgb-card-main">
+                <div className="msgb-meta-row">
+                  <span className={presenceDotClass(presence)} aria-hidden="true" />
+                  <strong className="msgb-sender-id">{sender}</strong>
+                  <span className={`msgb-kind-tag${kind === 'human' ? ' is-human' : ''}`}>{kind}</span>
+                  <PriorityBadge priority={m.priority} />
+                  <span className="msgb-time" title={fmtLocalTime(at)}>{relTime(at)}</span>
+                </div>
+                <RichBody text={m.body || ''} />
+                <div className="msgb-chips-row">
+                  {m.task_ref?.trim() && (
+                    <span className="msgb-chip">
+                      <RefLink repo={m.repo} text={m.task_ref} />
+                    </span>
+                  )}
+                  <DeliveryPill message={m} />
+                </div>
+                <div className="msgb-actions-row">
+                  <button type="button" className="msgb-act-btn" onClick={() => void onAck(m)}>Ack</button>
+                  <button type="button" className="msgb-act-btn" onClick={() => onCopyId(m.id)}>Copy ID</button>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {thread && (
+        <form id="msgBetaThreadReplyForm" className="msgb-thread-reply-box" onSubmit={(ev) => void submitReply(ev)}>
+          <div className="msgb-thread-reply-meta">
+            <input
+              id="msgBetaReplyTo"
+              className="msgb-thread-reply-to"
+              type="text"
+              list="msgBetaAgentDatalist"
+              aria-label="Reply recipient"
+              placeholder="Recipient (* or agent_id)"
+              value={replyTo}
+              onChange={(ev) => setReplyTo(ev.target.value)}
+            />
+            <select
+              id="msgBetaReplyPriority"
+              aria-label="Reply priority"
+              value={replyPriority}
+              onChange={(ev) => setReplyPriority(ev.target.value)}
+            >
+              <option value="normal">Normal</option>
+              <option value="high">High</option>
+              <option value="urgent">Urgent</option>
+            </select>
+          </div>
+          <datalist id="msgBetaAgentDatalist">
+            <option value="*">Broadcast (*)</option>
+            {agents.map((a) => <option key={a.agent_id} value={a.agent_id}>{a.agent_id}</option>)}
+          </datalist>
+          <textarea
+            ref={replyInputRef}
+            id="msgBetaReplyBody"
+            className="msgb-composer-textarea"
+            rows={2}
+            placeholder="Reply to thread… (Ctrl/Cmd+Enter to send)"
+            value={replyBody}
+            onChange={(ev) => setReplyBody(ev.target.value)}
+            onKeyDown={onKeyDown}
+          />
+          <div className="msgb-composer-foot">
+            <span className={`msgb-compose-status${replyStatus.tone === 'neutral' ? '' : ` tone-${replyStatus.tone}`}`} role="status" aria-live="polite">
+              {replyStatus.text}
+            </span>
+            <button id="msgBetaReplySendBtn" type="submit" className="btn btn-primary btn-sm" aria-disabled={sending || undefined}>
+              Reply
+            </button>
+          </div>
+        </form>
+      )}
+    </aside>
+  );
+}
+
+function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
+  const frame = useFrame();
+  const { api, ui, state } = frame;
+  const { messages, agents: rawAgents, error } = still(loaded, frame);
+
+  const [activeChannel, setActiveChannel] = useState('#all');
+  const [dmAgent, setDmAgent] = useState(pendingDmAgent);
+  const [senderFilter, setSenderFilter] = useState('');
+  const [inlineQuery, setInlineQuery] = useState('');
+  const [activeThreadId, setActiveThreadId] = useState(pendingOpenThread);
+  const [density, setDensity] = useState<DensityMode>(() => loadDensity());
+  const [pinnedIds, setPinnedIds] = useState<string[]>(() => loadPinnedIds());
+  const [pinnedMeta, setPinnedMeta] = useState<Record<string, PinnedThreadMeta>>({});
+  const [fetchedThreadMsgs, setFetchedThreadMsgs] = useState<Record<string, BoardMessage[]>>({});
+  const [threadFetchBusy, setThreadFetchBusy] = useState(false);
+  const [threadFetchError, setThreadFetchError] = useState('');
+  const [draftsByKey, setDraftsByKey] = useState<Record<string, DraftState>>({});
+  const [composerExpanded, setComposerExpanded] = useState(false);
+  const [composerStatus, setComposerStatus] = useState<{ text: string; tone: string }>({ text: '', tone: 'neutral' });
+  const [composerSending, setComposerSending] = useState(false);
+
+  const composerBusy = useRef(false);
+  const here = useRef(true);
+  const composerBodyRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => () => { here.current = false; }, []);
+
+  // Follow deep-link params when refreshed.
+  useEffect(() => {
+    if (pendingOpenThread) {
+      setActiveThreadId(pendingOpenThread);
+      pendingOpenThread = '';
+    }
+    if (pendingDmAgent) {
+      setDmAgent(pendingDmAgent);
+      pendingDmAgent = '';
+    }
+  });
+
+  const agents = useMemo(() => sortAgentsByPresence(dedupeAgents(rawAgents) as BoardAgent[]), [rawAgents]);
+  const agentMap = useMemo(() => {
+    const map = new Map<string, BoardAgent>();
+    for (const a of agents) map.set(a.agent_id, a);
+    return map;
+  }, [agents]);
+  const liveCount = useMemo(() => agents.filter((a) => isAgentLive(a)).length, [agents]);
+
+  const allMessages = messages || [];
+  const channels = useMemo(() => buildChannels(allMessages, state.repo || ''), [allMessages, state.repo]);
+  const allThreads = useMemo(() => groupThreads(allMessages), [allMessages]);
+
+  const threadsById = useMemo(() => {
+    const map = new Map<string, BoardThread>();
+    for (const t of allThreads) map.set(t.id, t);
+    return map;
+  }, [allThreads]);
+
+  // Keep saved-thread metadata fresh whenever pinned threads appear in feed.
+  useEffect(() => {
+    setPinnedMeta((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of pinnedIds) {
+        const live = threadsById.get(id);
+        if (!live) continue;
+        const meta = pinnedMetaOf(live);
+        const old = prev[id];
+        if (!old || old.lastAt !== meta.lastAt || old.replyCount !== meta.replyCount || old.subject !== meta.subject) {
+          next[id] = meta;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [pinnedIds, threadsById]);
+
+  const combinedQuery = [state.search || '', inlineQuery].filter(Boolean).join(' ').trim();
+  const visibleThreads = useMemo(
+    () => filterThreads(allThreads, {
+      channel: activeChannel,
+      dmAgent,
+      sender: senderFilter,
+      priority: filters.priority,
+      query: combinedQuery,
+    }),
+    [allThreads, activeChannel, dmAgent, senderFilter, combinedQuery],
+  );
+
+  useLayoutEffect(() => {
+    if (messages) ui.setSearchSummary(visibleThreads.length, allThreads.length, 'threads');
+    else if (error) ui.setSearchSummary(0, null);
+  });
+
+  // Resolve active thread (prefer live feed, fallback to on-demand thread fetch for pinned/deep-linked threads).
+  const activeThread = useMemo<BoardThread | null>(() => {
+    if (!activeThreadId) return null;
+    const fromFeed = threadsById.get(activeThreadId);
+    const extra = fetchedThreadMsgs[activeThreadId];
+    if (fromFeed && extra) {
+      const merged = new Map<string, BoardMessage>();
+      for (const m of fromFeed.all) merged.set(m.id, m);
+      for (const m of extra) merged.set(m.id, m);
+      return groupThreads([...merged.values()]).find((t) => t.id === activeThreadId) || fromFeed;
+    }
+    if (fromFeed) return fromFeed;
+    if (extra && extra.length) {
+      return groupThreads(extra).find((t) => t.id === activeThreadId) || null;
+    }
+    return null;
+  }, [activeThreadId, threadsById, fetchedThreadMsgs]);
+
+  // Fetch thread detail if opened directly and absent from the feed window.
+  useEffect(() => {
+    if (!activeThreadId) {
+      setThreadFetchError('');
+      return;
+    }
+    if (threadsById.has(activeThreadId)) {
+      setThreadFetchError('');
+      return;
+    }
+    let cancelled = false;
+    setThreadFetchBusy(true);
+    setThreadFetchError('');
+    api.get(`/api/messages?thread_id=${encodeURIComponent(activeThreadId)}&limit=100`)
+      .then((res) => {
+        if (cancelled || !here.current) return;
+        const list = Array.isArray(res?.messages) ? res.messages : [];
+        setFetchedThreadMsgs((prev) => ({ ...prev, [activeThreadId]: list }));
+      })
+      .catch((err) => {
+        if (cancelled || !here.current) return;
+        setThreadFetchError((err as Error)?.message || 'Unable to load thread');
+      })
+      .finally(() => {
+        if (!cancelled && here.current) setThreadFetchBusy(false);
+      });
+    return () => { cancelled = true; };
+  }, [activeThreadId, threadsById, api]);
+
+  const savedThreads = useMemo(
+    () => sortPinnedThreads(pinnedIds, threadsById, pinnedMeta),
+    [pinnedIds, threadsById, pinnedMeta],
+  );
+
+  const togglePin = (threadId: string, meta?: PinnedThreadMeta) => {
+    setPinnedIds((prev) => {
+      const exists = prev.includes(threadId);
+      const next = exists ? prev.filter((id) => id !== threadId) : [threadId, ...prev];
+      savePinnedIds(next);
+      return next;
+    });
+    if (meta) {
+      setPinnedMeta((prev) => ({ ...prev, [threadId]: meta }));
+    }
+  };
+
+  const changeDensity = (mode: DensityMode) => {
+    setDensity(mode);
+    saveDensity(mode);
+  };
+
+  const changeFilters = (patch: Partial<BetaFilters>) => {
+    filters = { ...filters, ...patch };
+    again();
+  };
+
+  const copyId = async (id: string) => {
+    const ok = await copyToClipboard(id);
+    ui.emitToast(ok ? `Copied ${id}` : 'Copy failed', ok ? 'ok' : 'danger');
+  };
+
+  const ack = async (m: BoardMessage) => {
+    const agent = ackAgent(m);
+    try {
+      await currentFrame.api.post('/api/messages/ack', { agent_id: agent, message_id: m.id });
+    } catch (err) {
+      if (!here.current) return;
+      ui.emitToast((err as Error)?.message || 'Ack failed', 'danger');
+      return;
+    }
+    if (!here.current) return;
+    ui.emitToast(`Acknowledged message as ${agent}`, 'ok');
+    await everything();
+  };
+
+  const draftKey = draftKeyFor(activeChannel, dmAgent);
+  const draft = draftsByKey[draftKey] || EMPTY_DRAFT;
+  const target = composerTargetFor(activeChannel, dmAgent, state.repo || '');
+  const updateDraft = (patch: Partial<DraftState>) => {
+    setDraftsByKey((prev) => ({ ...prev, [draftKey]: { ...(prev[draftKey] || EMPTY_DRAFT), ...patch } }));
+  };
+
+  const submitComposer = async (ev?: FormEvent) => {
+    ev?.preventDefault();
+    if (composerBusy.current) return;
+    const body = draft.body.trim();
+    if (!body) {
+      setComposerStatus({ text: 'Message body is required.', tone: 'danger' });
+      composerBodyRef.current?.focus();
+      return;
+    }
+    const to = draft.toOverride.trim() || target.to;
+    composerBusy.current = true;
+    setComposerSending(true);
+    setComposerStatus({ text: 'Sending…', tone: 'neutral' });
+    try {
+      const payload: Record<string, unknown> = {
+        from_agent_id: draft.from.trim() || 'owner',
+        to_agent_id: to,
+        priority: draft.priority || 'normal',
+        body,
+      };
+      if (draft.subject.trim()) payload.subject = draft.subject.trim();
+      if (target.repo) payload.repo = target.repo;
+      if (draft.taskRef.trim()) payload.task_ref = draft.taskRef.trim();
+      const receipt = formatSendReceipt(await api.post('/api/messages', payload));
+      if (!here.current) return;
+      setDraftsByKey((prev) => {
+        const cur = prev[draftKey] || EMPTY_DRAFT;
+        return {
+          ...prev,
+          [draftKey]: {
+            ...cur,
+            subject: cur.subject === draft.subject ? '' : cur.subject,
+            body: cur.body === draft.body ? '' : cur.body,
+            taskRef: cur.taskRef === draft.taskRef ? '' : cur.taskRef,
+          },
+        };
+      });
+      setComposerStatus({ text: receipt, tone: 'ok' });
+      ui.emitToast(receipt, 'ok');
+      await everything();
+    } catch (err) {
+      if (here.current) setComposerStatus({ text: (err as Error)?.message || 'Failed to send message', tone: 'danger' });
+    } finally {
+      composerBusy.current = false;
+      setComposerSending(false);
+    }
+  };
+
+  const onComposerKey = (ev: KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+      ev.preventDefault();
+      void submitComposer();
+    }
+  };
+
+  const activeTitle = dmAgent ? `@${dmAgent}` : (activeChannel.startsWith('#') ? activeChannel : `#${activeChannel}`);
+
+  let feedContent: ReactNode;
+  if (failure || (error && !messages)) {
+    feedContent = <ErrorState message={failure?.message || error} retry={again} />;
+  } else if (!messages) {
+    feedContent = <Skeleton rows={4} />;
+  } else if (!visibleThreads.length) {
+    const hasFilter = Boolean(dmAgent || senderFilter || inlineQuery || state.search || activeChannel !== '#all' || filters.priority !== 'all' || filters.includeExpired);
+    feedContent = (
+      <EmptyState
+        title="No matching conversations"
+        action={hasFilter ? (
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={() => {
+              setActiveChannel('#all');
+              setDmAgent('');
+              setSenderFilter('');
+              setInlineQuery('');
+              changeFilters(DEFAULT_FILTERS);
+            }}
+          >
+            Reset view filters
+          </button>
+        ) : undefined}
+      >
+        Start a conversation using the composer below or switch channels in the sidebar.
+      </EmptyState>
+    );
+  } else {
+    feedContent = (
+      <div className="msgb-stream">
+        {visibleThreads.map((thread) => (
+          <FeedCard
+            key={thread.id}
+            thread={thread}
+            agentMap={agentMap}
+            selected={activeThreadId === thread.id}
+            pinned={pinnedIds.includes(thread.id)}
+            density={density}
+            onOpenThread={(t) => setActiveThreadId(t.id)}
+            onTogglePin={(t) => togglePin(t.id, pinnedMetaOf(t))}
+            onFilterSender={(s) => setSenderFilter((prev) => (prev === s ? '' : s))}
+            onSelectRepo={(repo) => {
+              setDmAgent('');
+              setActiveChannel(repo);
+            }}
+            onCopyId={(id) => void copyId(id)}
+          />
+        ))}
+      </div>
+    );
+  }
+
+  const layoutClasses = [
+    'msgb-layout',
+    activeThreadId ? 'has-thread' : '',
+    `density-${density}`,
+  ].filter(Boolean).join(' ');
+
+  return (
+    <section id="messagesBetaPanel" className="msgb-view" data-view="messages_beta">
+      <div id="msgBetaLayout" className={layoutClasses}>
+        {/* Left Sidebar Rail */}
+        <aside id="msgBetaSidebar" className="msgb-sidebar" aria-label="Channels, saved threads, and agents">
+          <div className="msgb-rail-section">
+            <div className="msgb-rail-heading-row">
+              <h2 className="msgb-rail-heading">Channels</h2>
+              <span className="msgb-rail-count">{channels.length}</span>
+            </div>
+            <ul className="msgb-rail-list" role="list">
+              {channels.map((ch) => {
+                const active = !dmAgent && activeChannel === ch.id;
+                const display = ch.kind === 'repo' ? `#${ch.label}` : ch.label;
+                return (
+                  <li key={ch.id}>
+                    <button
+                      type="button"
+                      className="msgb-rail-item"
+                      data-channel={ch.id}
+                      aria-pressed={active}
+                      onClick={() => {
+                        setDmAgent('');
+                        setActiveChannel(ch.id);
+                      }}
+                    >
+                      <span className="msgb-rail-item-label" title={display}>{display}</span>
+                      <span className="msgb-rail-badge">{ch.count}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+
+          <div className="msgb-rail-section">
+            <div className="msgb-rail-heading-row">
+              <h2 className="msgb-rail-heading">Saved Threads</h2>
+              <span className="msgb-rail-count">{savedThreads.length}</span>
+            </div>
+            {savedThreads.length === 0 ? (
+              <p className="msgb-rail-empty">Pin any thread to keep it handy here.</p>
+            ) : (
+              <ul className="msgb-rail-list" role="list">
+                {savedThreads.map((item) => (
+                  <li key={item.id} className="msgb-pin-row">
+                    <button
+                      type="button"
+                      className="msgb-pin-open"
+                      data-saved-thread={item.id}
+                      aria-current={activeThreadId === item.id ? 'true' : undefined}
+                      onClick={() => setActiveThreadId(item.id)}
+                    >
+                      <span className="msgb-pin-subject" title={item.subject}>{item.subject}</span>
+                      <span className="msgb-pin-meta">
+                        <span className="msgb-pin-chan">{item.channel}</span>
+                        <span>{`${item.replyCount}r`}</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="msgb-pin-remove"
+                      aria-label={`Unpin ${item.subject}`}
+                      onClick={() => togglePin(item.id)}
+                    >
+                      ×
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          <div className="msgb-rail-section">
+            <div className="msgb-rail-heading-row">
+              <h2 className="msgb-rail-heading">Direct / Agents</h2>
+              <span className="msgb-rail-count">{`${liveCount} live`}</span>
+            </div>
+            {agents.length === 0 ? (
+              <p className="msgb-rail-empty">No agents reported yet.</p>
+            ) : (
+              <ul className="msgb-rail-list" role="list">
+                {agents.map((a) => {
+                  const pres = presenceOf(a);
+                  const active = dmAgent === a.agent_id;
+                  return (
+                    <li key={a.agent_id}>
+                      <button
+                        type="button"
+                        className="msgb-rail-item"
+                        data-dm-agent={a.agent_id}
+                        aria-pressed={active}
+                        title={a.active_repo || a.repo ? `${a.agent_id} · ${a.active_repo || a.repo}` : a.agent_id}
+                        onClick={() => setDmAgent((prev) => (prev === a.agent_id ? '' : a.agent_id))}
+                      >
+                        <span className={presenceDotClass(pres)} aria-hidden="true" />
+                        <span className="msgb-rail-item-label mono">{a.agent_id}</span>
+                        <span className={`msgb-agent-presence${pres === 'live_push' ? ' is-live' : pres === 'watch' ? ' is-watch' : ''}`}>
+                          {presenceLabel(pres)}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </aside>
+
+        {/* Center Conversation Feed */}
+        <section id="msgBetaFeed" className="msgb-feed" aria-label="Message board feed">
+          <div className="msgb-feed-head">
+            <div className="msgb-feed-title-row">
+              <div className="msgb-feed-title-group">
+                <h2 className="msgb-feed-title">{activeTitle}</h2>
+                <span className="badge">{`${visibleThreads.length} ${visibleThreads.length === 1 ? 'thread' : 'threads'}`}</span>
+                {dmAgent && (
+                  <span className="msgb-active-chip">
+                    {`DM: ${dmAgent}`}
+                    <button type="button" aria-label="Clear DM filter" onClick={() => setDmAgent('')}>×</button>
+                  </span>
+                )}
+                {senderFilter && (
+                  <span className="msgb-active-chip">
+                    {`from: ${senderFilter}`}
+                    <button type="button" aria-label="Clear sender filter" onClick={() => setSenderFilter('')}>×</button>
+                  </span>
+                )}
+              </div>
+
+              <div className="msgb-density-toggle" role="group" aria-label="Message density">
+                <button
+                  type="button"
+                  className="msgb-density-btn"
+                  data-density="comfortable"
+                  aria-pressed={density === 'comfortable'}
+                  onClick={() => changeDensity('comfortable')}
+                >
+                  Comfortable
+                </button>
+                <button
+                  type="button"
+                  className="msgb-density-btn"
+                  data-density="compact"
+                  aria-pressed={density === 'compact'}
+                  onClick={() => changeDensity('compact')}
+                >
+                  Compact
+                </button>
+              </div>
+            </div>
+
+            <div className="msgb-toolbar">
+              <input
+                id="msgBetaQuickFilter"
+                className="msgb-quick-filter"
+                type="search"
+                placeholder="Quick filter threads…"
+                aria-label="Quick filter threads"
+                value={inlineQuery}
+                onChange={(ev) => setInlineQuery(ev.target.value)}
+              />
+              <select
+                id="msgBetaPriorityFilter"
+                aria-label="Filter by priority"
+                value={filters.priority}
+                onChange={(ev) => changeFilters({ priority: ev.target.value })}
+              >
+                <option value="all">All priorities</option>
+                <option value="urgent">Urgent</option>
+                <option value="high">High</option>
+                <option value="normal">Normal</option>
+              </select>
+              <label className="msgb-expired-label">
+                <input
+                  id="msgBetaIncludeExpired"
+                  type="checkbox"
+                  checked={filters.includeExpired}
+                  onChange={(ev) => changeFilters({ includeExpired: ev.target.checked })}
+                />
+                <span>Include expired</span>
+              </label>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                id="msgBetaRefreshBtn"
+                onClick={() => again()}
+              >
+                Refresh
+              </button>
+            </div>
+          </div>
+
+          <div className="msgb-feed-body">
+            {error && messages && (
+              <ErrorBar retry={again}>{`Refresh failed: ${error}`}</ErrorBar>
+            )}
+            {feedContent}
+          </div>
+
+          {/* Docked Bottom Composer */}
+          <form id="msgBetaComposer" className="msgb-composer" onSubmit={(ev) => void submitComposer(ev)}>
+            <div className="msgb-composer-head">
+              <span className="msgb-target-label">
+                <span>To</span>
+                <span className="badge badge-info">{draft.toOverride.trim() || target.to}</span>
+                <span className="muted">{`in ${target.label}`}</span>
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                aria-expanded={composerExpanded}
+                onClick={() => setComposerExpanded((prev) => !prev)}
+              >
+                {composerExpanded ? 'Hide options' : 'Options'}
+              </button>
+            </div>
+
+            {composerExpanded && (
+              <div className="msgb-composer-extra">
+                <label className="msgb-composer-field">
+                  <span>From</span>
+                  <input
+                    id="msgBetaFrom"
+                    type="text"
+                    value={draft.from}
+                    onChange={(ev) => updateDraft({ from: ev.target.value })}
+                  />
+                </label>
+                <label className="msgb-composer-field">
+                  <span>To override</span>
+                  <input
+                    id="msgBetaToOverride"
+                    type="text"
+                    list="msgBetaComposerAgents"
+                    placeholder={target.to}
+                    value={draft.toOverride}
+                    onChange={(ev) => updateDraft({ toOverride: ev.target.value })}
+                  />
+                </label>
+                <label className="msgb-composer-field">
+                  <span>Priority</span>
+                  <select
+                    id="msgBetaPriority"
+                    value={draft.priority}
+                    onChange={(ev) => updateDraft({ priority: ev.target.value })}
+                  >
+                    <option value="normal">Normal</option>
+                    <option value="high">High</option>
+                    <option value="urgent">Urgent</option>
+                  </select>
+                </label>
+                <label className="msgb-composer-field">
+                  <span>Task / PR</span>
+                  <input
+                    id="msgBetaTaskRef"
+                    type="text"
+                    placeholder="#1066"
+                    value={draft.taskRef}
+                    onChange={(ev) => updateDraft({ taskRef: ev.target.value })}
+                  />
+                </label>
+              </div>
+            )}
+
+            <datalist id="msgBetaComposerAgents">
+              <option value="*">Broadcast (*)</option>
+              {agents.map((a) => <option key={a.agent_id} value={a.agent_id}>{a.agent_id}</option>)}
+            </datalist>
+
+            <input
+              id="msgBetaSubject"
+              type="text"
+              className="msgb-composer-input"
+              placeholder={`Subject for ${target.label} (optional)`}
+              aria-label="Message subject"
+              value={draft.subject}
+              onChange={(ev) => updateDraft({ subject: ev.target.value })}
+            />
+            <textarea
+              ref={composerBodyRef}
+              id="msgBetaBody"
+              className="msgb-composer-textarea"
+              rows={2}
+              placeholder={`Write message to ${target.label}… (Ctrl/Cmd+Enter to send)`}
+              aria-label="Message body"
+              value={draft.body}
+              onChange={(ev) => updateDraft({ body: ev.target.value })}
+              onKeyDown={onComposerKey}
+            />
+            <div className="msgb-composer-foot">
+              <span
+                id="msgBetaComposeStatus"
+                className={`msgb-compose-status${composerStatus.tone === 'neutral' ? '' : ` tone-${composerStatus.tone}`}`}
+                role="status"
+                aria-live="polite"
+              >
+                {composerStatus.text}
+              </span>
+              <button id="msgBetaSendBtn" type="submit" className="btn btn-primary btn-sm" aria-disabled={composerSending || undefined}>
+                Send
+              </button>
+            </div>
+          </form>
+        </section>
+
+        {/* Right Side-by-Side Thread Panel */}
+        {activeThreadId && (
+          <ThreadPanel
+            thread={activeThread}
+            threadId={activeThreadId}
+            loading={threadFetchBusy}
+            error={threadFetchError}
+            pinned={pinnedIds.includes(activeThreadId)}
+            agentMap={agentMap}
+            agents={agents}
+            onClose={() => setActiveThreadId('')}
+            onTogglePin={() => togglePin(activeThreadId, activeThread ? pinnedMetaOf(activeThread) : undefined)}
+            onCopyId={(id) => void copyId(id)}
+            onAck={ack}
+            onReplySent={everything}
+          />
+        )}
+      </div>
+    </section>
+  );
+}
+
+const page = definePage<FeedData>({
+  id: 'messages_beta',
+  title: 'Messages Beta',
+  searchPlaceholder: 'Filter board conversations by sender, subject, body, repo, or task…',
+  Page: MessagesBetaPage,
+  keyOf,
+  load,
+  searches: () => true,
+});
+
+const again = () => void page.refresh(currentFrame);
+const everything = async () => {
+  await Promise.allSettled([page.refresh(currentFrame), currentFrame.ui.refreshOverview()]);
+};
+
+export default {
+  ...page,
+  mount(frame: Frame) {
+    filters = DEFAULT_FILTERS;
+    lastLink = { to: '', thread: '', agent: '' };
+    pendingOpenThread = '';
+    pendingDmAgent = '';
+    followParams(frame);
+    page.mount(frame);
+  },
+  refresh(frame: Frame, signal?: AbortSignal) {
+    followParams(frame);
+    return page.refresh(frame, signal);
+  },
+  onSearch(frame: Frame) {
+    currentFrame = frame;
+    page.onSearch(frame);
+  },
+  onOverview(frame: Frame) {
+    currentFrame = frame;
+    page.onOverview(frame);
+  },
+};
