@@ -192,11 +192,18 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			Offset:    offset,
 			Limit:     limit,
 		}
-		if list, tot, err := st.ListPage(listFilter); err == nil {
-			total = tot
-			if list != nil {
-				items = list
+		list, tot, err := st.ListPage(listFilter)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if strings.Contains(strings.ToLower(err.Error()), "invalid repo filter") {
+				status = http.StatusBadRequest
 			}
+			writeAutoReviewError(w, status, err.Error())
+			return
+		}
+		total = tot
+		if list != nil {
+			items = list
 		}
 		summaryFilter := autoreview.ListFilter{
 			Repo:      repoFilter,
