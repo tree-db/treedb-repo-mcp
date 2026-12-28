@@ -101,4 +101,22 @@ func TestDashboardAutoReviewsRollupFailureReturnsValidPage(t *testing.T) {
 	if got.Rollups.ByRunnerModel == nil {
 		t.Fatalf("rollups.by_runner_model should be non-nil empty slice")
 	}
+
+	// Nil-daemon response must explicitly report rollups_available=false.
+	hNil := New(nil)
+	reqNil := httptest.NewRequest(http.MethodGet, "/api/auto-reviews", nil)
+	recNil := httptest.NewRecorder()
+	hNil.ServeHTTP(recNil, reqNil)
+	if recNil.Code != http.StatusOK {
+		t.Fatalf("nil-daemon status=%d body=%s, want 200", recNil.Code, recNil.Body.String())
+	}
+	var gotNil struct {
+		RollupsAvailable *bool `json:"rollups_available"`
+	}
+	if err := json.Unmarshal(recNil.Body.Bytes(), &gotNil); err != nil {
+		t.Fatalf("decode nil-daemon: %v", err)
+	}
+	if gotNil.RollupsAvailable == nil || *gotNil.RollupsAvailable {
+		t.Fatalf("nil-daemon rollups_available=%v, want false", gotNil.RollupsAvailable)
+	}
 }

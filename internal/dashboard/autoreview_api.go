@@ -128,6 +128,7 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			"skip_existing_before": "",
 			"counts":               autoreview.ReviewCounts{},
 			"rollups":              autoreview.ReviewSummary{ByRunnerModel: []autoreview.RunnerModelRollup{}},
+			"rollups_available":    false,
 			"items":                []autoreview.ReviewRecord{},
 			"total":                0,
 			"offset":               0,
@@ -186,7 +187,7 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 
 	items := []autoreview.ReviewRecord{}
 	total := 0
-	rollupsAvailable := true
+	rollupsAvailable := false
 	rollupsError := ""
 	summary := autoreview.ReviewSummary{
 		ByRunnerModel: []autoreview.RunnerModelRollup{},
@@ -233,6 +234,7 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			rollupsAvailable = false
 			rollupsError = err.Error()
 		} else {
+			rollupsAvailable = true
 			summary = s
 			if summary.ByRunnerModel == nil {
 				summary.ByRunnerModel = []autoreview.RunnerModelRollup{}
