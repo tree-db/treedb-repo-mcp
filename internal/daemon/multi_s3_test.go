@@ -804,6 +804,91 @@ func TestMultiDaemonS3_RepoNamedControlDBDoesNotCollide(t *testing.T) {
 	}
 }
 
+func TestStageSnapshot_DetectsNewImmutableSegmentBeforeIndexCopy(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	vlogDir := filepath.Join(srcDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "index.db"), []byte("root-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vlogDir, "value-l0-000001.log"), []byte("seg-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reproduce Codex P1 interleaving (#1054 comment 5072518600): create a new
+	// immutable .log segment AND publish a new index.db referencing it AFTER the
+	// initial walkSnapshotFiles but BEFORE index.db is copied.
+	injected := false
+	err := populateSnapshotStageOnceWithHook(ctx, srcDir, dstDir, func() {
+		injected = true
+		if err := os.WriteFile(filepath.Join(vlogDir, "value-l0-000002.log"), []byte("seg-2"), 0o600); err != nil {
+			t.Errorf("write seg-2: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "index.db"), []byte("root-v2-refs-seg-2"), 0o600); err != nil {
+			t.Errorf("update index.db: %v", err)
+		}
+	})
+	if !injected {
+		t.Fatal("expected hook to execute")
+	}
+	if err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("expected immutable file inventory change error, got: %v", err)
+	}
+
+	// Retry (without interleaving) must succeed and include the new segment + root-v2.
+	if err := clearDirContents(dstDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := populateSnapshotStageOnceWithHook(ctx, srcDir, dstDir, nil); err != nil {
+		t.Fatalf("retry populateSnapshotStageOnceWithHook: %v", err)
+	}
+	gotIdx, err := os.ReadFile(filepath.Join(dstDir, "index.db"))
+	if err != nil || string(gotIdx) != "root-v2-refs-seg-2" {
+		t.Fatalf("staged index.db = (%q, %v), want root-v2-refs-seg-2", gotIdx, err)
+	}
+	gotSeg2, err := os.ReadFile(filepath.Join(dstDir, "value_vlog", "value-l0-000002.log"))
+	if err != nil || string(gotSeg2) != "seg-2" {
+		t.Fatalf("staged seg-2 = (%q, %v), want seg-2", gotSeg2, err)
+	}
+}
+
+func TestStageSnapshot_DetectsImmutableSegmentGrowth(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	vlogDir := filepath.Join(srcDir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "index.db"), []byte("root-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	segPath := filepath.Join(vlogDir, "value-l0-000001.log")
+	if err := os.WriteFile(segPath, []byte("seg-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err := populateSnapshotStageOnceWithHook(ctx, srcDir, dstDir, func() {
+		if err := os.WriteFile(segPath, []byte("seg-1-appended-bytes"), 0o600); err != nil {
+			t.Errorf("grow seg-1: %v", err)
+		}
+	})
+	if err != nil {
+		// Expected if growth occurred after stat or during re-stat.
+		return
+	}
+	// If growth finished before hardlinkOrCopyImmutable's preInfo stat,
+	// ensure the staged segment contains the full consistent bytes.
+	got, rErr := os.ReadFile(filepath.Join(dstDir, "value_vlog", "value-l0-000001.log"))
+	if rErr != nil || string(got) != "seg-1-appended-bytes" {
+		t.Fatalf("staged seg-1 = (%q, %v), want seg-1-appended-bytes", got, rErr)
+	}
+}
+
 func TestSanitizeS3Prefix(t *testing.T) {
 	// Deterministic, flat single-segment, safe characters, readable slug + 12-hex hash.
 	samples := []string{

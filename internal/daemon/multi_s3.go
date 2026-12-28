@@ -322,12 +322,19 @@ type metaDigest struct {
 }
 
 func populateSnapshotStageOnce(ctx context.Context, srcDir, dstDir string) error {
+	return populateSnapshotStageOnceWithHook(ctx, srcDir, dstDir, nil)
+}
+
+func populateSnapshotStageOnceWithHook(ctx context.Context, srcDir, dstDir string, beforeCopyMeta func()) error {
 	metaFiles, immutableFiles, err := walkSnapshotFiles(ctx, srcDir)
 	if err != nil {
 		return err
 	}
 	if len(metaFiles) == 0 {
 		return errors.New("snapshot source has no metadata files")
+	}
+	if beforeCopyMeta != nil {
+		beforeCopyMeta()
 	}
 	// Copy index.db first so any concurrent root publication after this copy is
 	// guaranteed to be detected by the post-link metadata re-hash below.
@@ -354,20 +361,24 @@ func populateSnapshotStageOnce(ctx context.Context, srcDir, dstDir string) error
 		preMeta[rel] = d
 	}
 
+	preImm := make(map[string]os.FileInfo, len(immutableFiles))
 	for _, rel := range immutableFiles {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		src := filepath.Join(srcDir, filepath.FromSlash(rel))
 		dst := filepath.Join(dstDir, filepath.FromSlash(rel))
-		if err := hardlinkOrCopyImmutable(ctx, src, dst, buf); err != nil {
+		info, err := hardlinkOrCopyImmutable(ctx, src, dst, buf)
+		if err != nil {
 			return fmt.Errorf("stage immutable %q: %w", rel, err)
 		}
+		preImm[rel] = info
 	}
 
-	// Re-walk metadata files and re-hash index.db + every metadata file to
-	// confirm no root publication or metadata rewrite raced with staging.
-	postMetaFiles, _, err := walkSnapshotFiles(ctx, srcDir)
+	// Re-walk BOTH metadata and immutable files and verify:
+	// 1. Metadata file set and SHA-256 digests are unchanged (no root publish or rewrite).
+	// 2. Immutable file set, size, mtime, and inode are unchanged (no new/deleted/replaced/grown segment).
+	postMetaFiles, postImmFiles, err := walkSnapshotFiles(ctx, srcDir)
 	if err != nil {
 		return err
 	}
@@ -385,6 +396,22 @@ func populateSnapshotStageOnce(ctx context.Context, srcDir, dstDir string) error
 		}
 		if got != want {
 			return fmt.Errorf("metadata file %q changed during snapshot staging", rel)
+		}
+	}
+	if len(postImmFiles) != len(preImm) {
+		return errors.New("immutable file list changed during snapshot staging")
+	}
+	for _, rel := range postImmFiles {
+		want, ok := preImm[rel]
+		if !ok {
+			return fmt.Errorf("immutable file %q appeared during snapshot staging", rel)
+		}
+		got, err := os.Stat(filepath.Join(srcDir, filepath.FromSlash(rel)))
+		if err != nil {
+			return fmt.Errorf("re-stat immutable %q: %w", rel, err)
+		}
+		if got.Size() != want.Size() || !got.ModTime().Equal(want.ModTime()) || !os.SameFile(got, want) {
+			return fmt.Errorf("immutable file %q changed during snapshot staging", rel)
 		}
 	}
 	return nil
@@ -519,30 +546,41 @@ func digestFile(ctx context.Context, src string, buf []byte) (metaDigest, error)
 	return metaDigest{size: size, sha256: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
-func hardlinkOrCopyImmutable(ctx context.Context, src, dst string, buf []byte) error {
+func hardlinkOrCopyImmutable(ctx context.Context, src, dst string, buf []byte) (os.FileInfo, error) {
 	preInfo, err := os.Stat(src)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-		return err
+		return nil, err
 	}
 	if linkErr := os.Link(src, dst); linkErr == nil {
 		postInfo, err := os.Stat(src)
 		if err != nil {
 			_ = os.Remove(dst)
-			return err
+			return nil, err
 		}
-		if postInfo.Size() != preInfo.Size() {
+		if postInfo.Size() != preInfo.Size() || !postInfo.ModTime().Equal(preInfo.ModTime()) || !os.SameFile(postInfo, preInfo) {
 			_ = os.Remove(dst)
-			return fmt.Errorf("immutable segment grew during staging (%d -> %d)", preInfo.Size(), postInfo.Size())
+			return nil, fmt.Errorf("immutable segment changed during staging (%d -> %d)", preInfo.Size(), postInfo.Size())
 		}
-		return nil
+		return preInfo, nil
 	} else if !errors.Is(linkErr, syscall.EXDEV) && !errors.Is(linkErr, syscall.EMLINK) {
-		return linkErr
+		return nil, linkErr
 	}
-	_, err = copyFileWithDigest(ctx, src, dst, buf)
-	return err
+	if _, err := copyFileWithDigest(ctx, src, dst, buf); err != nil {
+		return nil, err
+	}
+	postInfo, err := os.Stat(src)
+	if err != nil {
+		_ = os.Remove(dst)
+		return nil, err
+	}
+	if postInfo.Size() != preInfo.Size() || !postInfo.ModTime().Equal(preInfo.ModTime()) || !os.SameFile(postInfo, preInfo) {
+		_ = os.Remove(dst)
+		return nil, fmt.Errorf("immutable segment changed during copy staging (%d -> %d)", preInfo.Size(), postInfo.Size())
+	}
+	return preInfo, nil
 }
 
 func clearDirContents(dir string) error {
