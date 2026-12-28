@@ -328,9 +328,10 @@ export function sortPinnedThreads(
   return items.sort((a, b) => (b.lastAt - a.lastAt) || a.id.localeCompare(b.id));
 }
 
-export function draftKeyFor(channel: string, dmAgent: string): string {
-  if (dmAgent.trim()) return `dm:${dmAgent.trim()}`;
-  return `chan:${channel || '#all'}`;
+export function draftKeyFor(channel: string, dmAgent: string, scopeRepo = ''): string {
+  const scope = scopeRepo.trim();
+  const base = dmAgent.trim() ? `dm:${dmAgent.trim()}` : `chan:${channel || '#all'}`;
+  return scope ? `${base}@${scope}` : base;
 }
 
 export function composerTargetFor(

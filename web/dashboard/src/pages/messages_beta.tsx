@@ -780,9 +780,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     await everything();
   };
 
-  const draftKey = draftKeyFor(activeChannel, dmAgent);
-  const draft = draftsByKey[draftKey] || EMPTY_DRAFT;
   const target = composerTargetFor(activeChannel, dmAgent, state.repo || '');
+  const draftKey = draftKeyFor(activeChannel, dmAgent, target.repo);
+  const draft = draftsByKey[draftKey] || EMPTY_DRAFT;
   const updateDraft = (patch: Partial<DraftState>) => {
     setDraftsByKey((prev) => ({ ...prev, [draftKey]: { ...(prev[draftKey] || EMPTY_DRAFT), ...patch } }));
   };
