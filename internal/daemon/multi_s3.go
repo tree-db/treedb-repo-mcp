@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -35,6 +36,8 @@ var ErrStagingBudgetExceeded = errors.New("snapshot staging exceeded max bytes b
 const (
 	maxLiveSnapshotStageAttempts = 5
 	snapshotStageDirPrefix       = "treedb-s3-snap-"
+	snapshotStageLockFileName    = "LOCK"
+	orphanStageGracePeriod       = 5 * time.Minute
 )
 
 // S3ConfigSummary exposes non-secret [objstore] configuration metadata for HTTP status APIs.
@@ -197,11 +200,22 @@ func (m *MultiDaemon) startS3Backup(ctx context.Context) {
 
 // sweepStaleSnapshotStageDirs performs a best-effort removal of orphaned
 // treedb-s3-snap-* directories left inside an explicit dedicated staging root
-// by a prior crashed daemon. It refuses to run on an empty path so OS temp dirs
-// shared with other processes are never touched.
+// by a prior crashed daemon. It skips sweeping when locking is unsupported,
+// when stagingDir is empty or resolves to os.TempDir() (or on path ambiguity),
+// when a directory's LOCK file is held by another active owner, or when a
+// LOCK-less directory is newer than orphanStageGracePeriod.
 func sweepStaleSnapshotStageDirs(stagingDir string, logf func(string, ...any)) {
+	if !stageDirLockSupported {
+		return
+	}
 	stagingDir = strings.TrimSpace(stagingDir)
 	if stagingDir == "" {
+		return
+	}
+	if isSameAsOSTempDir(stagingDir) {
+		if logf != nil {
+			logf("[s3backup] skipping staging_dir sweep because %q matches or cannot be distinguished from OS temp dir", stagingDir)
+		}
 		return
 	}
 	entries, err := os.ReadDir(stagingDir)
@@ -211,6 +225,7 @@ func sweepStaleSnapshotStageDirs(stagingDir string, logf func(string, ...any)) {
 		}
 		return
 	}
+	now := time.Now()
 	removed := 0
 	for _, entry := range entries {
 		name := entry.Name()
@@ -222,17 +237,109 @@ func sweepStaleSnapshotStageDirs(stagingDir string, logf func(string, ...any)) {
 			continue
 		}
 		p := filepath.Join(stagingDir, name)
+		preInfo, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		release, locked, missing, lockErr := tryLockExistingStageDirForSweep(p)
+		if lockErr != nil {
+			if logf != nil {
+				logf("[s3backup] staging_dir sweep lock skipped for %s: %v", p, lockErr)
+			}
+			continue
+		}
+		if missing {
+			// Guard the MkdirTemp -> create LOCK window for active captures.
+			if now.Sub(preInfo.ModTime()) < orphanStageGracePeriod {
+				continue
+			}
+		} else if !locked {
+			// Actively owned by another live capture/daemon.
+			continue
+		}
+		curInfo, statErr := os.Lstat(p)
+		if statErr != nil || !curInfo.IsDir() || !os.SameFile(preInfo, curInfo) {
+			if release != nil {
+				release()
+			}
+			continue
+		}
+		if missing && now.Sub(curInfo.ModTime()) < orphanStageGracePeriod {
+			continue
+		}
 		if err := os.RemoveAll(p); err != nil {
+			if release != nil {
+				release()
+			}
 			if logf != nil {
 				logf("[s3backup] staging_dir sweep failed for %s: %v", p, err)
 			}
 			continue
+		}
+		// Release/close the LOCK fd only after RemoveAll finishes so no
+		// concurrent sweeper can grab the directory mid-removal.
+		if release != nil {
+			release()
 		}
 		removed++
 	}
 	if removed > 0 && logf != nil {
 		logf("[s3backup] removed %d stale snapshot staging dir(s) from %s", removed, stagingDir)
 	}
+}
+
+func isSameAsOSTempDir(dir string) bool {
+	tmp := strings.TrimSpace(os.TempDir())
+	if tmp == "" || strings.TrimSpace(dir) == "" {
+		return true
+	}
+	cleanDir := filepath.Clean(dir)
+	cleanTmp := filepath.Clean(tmp)
+	if cleanDir == cleanTmp {
+		return true
+	}
+	realDir, errDir := filepath.EvalSymlinks(cleanDir)
+	realTmp, errTmp := filepath.EvalSymlinks(cleanTmp)
+	if errDir != nil || errTmp != nil {
+		return true
+	}
+	return filepath.Clean(realDir) == filepath.Clean(realTmp)
+}
+
+func resolvePathWithMissingTail(p string) (string, error) {
+	abs, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		return "", err
+	}
+	var tail []string
+	cur := abs
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			out := filepath.Clean(resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				out = filepath.Join(out, tail[i])
+			}
+			return filepath.Clean(out), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isSameOrWithinDir(baseDir, targetDir string) (bool, error) {
+	rel, err := filepath.Rel(filepath.Clean(baseDir), filepath.Clean(targetDir))
+	if err != nil {
+		return false, err
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))), nil
 }
 
 func (m *MultiDaemon) s3MgrRef() *s3backup.Manager {
@@ -363,15 +470,47 @@ func stageSnapshotDirWithOptions(ctx context.Context, dbDir, stagingDir string, 
 	stagingRoot := strings.TrimSpace(stagingDir)
 	if stagingRoot != "" {
 		stagingRoot = filepath.Clean(stagingRoot)
+		// Reject staging roots equal to or beneath the source DB directory
+		// BEFORE creating any directory inside dbDir.
+		resolvedStagePre, err := resolvePathWithMissingTail(stagingRoot)
+		if err != nil {
+			return "", nil, fmt.Errorf("resolve snapshot staging root %q: %w", stagingRoot, err)
+		}
+		if inside, relErr := isSameOrWithinDir(resolvedDir, resolvedStagePre); relErr != nil {
+			return "", nil, fmt.Errorf("validate snapshot staging root %q: %w", stagingRoot, relErr)
+		} else if inside {
+			return "", nil, fmt.Errorf("snapshot staging_dir %q must not be equal to or inside source database directory %q", stagingRoot, resolvedDir)
+		}
 		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
 			return "", nil, fmt.Errorf("create snapshot staging root %q: %w", stagingRoot, err)
 		}
+		resolvedStageRoot, err := filepath.EvalSymlinks(stagingRoot)
+		if err != nil {
+			return "", nil, fmt.Errorf("resolve snapshot staging root %q: %w", stagingRoot, err)
+		}
+		if inside, relErr := isSameOrWithinDir(resolvedDir, resolvedStageRoot); relErr != nil {
+			return "", nil, fmt.Errorf("validate snapshot staging root %q: %w", stagingRoot, relErr)
+		} else if inside {
+			return "", nil, fmt.Errorf("snapshot staging_dir %q must not be equal to or inside source database directory %q", stagingRoot, resolvedDir)
+		}
+		stagingRoot = resolvedStageRoot
 	}
 	stageDir, err := os.MkdirTemp(stagingRoot, snapshotStageDirPrefix+"*")
 	if err != nil {
 		return "", nil, fmt.Errorf("create snapshot stage dir: %w", err)
 	}
-	cleanup := func() { _ = os.RemoveAll(stageDir) }
+	unlockStage, lockErr := acquireStageDirLock(stageDir)
+	if lockErr != nil {
+		_ = os.RemoveAll(stageDir)
+		return "", nil, fmt.Errorf("lock snapshot stage dir %q: %w", stageDir, lockErr)
+	}
+	var cleanupOnce sync.Once
+	cleanup := func() {
+		cleanupOnce.Do(func() {
+			_ = os.RemoveAll(stageDir)
+			unlockStage()
+		})
+	}
 
 	// Fast/verified path when the source LOCK can be acquired shared (closed or
 	// externally read-only stores).
@@ -822,6 +961,10 @@ func clearDirContents(dir string) error {
 		return err
 	}
 	for _, entry := range entries {
+		// Preserve the stage owner LOCK file across live snapshot retries.
+		if entry.Name() == snapshotStageLockFileName {
+			continue
+		}
 		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
 			return err
 		}
