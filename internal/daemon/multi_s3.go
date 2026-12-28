@@ -37,7 +37,6 @@ const (
 	maxLiveSnapshotStageAttempts = 5
 	snapshotStageDirPrefix       = "treedb-s3-snap-"
 	snapshotStageLockFileName    = "LOCK"
-	orphanStageGracePeriod       = 5 * time.Minute
 )
 
 // S3ConfigSummary exposes non-secret [objstore] configuration metadata for HTTP status APIs.
@@ -123,6 +122,9 @@ func (m *MultiDaemon) initS3Backup(cfg *config.ObjStoreConfig) error {
 	prefix := cfg.EffectivePrefix()
 	stagingDir := cfg.EffectiveStagingDir()
 	if stagingDir != "" {
+		if err := validateStagingRootAgainstDirs(stagingDir, m.allKnownDBDirs()); err != nil {
+			return fmt.Errorf("multi-daemon: objstore staging_dir %q: %w", stagingDir, err)
+		}
 		if err := os.MkdirAll(stagingDir, 0o700); err != nil {
 			return fmt.Errorf("multi-daemon: objstore staging_dir %q: %w", stagingDir, err)
 		}
@@ -198,12 +200,67 @@ func (m *MultiDaemon) startS3Backup(ctx context.Context) {
 	m.s3Mu.RUnlock()
 }
 
+// allKnownDBDirs returns all local TreeDB physical directories currently wired
+// to this MultiDaemon (including repos excluded from backup) so staging_dir
+// validation rejects nesting inside any active database directory.
+func (m *MultiDaemon) allKnownDBDirs() []string {
+	if m == nil {
+		return nil
+	}
+	var dirs []string
+	if m.control != nil {
+		if d := m.control.DBDir(); d != "" {
+			dirs = append(dirs, d)
+		}
+	}
+	if m.traces != nil {
+		if d := m.traces.DBDir(); d != "" {
+			dirs = append(dirs, d)
+		}
+	}
+	for _, mr := range m.Repos() {
+		if mr == nil {
+			continue
+		}
+		if st := mr.ActiveStore(); st != nil {
+			if d := st.DBDir(); d != "" {
+				dirs = append(dirs, d)
+			}
+		}
+	}
+	return dirs
+}
+
+func validateStagingRootAgainstDirs(stagingRoot string, dbDirs []string) error {
+	resolvedStage, err := resolvePathWithMissingTail(stagingRoot)
+	if err != nil {
+		return fmt.Errorf("resolve snapshot staging root %q: %w", stagingRoot, err)
+	}
+	for _, dbDir := range dbDirs {
+		if strings.TrimSpace(dbDir) == "" {
+			continue
+		}
+		resolvedDB, err := resolvePathWithMissingTail(dbDir)
+		if err != nil {
+			return fmt.Errorf("resolve database directory %q: %w", dbDir, err)
+		}
+		inside, relErr := isSameOrWithinDir(resolvedDB, resolvedStage)
+		if relErr != nil {
+			return fmt.Errorf("validate snapshot staging root %q against %q: %w", stagingRoot, dbDir, relErr)
+		}
+		if inside {
+			return fmt.Errorf("snapshot staging_dir %q must not be equal to or inside source database directory %q", stagingRoot, resolvedDB)
+		}
+	}
+	return nil
+}
+
 // sweepStaleSnapshotStageDirs performs a best-effort removal of orphaned
 // treedb-s3-snap-* directories left inside an explicit dedicated staging root
 // by a prior crashed daemon. It skips sweeping when locking is unsupported,
-// when stagingDir is empty or resolves to os.TempDir() (or on path ambiguity),
-// when a directory's LOCK file is held by another active owner, or when a
-// LOCK-less directory is newer than orphanStageGracePeriod.
+// when stagingDir is empty or matches os.TempDir() (or on Stat error), when
+// the staging-root lock is busy, when <dir>/LOCK is missing or held by an
+// active owner, or when <dir>/LOCK does not contain exact stageOwnerMarker.
 func sweepStaleSnapshotStageDirs(stagingDir string, logf func(string, ...any)) {
 	if !stageDirLockSupported {
 		return
@@ -218,6 +275,18 @@ func sweepStaleSnapshotStageDirs(stagingDir string, logf func(string, ...any)) {
 		}
 		return
 	}
+	releaseRoot, rootAcquired, rootErr := acquireStagingRootLock(stagingDir, true)
+	if rootErr != nil {
+		if logf != nil {
+			logf("[s3backup] staging_dir sweep root lock failed (%s): %v", stagingDir, rootErr)
+		}
+		return
+	}
+	if !rootAcquired {
+		return
+	}
+	defer releaseRoot()
+
 	entries, err := os.ReadDir(stagingDir)
 	if err != nil {
 		if logf != nil {
@@ -225,7 +294,6 @@ func sweepStaleSnapshotStageDirs(stagingDir string, logf func(string, ...any)) {
 		}
 		return
 	}
-	now := time.Now()
 	removed := 0
 	for _, entry := range entries {
 		name := entry.Name()
@@ -241,36 +309,24 @@ func sweepStaleSnapshotStageDirs(stagingDir string, logf func(string, ...any)) {
 		if err != nil {
 			continue
 		}
-		release, locked, missing, lockErr := tryLockExistingStageDirForSweep(p)
+		release, locked, lockErr := tryLockExistingStageDirForSweep(p)
 		if lockErr != nil {
 			if logf != nil {
 				logf("[s3backup] staging_dir sweep lock skipped for %s: %v", p, lockErr)
 			}
 			continue
 		}
-		if missing {
-			// Guard the MkdirTemp -> create LOCK window for active captures.
-			if now.Sub(preInfo.ModTime()) < orphanStageGracePeriod {
-				continue
-			}
-		} else if !locked {
-			// Actively owned by another live capture/daemon.
+		if !locked {
+			// Missing LOCK, actively owned by another capture, or unmarked LOCK.
 			continue
 		}
 		curInfo, statErr := os.Lstat(p)
 		if statErr != nil || !curInfo.IsDir() || !os.SameFile(preInfo, curInfo) {
-			if release != nil {
-				release()
-			}
-			continue
-		}
-		if missing && now.Sub(curInfo.ModTime()) < orphanStageGracePeriod {
+			release()
 			continue
 		}
 		if err := os.RemoveAll(p); err != nil {
-			if release != nil {
-				release()
-			}
+			release()
 			if logf != nil {
 				logf("[s3backup] staging_dir sweep failed for %s: %v", p, err)
 			}
@@ -278,9 +334,7 @@ func sweepStaleSnapshotStageDirs(stagingDir string, logf func(string, ...any)) {
 		}
 		// Release/close the LOCK fd only after RemoveAll finishes so no
 		// concurrent sweeper can grab the directory mid-removal.
-		if release != nil {
-			release()
-		}
+		release()
 		removed++
 	}
 	if removed > 0 && logf != nil {
@@ -293,17 +347,12 @@ func isSameAsOSTempDir(dir string) bool {
 	if tmp == "" || strings.TrimSpace(dir) == "" {
 		return true
 	}
-	cleanDir := filepath.Clean(dir)
-	cleanTmp := filepath.Clean(tmp)
-	if cleanDir == cleanTmp {
-		return true
-	}
-	realDir, errDir := filepath.EvalSymlinks(cleanDir)
-	realTmp, errTmp := filepath.EvalSymlinks(cleanTmp)
+	dirInfo, errDir := os.Stat(dir)
+	tmpInfo, errTmp := os.Stat(tmp)
 	if errDir != nil || errTmp != nil {
 		return true
 	}
-	return filepath.Clean(realDir) == filepath.Clean(realTmp)
+	return os.SameFile(dirInfo, tmpInfo)
 }
 
 func resolvePathWithMissingTail(p string) (string, error) {
@@ -472,14 +521,8 @@ func stageSnapshotDirWithOptions(ctx context.Context, dbDir, stagingDir string, 
 		stagingRoot = filepath.Clean(stagingRoot)
 		// Reject staging roots equal to or beneath the source DB directory
 		// BEFORE creating any directory inside dbDir.
-		resolvedStagePre, err := resolvePathWithMissingTail(stagingRoot)
-		if err != nil {
-			return "", nil, fmt.Errorf("resolve snapshot staging root %q: %w", stagingRoot, err)
-		}
-		if inside, relErr := isSameOrWithinDir(resolvedDir, resolvedStagePre); relErr != nil {
-			return "", nil, fmt.Errorf("validate snapshot staging root %q: %w", stagingRoot, relErr)
-		} else if inside {
-			return "", nil, fmt.Errorf("snapshot staging_dir %q must not be equal to or inside source database directory %q", stagingRoot, resolvedDir)
+		if err := validateStagingRootAgainstDirs(stagingRoot, []string{resolvedDir}); err != nil {
+			return "", nil, err
 		}
 		if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
 			return "", nil, fmt.Errorf("create snapshot staging root %q: %w", stagingRoot, err)
@@ -495,11 +538,19 @@ func stageSnapshotDirWithOptions(ctx context.Context, dbDir, stagingDir string, 
 		}
 		stagingRoot = resolvedStageRoot
 	}
+	// Hold shared staging-root lock around MkdirTemp + per-stage LOCK creation
+	// so sweepers (which take exclusive root lock) never observe an unowned dir.
+	releaseRoot, _, rootErr := acquireStagingRootLock(stagingRoot, false)
+	if rootErr != nil {
+		return "", nil, fmt.Errorf("lock snapshot staging root %q: %w", stagingRoot, rootErr)
+	}
 	stageDir, err := os.MkdirTemp(stagingRoot, snapshotStageDirPrefix+"*")
 	if err != nil {
+		releaseRoot()
 		return "", nil, fmt.Errorf("create snapshot stage dir: %w", err)
 	}
 	unlockStage, lockErr := acquireStageDirLock(stageDir)
+	releaseRoot()
 	if lockErr != nil {
 		_ = os.RemoveAll(stageDir)
 		return "", nil, fmt.Errorf("lock snapshot stage dir %q: %w", stageDir, lockErr)

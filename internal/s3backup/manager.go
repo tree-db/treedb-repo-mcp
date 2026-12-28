@@ -12,6 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/buger/jsonparser"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/s3mon"
 	"treedb.dev/objstore"
 )
@@ -795,12 +798,69 @@ func prepareTargetSource(ctx context.Context, target Target) (string, func(), er
 }
 
 func readPointerETag(ctx context.Context, gwe objstore.GetWithETagBackend, pointerKey string) (string, error) {
-	if _, etag, err := gwe.GetWithETag(ctx, pointerKey); err == nil {
-		return etag, nil
-	} else if !errors.Is(err, objstore.ErrNotFound) {
+	raw, etag, err := gwe.GetWithETag(ctx, pointerKey)
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			return "", nil
+		}
 		return "", fmt.Errorf("read current manifest etag %q: %w", pointerKey, err)
 	}
-	return "", nil
+	if leaseErr := checkManifestRawGCLease(raw, time.Now().UTC()); leaseErr != nil {
+		return "", fmt.Errorf("pointer manifest %q: %w", pointerKey, leaseErr)
+	}
+	return etag, nil
+}
+
+// checkManifestRawGCLease inspects gc_lease_id and gc_lease_expires_at_utc
+// using jsoncodec (matching treedb.dev/objstore checkActiveGCLease semantics) so
+// backup runs skip staging/uploading while a GC/publish lease is active.
+func checkManifestRawGCLease(raw []byte, now time.Time) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	var leaseID, rawExp string
+	var scratch []byte
+	if err := jsoncodec.DecodeObject(raw, func(key, value []byte, dt jsonparser.ValueType) error {
+		switch string(key) {
+		case "gc_lease_id":
+			if dt == jsonparser.Null {
+				return nil
+			}
+			v, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			leaseID = v
+		case "gc_lease_expires_at_utc":
+			if dt == jsonparser.Null {
+				return nil
+			}
+			v, err := jsoncodec.String(value, dt, &scratch)
+			if err != nil {
+				return err
+			}
+			rawExp = v
+		}
+		return nil
+	}); err != nil {
+		return nil
+	}
+	leaseID = strings.TrimSpace(leaseID)
+	rawExp = strings.TrimSpace(rawExp)
+	if leaseID == "" && rawExp == "" {
+		return nil
+	}
+	if rawExp == "" {
+		return fmt.Errorf("garbage collection lease %q active (missing expiry): %w", leaseID, objstore.ErrPreconditionFailed)
+	}
+	exp, err := time.Parse(time.RFC3339Nano, rawExp)
+	if err != nil {
+		return fmt.Errorf("invalid garbage collection lease expiry %q: %w", rawExp, objstore.ErrPreconditionFailed)
+	}
+	if now.UTC().Before(exp.UTC()) {
+		return fmt.Errorf("garbage collection lease %q active until %s: %w", leaseID, exp.UTC().Format(time.RFC3339Nano), objstore.ErrPreconditionFailed)
+	}
+	return nil
 }
 
 func (m *Manager) captureAndPublishTarget(ctx context.Context, target Target, fullPrefix string, prev *objstore.SnapshotManifest, opts objstore.PublishOptions) (*objstore.SnapshotManifest, error) {

@@ -4,13 +4,51 @@ package daemon
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
 )
 
-const stageDirLockSupported = true
+const (
+	stageDirLockSupported   = true
+	stagingRootLockFileName = ".treedb-s3-staging.root.lock"
+	stageOwnerMarker        = "treedb-repo-mcp-s3-stage-v1\n"
+)
+
+// acquireStagingRootLock acquires a shared (for snapshot staging) or
+// non-blocking exclusive (for stale-directory sweeping) flock on
+// <root>/.treedb-s3-staging.root.lock. Shared locks let concurrent backups run
+// in parallel while serializing MkdirTemp+LOCK creation against sweepers.
+func acquireStagingRootLock(root string, exclusive bool) (release func(), acquired bool, err error) {
+	if root == "" {
+		return func() {}, true, nil
+	}
+	lockPath := filepath.Join(root, stagingRootLockFileName)
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, false, err
+	}
+	how := syscall.LOCK_SH
+	if exclusive {
+		how = syscall.LOCK_EX | syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(f.Fd()), how); err != nil {
+		_ = f.Close()
+		if exclusive && (errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			_ = f.Close()
+		})
+	}, true, nil
+}
 
 func acquireStageDirLock(dir string) (func(), error) {
 	lockPath := filepath.Join(dir, snapshotStageLockFileName)
@@ -19,6 +57,21 @@ func acquireStageDirLock(dir string) (func(), error) {
 		return nil, err
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if err := f.Truncate(0); err != nil {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+		return nil, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+		return nil, err
+	}
+	if _, err := f.WriteString(stageOwnerMarker); err != nil {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
 		return nil, err
 	}
@@ -32,45 +85,59 @@ func acquireStageDirLock(dir string) (func(), error) {
 }
 
 // tryLockExistingStageDirForSweep attempts a non-blocking exclusive flock on an
-// existing <dir>/LOCK without creating it. Callers MUST keep release open until
+// existing <dir>/LOCK without creating it, and verifies the file content
+// matches stageOwnerMarker exactly. Callers MUST keep release open until
 // os.RemoveAll(dir) finishes so no concurrent owner can race mid-removal.
-func tryLockExistingStageDirForSweep(dir string) (release func(), locked bool, missing bool, err error) {
+func tryLockExistingStageDirForSweep(dir string) (release func(), locked bool, err error) {
 	lockPath := filepath.Join(dir, snapshotStageLockFileName)
 	f, err := os.OpenFile(lockPath, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, true, nil
+			return nil, false, nil
 		}
-		return nil, false, false, err
+		return nil, false, err
+	}
+	unlockAndClose := func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, false, false, nil
+			return nil, false, nil
 		}
-		return nil, false, false, err
+		return nil, false, err
 	}
 	fdInfo, fdErr := f.Stat()
 	pathInfo, pathErr := os.Lstat(lockPath)
 	if fdErr != nil || pathErr != nil || !fdInfo.Mode().IsRegular() || !pathInfo.Mode().IsRegular() || !os.SameFile(fdInfo, pathInfo) {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
+		unlockAndClose()
 		if fdErr != nil {
-			return nil, false, false, fdErr
+			return nil, false, fdErr
 		}
 		if pathErr != nil {
 			if errors.Is(pathErr, os.ErrNotExist) {
-				return nil, false, true, nil
+				return nil, false, nil
 			}
-			return nil, false, false, pathErr
+			return nil, false, pathErr
 		}
-		return nil, false, false, errors.New("stage lock file changed during open")
+		return nil, false, errors.New("stage lock file changed during open")
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		unlockAndClose()
+		return nil, false, err
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, int64(len(stageOwnerMarker))+1))
+	if err != nil {
+		unlockAndClose()
+		return nil, false, err
+	}
+	if string(buf) != stageOwnerMarker {
+		unlockAndClose()
+		return nil, false, nil
 	}
 	var once sync.Once
 	return func() {
-		once.Do(func() {
-			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-			_ = f.Close()
-		})
-	}, true, false, nil
+		once.Do(unlockAndClose)
+	}, true, nil
 }

@@ -3,6 +3,7 @@ package s3backup
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1416,5 +1417,107 @@ func TestPublishPreCaptureETagCASRetry(t *testing.T) {
 	eventsMu.Unlock()
 	if strings.Join(gotFailEvents, ",") != strings.Join(wantFailEvents, ",") {
 		t.Fatalf("fail event order mismatch:\n got: %v\nwant: %v", gotFailEvents, wantFailEvents)
+	}
+}
+
+func TestPublishActiveGCLeaseSkipsStaging(t *testing.T) {
+	ctx := context.Background()
+	db, dbDir := openTestDB(t)
+	writeWaveAndCheckpoint(t, db, "lease-w1", 20)
+
+	fs, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	var stageCalls atomic.Int32
+	mgr, err := NewManager(Options{
+		Backend:    &trackingFullBackend{inner: fs, tracker: &uploadTracker{}},
+		BasePrefix: "lease-test",
+		TargetsFn: func() []Target {
+			return []Target{{
+				Name:     "db1",
+				Prefix:   "db1",
+				LocalDir: dbDir,
+				StageDir: func(ctx context.Context) (string, func(), error) {
+					stageCalls.Add(1)
+					stageDir := t.TempDir()
+					if err := copyDirRecursive(dbDir, stageDir); err != nil {
+						return "", nil, err
+					}
+					return stageDir, func() {}, nil
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Baseline snapshot creates manifest.json.
+	if sum, err := mgr.RunOnce(ctx, ""); err != nil || sum.TargetsOK != 1 {
+		t.Fatalf("baseline RunOnce: sum=%+v err=%v", sum, err)
+	}
+
+	pointerKey := "lease-test/db1/" + objstore.DefaultManifestFileName
+	setLease := func(id, exp string) {
+		raw, etag, err := fs.GetWithETag(ctx, pointerKey)
+		if err != nil {
+			t.Fatalf("GetWithETag: %v", err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+		if id == "" {
+			delete(doc, "gc_lease_id")
+		} else {
+			doc["gc_lease_id"] = id
+		}
+		if exp == "" {
+			delete(doc, "gc_lease_expires_at_utc")
+		} else {
+			doc["gc_lease_expires_at_utc"] = exp
+		}
+		updated, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		if _, err := fs.PutIfMatch(ctx, pointerKey, updated, "application/json", etag); err != nil {
+			t.Fatalf("PutIfMatch: %v", err)
+		}
+	}
+
+	// Active future lease: must fail immediately with 0 StageDir captures.
+	setLease("gc-lease-active", time.Now().UTC().Add(5*time.Minute).Format(time.RFC3339Nano))
+	stageCalls.Store(0)
+	sumActive, err := mgr.RunOnce(ctx, "")
+	if err != nil {
+		t.Fatalf("active lease RunOnce run err: %v", err)
+	}
+	if sumActive.TargetsFailed != 1 || stageCalls.Load() != 0 {
+		t.Fatalf("expected failure with 0 StageDir calls for active lease, got sum=%+v stageCalls=%d", sumActive, stageCalls.Load())
+	}
+	if !strings.Contains(strings.ToLower(sumActive.Results[0].LastError), "lease") {
+		t.Fatalf("expected lease error, got %q", sumActive.Results[0].LastError)
+	}
+
+	// Missing expiry with non-empty lease ID: fail closed with 0 StageDir captures.
+	setLease("gc-lease-no-exp", "")
+	stageCalls.Store(0)
+	sumNoExp, err := mgr.RunOnce(ctx, "")
+	if err != nil {
+		t.Fatalf("missing expiry RunOnce run err: %v", err)
+	}
+	if sumNoExp.TargetsFailed != 1 || stageCalls.Load() != 0 {
+		t.Fatalf("expected failure with 0 StageDir calls for missing expiry lease, got sum=%+v stageCalls=%d", sumNoExp, stageCalls.Load())
+	}
+
+	// Expired lease: must proceed and succeed with 1 StageDir capture.
+	writeWaveAndCheckpoint(t, db, "lease-w2", 20)
+	setLease("gc-lease-expired", time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano))
+	stageCalls.Store(0)
+	sumExp, err := mgr.RunOnce(ctx, "")
+	if err != nil || sumExp.TargetsOK != 1 || stageCalls.Load() != 1 {
+		t.Fatalf("expected success with 1 StageDir call for expired lease, got sum=%+v stageCalls=%d err=%v", sumExp, stageCalls.Load(), err)
 	}
 }

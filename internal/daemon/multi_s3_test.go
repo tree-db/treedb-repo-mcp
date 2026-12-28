@@ -1221,9 +1221,9 @@ func TestMultiDaemonS3_StagingDirBudgetAndSweep(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stale1, "partial.log"), []byte("stale"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Populate unlocked LOCK files to represent orphaned dirs left by crashed daemons.
+	// Populate marked LOCK files to represent orphaned dirs left by crashed daemons.
 	for _, d := range []string{stale1, stale2} {
-		if err := os.WriteFile(filepath.Join(d, snapshotStageLockFileName), nil, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(d, snapshotStageLockFileName), []byte(stageOwnerMarker), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1237,11 +1237,16 @@ func TestMultiDaemonS3_StagingDirBudgetAndSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Sweep removes only real treedb-s3-snap-* subdirectories.
+	// Sweep removes only real treedb-s3-snap-* subdirectories with unlocked owner marker LOCK.
 	sweepStaleSnapshotStageDirs(stagingRoot, nil)
 	for _, gone := range []string{stale1, stale2} {
-		if _, err := os.Stat(gone); !os.IsNotExist(err) {
-			t.Fatalf("expected stale dir %q removed, stat err=%v", gone, err)
+		_, err := os.Stat(gone)
+		if stageDirLockSupported {
+			if !os.IsNotExist(err) {
+				t.Fatalf("expected stale dir %q removed, stat err=%v", gone, err)
+			}
+		} else if err != nil {
+			t.Fatalf("expected stale dir %q preserved when locking unsupported, stat err=%v", gone, err)
 		}
 	}
 	for _, kept := range []string{unrelatedDir, unrelatedFile, prefixedFile, targetOutside, symlinkSnap} {
@@ -1265,12 +1270,12 @@ func TestMultiDaemonS3_StagingDirBudgetAndSweep(t *testing.T) {
 	repoDir := filepath.Join(tmp, "repo")
 	initTestGitRepoForS3(t, repoDir)
 
-	// Re-plant a stale orphaned dir (with unlocked LOCK) to verify initS3Backup triggers the sweep.
+	// Re-plant a stale orphaned dir (with marked unlocked LOCK) to verify initS3Backup triggers the sweep.
 	staleInit := filepath.Join(stagingRoot, "treedb-s3-snap-from-crash")
 	if err := os.MkdirAll(staleInit, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(staleInit, snapshotStageLockFileName), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(staleInit, snapshotStageLockFileName), []byte(stageOwnerMarker), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1305,11 +1310,34 @@ func TestMultiDaemonS3_StagingDirBudgetAndSweep(t *testing.T) {
 	}
 	defer md.Close()
 
-	if _, err := os.Stat(staleInit); !os.IsNotExist(err) {
+	if _, err := os.Stat(staleInit); stageDirLockSupported && !os.IsNotExist(err) {
 		t.Fatalf("expected initS3Backup to sweep %q, stat err=%v", staleInit, err)
+	} else if !stageDirLockSupported && err != nil {
+		t.Fatalf("expected initS3Backup to preserve %q when locking unsupported, stat err=%v", staleInit, err)
 	}
 	if _, err := os.Stat(unrelatedFile); err != nil {
 		t.Fatalf("expected unrelated file preserved after initS3Backup: %v", err)
+	}
+
+	// initS3Backup must reject staging_dir nested inside any DB directory
+	// (including control-db) BEFORE calling MkdirAll.
+	nestedInControl := filepath.Join(md.ControlStore().DBDir(), "nested-stage-init")
+	if err := md.initS3Backup(&config.ObjStoreConfig{
+		Enabled:            true,
+		Provider:           "s3",
+		Bucket:             "treedb-stage-test",
+		Region:             "us-west-2",
+		EndpointURL:        stub.srv.URL,
+		Prefix:             "stage-1055",
+		UsePathStyle:       true,
+		AccessKeyIDEnv:     akEnv,
+		SecretAccessKeyEnv: skEnv,
+		StagingDir:         nestedInControl,
+	}); err == nil {
+		t.Fatal("expected initS3Backup to reject staging_dir nested inside control-db")
+	}
+	if _, err := os.Stat(nestedInControl); !os.IsNotExist(err) {
+		t.Fatalf("expected initS3Backup not to create nested dir %q, stat err=%v", nestedInControl, err)
 	}
 
 	cs := md.ControlStore()
@@ -1319,9 +1347,11 @@ func TestMultiDaemonS3_StagingDirBudgetAndSweep(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stageSnapshotDirWithOptions: %v", err)
 	}
-	if filepath.Dir(staged) != filepath.Clean(stagingRoot) {
+	parentInfo, pErr := os.Stat(filepath.Dir(staged))
+	rootInfo, rErr := os.Stat(stagingRoot)
+	if pErr != nil || rErr != nil || !os.SameFile(parentInfo, rootInfo) {
 		cleanup()
-		t.Fatalf("staged dir %q not created inside stagingRoot %q", staged, stagingRoot)
+		t.Fatalf("staged dir %q not created inside stagingRoot %q (parentErr=%v rootErr=%v)", staged, stagingRoot, pErr, rErr)
 	}
 	if !strings.HasPrefix(filepath.Base(staged), snapshotStageDirPrefix) {
 		cleanup()
@@ -1381,7 +1411,7 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// (a) Actively locked dir (even aged past grace period) must NOT be deleted.
+	// (a) Actively locked marked dir must NOT be deleted.
 	activeDir := filepath.Join(stagingRoot, "treedb-s3-snap-active")
 	if err := os.MkdirAll(activeDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -1394,25 +1424,27 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(activeDir, "index.db"), []byte("live"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	oldTime := time.Now().Add(-(orphanStageGracePeriod + time.Minute))
-	if err := os.Chtimes(activeDir, oldTime, oldTime); err != nil {
-		t.Fatal(err)
-	}
 
-	// (b) Unlocked orphaned dir with LOCK file MUST be deleted.
+	// (b) Unlocked orphaned dir with exact owner marker MUST be deleted.
 	orphanedDir := filepath.Join(stagingRoot, "treedb-s3-snap-orphaned")
 	if err := os.MkdirAll(orphanedDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(orphanedDir, snapshotStageLockFileName), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(orphanedDir, snapshotStageLockFileName), []byte(stageOwnerMarker), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// (c) Fresh LOCK-less dir must NOT be deleted; aged LOCK-less dir MUST be deleted.
-	freshNoLock := filepath.Join(stagingRoot, "treedb-s3-snap-fresh-nolock")
-	if err := os.MkdirAll(freshNoLock, 0o700); err != nil {
+	// (c) Unlocked dir with UNMARKED LOCK file must NOT be deleted.
+	unmarkedLockDir := filepath.Join(stagingRoot, "treedb-s3-snap-unmarked-lock")
+	if err := os.MkdirAll(unmarkedLockDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(unmarkedLockDir, snapshotStageLockFileName), []byte("other-owner\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// (d) LOCK-less dir (even aged far into the past) must NEVER be deleted.
+	oldTime := time.Now().Add(-24 * time.Hour)
 	agedNoLock := filepath.Join(stagingRoot, "treedb-s3-snap-aged-nolock")
 	if err := os.MkdirAll(agedNoLock, 0o700); err != nil {
 		t.Fatal(err)
@@ -1423,7 +1455,7 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 
 	// Verify clearDirContents preserves the owner LOCK file.
 	tmpClear := t.TempDir()
-	if err := os.WriteFile(filepath.Join(tmpClear, snapshotStageLockFileName), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpClear, snapshotStageLockFileName), []byte(stageOwnerMarker), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(tmpClear, "index.db"), []byte("x"), 0o600); err != nil {
@@ -1439,41 +1471,63 @@ func TestSweepStaleSnapshotStageDirs(t *testing.T) {
 		t.Fatalf("expected clearDirContents to remove index.db, err=%v", err)
 	}
 
+	// Holding exclusive staging root lock causes sweeper to skip cleanly.
+	releaseRootEx, acquired, err := acquireStagingRootLock(stagingRoot, true)
+	if err != nil || !acquired {
+		t.Fatalf("acquireStagingRootLock(exclusive): acquired=%t err=%v", acquired, err)
+	}
+	sweepStaleSnapshotStageDirs(stagingRoot, nil)
+	releaseRootEx()
+	if _, err := os.Stat(orphanedDir); err != nil {
+		t.Fatalf("expected sweeper to skip while exclusive root lock is held, err=%v", err)
+	}
+
+	// Now sweep with free root lock.
 	sweepStaleSnapshotStageDirs(stagingRoot, nil)
 
-	if _, err := os.Stat(activeDir); err != nil {
-		t.Fatalf("expected actively locked dir preserved, stat err=%v", err)
-	}
-	if _, err := os.Stat(freshNoLock); err != nil {
-		t.Fatalf("expected fresh LOCK-less dir preserved, stat err=%v", err)
-	}
-	for _, gone := range []string{orphanedDir, agedNoLock} {
-		if _, err := os.Stat(gone); !os.IsNotExist(err) {
-			t.Fatalf("expected %q removed, stat err=%v", gone, err)
+	for _, kept := range []string{activeDir, unmarkedLockDir, agedNoLock} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %q preserved, stat err=%v", kept, err)
 		}
 	}
+	if _, err := os.Stat(orphanedDir); !os.IsNotExist(err) {
+		t.Fatalf("expected marked unlocked orphaned dir %q removed, stat err=%v", orphanedDir, err)
+	}
 
-	// (d) Explicit os.TempDir() (and symlink resolving to it) must NOT be swept.
+	// (e) Explicit os.TempDir() (direct, symlinked, or relative TMPDIR) must NOT be swept.
 	tmpRoot := filepath.Join(t.TempDir(), "fake-os-tmp")
 	if err := os.MkdirAll(tmpRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("TMPDIR", tmpRoot)
 	victim := filepath.Join(tmpRoot, "treedb-s3-snap-other-proc")
 	if err := os.MkdirAll(victim, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(victim, snapshotStageLockFileName), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(victim, snapshotStageLockFileName), []byte(stageOwnerMarker), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	symToTmp := filepath.Join(t.TempDir(), "tmp-symlink")
 	if err := os.Symlink(tmpRoot, symToTmp); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("TMPDIR", tmpRoot)
 	sweepStaleSnapshotStageDirs(tmpRoot, nil)
 	sweepStaleSnapshotStageDirs(symToTmp, nil)
+
+	// Relative TMPDIR pointing to the exact same directory as absolute tmpRoot.
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relTmp, err := filepath.Rel(origWD, tmpRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", relTmp)
+	sweepStaleSnapshotStageDirs(tmpRoot, nil)
+
 	if _, err := os.Stat(victim); err != nil {
-		t.Fatalf("expected os.TempDir() entry preserved when swept directly or via symlink, err=%v", err)
+		t.Fatalf("expected os.TempDir() entry preserved across direct/symlink/relative TMPDIR checks, err=%v", err)
 	}
 }
 
