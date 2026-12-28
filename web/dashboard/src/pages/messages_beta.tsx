@@ -89,17 +89,20 @@ const DEFAULT_FILTERS: BetaFilters = { priority: 'all', includeExpired: false };
 let filters: BetaFilters = DEFAULT_FILTERS;
 let currentFrame: Frame;
 let lastLink = { to: '', thread: '', agent: '' };
-let pendingOpenThread = '';
+let pendingOpenThread: string | null = null;
 let pendingDmAgent: string | null = null;
 
 function followParams(frame: Frame) {
   currentFrame = frame;
   const { to = '', thread_id: thread = '', agent = '', agent_id = '' } = frame.state.params || {};
   const next = { to: to.trim(), thread: thread.trim(), agent: (agent || agent_id).trim() };
-  if (next.to === lastLink.to && next.thread === lastLink.thread && next.agent === lastLink.agent) return;
+  if (next.thread !== lastLink.thread) {
+    pendingOpenThread = next.thread;
+  }
+  if (next.agent !== lastLink.agent || next.to !== lastLink.to) {
+    pendingDmAgent = next.agent || (next.to && next.to !== '*' ? next.to : '');
+  }
   lastLink = next;
-  if (next.thread) pendingOpenThread = next.thread;
-  if (next.agent || next.to) pendingDmAgent = next.agent || (next.to !== '*' ? next.to : '');
 }
 
 const keyOf = (frame: Frame): string => buildBetaMessagesPath(frame, filters);
@@ -410,6 +413,8 @@ function ThreadPanel({
         setReplyStatus({ text: 'Reply repository is ambiguous because the root message is not loaded.', tone: 'danger' });
         return;
       }
+      const replyTasks = [...new Set(thread.all.map((m) => String(m.task_ref || '').trim()).filter(Boolean))];
+      const replyTaskRef = hasRoot ? String(thread.root.task_ref || '').trim() : (replyTasks.length === 1 ? replyTasks[0] : '');
       const payload: Record<string, unknown> = {
         from_agent_id: 'owner',
         to_agent_id: target,
@@ -418,9 +423,9 @@ function ThreadPanel({
         thread_id: hasRoot ? thread.id : threadId,
       };
       if (replyRepo) payload.repo = replyRepo;
+      if (replyTaskRef) payload.task_ref = replyTaskRef;
       if (hasRoot) {
         payload.subject = replySubject(thread.root);
-        if (thread.root.task_ref) payload.task_ref = thread.root.task_ref;
       }
       const receipt = formatSendReceipt(await api.post('/api/messages', payload));
       if (!here.current) return;
@@ -609,7 +614,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [dmAgent, setDmAgent] = useState(() => pendingDmAgent ?? '');
   const [senderFilter, setSenderFilter] = useState('');
   const [inlineQuery, setInlineQuery] = useState('');
-  const [activeThreadId, setActiveThreadId] = useState(pendingOpenThread);
+  const [activeThreadId, setActiveThreadId] = useState(() => pendingOpenThread ?? '');
   const [density, setDensity] = useState<DensityMode>(() => loadDensity());
   const [initialPins] = useState(() => loadPinnedEntries());
   const [pinnedIds, setPinnedIds] = useState<string[]>(initialPins.ids);
@@ -640,11 +645,11 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     setActiveChannel((cur) => (cur.startsWith('#') ? cur : (nextRepo || '#all')));
   }, [state.repo]);
 
-  // Follow deep-link params when refreshed.
+  // Follow deep-link params when refreshed, distinguishing "no change" (null) from explicit clear ('').
   useEffect(() => {
-    if (pendingOpenThread) {
+    if (pendingOpenThread !== null) {
       setActiveThreadId(pendingOpenThread);
-      pendingOpenThread = '';
+      pendingOpenThread = null;
     }
     if (pendingDmAgent !== null) {
       setDmAgent(pendingDmAgent);

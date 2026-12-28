@@ -372,3 +372,39 @@ test('handles inherited Object property thread IDs and keeps reply recipient sta
   await tick();
   expect($<HTMLInputElement>('#msgBetaReplyTo').value).toBe('agent-a');
 });
+
+test('preserves repo and task_ref on synthetic pr-gate thread replies and clears deep links when removed', async () => {
+  api.get.mockResolvedValue({ messages: [] });
+  await show(answer([
+    message('notif-1', {
+      thread_id: 'pr-gate:tree-db/repo#77',
+      from_agent_id: 'treedb-pr-gate',
+      to_agent_id: 'owner',
+      repo: 'tree-db/repo',
+      task_ref: 'pr:tree-db/repo#77',
+      subject: 'PR gate update',
+      created_at: NOW - 30,
+    }),
+  ]), { params: { thread_id: 'pr-gate:tree-db/repo#77', to: 'treedb-pr-gate' } });
+
+  expect($('#msgBetaThread')).toBeTruthy();
+  await setVal('msgBetaReplyBody', 'Acknowledged');
+  api.post.mockResolvedValueOnce({ delivery_mode: 'piggyback' });
+  api.batch.mockResolvedValueOnce(answer([]));
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  expect(api.post).toHaveBeenLastCalledWith('/api/messages', {
+    from_agent_id: 'owner',
+    to_agent_id: 'treedb-pr-gate',
+    priority: 'normal',
+    body: 'Acknowledged',
+    thread_id: 'pr-gate:tree-db/repo#77',
+    repo: 'tree-db/repo',
+    task_ref: 'pr:tree-db/repo#77',
+  });
+
+  // Same-view navigation removing thread_id and to clears both selections.
+  await show(answer([]), { params: {} });
+  expect($('#msgBetaThread')).toBeNull();
+  expect($('#msgBetaComposer').textContent).toContain('#all');
+});

@@ -1836,7 +1836,13 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 	if canUseNormalized {
 		if threadLower != "" {
 			if ids, err := s.msgCol.FindByIndexValue("thread_lower", threadLower); err == nil {
-				idSets = append(idSets, ids)
+				// Include the message with ID == thread_id so standalone roots without
+				// an explicit ThreadID are returned alongside their replies.
+				rootIDs := [][]byte{[]byte(threadLower)}
+				if raw := strings.TrimSpace(opts.ThreadID); raw != "" && raw != threadLower {
+					rootIDs = append(rootIDs, []byte(raw))
+				}
+				idSets = append(idSets, unionIDSets(ids, rootIDs))
 				usedIdx = append(usedIdx, "thread_lower")
 			}
 		}
@@ -1920,8 +1926,14 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 		if taskLower != "" && strings.ToLower(rec.TaskRef) != taskLower {
 			continue
 		}
-		if threadLower != "" && strings.ToLower(rec.ThreadID) != threadLower {
-			continue
+		if threadLower != "" {
+			recThread := strings.ToLower(strings.TrimSpace(rec.ThreadID))
+			if recThread == "" {
+				recThread = strings.ToLower(strings.TrimSpace(rec.ID))
+			}
+			if recThread != threadLower {
+				continue
+			}
 		}
 		if prioLower != "" && strings.ToLower(rec.Priority) != prioLower {
 			continue
