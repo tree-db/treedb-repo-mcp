@@ -19,17 +19,18 @@ import (
 
 // Canonical operation names recorded in Snapshot.Ops.
 const (
-	OpPut              = "put"
-	OpPutReader        = "put_reader"
-	OpPutIfAbsent      = "put_if_absent"
-	OpPutIfMatch       = "put_if_match"
-	OpGet              = "get"
-	OpGetWithETag      = "get_with_etag"
-	OpGetRange         = "get_range"
-	OpGetRangeVerified = "get_range_verified"
-	OpStat             = "stat"
-	OpList             = "list"
-	OpDelete           = "delete"
+	OpPut               = "put"
+	OpPutReader         = "put_reader"
+	OpPutIfAbsent       = "put_if_absent"
+	OpPutIfMatch        = "put_if_match"
+	OpPutReaderIfAbsent = "put_reader_if_absent"
+	OpGet               = "get"
+	OpGetWithETag       = "get_with_etag"
+	OpGetRange          = "get_range"
+	OpGetRangeVerified  = "get_range_verified"
+	OpStat              = "stat"
+	OpList              = "list"
+	OpDelete            = "delete"
 )
 
 // AWS S3 Standard (us-west-2) list pricing constants. DELETE is free.
@@ -49,6 +50,7 @@ const (
 	opPutReader
 	opPutIfAbsent
 	opPutIfMatch
+	opPutReaderIfAbsent
 	opGet
 	opGetWithETag
 	opGetRange
@@ -60,17 +62,18 @@ const (
 )
 
 var opNames = [opCount]string{
-	opPut:              OpPut,
-	opPutReader:        OpPutReader,
-	opPutIfAbsent:      OpPutIfAbsent,
-	opPutIfMatch:       OpPutIfMatch,
-	opGet:              OpGet,
-	opGetWithETag:      OpGetWithETag,
-	opGetRange:         OpGetRange,
-	opGetRangeVerified: OpGetRangeVerified,
-	opStat:             OpStat,
-	opList:             OpList,
-	opDelete:           OpDelete,
+	opPut:               OpPut,
+	opPutReader:         OpPutReader,
+	opPutIfAbsent:       OpPutIfAbsent,
+	opPutIfMatch:        OpPutIfMatch,
+	opPutReaderIfAbsent: OpPutReaderIfAbsent,
+	opGet:               OpGet,
+	opGetWithETag:       OpGetWithETag,
+	opGetRange:          OpGetRange,
+	opGetRangeVerified:  OpGetRangeVerified,
+	opStat:              OpStat,
+	opList:              OpList,
+	opDelete:            OpDelete,
 }
 
 // Meta describes non-secret identity metadata attached to a Meter.
@@ -304,7 +307,7 @@ func EstimateCostUSD(snap Snapshot, storedBytes int64) CostEstimate {
 	var getHeadCalls uint64
 	for op, st := range snap.Ops {
 		switch op {
-		case OpPut, OpPutReader, OpPutIfAbsent, OpPutIfMatch, OpList:
+		case OpPut, OpPutReader, OpPutIfAbsent, OpPutIfMatch, OpPutReaderIfAbsent, OpList:
 			putListCalls += st.Calls
 		case OpGet, OpGetWithETag, OpGetRange, OpGetRangeVerified, OpStat:
 			getHeadCalls += st.Calls
@@ -875,594 +878,31 @@ func (c capStreamingPut) PutReader(ctx context.Context, key string, r io.Reader,
 	return etag, err
 }
 
-type fullMeteredBackend struct {
-	*MeteredBackend
-	capVerifiedRange
-	capGetWithETag
-	capList
-	capDelete
-	capConditional
-	capStreamingPut
+type capConditionalStreamingPut struct {
+	csp      objstore.ConditionalStreamingPutBackend
+	cspMeter *Meter
 }
 
-var (
-	_ objstore.Backend              = (*MeteredBackend)(nil)
-	_ objstore.Backend              = (*fullMeteredBackend)(nil)
-	_ objstore.VerifiedRangeBackend = (*fullMeteredBackend)(nil)
-	_ objstore.GetWithETagBackend   = (*fullMeteredBackend)(nil)
-	_ objstore.ListBackend          = (*fullMeteredBackend)(nil)
-	_ objstore.DeleteBackend        = (*fullMeteredBackend)(nil)
-	_ objstore.ConditionalBackend   = (*fullMeteredBackend)(nil)
-	_ objstore.StreamingPutBackend  = (*fullMeteredBackend)(nil)
-)
-
-const (
-	bitVerifiedRange = 1 << iota
-	bitGetWithETag
-	bitList
-	bitDelete
-	bitConditional
-	bitStreamingPut
-	bitAllCaps = bitVerifiedRange | bitGetWithETag | bitList | bitDelete | bitConditional | bitStreamingPut
-)
-
-// Static adapter structs for every non-empty, non-full subset (1..62) of the
-// 6 optional objstore interfaces so type assertions match inner verbatim.
-type (
-	wrap01 struct {
-		*MeteredBackend
-		capVerifiedRange
-	}
-	wrap02 struct {
-		*MeteredBackend
-		capGetWithETag
-	}
-	wrap03 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capGetWithETag
-	}
-	wrap04 struct {
-		*MeteredBackend
-		capList
-	}
-	wrap05 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capList
-	}
-	wrap06 struct {
-		*MeteredBackend
-		capGetWithETag
-		capList
-	}
-	wrap07 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capGetWithETag
-		capList
-	}
-	wrap08 struct {
-		*MeteredBackend
-		capDelete
-	}
-	wrap09 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capDelete
-	}
-	wrap10 struct {
-		*MeteredBackend
-		capGetWithETag
-		capDelete
-	}
-	wrap11 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capGetWithETag
-		capDelete
-	}
-	wrap12 struct {
-		*MeteredBackend
-		capList
-		capDelete
-	}
-	wrap13 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capList
-		capDelete
-	}
-	wrap14 struct {
-		*MeteredBackend
-		capGetWithETag
-		capList
-		capDelete
-	}
-	wrap15 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capGetWithETag
-		capList
-		capDelete
-	}
-	wrap16 struct {
-		*MeteredBackend
-		capConditional
-	}
-	wrap17 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capConditional
-	}
-	wrap18 struct {
-		*MeteredBackend
-		capGetWithETag
-		capConditional
-	}
-	wrap19 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capGetWithETag
-		capConditional
-	}
-	wrap20 struct {
-		*MeteredBackend
-		capList
-		capConditional
-	}
-	wrap21 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capList
-		capConditional
-	}
-	wrap22 struct {
-		*MeteredBackend
-		capGetWithETag
-		capList
-		capConditional
-	}
-	wrap23 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capGetWithETag
-		capList
-		capConditional
-	}
-	wrap24 struct {
-		*MeteredBackend
-		capDelete
-		capConditional
-	}
-	wrap25 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capDelete
-		capConditional
-	}
-	wrap26 struct {
-		*MeteredBackend
-		capGetWithETag
-		capDelete
-		capConditional
-	}
-	wrap27 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capGetWithETag
-		capDelete
-		capConditional
-	}
-	wrap28 struct {
-		*MeteredBackend
-		capList
-		capDelete
-		capConditional
-	}
-	wrap29 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capList
-		capDelete
-		capConditional
-	}
-	wrap30 struct {
-		*MeteredBackend
-		capGetWithETag
-		capList
-		capDelete
-		capConditional
-	}
-	wrap31 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capGetWithETag
-		capList
-		capDelete
-		capConditional
-	}
-	wrap32 struct {
-		*MeteredBackend
-		capStreamingPut
-	}
-	wrap33 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capStreamingPut
-	}
-	wrap34 struct {
-		*MeteredBackend
-		capGetWithETag
-		capStreamingPut
-	}
-	wrap35 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capGetWithETag
-		capStreamingPut
-	}
-	wrap36 struct {
-		*MeteredBackend
-		capList
-		capStreamingPut
-	}
-	wrap37 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capList
-		capStreamingPut
-	}
-	wrap38 struct {
-		*MeteredBackend
-		capGetWithETag
-		capList
-		capStreamingPut
-	}
-	wrap39 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capGetWithETag
-		capList
-		capStreamingPut
-	}
-	wrap40 struct {
-		*MeteredBackend
-		capDelete
-		capStreamingPut
-	}
-	wrap41 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capDelete
-		capStreamingPut
-	}
-	wrap42 struct {
-		*MeteredBackend
-		capGetWithETag
-		capDelete
-		capStreamingPut
-	}
-	wrap43 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capGetWithETag
-		capDelete
-		capStreamingPut
-	}
-	wrap44 struct {
-		*MeteredBackend
-		capList
-		capDelete
-		capStreamingPut
-	}
-	wrap45 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capList
-		capDelete
-		capStreamingPut
-	}
-	wrap46 struct {
-		*MeteredBackend
-		capGetWithETag
-		capList
-		capDelete
-		capStreamingPut
-	}
-	wrap47 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capGetWithETag
-		capList
-		capDelete
-		capStreamingPut
-	}
-	wrap48 struct {
-		*MeteredBackend
-		capConditional
-		capStreamingPut
-	}
-	wrap49 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capConditional
-		capStreamingPut
-	}
-	wrap50 struct {
-		*MeteredBackend
-		capGetWithETag
-		capConditional
-		capStreamingPut
-	}
-	wrap51 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capGetWithETag
-		capConditional
-		capStreamingPut
-	}
-	wrap52 struct {
-		*MeteredBackend
-		capList
-		capConditional
-		capStreamingPut
-	}
-	wrap53 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capList
-		capConditional
-		capStreamingPut
-	}
-	wrap54 struct {
-		*MeteredBackend
-		capGetWithETag
-		capList
-		capConditional
-		capStreamingPut
-	}
-	wrap55 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capGetWithETag
-		capList
-		capConditional
-		capStreamingPut
-	}
-	wrap56 struct {
-		*MeteredBackend
-		capDelete
-		capConditional
-		capStreamingPut
-	}
-	wrap57 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capDelete
-		capConditional
-		capStreamingPut
-	}
-	wrap58 struct {
-		*MeteredBackend
-		capGetWithETag
-		capDelete
-		capConditional
-		capStreamingPut
-	}
-	wrap59 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capGetWithETag
-		capDelete
-		capConditional
-		capStreamingPut
-	}
-	wrap60 struct {
-		*MeteredBackend
-		capList
-		capDelete
-		capConditional
-		capStreamingPut
-	}
-	wrap61 struct {
-		*MeteredBackend
-		capVerifiedRange
-		capList
-		capDelete
-		capConditional
-		capStreamingPut
-	}
-	wrap62 struct {
-		*MeteredBackend
-		capGetWithETag
-		capList
-		capDelete
-		capConditional
-		capStreamingPut
-	}
-)
-
-// WrapBackend wraps inner with lock-free metering and returns an
-// objstore.Backend whose static type implements the exact subset of optional
-// interfaces (VerifiedRangeBackend, GetWithETagBackend, ListBackend,
-// DeleteBackend, ConditionalBackend, StreamingPutBackend) implemented by inner.
-func WrapBackend(inner objstore.Backend, meta Meta) (objstore.Backend, *MeteredBackend) {
-	if inner == nil {
-		return nil, nil
-	}
-	meter := NewMeter(meta)
-	base := &MeteredBackend{
-		inner: inner,
-		meter: meter,
-	}
-
+func (c capConditionalStreamingPut) PutReaderIfAbsent(ctx context.Context, key string, r io.Reader, size int64, contentType string) (string, error) {
+	start := time.Now()
 	var (
-		mask int
-		vr   capVerifiedRange
-		gwe  capGetWithETag
-		lst  capList
-		del  capDelete
-		cond capConditional
-		sp   capStreamingPut
+		etag string
+		err  error
+		bc   byteCounter
 	)
-	if v, ok := inner.(objstore.VerifiedRangeBackend); ok {
-		mask |= bitVerifiedRange
-		vr = capVerifiedRange{vr: v, vrMeter: meter}
+	if r != nil {
+		var wrapped io.Reader
+		wrapped, bc = wrapPutReader(r)
+		etag, err = c.csp.PutReaderIfAbsent(ctx, key, wrapped, size, contentType)
+	} else {
+		etag, err = c.csp.PutReaderIfAbsent(ctx, key, nil, size, contentType)
 	}
-	if v, ok := inner.(objstore.GetWithETagBackend); ok {
-		mask |= bitGetWithETag
-		gwe = capGetWithETag{gwe: v, gweMeter: meter}
+	var bytesIn uint64
+	if bc != nil {
+		bytesIn = bc.bytesRead()
 	}
-	if v, ok := inner.(objstore.ListBackend); ok {
-		mask |= bitList
-		lst = capList{lst: v, lstMeter: meter}
-	}
-	if v, ok := inner.(objstore.DeleteBackend); ok {
-		mask |= bitDelete
-		del = capDelete{del: v, delMeter: meter}
-	}
-	if v, ok := inner.(objstore.ConditionalBackend); ok {
-		mask |= bitConditional
-		cond = capConditional{cond: v, condMeter: meter}
-	}
-	if v, ok := inner.(objstore.StreamingPutBackend); ok {
-		mask |= bitStreamingPut
-		sp = capStreamingPut{sp: v, spMeter: meter}
-	}
-
-	switch mask {
-	case 0:
-		return base, base
-	case bitAllCaps:
-		return &fullMeteredBackend{base, vr, gwe, lst, del, cond, sp}, base
-	case 1:
-		return &wrap01{base, vr}, base
-	case 2:
-		return &wrap02{base, gwe}, base
-	case 3:
-		return &wrap03{base, vr, gwe}, base
-	case 4:
-		return &wrap04{base, lst}, base
-	case 5:
-		return &wrap05{base, vr, lst}, base
-	case 6:
-		return &wrap06{base, gwe, lst}, base
-	case 7:
-		return &wrap07{base, vr, gwe, lst}, base
-	case 8:
-		return &wrap08{base, del}, base
-	case 9:
-		return &wrap09{base, vr, del}, base
-	case 10:
-		return &wrap10{base, gwe, del}, base
-	case 11:
-		return &wrap11{base, vr, gwe, del}, base
-	case 12:
-		return &wrap12{base, lst, del}, base
-	case 13:
-		return &wrap13{base, vr, lst, del}, base
-	case 14:
-		return &wrap14{base, gwe, lst, del}, base
-	case 15:
-		return &wrap15{base, vr, gwe, lst, del}, base
-	case 16:
-		return &wrap16{base, cond}, base
-	case 17:
-		return &wrap17{base, vr, cond}, base
-	case 18:
-		return &wrap18{base, gwe, cond}, base
-	case 19:
-		return &wrap19{base, vr, gwe, cond}, base
-	case 20:
-		return &wrap20{base, lst, cond}, base
-	case 21:
-		return &wrap21{base, vr, lst, cond}, base
-	case 22:
-		return &wrap22{base, gwe, lst, cond}, base
-	case 23:
-		return &wrap23{base, vr, gwe, lst, cond}, base
-	case 24:
-		return &wrap24{base, del, cond}, base
-	case 25:
-		return &wrap25{base, vr, del, cond}, base
-	case 26:
-		return &wrap26{base, gwe, del, cond}, base
-	case 27:
-		return &wrap27{base, vr, gwe, del, cond}, base
-	case 28:
-		return &wrap28{base, lst, del, cond}, base
-	case 29:
-		return &wrap29{base, vr, lst, del, cond}, base
-	case 30:
-		return &wrap30{base, gwe, lst, del, cond}, base
-	case 31:
-		return &wrap31{base, vr, gwe, lst, del, cond}, base
-	case 32:
-		return &wrap32{base, sp}, base
-	case 33:
-		return &wrap33{base, vr, sp}, base
-	case 34:
-		return &wrap34{base, gwe, sp}, base
-	case 35:
-		return &wrap35{base, vr, gwe, sp}, base
-	case 36:
-		return &wrap36{base, lst, sp}, base
-	case 37:
-		return &wrap37{base, vr, lst, sp}, base
-	case 38:
-		return &wrap38{base, gwe, lst, sp}, base
-	case 39:
-		return &wrap39{base, vr, gwe, lst, sp}, base
-	case 40:
-		return &wrap40{base, del, sp}, base
-	case 41:
-		return &wrap41{base, vr, del, sp}, base
-	case 42:
-		return &wrap42{base, gwe, del, sp}, base
-	case 43:
-		return &wrap43{base, vr, gwe, del, sp}, base
-	case 44:
-		return &wrap44{base, lst, del, sp}, base
-	case 45:
-		return &wrap45{base, vr, lst, del, sp}, base
-	case 46:
-		return &wrap46{base, gwe, lst, del, sp}, base
-	case 47:
-		return &wrap47{base, vr, gwe, lst, del, sp}, base
-	case 48:
-		return &wrap48{base, cond, sp}, base
-	case 49:
-		return &wrap49{base, vr, cond, sp}, base
-	case 50:
-		return &wrap50{base, gwe, cond, sp}, base
-	case 51:
-		return &wrap51{base, vr, gwe, cond, sp}, base
-	case 52:
-		return &wrap52{base, lst, cond, sp}, base
-	case 53:
-		return &wrap53{base, vr, lst, cond, sp}, base
-	case 54:
-		return &wrap54{base, gwe, lst, cond, sp}, base
-	case 55:
-		return &wrap55{base, vr, gwe, lst, cond, sp}, base
-	case 56:
-		return &wrap56{base, del, cond, sp}, base
-	case 57:
-		return &wrap57{base, vr, del, cond, sp}, base
-	case 58:
-		return &wrap58{base, gwe, del, cond, sp}, base
-	case 59:
-		return &wrap59{base, vr, gwe, del, cond, sp}, base
-	case 60:
-		return &wrap60{base, lst, del, cond, sp}, base
-	case 61:
-		return &wrap61{base, vr, lst, del, cond, sp}, base
-	case 62:
-		return &wrap62{base, gwe, lst, del, cond, sp}, base
-	default:
-		return base, base
-	}
+	c.cspMeter.record(opPutReaderIfAbsent, bytesIn, 0, time.Since(start), err)
+	return etag, err
 }
 
 // ProviderOptions configures NewProviderMeteredBackend across supported
