@@ -1305,6 +1305,10 @@ func (h *worstFirstReviewHeap) Pop() any {
 	return item
 }
 
+const MaxListPageOffset = 10000
+
+var ErrOffsetTooLarge = errors.New("autoreview: offset exceeds maximum supported bound")
+
 func (s *Store) ListPage(filter ListFilter) ([]ReviewRecord, int, error) {
 	if s == nil {
 		return nil, 0, ErrStoreClosed
@@ -1329,6 +1333,9 @@ func (s *Store) ListPage(filter ListFilter) ([]ReviewRecord, int, error) {
 	offset := filter.Offset
 	if offset < 0 {
 		offset = 0
+	}
+	if offset > MaxListPageOffset {
+		return nil, 0, fmt.Errorf("%w (%d > %d)", ErrOffsetTooLarge, offset, MaxListPageOffset)
 	}
 	keep := 0
 	if filter.Limit > 0 && offset <= math.MaxInt-filter.Limit {
@@ -1363,12 +1370,13 @@ func (s *Store) ListPage(filter ListFilter) ([]ReviewRecord, int, error) {
 	if keep > 0 {
 		items = top
 	}
-	sort.Slice(items, func(i, j int) bool {
-		return reviewRecordBetter(items[i], items[j])
-	})
-
 	if offset >= total || offset >= len(items) {
 		return nil, total, nil
+	}
+	if len(items) > 1 {
+		sort.Slice(items, func(i, j int) bool {
+			return reviewRecordBetter(items[i], items[j])
+		})
 	}
 	items = items[offset:]
 	if filter.Limit > 0 && len(items) > filter.Limit {

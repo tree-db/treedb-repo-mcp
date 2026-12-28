@@ -119,4 +119,12 @@ func TestDashboardAutoReviewsRollupFailureReturnsValidPage(t *testing.T) {
 	if gotNil.RollupsAvailable == nil || *gotNil.RollupsAvailable {
 		t.Fatalf("nil-daemon rollups_available=%v, want false", gotNil.RollupsAvailable)
 	}
+
+	// Offset above MaxListPageOffset must return HTTP 400.
+	reqDeep := httptest.NewRequest(http.MethodGet, "/api/auto-reviews?offset=10001", nil)
+	recDeep := httptest.NewRecorder()
+	h.ServeHTTP(recDeep, reqDeep)
+	if recDeep.Code != http.StatusBadRequest {
+		t.Fatalf("deep offset status=%d body=%s, want 400", recDeep.Code, recDeep.Body.String())
+	}
 }
