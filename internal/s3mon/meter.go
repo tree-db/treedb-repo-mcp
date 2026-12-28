@@ -1,6 +1,6 @@
-// Package s3mon provides a zero-allocation, lock-free atomic instrumentation
-// wrapper around treedb.dev/objstore.Backend with capability-exact Go interface
-// parity and estimated AWS S3 cost reporting.
+// Package s3mon provides a zero-allocation (on the record path), per-operation
+// mutex-guarded instrumentation wrapper around treedb.dev/objstore.Backend with
+// capability-exact Go interface parity and estimated AWS S3 cost reporting.
 package s3mon
 
 import (
@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -129,18 +130,12 @@ type Snapshot struct {
 }
 
 type opCounters struct {
-	calls          atomic.Uint64
-	errors         atomic.Uint64
-	notFound       atomic.Uint64
-	throttled      atomic.Uint64
-	bytesIn        atomic.Uint64
-	bytesOut       atomic.Uint64
-	totalLatencyMs atomic.Uint64
-	buckets        [6]atomic.Uint64
+	mu    sync.Mutex
+	stats OpStats
 }
 
-// Meter tracks lock-free atomic request, byte, error, throttle, and latency
-// metrics for an objstore.Backend.
+// Meter tracks per-operation coherent request, byte, error, throttle, and
+// latency metrics for an objstore.Backend.
 type Meter struct {
 	meta      Meta
 	startedAt time.Time
@@ -187,30 +182,33 @@ func (m *Meter) record(op opID, bytesIn, bytesOut uint64, dur time.Duration, err
 	if dur < 0 {
 		dur = 0
 	}
-	c := &m.ops[op]
-	c.calls.Add(1)
-	if bytesIn > 0 {
-		c.bytesIn.Add(bytesIn)
-	}
-	if bytesOut > 0 {
-		c.bytesOut.Add(bytesOut)
-	}
-	c.totalLatencyMs.Add(uint64(dur / time.Millisecond))
-	c.buckets[latencyBucket(dur)].Add(1)
+	ms := uint64(dur / time.Millisecond)
+	bkt := latencyBucket(dur)
+	isNF := err != nil && errors.Is(err, objstore.ErrNotFound)
+	isErr := err != nil && !isNF
+	isThrot := isErr && isThrottleError(err)
 
-	if err != nil {
-		if errors.Is(err, objstore.ErrNotFound) {
-			c.notFound.Add(1)
-		} else {
-			c.errors.Add(1)
-			if isThrottleError(err) {
-				c.throttled.Add(1)
-			}
+	c := &m.ops[op]
+	c.mu.Lock()
+	c.stats.Calls++
+	c.stats.BytesIn += bytesIn
+	c.stats.BytesOut += bytesOut
+	c.stats.TotalLatencyMs += ms
+	c.stats.Buckets[bkt]++
+	if isNF {
+		c.stats.NotFound++
+	} else if isErr {
+		c.stats.Errors++
+		if isThrot {
+			c.stats.Throttled++
 		}
 	}
+	c.mu.Unlock()
 }
 
-// Snapshot returns a point-in-time Snapshot of m.
+// Snapshot returns a point-in-time Snapshot of m. Each operation's counters
+// and latency histogram buckets are captured atomically under that operation's
+// mutex so Calls == sum(Buckets) and Errors + NotFound <= Calls always hold.
 func (m *Meter) Snapshot() Snapshot {
 	if m == nil {
 		return Snapshot{Ops: make(map[string]OpStats)}
@@ -229,18 +227,9 @@ func (m *Meter) Snapshot() Snapshot {
 	}
 	for i := 0; i < int(opCount); i++ {
 		c := &m.ops[i]
-		st := OpStats{
-			Calls:          c.calls.Load(),
-			Errors:         c.errors.Load(),
-			NotFound:       c.notFound.Load(),
-			Throttled:      c.throttled.Load(),
-			BytesIn:        c.bytesIn.Load(),
-			BytesOut:       c.bytesOut.Load(),
-			TotalLatencyMs: c.totalLatencyMs.Load(),
-		}
-		for b := range st.Buckets {
-			st.Buckets[b] = c.buckets[b].Load()
-		}
+		c.mu.Lock()
+		st := c.stats
+		c.mu.Unlock()
 		snap.Ops[opNames[i]] = st
 		snap.TotalCalls += st.Calls
 		snap.TotalErrors += st.Errors
@@ -338,36 +327,157 @@ func EstimateCostUSD(snap Snapshot, storedBytes int64) CostEstimate {
 	}
 }
 
+type httpStatusCoder interface {
+	HTTPStatusCode() int
+}
+
+type statusCoder interface {
+	StatusCode() int
+}
+
+func isThrottleStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable
+}
+
 func isThrottleError(err error) bool {
 	if err == nil {
 		return false
 	}
-	lower := strings.ToLower(err.Error())
-	return containsStatusCode(lower, "429") ||
-		containsStatusCode(lower, "503") ||
-		strings.Contains(lower, "slowdown") ||
-		strings.Contains(lower, "slow down") ||
-		strings.Contains(lower, "throttl") ||
-		strings.Contains(lower, "too many requests") ||
-		strings.Contains(lower, "service unavailable")
+	var hsc httpStatusCoder
+	if errors.As(err, &hsc) {
+		return isThrottleStatus(hsc.HTTPStatusCode())
+	}
+	var sc statusCoder
+	if errors.As(err, &sc) {
+		return isThrottleStatus(sc.StatusCode())
+	}
+
+	sanitized := strings.ToLower(stripQuotedValues(err.Error()))
+	if hasThrottleHTTPStatus(sanitized) {
+		return true
+	}
+	return strings.Contains(sanitized, "slowdown") ||
+		strings.Contains(sanitized, "slow down") ||
+		strings.Contains(sanitized, "throttl") ||
+		strings.Contains(sanitized, "too many requests") ||
+		strings.Contains(sanitized, "service unavailable")
 }
 
-func containsStatusCode(s, code string) bool {
-	start := 0
+// stripQuotedValues removes double-quoted segments (such as object keys and
+// ETags formatted with %q in objstore errors) so digits or words inside keys
+// never trigger throttle classification. Quoted values immediately following a
+// "code" token (e.g. Code: "SlowDown") are preserved.
+func stripQuotedValues(s string) string {
+	if !strings.ContainsRune(s, '"') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	i := 0
+	for i < len(s) {
+		if s[i] != '"' {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		keep := isPrecededByCodeToken(s[:i])
+		start := i
+		i++
+		for i < len(s) {
+			if s[i] == '\\' && i+1 < len(s) {
+				i += 2
+				continue
+			}
+			if s[i] == '"' {
+				i++
+				break
+			}
+			i++
+		}
+		if keep {
+			b.WriteString(s[start:i])
+		} else {
+			b.WriteByte(' ')
+		}
+	}
+	return b.String()
+}
+
+func isPrecededByCodeToken(prefix string) bool {
+	end := len(prefix)
+	for end > 0 && (prefix[end-1] == ' ' || prefix[end-1] == '\t' || prefix[end-1] == ':' || prefix[end-1] == '=') {
+		end--
+	}
+	start := end
+	for start > 0 && ((prefix[start-1] >= 'a' && prefix[start-1] <= 'z') || (prefix[start-1] >= 'A' && prefix[start-1] <= 'Z')) {
+		start--
+	}
+	return strings.EqualFold(prefix[start:end], "code")
+}
+
+func hasThrottleHTTPStatus(lower string) bool {
+	for _, prefix := range []string{"status ", "status=", "status:", "http "} {
+		if matchStatusPrefix(lower, prefix) {
+			return true
+		}
+	}
+	// Match HTTP/<version> <code> (e.g. "http/1.1 503", "http/2 429").
+	search := 0
 	for {
-		idx := strings.Index(s[start:], code)
+		idx := strings.Index(lower[search:], "http/")
 		if idx < 0 {
 			return false
 		}
-		pos := start + idx
-		end := pos + len(code)
-		leftOK := pos == 0 || !isASCIIDigit(s[pos-1])
-		rightOK := end == len(s) || !isASCIIDigit(s[end])
-		if leftOK && rightOK {
+		pos := search + idx + len("http/")
+		verStart := pos
+		for pos < len(lower) && (isASCIIDigit(lower[pos]) || lower[pos] == '.') {
+			pos++
+		}
+		if pos > verStart && pos < len(lower) && lower[pos] == ' ' {
+			if code, ok := parseStatusCodeAt(lower, pos+1); ok && isThrottleStatus(code) {
+				return true
+			}
+		}
+		search = verStart
+	}
+}
+
+func matchStatusPrefix(lower, prefix string) bool {
+	search := 0
+	for {
+		idx := strings.Index(lower[search:], prefix)
+		if idx < 0 {
+			return false
+		}
+		pos := search + idx + len(prefix)
+		if code, ok := parseStatusCodeAt(lower, pos); ok && isThrottleStatus(code) {
 			return true
 		}
-		start = pos + 1
+		search = pos
 	}
+}
+
+func parseStatusCodeAt(s string, pos int) (int, bool) {
+	for pos < len(s) && s[pos] == ' ' {
+		pos++
+	}
+	if pos+3 > len(s) {
+		return 0, false
+	}
+	val := 0
+	n := 0
+	for pos < len(s) && isASCIIDigit(s[pos]) {
+		val = val*10 + int(s[pos]-'0')
+		pos++
+		n++
+		if n > 3 {
+			return 0, false
+		}
+	}
+	if n != 3 {
+		return 0, false
+	}
+	return val, true
 }
 
 func isASCIIDigit(b byte) bool {
@@ -518,6 +628,16 @@ func (c capConditional) PutIfMatch(ctx context.Context, key string, data []byte,
 	return etag, err
 }
 
+// readerCounter tracks bytes read from an io.Reader passed to PutReader.
+//
+// Plain non-seekable readers count total bytes returned by Read. Readers that
+// implement io.Seeker and/or io.ReaderAt preserve those exact interfaces (and
+// never advertise interfaces the input lacks) so HTTPBackend.PutReader can
+// pre-hash and install req.GetBody for retries and same-origin 307/308
+// redirects. For positional/seekable readers, bytesRead reports the high-water
+// span read past the initial cursor (or [minOffset, maxEnd) for non-seekable
+// ReaderAt) so SigV4 pre-hashing, rewinds, and redirect/retry replays do not
+// double-count bytes.
 type countingReader struct {
 	r io.Reader
 	n atomic.Int64
@@ -531,6 +651,203 @@ func (cr *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func (cr *countingReader) bytesRead() uint64 {
+	if n := cr.n.Load(); n > 0 {
+		return uint64(n)
+	}
+	return 0
+}
+
+type byteCounter interface {
+	bytesRead() uint64
+}
+
+type seekSpanCounter struct {
+	mu        sync.Mutex
+	hasBase   bool
+	baseOff   int64
+	curOff    int64
+	highWater int64
+	seqBytes  int64
+	hasAt     bool
+	minAtOff  int64
+	maxAtEnd  int64
+}
+
+func newSeekSpanCounter(s io.Seeker) *seekSpanCounter {
+	sc := &seekSpanCounter{}
+	if pos, err := s.Seek(0, io.SeekCurrent); err == nil {
+		sc.hasBase = true
+		sc.baseOff = pos
+		sc.curOff = pos
+		sc.highWater = pos
+	}
+	return sc
+}
+
+func (sc *seekSpanCounter) recordRead(n int) {
+	if n <= 0 {
+		return
+	}
+	sc.mu.Lock()
+	if sc.hasBase {
+		sc.curOff += int64(n)
+		if sc.curOff > sc.highWater {
+			sc.highWater = sc.curOff
+		}
+	} else {
+		sc.seqBytes += int64(n)
+	}
+	sc.mu.Unlock()
+}
+
+func (sc *seekSpanCounter) recordSeek(pos int64) {
+	sc.mu.Lock()
+	if sc.hasBase {
+		sc.curOff = pos
+	}
+	sc.mu.Unlock()
+}
+
+func (sc *seekSpanCounter) recordReadAt(off int64, n int) {
+	if n <= 0 {
+		return
+	}
+	end := off + int64(n)
+	sc.mu.Lock()
+	if sc.hasBase {
+		if end > sc.highWater {
+			sc.highWater = end
+		}
+	} else {
+		if !sc.hasAt || off < sc.minAtOff {
+			sc.minAtOff = off
+		}
+		if !sc.hasAt || end > sc.maxAtEnd {
+			sc.maxAtEnd = end
+		}
+		sc.hasAt = true
+	}
+	sc.mu.Unlock()
+}
+
+func (sc *seekSpanCounter) bytesRead() uint64 {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	if sc.hasBase {
+		if span := sc.highWater - sc.baseOff; span > 0 {
+			return uint64(span)
+		}
+		return 0
+	}
+	best := sc.seqBytes
+	if sc.hasAt {
+		if span := sc.maxAtEnd - sc.minAtOff; span > best {
+			best = span
+		}
+	}
+	if best > 0 {
+		return uint64(best)
+	}
+	return 0
+}
+
+type countingReadSeeker struct {
+	r  io.Reader
+	s  io.Seeker
+	sc *seekSpanCounter
+}
+
+func (c *countingReadSeeker) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.sc.recordRead(n)
+	return n, err
+}
+
+func (c *countingReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	pos, err := c.s.Seek(offset, whence)
+	if err == nil {
+		c.sc.recordSeek(pos)
+	}
+	return pos, err
+}
+
+func (c *countingReadSeeker) bytesRead() uint64 {
+	return c.sc.bytesRead()
+}
+
+type countingReadAt struct {
+	r  io.Reader
+	ra io.ReaderAt
+	sc seekSpanCounter
+}
+
+func (c *countingReadAt) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.sc.recordRead(n)
+	return n, err
+}
+
+func (c *countingReadAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.ra.ReadAt(p, off)
+	c.sc.recordReadAt(off, n)
+	return n, err
+}
+
+func (c *countingReadAt) bytesRead() uint64 {
+	return c.sc.bytesRead()
+}
+
+type countingReadAtSeeker struct {
+	r  io.Reader
+	ra io.ReaderAt
+	s  io.Seeker
+	sc *seekSpanCounter
+}
+
+func (c *countingReadAtSeeker) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.sc.recordRead(n)
+	return n, err
+}
+
+func (c *countingReadAtSeeker) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.ra.ReadAt(p, off)
+	c.sc.recordReadAt(off, n)
+	return n, err
+}
+
+func (c *countingReadAtSeeker) Seek(offset int64, whence int) (int64, error) {
+	pos, err := c.s.Seek(offset, whence)
+	if err == nil {
+		c.sc.recordSeek(pos)
+	}
+	return pos, err
+}
+
+func (c *countingReadAtSeeker) bytesRead() uint64 {
+	return c.sc.bytesRead()
+}
+
+func wrapPutReader(r io.Reader) (io.Reader, byteCounter) {
+	ra, hasRA := r.(io.ReaderAt)
+	s, hasSeek := r.(io.Seeker)
+	switch {
+	case hasRA && hasSeek:
+		w := &countingReadAtSeeker{r: r, ra: ra, s: s, sc: newSeekSpanCounter(s)}
+		return w, w
+	case hasSeek:
+		w := &countingReadSeeker{r: r, s: s, sc: newSeekSpanCounter(s)}
+		return w, w
+	case hasRA:
+		w := &countingReadAt{r: r, ra: ra}
+		return w, w
+	default:
+		w := &countingReader{r: r}
+		return w, w
+	}
+}
+
 type capStreamingPut struct {
 	sp      objstore.StreamingPutBackend
 	spMeter *Meter
@@ -541,19 +858,18 @@ func (c capStreamingPut) PutReader(ctx context.Context, key string, r io.Reader,
 	var (
 		etag string
 		err  error
-		cr   *countingReader
+		bc   byteCounter
 	)
 	if r != nil {
-		cr = &countingReader{r: r}
-		etag, err = c.sp.PutReader(ctx, key, cr, size, contentType)
+		var wrapped io.Reader
+		wrapped, bc = wrapPutReader(r)
+		etag, err = c.sp.PutReader(ctx, key, wrapped, size, contentType)
 	} else {
 		etag, err = c.sp.PutReader(ctx, key, nil, size, contentType)
 	}
 	var bytesIn uint64
-	if cr != nil {
-		if n := cr.n.Load(); n > 0 {
-			bytesIn = uint64(n)
-		}
+	if bc != nil {
+		bytesIn = bc.bytesRead()
 	}
 	c.spMeter.record(opPutReader, bytesIn, 0, time.Since(start), err)
 	return etag, err

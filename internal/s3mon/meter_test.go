@@ -452,6 +452,12 @@ func TestPutReader_PartialReadRecordsExactBytes(t *testing.T) {
 	stub := &deleteAndStreamStub{
 		minimalStubBackend: &minimalStubBackend{},
 		putReaderFn: func(_ context.Context, _ string, r io.Reader, _ int64, _ string) (string, error) {
+			if _, ok := r.(io.Seeker); ok {
+				t.Error("non-seekable reader must not advertise io.Seeker")
+			}
+			if _, ok := r.(io.ReaderAt); ok {
+				t.Error("non-ReaderAt reader must not advertise io.ReaderAt")
+			}
 			buf := make([]byte, 4)
 			for {
 				_, err := r.Read(buf)
@@ -477,6 +483,136 @@ func TestPutReader_PartialReadRecordsExactBytes(t *testing.T) {
 	}
 }
 
+func TestPutReader_PreservesReplayableCapabilitiesAndSameOrigin307(t *testing.T) {
+	// Verify wrapPutReader preserves exact io.Seeker / io.ReaderAt subsets.
+	t.Run("capability_preservation", func(t *testing.T) {
+		wPlain, _ := wrapPutReader(strings.NewReader("abc"))
+		if _, ok := wPlain.(io.Seeker); !ok {
+			t.Fatal("strings.Reader wrapper must preserve io.Seeker")
+		}
+		if _, ok := wPlain.(io.ReaderAt); !ok {
+			t.Fatal("strings.Reader wrapper must preserve io.ReaderAt")
+		}
+
+		so := struct {
+			io.Reader
+			io.Seeker
+		}{Reader: bytes.NewReader([]byte("abc")), Seeker: bytes.NewReader([]byte("abc"))}
+		wSeek, _ := wrapPutReader(so)
+		if _, ok := wSeek.(io.Seeker); !ok {
+			t.Fatal("seek-only wrapper must preserve io.Seeker")
+		}
+		if _, ok := wSeek.(io.ReaderAt); ok {
+			t.Fatal("seek-only wrapper must not advertise io.ReaderAt")
+		}
+
+		raOnly := struct {
+			io.Reader
+			io.ReaderAt
+		}{Reader: bytes.NewReader([]byte("abc")), ReaderAt: bytes.NewReader([]byte("abc"))}
+		wRA, _ := wrapPutReader(raOnly)
+		if _, ok := wRA.(io.ReaderAt); !ok {
+			t.Fatal("ReaderAt-only wrapper must preserve io.ReaderAt")
+		}
+		if _, ok := wRA.(io.Seeker); ok {
+			t.Fatal("ReaderAt-only wrapper must not advertise io.Seeker")
+		}
+	})
+
+	// End-to-end: metered PutReader with *bytes.Reader follows a same-origin
+	// 307 Temporary Redirect and resends the full body without double-counting.
+	t.Run("same_origin_307_resends_full_body", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			attempts    int
+			firstBody   []byte
+			secondBody  []byte
+			redirectURL = "/dest/object.bin"
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			attempts++
+			cur := attempts
+			if r.URL.Path == "/orig/object.bin" {
+				firstBody = body
+				mu.Unlock()
+				w.Header().Set("Location", redirectURL)
+				w.WriteHeader(http.StatusTemporaryRedirect)
+				return
+			}
+			if r.URL.Path == redirectURL && r.Method == http.MethodPut {
+				secondBody = body
+				mu.Unlock()
+				w.Header().Set("ETag", `"redirected-etag"`)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			mu.Unlock()
+			t.Errorf("unexpected request %d: %s %s", cur, r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+		wrapped, mb := WrapBackend(hb, Meta{Provider: "custom", Bucket: "b"})
+		payload := []byte("prefix-hello-307-replay-body-0123456789")
+		br := bytes.NewReader(payload)
+		// Advance past "prefix-" to verify non-zero initial offset handling too.
+		const skip = 7
+		if _, err := br.Seek(skip, io.SeekStart); err != nil {
+			t.Fatalf("Seek: %v", err)
+		}
+		wantBody := payload[skip:]
+
+		etag, err := wrapped.(objstore.StreamingPutBackend).PutReader(
+			context.Background(),
+			"orig/object.bin",
+			br,
+			int64(len(wantBody)),
+			"application/octet-stream",
+		)
+		if err != nil {
+			t.Fatalf("PutReader across 307 failed: %v", err)
+		}
+		if etag != `"redirected-etag"` {
+			t.Fatalf("etag = %q, want %q", etag, `"redirected-etag"`)
+		}
+		mu.Lock()
+		gotAttempts := attempts
+		gotFirst := firstBody
+		gotSecond := secondBody
+		mu.Unlock()
+		if gotAttempts != 2 {
+			t.Fatalf("attempts = %d, want 2", gotAttempts)
+		}
+		if !bytes.Equal(gotFirst, wantBody) || !bytes.Equal(gotSecond, wantBody) {
+			t.Fatalf("body mismatch: first=%q second=%q want=%q", gotFirst, gotSecond, wantBody)
+		}
+		if br.Len() != 0 {
+			t.Fatalf("reader cursor not advanced: remaining=%d want=0", br.Len())
+		}
+		snap := mb.Snapshot()
+		st := snap.Ops[OpPutReader]
+		if st.Calls != 1 || st.Errors != 0 || st.BytesIn != uint64(len(wantBody)) || snap.TotalBytesUp != uint64(len(wantBody)) {
+			t.Fatalf("PutReader stats = %+v totalUp=%d, want calls=1 errors=0 bytesIn=%d (no double-count)",
+				st, snap.TotalBytesUp, len(wantBody))
+		}
+	})
+}
+
+type stubStatusError struct {
+	code int
+	msg  string
+}
+
+func (e stubStatusError) Error() string   { return e.msg }
+func (e stubStatusError) StatusCode() int { return e.code }
+
 func TestErrorClassification_NotFoundVsRealErrorVsThrottle(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -490,8 +626,17 @@ func TestErrorClassification_NotFoundVsRealErrorVsThrottle(t *testing.T) {
 		{"generic_500", errors.New("status 500 internal server error"), 0, 1, 0},
 		{"numeric_non_status_14290", errors.New("short read of 14290 bytes"), 0, 1, 0},
 		{"numeric_non_status_5032", errors.New("offset 5032 out of range"), 0, 1, 0},
-		{"http_429", errors.New("objstore: GET failed with status 429"), 0, 1, 1},
-		{"http_503", errors.New("objstore: PUT failed with status 503"), 0, 1, 1},
+		{"key_contains_503_status_403", errors.New(`objstore: PUT "reports/503.json" failed with status 403`), 0, 1, 0},
+		{"key_contains_slowdown_status_403", errors.New(`objstore: PUT "reports/slowdown.json" failed with status 403`), 0, 1, 0},
+		{"etag_contains_503_status_403", errors.New(`objstore: PUT "k" (If-Match: "etag-503") status 403`), 0, 1, 0},
+		{"structured_status_403_with_503_in_msg", stubStatusError{code: 403, msg: "PUT reports/503.json forbidden"}, 0, 1, 0},
+		{"structured_status_429", stubStatusError{code: 429, msg: "rate limited"}, 0, 1, 1},
+		{"structured_status_503", stubStatusError{code: 503, msg: "backend busy"}, 0, 1, 1},
+		{"http_429", errors.New("objstore: GET \"k\" failed with status 429"), 0, 1, 1},
+		{"http_503", errors.New("objstore: PUT \"reports/503.json\" failed with status 503"), 0, 1, 1},
+		{"status_eq_429", errors.New("status=429"), 0, 1, 1},
+		{"http_1_1_503", errors.New("HTTP/1.1 503"), 0, 1, 1},
+		{"quoted_code_slowdown", errors.New(`S3 Error Code: "SlowDown"`), 0, 1, 1},
 		{"slowdown_mixed_case", errors.New("S3 Error Code: SlowDown"), 0, 1, 1},
 		{"throttling_exception", errors.New("ThrottlingException: rate exceeded"), 0, 1, 1},
 		{"too_many_requests", errors.New("Too Many Requests"), 0, 1, 1},
@@ -509,6 +654,25 @@ func TestErrorClassification_NotFoundVsRealErrorVsThrottle(t *testing.T) {
 			}
 		})
 	}
+
+	// End-to-end HTTPBackend regression: HTTP 403 on key "reports/503.json".
+	t.Run("e2e_http_403_key_reports_503_json", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer srv.Close()
+
+		hb := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+		wrapped, mb := WrapBackend(hb, Meta{Provider: "s3", Bucket: "b"})
+		err := wrapped.Put(context.Background(), "reports/503.json", []byte(`{"ok":true}`), "application/json")
+		if err == nil {
+			t.Fatal("expected HTTP 403 error, got nil")
+		}
+		st := mb.Snapshot().Ops[OpPut]
+		if st.Calls != 1 || st.Errors != 1 || st.Throttled != 0 || st.NotFound != 0 {
+			t.Fatalf("PUT reports/503.json 403 stats = %+v, want calls=1 errors=1 throttled=0 notFound=0", st)
+		}
+	})
 }
 
 func TestLatencyBuckets(t *testing.T) {
@@ -759,5 +923,95 @@ func TestWrapBackend_ConcurrentRace(t *testing.T) {
 	if snap.TotalBytesUp != wantPerOp*10 || snap.TotalBytesDown != wantPerOp*14 {
 		t.Fatalf("bytes up=%d down=%d, want up=%d down=%d",
 			snap.TotalBytesUp, snap.TotalBytesDown, wantPerOp*10, wantPerOp*14)
+	}
+}
+
+func TestMeter_ConcurrentSnapshotCoherence(t *testing.T) {
+	m := NewMeter(Meta{Provider: "s3", Bucket: "b"})
+	const (
+		writers = 8
+		readers = 4
+		iters   = 2000
+	)
+	errs := []error{
+		nil,
+		objstore.ErrNotFound,
+		errors.New(`objstore: GET "k" failed with status 500`),
+		errors.New(`objstore: GET "k" failed with status 503`),
+		errors.New(`objstore: GET "k" failed with status 429`),
+	}
+	durs := []time.Duration{
+		time.Millisecond,
+		15 * time.Millisecond,
+		75 * time.Millisecond,
+		150 * time.Millisecond,
+		500 * time.Millisecond,
+		2 * time.Second,
+	}
+
+	stop := make(chan struct{})
+	var writerWG sync.WaitGroup
+	var readerWG sync.WaitGroup
+
+	checkSnap := func(snap Snapshot) {
+		var totalBucketSum uint64
+		for op, st := range snap.Ops {
+			var bsum uint64
+			for _, n := range st.Buckets {
+				bsum += n
+			}
+			totalBucketSum += bsum
+			if st.Calls != bsum {
+				t.Errorf("op %s incoherent: calls=%d bucketSum=%d", op, st.Calls, bsum)
+			}
+			if st.Errors+st.NotFound > st.Calls {
+				t.Errorf("op %s incoherent: errors=%d + notFound=%d > calls=%d", op, st.Errors, st.NotFound, st.Calls)
+			}
+			if st.Throttled > st.Errors {
+				t.Errorf("op %s incoherent: throttled=%d > errors=%d", op, st.Throttled, st.Errors)
+			}
+		}
+		if snap.TotalCalls != totalBucketSum {
+			t.Errorf("total incoherent: calls=%d bucketSum=%d", snap.TotalCalls, totalBucketSum)
+		}
+		if snap.TotalErrors+snap.TotalNotFound > snap.TotalCalls {
+			t.Errorf("total incoherent: errors=%d + notFound=%d > calls=%d", snap.TotalErrors, snap.TotalNotFound, snap.TotalCalls)
+		}
+	}
+
+	readerWG.Add(readers)
+	for r := 0; r < readers; r++ {
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					checkSnap(m.Snapshot())
+				}
+			}
+		}()
+	}
+
+	writerWG.Add(writers)
+	for w := 0; w < writers; w++ {
+		go func(id int) {
+			defer writerWG.Done()
+			for i := 0; i < iters; i++ {
+				err := errs[(id+i)%len(errs)]
+				dur := durs[(id+i)%len(durs)]
+				m.record(opGet, 0, uint64(i&63), dur, err)
+			}
+		}(w)
+	}
+	writerWG.Wait()
+	close(stop)
+	readerWG.Wait()
+
+	final := m.Snapshot()
+	checkSnap(final)
+	if final.TotalCalls != writers*iters {
+		t.Fatalf("final TotalCalls = %d, want %d", final.TotalCalls, writers*iters)
 	}
 }
