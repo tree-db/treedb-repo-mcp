@@ -49,6 +49,7 @@ const PRIMARY_NAV: { id: NavId; label: string; multiOnly?: boolean }[] = [
   { id: 'messages', label: 'Messages' },
   { id: 'knowledge', label: 'Knowledge' },
   { id: 'repos', label: 'Repos', multiOnly: true },
+  { id: 'reviews', label: 'Reviews', multiOnly: true },
   { id: 'telemetry', label: 'Telemetry', multiOnly: true },
 ];
 

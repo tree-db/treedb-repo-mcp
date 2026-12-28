@@ -1,8 +1,8 @@
-export const VALID_VIEWS = ['home', 'agents', 'runs', 'compute', 'messages', 'knowledge', 'repos', 'telemetry', 'issues', 'settings'] as const;
+export const VALID_VIEWS = ['home', 'agents', 'runs', 'compute', 'messages', 'knowledge', 'repos', 'reviews', 'telemetry', 'issues', 'settings'] as const;
 export type ViewId = (typeof VALID_VIEWS)[number];
 export type NavId = ViewId | 'traces';
 
-export const STANDALONE_HIDDEN_VIEWS = new Set<string>(['home', 'repos', 'telemetry', 'issues', 'settings']);
+export const STANDALONE_HIDDEN_VIEWS = new Set<string>(['home', 'repos', 'reviews', 'telemetry', 'issues', 'settings']);
 
 const VIEW_HEADINGS: Record<string, string> = {
   home: 'Overview',
@@ -15,6 +15,7 @@ const VIEW_HEADINGS: Record<string, string> = {
   messages: 'Messages',
   knowledge: 'Knowledge',
   repos: 'Repos',
+  reviews: 'Reviews',
   telemetry: 'Telemetry',
 };
 
