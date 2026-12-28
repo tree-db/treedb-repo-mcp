@@ -675,10 +675,16 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     return map;
   }, [allThreads]);
 
-  // Merge live feed threads with any cached thread-history responses (keyed safely by Map).
+  // Merge live feed threads with any cached thread-history responses for the current repo scope.
+  const repoScopeKey = threadKeyOf(state.repo || '');
+  const activeThreadKey = threadKeyOf(activeThreadId);
+  const activeCacheKey = `${repoScopeKey}\0${activeThreadKey}`;
   const mergedThreadsById = useMemo(() => {
     const map = new Map<string, BoardThread>(threadsById);
-    for (const [key, extra] of fetchedThreadMsgs.entries()) {
+    const prefix = `${repoScopeKey}\0`;
+    for (const [cacheKey, extra] of fetchedThreadMsgs.entries()) {
+      if (!cacheKey.startsWith(prefix)) continue;
+      const key = cacheKey.slice(prefix.length);
       const fromFeed = threadsById.get(key);
       if (fromFeed && extra.length) {
         const merged = new Map<string, BoardMessage>();
@@ -709,7 +715,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       }
     }
     return map;
-  }, [threadsById, fetchedThreadMsgs]);
+  }, [threadsById, fetchedThreadMsgs, repoScopeKey]);
 
   // Keep saved-thread metadata fresh (and persisted) using merged feed + fetched history,
   // never overwriting richer metadata with a partial feed snapshot.
@@ -767,13 +773,12 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   });
 
   // Resolve active thread case-insensitively from merged feed + fetched history.
-  const activeThreadKey = threadKeyOf(activeThreadId);
   const activeThread = useMemo<BoardThread | null>(() => {
     if (!activeThreadKey) return null;
     return mergedThreadsById.get(activeThreadKey) || null;
   }, [activeThreadKey, mergedThreadsById]);
 
-  // Always fetch thread replies via /api/messages?thread_id=... (clamped to 200 by Service.ListMessages)
+  // Always fetch thread replies scoped to the active repository (clamped to 200 by Service.ListMessages)
   // and merge with any root/fragment present in the current feed window.
   useEffect(() => {
     if (!activeThreadKey) {
@@ -784,19 +789,21 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     setThreadFetchBusy(true);
     setThreadFetchError('');
     const encoded = encodeURIComponent(activeThreadId);
-    Promise.resolve(api.get(`/api/messages?thread_id=${encoded}&include_expired=true&limit=200`))
+    const repoParam = state.repo ? `&repo=${encodeURIComponent(state.repo)}` : '';
+    const cacheKey = `${repoScopeKey}\0${activeThreadKey}`;
+    Promise.resolve(api.get(`/api/messages?thread_id=${encoded}${repoParam}&include_expired=true&limit=200`))
       .then((res) => {
         if (cancelled || !here.current) return;
         const list: BoardMessage[] = Array.isArray(res?.messages) ? res.messages : [];
         const clean = list.filter((m) => m && m.id);
         setThreadTruncatedById((prev) => {
           const next = new Map(prev);
-          next.set(activeThreadKey, clean.length >= 200);
+          next.set(cacheKey, clean.length >= 200);
           return next;
         });
         setFetchedThreadMsgs((prev) => {
           const next = new Map(prev);
-          next.set(activeThreadKey, clean);
+          next.set(cacheKey, clean);
           return next;
         });
       })
@@ -808,7 +815,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         if (!cancelled && here.current) setThreadFetchBusy(false);
       });
     return () => { cancelled = true; };
-  }, [activeThreadId, activeThreadKey, api, threadFetchRev]);
+  }, [activeThreadId, activeThreadKey, state.repo, repoScopeKey, api, threadFetchRev]);
 
   const savedThreads = useMemo(
     () => sortPinnedThreads(pinnedIds, mergedThreadsById, pinnedMeta),
@@ -958,14 +965,19 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
               setDmAgent('');
               setSenderFilter('');
               setInlineQuery('');
-              changeFilters(DEFAULT_FILTERS);
+              filters = DEFAULT_FILTERS;
+              if (state.search) {
+                ui.navigate('messages_beta', { repo: state.repo || '', search: '', params: state.params || {} });
+              } else {
+                again();
+              }
             }}
           >
             Reset view filters
           </button>
         ) : undefined}
       >
-        Start a conversation using the composer below or switch channels in the sidebar.
+        No conversations match in the latest 200 loaded messages for this scope. Adjust filters or use the composer below.
       </EmptyState>
     );
   } else {
@@ -1185,7 +1197,10 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
                 type="button"
                 className="btn btn-sm btn-ghost"
                 id="msgBetaRefreshBtn"
-                onClick={() => again()}
+                onClick={() => {
+                  refreshActiveThread();
+                  again();
+                }}
               >
                 Refresh
               </button>
@@ -1312,7 +1327,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             threadId={activeThreadId}
             loading={threadFetchBusy}
             error={threadFetchError}
-            truncated={Boolean(threadTruncatedById.get(activeThreadKey))}
+            truncated={Boolean(threadTruncatedById.get(activeCacheKey))}
             pinned={pinnedIds.some((id) => threadKeyOf(id) === activeThreadKey)}
             agentMap={agentMap}
             agents={agents}
@@ -1338,7 +1353,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
 const page = definePage<FeedData>({
   id: 'messages_beta',
   title: 'Messages Beta',
-  searchPlaceholder: 'Filter board conversations by sender, subject, body, repo, or task…',
+  searchPlaceholder: 'Search latest 200 loaded messages by sender, subject, body, repo, or task…',
   Page: MessagesBetaPage,
   keyOf,
   load,
@@ -1355,8 +1370,8 @@ export default {
   mount(frame: Frame) {
     filters = DEFAULT_FILTERS;
     lastLink = { to: '', thread: '', agent: '' };
-    pendingOpenThread = '';
-    pendingDmAgent = '';
+    pendingOpenThread = null;
+    pendingDmAgent = null;
     followParams(frame);
     page.mount(frame);
   },

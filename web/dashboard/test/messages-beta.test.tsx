@@ -408,3 +408,27 @@ test('preserves repo and task_ref on synthetic pr-gate thread replies and clears
   expect($('#msgBetaThread')).toBeNull();
   expect($('#msgBetaComposer').textContent).toContain('#all');
 });
+
+test('scopes thread history cache by repository and refreshes open thread on board Refresh', async () => {
+  api.get.mockClear();
+  api.get
+    .mockResolvedValueOnce({ messages: [message('rel-a', { thread_id: 'release', repo: 'org/a', from_agent_id: 'agent-a', body: 'Repo A release' })] })
+    .mockResolvedValueOnce({ messages: [message('rel-a-2', { thread_id: 'release', repo: 'org/a', from_agent_id: 'agent-a', body: 'Repo A refresh' })] })
+    .mockResolvedValueOnce({ messages: [message('rel-b', { thread_id: 'release', repo: 'org/b', from_agent_id: 'agent-b', body: 'Repo B release' })] });
+
+  await show(answer([]), { repo: 'org/a', params: { thread_id: 'release' } });
+  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fa&include_expired=true&limit=200');
+  expect($('#msgBetaThread').textContent).toContain('Repo A release');
+
+  // Board-local Refresh button refetches active thread history alongside feed.
+  api.batch.mockResolvedValueOnce(answer([]));
+  $('#msgBetaRefreshBtn').click();
+  await tick();
+  expect($('#msgBetaThread').textContent).toContain('Repo A refresh');
+
+  // Switching repo scope fetches org/b's thread instead of reusing org/a's cache.
+  await show(answer([]), { repo: 'org/b', params: { thread_id: 'release' } });
+  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fb&include_expired=true&limit=200');
+  expect($('#msgBetaThread').textContent).toContain('Repo B release');
+  expect($('#msgBetaThread').textContent).not.toContain('Repo A');
+});
