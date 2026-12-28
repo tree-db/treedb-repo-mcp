@@ -90,7 +90,7 @@ let filters: BetaFilters = DEFAULT_FILTERS;
 let currentFrame: Frame;
 let lastLink = { to: '', thread: '', agent: '' };
 let pendingOpenThread = '';
-let pendingDmAgent = '';
+let pendingDmAgent: string | null = null;
 
 function followParams(frame: Frame) {
   currentFrame = frame;
@@ -404,6 +404,12 @@ function ThreadPanel({
     setSending(true);
     setReplyStatus({ text: 'Sending…', tone: 'neutral' });
     try {
+      const replyRepos = [...new Set(thread.all.map((m) => String(m.repo || '').trim()).filter(Boolean))];
+      const replyRepo = hasRoot ? String(thread.root.repo || '').trim() : (replyRepos.length === 1 ? replyRepos[0] : '');
+      if (!hasRoot && replyRepos.length > 1) {
+        setReplyStatus({ text: 'Reply repository is ambiguous because the root message is not loaded.', tone: 'danger' });
+        return;
+      }
       const payload: Record<string, unknown> = {
         from_agent_id: 'owner',
         to_agent_id: target,
@@ -411,9 +417,9 @@ function ThreadPanel({
         body: text,
         thread_id: hasRoot ? thread.id : threadId,
       };
+      if (replyRepo) payload.repo = replyRepo;
       if (hasRoot) {
         payload.subject = replySubject(thread.root);
-        if (thread.root.repo) payload.repo = thread.root.repo;
         if (thread.root.task_ref) payload.task_ref = thread.root.task_ref;
       }
       const receipt = formatSendReceipt(await api.post('/api/messages', payload));
@@ -600,7 +606,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const { messages, agents: rawAgents, error } = still(loaded, frame);
 
   const [activeChannel, setActiveChannel] = useState('#all');
-  const [dmAgent, setDmAgent] = useState(pendingDmAgent);
+  const [dmAgent, setDmAgent] = useState(() => pendingDmAgent ?? '');
   const [senderFilter, setSenderFilter] = useState('');
   const [inlineQuery, setInlineQuery] = useState('');
   const [activeThreadId, setActiveThreadId] = useState(pendingOpenThread);
@@ -616,7 +622,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const refreshActiveThread = () => setThreadFetchRev((n) => n + 1);
   const [draftsByKey, setDraftsByKey] = useState<Record<string, DraftState>>({});
   const [composerExpanded, setComposerExpanded] = useState(false);
-  const [composerStatus, setComposerStatus] = useState<{ text: string; tone: string }>({ text: '', tone: 'neutral' });
+  const [composerStatusByKey, setComposerStatusByKey] = useState<Map<string, { text: string; tone: string }>>(() => new Map());
   const [composerSending, setComposerSending] = useState(false);
 
   const composerBusy = useRef(false);
@@ -640,9 +646,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       setActiveThreadId(pendingOpenThread);
       pendingOpenThread = '';
     }
-    if (pendingDmAgent) {
+    if (pendingDmAgent !== null) {
       setDmAgent(pendingDmAgent);
-      pendingDmAgent = '';
+      pendingDmAgent = null;
     }
   });
 
@@ -678,7 +684,15 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             return;
           }
           const ackCount = Math.max(cur.ack_count ?? 0, m.ack_count ?? 0);
-          merged.set(m.id, { ...cur, ...m, ack_count: ackCount });
+          const ackBy = cur.ack_by || m.ack_by
+            ? { ...(cur.ack_by || {}), ...(m.ack_by || {}) }
+            : undefined;
+          merged.set(m.id, {
+            ...cur,
+            ...m,
+            ack_count: ackCount,
+            ...(ackBy ? { ack_by: ackBy } : {}),
+          });
         };
         for (const m of extra) put(m);
         for (const m of fromFeed.all) put(m);
@@ -702,13 +716,14 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         const live = mergedThreadsById.get(threadKeyOf(id));
         if (!live) continue;
         const meta = pinnedMetaOf(live);
+        const hasActualRoot = live.all.some((m) => threadKeyOf(m.id) === threadKeyOf(id));
         const old = Object.prototype.hasOwnProperty.call(prev, id) ? prev[id] : undefined;
         const mergedMeta = old
           ? {
               ...meta,
               replyCount: Math.max(old.replyCount, meta.replyCount),
               lastAt: Math.max(old.lastAt, meta.lastAt),
-              subject: meta.subject || old.subject,
+              subject: (hasActualRoot && meta.subject) ? meta.subject : (old.subject || meta.subject),
             }
           : meta;
         if (!old || old.lastAt !== mergedMeta.lastAt || old.replyCount !== mergedMeta.replyCount || old.subject !== mergedMeta.subject) {
@@ -848,6 +863,14 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const target = composerTargetFor(activeChannel, dmAgent, state.repo || '');
   const draftKey = draftKeyFor(activeChannel, dmAgent, target.repo);
   const draft = draftsByKey[draftKey] || EMPTY_DRAFT;
+  const composerStatus = composerStatusByKey.get(draftKey) || { text: '', tone: 'neutral' };
+  const setStatusFor = (key: string, next: { text: string; tone: string }) => {
+    setComposerStatusByKey((prev) => {
+      const map = new Map(prev);
+      map.set(key, next);
+      return map;
+    });
+  };
   const updateDraft = (patch: Partial<DraftState>) => {
     setDraftsByKey((prev) => ({ ...prev, [draftKey]: { ...(prev[draftKey] || EMPTY_DRAFT), ...patch } }));
   };
@@ -855,45 +878,47 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const submitComposer = async (ev?: FormEvent) => {
     ev?.preventDefault();
     if (composerBusy.current) return;
-    const body = draft.body.trim();
+    const submittedKey = draftKey;
+    const submittedDraft = draft;
+    const body = submittedDraft.body.trim();
     if (!body) {
-      setComposerStatus({ text: 'Message body is required.', tone: 'danger' });
+      setStatusFor(submittedKey, { text: 'Message body is required.', tone: 'danger' });
       composerBodyRef.current?.focus();
       return;
     }
-    const to = draft.toOverride.trim() || target.to;
+    const to = submittedDraft.toOverride.trim() || target.to;
     composerBusy.current = true;
     setComposerSending(true);
-    setComposerStatus({ text: 'Sending…', tone: 'neutral' });
+    setStatusFor(submittedKey, { text: 'Sending…', tone: 'neutral' });
     try {
       const payload: Record<string, unknown> = {
-        from_agent_id: draft.from.trim() || 'owner',
+        from_agent_id: submittedDraft.from.trim() || 'owner',
         to_agent_id: to,
-        priority: draft.priority || 'normal',
+        priority: submittedDraft.priority || 'normal',
         body,
       };
-      if (draft.subject.trim()) payload.subject = draft.subject.trim();
+      if (submittedDraft.subject.trim()) payload.subject = submittedDraft.subject.trim();
       if (target.repo) payload.repo = target.repo;
-      if (draft.taskRef.trim()) payload.task_ref = draft.taskRef.trim();
+      if (submittedDraft.taskRef.trim()) payload.task_ref = submittedDraft.taskRef.trim();
       const receipt = formatSendReceipt(await api.post('/api/messages', payload));
       if (!here.current) return;
       setDraftsByKey((prev) => {
-        const cur = prev[draftKey] || EMPTY_DRAFT;
+        const cur = prev[submittedKey] || EMPTY_DRAFT;
         return {
           ...prev,
-          [draftKey]: {
+          [submittedKey]: {
             ...cur,
-            subject: cur.subject === draft.subject ? '' : cur.subject,
-            body: cur.body === draft.body ? '' : cur.body,
-            taskRef: cur.taskRef === draft.taskRef ? '' : cur.taskRef,
+            subject: cur.subject === submittedDraft.subject ? '' : cur.subject,
+            body: cur.body === submittedDraft.body ? '' : cur.body,
+            taskRef: cur.taskRef === submittedDraft.taskRef ? '' : cur.taskRef,
           },
         };
       });
-      setComposerStatus({ text: receipt, tone: 'ok' });
+      setStatusFor(submittedKey, { text: receipt, tone: 'ok' });
       ui.emitToast(receipt, 'ok');
       await everything();
     } catch (err) {
-      if (here.current) setComposerStatus({ text: (err as Error)?.message || 'Failed to send message', tone: 'danger' });
+      if (here.current) setStatusFor(submittedKey, { text: (err as Error)?.message || 'Failed to send message', tone: 'danger' });
     } finally {
       composerBusy.current = false;
       setComposerSending(false);

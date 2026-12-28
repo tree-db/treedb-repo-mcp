@@ -338,10 +338,20 @@ export function sortPinnedThreads(
   for (const id of pinnedIds) {
     const key = threadKeyOf(id);
     const live = byKey.get(key);
-    if (live) {
+    const saved = metaByKey.get(key);
+    if (live && saved) {
+      const liveMeta = pinnedMetaOf(live);
+      const hasActualRoot = live.all.some((m) => threadKeyOf(m.id) === key);
+      items.push({
+        ...liveMeta,
+        subject: (hasActualRoot && liveMeta.subject) ? liveMeta.subject : (saved.subject || liveMeta.subject),
+        replyCount: Math.max(saved.replyCount, liveMeta.replyCount),
+        lastAt: Math.max(saved.lastAt, liveMeta.lastAt),
+      });
+    } else if (live) {
       items.push(pinnedMetaOf(live));
-    } else if (metaByKey.has(key)) {
-      items.push(metaByKey.get(key)!);
+    } else if (saved) {
+      items.push(saved);
     } else {
       items.push({ id, subject: id, channel: '#all', replyCount: 0, lastAt: 0 });
     }
