@@ -1555,8 +1555,9 @@ func isPureTreeDBClientParamValidationError(toolName, resText string) bool {
 }
 
 var (
-	quotedSegmentRe          = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
-	combinedDeltaSafetyLimit = regexp.MustCompile(`combined delta \(\d+ bytes\) exceeds \d+ mib safety limit`)
+	quotedSegmentRe            = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
+	combinedDeltaSafetyLimit   = regexp.MustCompile(`combined delta \(\d+ bytes\) exceeds \d+ mib safety limit`)
+	eligibleOverlayDeltaBudget = regexp.MustCompile(`eligible overlay delta exceeds \d+ mib budget`)
 )
 
 func isDeterministicCommitPinnedLimitOrOutlineError(low string) bool {
@@ -1608,7 +1609,7 @@ func isDeterministicCommitPinnedLimitOrOutlineError(low string) bool {
 			return false
 		}
 	}
-	if combinedDeltaSafetyLimit.MatchString(unquoted) {
+	if combinedDeltaSafetyLimit.MatchString(unquoted) || eligibleOverlayDeltaBudget.MatchString(unquoted) {
 		return true
 	}
 	for _, needle := range []string{

@@ -2534,6 +2534,10 @@ func TestDeterministicCommitPinnedLimitOrOutlineErrors_NonRetryable(t *testing.T
 			msg:  `review_context failed closed: combined delta (12582912 bytes) exceeds 10 MiB safety limit`,
 		},
 		{
+			name: "overlay_delta_mib_budget",
+			msg:  `commit-pinned ref "997e4aef3948" eligible overlay delta exceeds 32 MiB budget; run sync first`,
+		},
+		{
 			name: "quoted_timeout_filename_does_not_mask_outline_rejection",
 			msg:  `commit-pinned ref "fed773623f72d5bb63a950254f9cabdb0c605faf" failed closed: document outline/page context is unavailable because "pkg/timeout_test.go" differs from indexed HEAD 9ecfea57ce062e6fbcd722c4b7f30706db30caec`,
 		},
