@@ -602,6 +602,13 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 	}
 	m.mu.Unlock()
 
+	// Serialize snapshot capture, staging, publication, and GC for this
+	// canonical prefix across in-process managers (and honor remote GC leases
+	// via CAS when supported) so concurrent managers cannot capture/publish
+	// snapshots out of order. Any DB lock is still released before S3 I/O.
+	unlockPrefix := lockPrefix(fullPrefix)
+	defer unlockPrefix()
+
 	// Capture a consistent snapshot directory (or checkpoint-only when StageDir
 	// is unset) strictly BEFORE upload so no store write lock is ever held
 	// across S3 network calls and uploads never read a mutating live DB dir.
@@ -623,11 +630,6 @@ func (m *Manager) runTarget(ctx context.Context, target Target) (result TargetSt
 			return fail(fmt.Errorf("checkpoint: %w", err))
 		}
 	}
-
-	// Serialize staging, publication, and GC for this canonical prefix across
-	// in-process managers (and honor remote GC leases via CAS when supported).
-	unlockPrefix := lockPrefix(fullPrefix)
-	defer unlockPrefix()
 
 	pubOpts := objstore.PublishOptions{
 		VerifyPriorObjects: m.opts.VerifyPriorObjects,

@@ -889,6 +889,108 @@ func TestStageSnapshot_DetectsImmutableSegmentGrowth(t *testing.T) {
 	}
 }
 
+func TestStageSnapshot_CopiesLogSegmentsAndResolvesSymlinkedDBDir(t *testing.T) {
+	ctx := context.Background()
+	realDir := t.TempDir()
+	vlogDir := filepath.Join(realDir, "value_vlog")
+	colDir := filepath.Join(realDir, "column_assets")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(colDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "index.db"), []byte("root-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logSrc := filepath.Join(vlogDir, "value-l0-000001.log")
+	if err := os.WriteFile(logSrc, []byte("seg-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tcaSrc := filepath.Join(colDir, "part-000001.tca")
+	if err := os.WriteFile(tcaSrc, []byte("asset-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage via a symlinked DBDir; stageSnapshotDir resolves it once up front.
+	linkDir := filepath.Join(t.TempDir(), "db-symlink")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	// Stage directly with populateSnapshotStageOnce (since PrepareSnapshot requires a real TreeDB index.db).
+	stageDir := t.TempDir()
+	resolved, err := filepath.EvalSymlinks(filepath.Clean(linkDir))
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	if err := populateSnapshotStageOnce(ctx, resolved, stageDir); err != nil {
+		t.Fatalf("populateSnapshotStageOnce: %v", err)
+	}
+
+	// .log must be copied (not hardlinked) so later live appends cannot mutate staged bytes.
+	logDst := filepath.Join(stageDir, "value_vlog", "value-l0-000001.log")
+	srcLogInfo, err := os.Stat(logSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstLogInfo, err := os.Stat(logDst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(srcLogInfo, dstLogInfo) {
+		t.Fatal("expected .log segment to be copied, not hardlinked")
+	}
+	f, err := os.OpenFile(logSrc, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("-appended"); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	gotLog, err := os.ReadFile(logDst)
+	if err != nil || string(gotLog) != "seg-1" {
+		t.Fatalf("staged .log mutated after live append: got=%q err=%v", gotLog, err)
+	}
+
+	// Write-once .tca column asset may stay hardlinked.
+	tcaDst := filepath.Join(stageDir, "column_assets", "part-000001.tca")
+	srcTCAInfo, err := os.Stat(tcaSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstTCAInfo, err := os.Stat(tcaDst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(srcTCAInfo, dstTCAInfo) {
+		t.Fatal("expected write-once .tca asset to be hardlinked")
+	}
+
+	// Also exercise stageSnapshotDir end-to-end on a real symlinked TreeDB directory.
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	initTestGitRepoForS3(t, repoDir)
+	realDBRoot := t.TempDir()
+	symDBRoot := filepath.Join(t.TempDir(), "db-link")
+	cs, err := telemetry.OpenControlStore(realDBRoot)
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer cs.Close()
+	if err := os.Symlink(cs.DBDir(), symDBRoot); err != nil {
+		t.Fatalf("symlink db dir: %v", err)
+	}
+	staged, cleanup, err := stageSnapshotDir(ctx, symDBRoot, func(context.Context) error { return cs.Checkpoint() })
+	if err != nil {
+		t.Fatalf("stageSnapshotDir on symlinked dbDir: %v", err)
+	}
+	defer cleanup()
+	if _, err := os.Stat(filepath.Join(staged, "index.db")); err != nil {
+		t.Fatalf("expected index.db in staged symlink snapshot: %v", err)
+	}
+}
+
 func TestSanitizeS3Prefix(t *testing.T) {
 	// Deterministic, flat single-segment, safe characters, readable slug + 12-hex hash.
 	samples := []string{

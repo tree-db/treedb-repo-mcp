@@ -251,10 +251,11 @@ func (m *MultiDaemon) s3Targets() []s3backup.Target {
 }
 
 // stageSnapshotDir checkpoints the store and materializes an isolated physical
-// snapshot directory (copying mutable metadata files and hardlinking immutable
-// .log/.tca segments with copy fallback on EXDEV/EMLINK) so S3 uploads never
-// read a mutating live DB directory. Any PrepareSnapshot lock is released
-// before returning so no store lock is ever held across S3 network I/O.
+// snapshot directory (copying mutable metadata files and live-appendable .log
+// segments bounded to their initial size, and hardlinking write-once .tca
+// assets with copy fallback on EXDEV/EMLINK) so S3 uploads never read a
+// mutating live DB directory. Any PrepareSnapshot lock is released before
+// returning so no store lock is ever held across S3 network I/O.
 func stageSnapshotDir(ctx context.Context, dbDir string, checkpointFn func(context.Context) error) (string, func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -267,6 +268,10 @@ func stageSnapshotDir(ctx context.Context, dbDir string, checkpointFn func(conte
 			return "", nil, fmt.Errorf("checkpoint: %w", err)
 		}
 	}
+	resolvedDir, err := filepath.EvalSymlinks(filepath.Clean(dbDir))
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve snapshot source %q: %w", dbDir, err)
+	}
 
 	stageDir, err := os.MkdirTemp("", "treedb-s3-snap-*")
 	if err != nil {
@@ -276,11 +281,11 @@ func stageSnapshotDir(ctx context.Context, dbDir string, checkpointFn func(conte
 
 	// Fast/verified path when the source LOCK can be acquired shared (closed or
 	// externally read-only stores).
-	_, prepErr := backenddb.PrepareSnapshot(ctx, dbDir, backenddb.SnapshotPolicy{
+	_, prepErr := backenddb.PrepareSnapshot(ctx, resolvedDir, backenddb.SnapshotPolicy{
 		VerifyOnly:     true,
 		ReadOnlySource: true,
 		Stage: func(stageCtx context.Context, _ backenddb.SnapshotPreparation) error {
-			return populateSnapshotStageOnce(stageCtx, dbDir, stageDir)
+			return populateSnapshotStageOnce(stageCtx, resolvedDir, stageDir)
 		},
 	})
 	if prepErr == nil {
@@ -293,7 +298,7 @@ func stageSnapshotDir(ctx context.Context, dbDir string, checkpointFn func(conte
 
 	// Live RW stores opened by this process hold LOCK_EX via flock, so retry
 	// metadata-verified staging until all metadata files (including index.db)
-	// match before and after hardlinking immutable segments/assets.
+	// and immutable inventories match before and after staging.
 	var lastErr error
 	for attempt := 0; attempt < maxLiveSnapshotStageAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -306,7 +311,7 @@ func stageSnapshotDir(ctx context.Context, dbDir string, checkpointFn func(conte
 				return "", nil, err
 			}
 		}
-		if err := populateSnapshotStageOnce(ctx, dbDir, stageDir); err == nil {
+		if err := populateSnapshotStageOnce(ctx, resolvedDir, stageDir); err == nil {
 			return stageDir, cleanup, nil
 		} else {
 			lastErr = err
@@ -368,7 +373,7 @@ func populateSnapshotStageOnceWithHook(ctx context.Context, srcDir, dstDir strin
 		}
 		src := filepath.Join(srcDir, filepath.FromSlash(rel))
 		dst := filepath.Join(dstDir, filepath.FromSlash(rel))
-		info, err := hardlinkOrCopyImmutable(ctx, src, dst, buf)
+		info, err := stageImmutableFile(ctx, rel, src, dst, buf)
 		if err != nil {
 			return fmt.Errorf("stage immutable %q: %w", rel, err)
 		}
@@ -546,7 +551,7 @@ func digestFile(ctx context.Context, src string, buf []byte) (metaDigest, error)
 	return metaDigest{size: size, sha256: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
-func hardlinkOrCopyImmutable(ctx context.Context, src, dst string, buf []byte) (os.FileInfo, error) {
+func stageImmutableFile(ctx context.Context, rel, src, dst string, buf []byte) (os.FileInfo, error) {
 	preInfo, err := os.Stat(src)
 	if err != nil {
 		return nil, err
@@ -554,21 +559,28 @@ func hardlinkOrCopyImmutable(ctx context.Context, src, dst string, buf []byte) (
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return nil, err
 	}
-	if linkErr := os.Link(src, dst); linkErr == nil {
-		postInfo, err := os.Stat(src)
-		if err != nil {
-			_ = os.Remove(dst)
-			return nil, err
+	// Only write-once .tca column assets may be hardlinked. Live .log segments
+	// may still be appended to by active writers after os.Link, so always copy
+	// them bounded to their initial size so subsequent appends cannot alter
+	// the staged snapshot bytes.
+	if strings.HasSuffix(rel, ".tca") {
+		if linkErr := os.Link(src, dst); linkErr == nil {
+			postInfo, err := os.Stat(src)
+			if err != nil {
+				_ = os.Remove(dst)
+				return nil, err
+			}
+			if postInfo.Size() != preInfo.Size() || !postInfo.ModTime().Equal(preInfo.ModTime()) || !os.SameFile(postInfo, preInfo) {
+				_ = os.Remove(dst)
+				return nil, fmt.Errorf("immutable asset changed during staging (%d -> %d)", preInfo.Size(), postInfo.Size())
+			}
+			return preInfo, nil
+		} else if !errors.Is(linkErr, syscall.EXDEV) && !errors.Is(linkErr, syscall.EMLINK) {
+			return nil, linkErr
 		}
-		if postInfo.Size() != preInfo.Size() || !postInfo.ModTime().Equal(preInfo.ModTime()) || !os.SameFile(postInfo, preInfo) {
-			_ = os.Remove(dst)
-			return nil, fmt.Errorf("immutable segment changed during staging (%d -> %d)", preInfo.Size(), postInfo.Size())
-		}
-		return preInfo, nil
-	} else if !errors.Is(linkErr, syscall.EXDEV) && !errors.Is(linkErr, syscall.EMLINK) {
-		return nil, linkErr
 	}
-	if _, err := copyFileWithDigest(ctx, src, dst, buf); err != nil {
+	if err := copyFileBounded(ctx, src, dst, preInfo, buf); err != nil {
+		_ = os.Remove(dst)
 		return nil, err
 	}
 	postInfo, err := os.Stat(src)
@@ -581,6 +593,50 @@ func hardlinkOrCopyImmutable(ctx context.Context, src, dst string, buf []byte) (
 		return nil, fmt.Errorf("immutable segment changed during copy staging (%d -> %d)", preInfo.Size(), postInfo.Size())
 	}
 	return preInfo, nil
+}
+
+func copyFileBounded(ctx context.Context, src, dst string, preInfo os.FileInfo, buf []byte) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	expected := preInfo.Size()
+	lr := io.LimitReader(in, expected)
+	var written int64
+	for {
+		if err := ctx.Err(); err != nil {
+			_ = out.Close()
+			return err
+		}
+		n, rErr := lr.Read(buf)
+		if n > 0 {
+			if _, wErr := out.Write(buf[:n]); wErr != nil {
+				_ = out.Close()
+				return wErr
+			}
+			written += int64(n)
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			_ = out.Close()
+			return rErr
+		}
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if written != expected {
+		return fmt.Errorf("bounded copy size mismatch: got %d, want %d", written, expected)
+	}
+	_ = os.Chtimes(dst, preInfo.ModTime(), preInfo.ModTime())
+	return nil
 }
 
 func clearDirContents(dir string) error {
