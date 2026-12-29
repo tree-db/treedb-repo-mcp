@@ -4184,3 +4184,156 @@ func TestListMessagesPage_PartialFinalPageFitsBudgetAndKeysetCursorContinuesPast
 		t.Fatalf("cursor-walked IDs = %v, want %v", walked, wantOrder)
 	}
 }
+
+func TestListMessagesPage_BeforeCreatedAtPrunesNewerRowsBeforeDecode(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 19, 0, 0, 0, time.UTC)
+
+	// Older standard messages at t=100, t=200, t=300 in repo "tree-db/prune".
+	svc.SetNowFunc(func() time.Time { return base.Add(100 * time.Second) })
+	m1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice", ToAgentID: "bob", Repo: "tree-db/prune", ThreadID: "prune-th", Body: "m1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage m1: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(200 * time.Second) })
+	m2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice", ToAgentID: "bob", Repo: "tree-db/prune", ThreadID: "prune-th", Body: "m2",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage m2: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(300 * time.Second) })
+	m3, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice", ToAgentID: "bob", Repo: "tree-db/prune", ThreadID: "prune-th", Body: "m3",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage m3: %v", err)
+	}
+
+	// Newer standard message at t=500 AND newer legacy ID message at t=520 in the same repo.
+	svc.SetNowFunc(func() time.Time { return base.Add(500 * time.Second) })
+	mNewerStd, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice", ToAgentID: "bob", Repo: "tree-db/prune", ThreadID: "prune-th", Body: "newer-std",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage newer-std: %v", err)
+	}
+	newerLegacyTS := base.Add(520 * time.Second).Unix()
+	newerLegacyRec := MessageRecord{
+		ID:          "legacy-newer-520",
+		FromAgentID: "alice",
+		FromLower:   "alice",
+		ToAgentID:   "bob",
+		ToLower:     "bob",
+		Repo:        "tree-db/prune",
+		RepoLower:   "tree-db/prune",
+		ThreadID:    "prune-th",
+		ThreadLower: "prune-th",
+		Body:        "newer-legacy",
+		Priority:    "normal",
+		CreatedAt:   newerLegacyTS,
+		ExpiresAt:   newerLegacyTS + 86400,
+	}
+	rawLeg, err := jsoncodec.Marshal(newerLegacyRec)
+	if err != nil {
+		t.Fatalf("marshal legacy: %v", err)
+	}
+	if _, err := doccodec.InsertJSON(svc.msgCol, []byte(newerLegacyRec.ID), rawLeg); err != nil {
+		t.Fatalf("InsertJSON legacy: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(600 * time.Second) })
+
+	// Inject strict read failure for BOTH newer rows (and for the root ID when excluded):
+	// neither exact-total unfiltered created_at scans nor selector streams may read/decode them.
+	svc.testReadMessageErr = func(id []byte) error {
+		switch string(id) {
+		case mNewerStd.ID, newerLegacyRec.ID:
+			return fmt.Errorf("injected error: newer row %s must be pruned by BeforeCreatedAt before decode", string(id))
+		}
+		return nil
+	}
+	defer func() { svc.testReadMessageErr = nil }()
+
+	// 1. Unfiltered exact-total created_at scan with BeforeCreatedAt=m3.CreatedAt, BeforeID=m3.ID.
+	pgAll, err := svc.ListMessagesPage(ctx, MessageListOptions{
+		IncludeExpired:  true,
+		BeforeCreatedAt: m3.CreatedAt,
+		BeforeID:        m3.ID,
+		Limit:           10,
+	})
+	if err != nil {
+		t.Fatalf("unfiltered exact-total cursor page failed: %v", err)
+	}
+	if pgAll.Total != 2 || len(pgAll.Messages) != 2 || pgAll.Messages[0].ID != m2.ID || pgAll.Messages[1].ID != m1.ID {
+		t.Fatalf("unfiltered cursor page = %+v, want [%s, %s] total=2", pgAll, m2.ID, m1.ID)
+	}
+
+	// 2. Selector-filtered exact-total query (Repo) MUST prune both standard and legacy newer IDs before decode.
+	pgRepo, err := svc.ListMessagesPage(ctx, MessageListOptions{
+		Repo:            "tree-db/prune",
+		IncludeExpired:  true,
+		BeforeCreatedAt: m3.CreatedAt,
+		BeforeID:        m3.ID,
+		Limit:           10,
+	})
+	if err != nil {
+		t.Fatalf("selector exact-total cursor page failed: %v", err)
+	}
+	if pgRepo.Total != 2 || len(pgRepo.Messages) != 2 || pgRepo.Messages[0].ID != m2.ID || pgRepo.Messages[1].ID != m1.ID {
+		t.Fatalf("selector cursor page = %+v, want [%s, %s] total=2", pgRepo, m2.ID, m1.ID)
+	}
+
+	// 3. BeforeCreatedAt without BeforeID uses exclusive upper bound (prunes rows at == BeforeCreatedAt too).
+	svc.testReadMessageErr = func(id []byte) error {
+		switch string(id) {
+		case m3.ID, mNewerStd.ID, newerLegacyRec.ID:
+			return fmt.Errorf("injected error: row %s at/above exclusive BeforeCreatedAt must be pruned before decode", string(id))
+		}
+		return nil
+	}
+	pgExcl, err := svc.ListMessagesPage(ctx, MessageListOptions{
+		Repo:            "tree-db/prune",
+		IncludeExpired:  true,
+		BeforeCreatedAt: m3.CreatedAt,
+		Limit:           10,
+	})
+	if err != nil {
+		t.Fatalf("exclusive BeforeCreatedAt page failed: %v", err)
+	}
+	if pgExcl.Total != 2 || len(pgExcl.Messages) != 2 || pgExcl.Messages[0].ID != m2.ID || pgExcl.Messages[1].ID != m1.ID {
+		t.Fatalf("exclusive BeforeCreatedAt page = %+v, want [%s, %s] total=2", pgExcl, m2.ID, m1.ID)
+	}
+
+	// 4. ExcludeRoot skips the root message before decode.
+	svc.testReadMessageErr = func(id []byte) error {
+		if string(id) == m1.ID {
+			return fmt.Errorf("injected error: excluded root %s must be skipped before decode", string(id))
+		}
+		return nil
+	}
+	// Make m1 a thread root with a reply in thread m1.ID.
+	svc.SetNowFunc(func() time.Time { return base.Add(350 * time.Second) })
+	reply, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "bob", ToAgentID: "alice", Repo: "tree-db/prune", ThreadID: m1.ID, Body: "reply-to-m1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage reply: %v", err)
+	}
+	pgNoRoot, err := svc.ListMessagesPage(ctx, MessageListOptions{
+		ThreadID:       m1.ID,
+		IncludeExpired: true,
+		ExcludeRoot:    true,
+		Limit:          10,
+	})
+	if err != nil {
+		t.Fatalf("ExcludeRoot page failed: %v", err)
+	}
+	if pgNoRoot.Total != 1 || len(pgNoRoot.Messages) != 1 || pgNoRoot.Messages[0].ID != reply.ID {
+		t.Fatalf("ExcludeRoot page = %+v, want [%s] total=1", pgNoRoot, reply.ID)
+	}
+}

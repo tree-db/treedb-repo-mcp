@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -723,6 +724,9 @@ func TestMessagesAPI_DiscoverReposSingleRequestAndValidation(t *testing.T) {
 		"/api/messages?before_created_at=0",
 		"/api/messages?before_id=msg-1",
 		"/api/messages?agent_id=bob&inbox=true&before_created_at=100",
+		"/api/messages?exclude_root=true",
+		"/api/messages?thread_id=api-disc-th&discover_repos=true&exclude_root=true",
+		"/api/messages?agent_id=bob&inbox=true&thread_id=api-disc-th&exclude_root=true",
 	}
 	for _, u := range badURLs {
 		rBad := httptest.NewRecorder()
@@ -767,5 +771,114 @@ func TestMessagesAPI_DiscoverReposSingleRequestAndValidation(t *testing.T) {
 	}
 	if len(seenIDs) != 4 {
 		t.Fatalf("keyset cursor walked %d org/alpha messages (%v), want 4", len(seenIDs), seenIDs)
+	}
+
+	// 5. Root-preserving thread keyset cursor pagination (preserve_root=true) where the root is
+	// OLDER than all replies: both limit=1 (root-only page 0 -> next_exclude_root=true without a
+	// timestamp cutoff) and limit=2 walk the entire thread with zero duplicates and zero gaps.
+	svc.SetNowFunc(func() time.Time { return base.Add(-100 * time.Second) })
+	rootMsg, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "worker-a", ToAgentID: "owner", Repo: "org/cursor-th", Subject: "Root", Body: "root-body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage rootMsg: %v", err)
+	}
+	var replyIDs []string
+	for i := 0; i < 3; i++ {
+		svc.SetNowFunc(func() time.Time { return base.Add(time.Duration(-50+i*15) * time.Second) })
+		rep, err := svc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "worker-b", ToAgentID: "worker-a", Repo: "org/cursor-th", ThreadID: rootMsg.ID, Body: fmt.Sprintf("rep-%d", i),
+		})
+		if err != nil {
+			t.Fatalf("SendMessage rep %d: %v", i, err)
+		}
+		replyIDs = append(replyIDs, rep.ID)
+	}
+	svc.SetNowFunc(func() time.Time { return base })
+	wantThreadOrder := []string{rootMsg.ID, replyIDs[2], replyIDs[1], replyIDs[0]}
+
+	// 5a. limit=1: page 0 is root-only and emits next_exclude_root=true with no timestamp cutoff.
+	var walkedLimit1 []string
+	u1 := fmt.Sprintf("/api/messages?thread_id=%s&preserve_root=true&include_expired=true&limit=1", rootMsg.ID)
+	for step := 0; step < 6; step++ {
+		recStep := httptest.NewRecorder()
+		h.ServeHTTP(recStep, httptest.NewRequest(http.MethodGet, u1, nil))
+		if recStep.Code != http.StatusOK {
+			t.Fatalf("limit=1 step %d (%s) status=%d body=%s", step, u1, recStep.Code, recStep.Body.String())
+		}
+		var pg struct {
+			Messages            []coord.MessageRecord `json:"messages"`
+			HasMore             bool                  `json:"has_more"`
+			NextBeforeCreatedAt int64                 `json:"next_before_created_at"`
+			NextBeforeID        string                `json:"next_before_id"`
+			NextExcludeRoot     bool                  `json:"next_exclude_root"`
+		}
+		if err := json.Unmarshal(recStep.Body.Bytes(), &pg); err != nil {
+			t.Fatalf("decode limit=1 step %d: %v", step, err)
+		}
+		for _, m := range pg.Messages {
+			walkedLimit1 = append(walkedLimit1, m.ID)
+		}
+		if step == 0 {
+			if !pg.HasMore || !pg.NextExcludeRoot || pg.NextBeforeCreatedAt != 0 || pg.NextBeforeID != "" {
+				t.Fatalf("root-only page 0 must emit next_exclude_root=true without timestamp cutoff, got %+v", pg)
+			}
+		}
+		if !pg.HasMore {
+			break
+		}
+		u1 = fmt.Sprintf("/api/messages?thread_id=%s&preserve_root=true&include_expired=true&limit=1", rootMsg.ID)
+		if pg.NextExcludeRoot {
+			u1 += "&exclude_root=true"
+		}
+		if pg.NextBeforeCreatedAt > 0 {
+			u1 += fmt.Sprintf("&before_created_at=%d&before_id=%s", pg.NextBeforeCreatedAt, pg.NextBeforeID)
+		}
+	}
+	if !reflect.DeepEqual(walkedLimit1, wantThreadOrder) {
+		t.Fatalf("limit=1 root-preserving cursor walked %v, want %v", walkedLimit1, wantThreadOrder)
+	}
+
+	// 5b. limit=2: page 0 returns [root, reply2] with next_before_* + next_exclude_root=true;
+	// even if caller omits exclude_root=true on page 1 while keeping preserve_root=true, root is never duplicated.
+	recP0 := httptest.NewRecorder()
+	h.ServeHTTP(recP0, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/messages?thread_id=%s&preserve_root=true&include_expired=true&limit=2", rootMsg.ID), nil))
+	if recP0.Code != http.StatusOK {
+		t.Fatalf("limit=2 p0 status=%d body=%s", recP0.Code, recP0.Body.String())
+	}
+	var p0 struct {
+		Messages            []coord.MessageRecord `json:"messages"`
+		HasMore             bool                  `json:"has_more"`
+		NextBeforeCreatedAt int64                 `json:"next_before_created_at"`
+		NextBeforeID        string                `json:"next_before_id"`
+		NextExcludeRoot     bool                  `json:"next_exclude_root"`
+	}
+	if err := json.Unmarshal(recP0.Body.Bytes(), &p0); err != nil {
+		t.Fatalf("decode p0: %v", err)
+	}
+	if !p0.HasMore || !p0.NextExcludeRoot || p0.NextBeforeCreatedAt <= 0 || p0.NextBeforeID != replyIDs[2] {
+		t.Fatalf("limit=2 p0 cursor = %+v, want next_exclude_root=true + reply2 (%s)", p0, replyIDs[2])
+	}
+	recP1 := httptest.NewRecorder()
+	h.ServeHTTP(recP1, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/messages?thread_id=%s&preserve_root=true&include_expired=true&limit=2&before_created_at=%d&before_id=%s", rootMsg.ID, p0.NextBeforeCreatedAt, p0.NextBeforeID), nil))
+	if recP1.Code != http.StatusOK {
+		t.Fatalf("limit=2 p1 status=%d body=%s", recP1.Code, recP1.Body.String())
+	}
+	var p1 struct {
+		Messages []coord.MessageRecord `json:"messages"`
+		HasMore  bool                  `json:"has_more"`
+	}
+	if err := json.Unmarshal(recP1.Body.Bytes(), &p1); err != nil {
+		t.Fatalf("decode p1: %v", err)
+	}
+	var walkedLimit2 []string
+	for _, m := range p0.Messages {
+		walkedLimit2 = append(walkedLimit2, m.ID)
+	}
+	for _, m := range p1.Messages {
+		walkedLimit2 = append(walkedLimit2, m.ID)
+	}
+	if p1.HasMore || !reflect.DeepEqual(walkedLimit2, wantThreadOrder) {
+		t.Fatalf("limit=2 root-preserving cursor walked %v (p1.HasMore=%v), want %v (false)", walkedLimit2, p1.HasMore, wantThreadOrder)
 	}
 }

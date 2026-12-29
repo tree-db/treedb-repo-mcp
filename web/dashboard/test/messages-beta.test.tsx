@@ -1885,6 +1885,20 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   await tick();
   // Owner-two's independent draft MUST NOT be cleared by owner-one's completing POST!
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Identical body text');
+});
+
+test('handles incomplete discovery, alias cache invalidation, and confirmed pin isolation', async () => {
+  const ownerOneOverview = {
+    repos_list: [
+      { name: 'org/owner-one', github_repo: 'org/owner-one', aliases: ['shared/alias'], lookup_keys: ['org/owner-one', 'shared/alias'] },
+      { name: 'org/owner-two', github_repo: 'org/owner-two', aliases: [], lookup_keys: ['org/owner-two'] },
+    ],
+  };
+  const takeoverOverview = {
+    repos_list: [
+      { name: 'org/owner-two', github_repo: 'org/owner-two', aliases: ['org/owner-one'], lookup_keys: ['org/owner-two', 'org/owner-one'] },
+    ],
+  };
 
   // 22. Incomplete empty discovery (0 messages, repo_discovery_complete: false) MUST show
   // an incomplete-discovery notice with Retry rather than claiming "Thread not found".
@@ -1970,12 +1984,124 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   const storedTakeoverPins = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
   expect(storedTakeoverPins.some((p: any) => p.subject === 'Owner One Pin' && p.repo === 'org/owner-one')).toBe(true);
   expect(storedTakeoverPins.some((p: any) => p.subject === 'Owner Two Pin' && p.repo === 'org/owner-two')).toBe(true);
-  // Clicking the orphaned Owner One pin runs fleet-wide discovery (NOT scoped directly to org/owner-two).
+  // Clicking the orphaned Owner One pin runs fleet-wide discovery (NOT scoped directly to org/owner-two),
+  // keeps BOTH saved pins distinct even when discovery finds only one candidate repository,
+  // shows the explicit repository picker, and only rebinds if the user explicitly selects a repo.
   const ownerOnePinBtn = takeoverPins.find((b) => (b.textContent || '').includes('Owner One Pin'))!;
   ownerOnePinBtn.click();
   await vi.waitFor(() => {
     expect(api.get).toHaveBeenCalledWith(
       '/api/messages?thread_id=pin-takeover-th&discover_repos=true&include_total=false&include_expired=true&preserve_root=true&limit=200',
     );
+    expect($('[data-choose-repo="org/owner-two"]')).toBeTruthy();
   });
+  await tick();
+  expect($$('[data-saved-thread="pin-takeover-th"]')).toHaveLength(2);
+  const storedAfterDiscovery = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(storedAfterDiscovery).toHaveLength(2);
+  expect(storedAfterDiscovery.some((p: any) => p.subject === 'Owner One Pin' && p.repo === 'org/owner-one')).toBe(true);
+  expect(storedAfterDiscovery.some((p: any) => p.subject === 'Owner Two Pin' && p.repo === 'org/owner-two')).toBe(true);
+  // Explicit user confirmation in the picker opens org/owner-two cleanly.
+  api.get.mockResolvedValueOnce({
+    messages: [message('pt-1', { thread_id: 'pin-takeover-th', repo: 'org/owner-two', from_agent_id: 'agent-two', body: 'Owner Two Body', created_at: NOW - 5 })],
+    has_more: false,
+  });
+  $('[data-choose-repo="org/owner-two"]').click();
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Owner Two Body');
+  });
+
+  // 25. When mounted repo name differs from github_repo, pin confirmation uses the same
+  // canonical identity precedence (name || github_repo) as buildRepoResolver, so pins are
+  // marked repoConfirmed:true and resist silent rebinding if another repo later claims name.
+  const customNameOverview = {
+    repos_list: [
+      { name: 'local-name', github_repo: 'org/project', aliases: [], lookup_keys: ['local-name', 'org/project'] },
+    ],
+  };
+  const customNameTakeoverOverview = {
+    repos_list: [
+      { name: 'other-repo', github_repo: 'org/other', aliases: ['local-name'], lookup_keys: ['other-repo', 'org/other', 'local-name'] },
+    ],
+  };
+  page.unmount();
+  localStorage.removeItem(PINNED_STORAGE_KEY);
+  page.mount(t.frame);
+  api.get.mockReset();
+  api.get.mockResolvedValue({
+    messages: [message('cn-1', { thread_id: 'custom-name-th', repo: 'org/project', from_agent_id: 'agent-a', subject: 'Custom Name Thread', body: 'Hello', created_at: NOW - 10 })],
+    has_more: false,
+  });
+  await show(
+    answer([message('cn-1', { thread_id: 'custom-name-th', repo: 'org/project', from_agent_id: 'agent-a', subject: 'Custom Name Thread', body: 'Hello', created_at: NOW - 10 })]),
+    { overview: customNameOverview, repo: '', params: { thread_id: 'custom-name-th', thread_repo: 'local-name' } },
+  );
+  await vi.waitFor(() => {
+    expect($('[data-pin-thread="custom-name-th"]')).toBeTruthy();
+  });
+  $('[data-pin-thread="custom-name-th"]').click();
+  await tick();
+  const customStored = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(customStored).toHaveLength(1);
+  expect(customStored[0]).toMatchObject({ id: 'custom-name-th', repo: 'local-name', repoConfirmed: true });
+  await show(answer([]), { overview: customNameTakeoverOverview, repo: '', params: {} });
+  const customAfterTakeover = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(customAfterTakeover).toHaveLength(1);
+  expect(customAfterTakeover[0]).toMatchObject({ id: 'custom-name-th', repo: 'local-name', repoConfirmed: true });
+
+  // 26. A pin loaded before overview becomes available persists repoConfirmed:true once
+  // overview confirms its canonical repo even when no other pin field changes, protecting
+  // it against later alias takeover.
+  at({ overview: undefined, repo: '', params: {} });
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([
+    { id: 'pre-ov-th', subject: 'Pre-Overview Pin', repo: 'local-name', channel: 'local-name', replyCount: 1, lastAt: NOW - 10 },
+  ]));
+  page.mount(t.frame);
+  await show(answer([]), { overview: undefined, repo: '', params: {} });
+  await show(answer([]), { overview: customNameOverview, repo: '', params: {} });
+  const confirmedStored = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(confirmedStored).toHaveLength(1);
+  expect(confirmedStored[0]).toMatchObject({ id: 'pre-ov-th', repo: 'local-name', repoConfirmed: true });
+  await show(answer([]), { overview: customNameTakeoverOverview, repo: '', params: {} });
+  const afterPreOvTakeover = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(afterPreOvTakeover).toHaveLength(1);
+  expect(afterPreOvTakeover[0]).toMatchObject({ id: 'pre-ov-th', repo: 'local-name', repoConfirmed: true });
+
+  // 27. When lookup_keys is present, repoAliasSignatureFor reflects effective lookup ownership
+  // (not raw github_repo metadata), so moving org/b into team/repo-b's lookup_keys invalidates
+  // the scoped thread cache and refetches newly in-scope replies even when github_repo is unchanged.
+  const ghNotOwnedOverview = {
+    repos_list: [
+      { name: 'org/b', github_repo: 'org/b', lookup_keys: ['org/b'] },
+      { name: 'team/repo-b', github_repo: 'org/b', lookup_keys: ['team/repo-b'] },
+    ],
+  };
+  const ghMovedInOverview = {
+    repos_list: [
+      { name: 'team/repo-b', github_repo: 'org/b', lookup_keys: ['team/repo-b', 'org/b'] },
+    ],
+  };
+  api.get.mockReset();
+  api.get
+    .mockResolvedValueOnce({
+      messages: [message('gho-1', { thread_id: 'gh-key-move-th', repo: 'team/repo-b', from_agent_id: 'agent-b', body: 'Team B reply only', created_at: NOW - 10 })],
+      has_more: false,
+    })
+    .mockResolvedValueOnce({
+      messages: [
+        message('gho-1', { thread_id: 'gh-key-move-th', repo: 'team/repo-b', from_agent_id: 'agent-b', body: 'Team B reply only', created_at: NOW - 10 }),
+        message('gho-2', { thread_id: 'gh-key-move-th', repo: 'org/b', from_agent_id: 'agent-gh', body: 'Newly owned GitHub key reply', created_at: NOW - 50 }),
+      ],
+      has_more: false,
+    });
+  await show(answer([]), { overview: ghNotOwnedOverview, repo: 'team/repo-b', params: { thread_id: 'gh-key-move-th' } });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Team B reply only');
+  });
+  await show(answer([]), { overview: ghMovedInOverview, repo: 'team/repo-b', params: { thread_id: 'gh-key-move-th' } });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Newly owned GitHub key reply');
+  });
+  expect(api.get).toHaveBeenCalledTimes(2);
 });

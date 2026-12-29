@@ -355,6 +355,7 @@ interface ThreadPanelProps {
   thread: BoardThread | null;
   ambiguousThreads?: BoardThread[];
   partialUnscopedHistory?: boolean;
+  confirmOrphanedPin?: boolean;
   threadId: string;
   draftStorageKey?: string;
   loading: boolean;
@@ -383,6 +384,7 @@ function ThreadPanel({
   thread,
   ambiguousThreads = [],
   partialUnscopedHistory = false,
+  confirmOrphanedPin = false,
   threadId,
   draftStorageKey = '',
   loading,
@@ -579,7 +581,8 @@ function ThreadPanel({
       <div className="msgb-thread-timeline">
         {(() => {
           const showRepoPicker = !loading && !thread && (
-            ambiguousThreads.length > 1 || (ambiguousThreads.length === 1 && partialUnscopedHistory)
+            ambiguousThreads.length > 1
+            || (ambiguousThreads.length === 1 && (partialUnscopedHistory || confirmOrphanedPin))
           );
           return (
             <>
@@ -594,9 +597,11 @@ function ThreadPanel({
               {showRepoPicker && (
                 <div className="msgb-notice" data-ambiguous-repos="" role="status">
                   <p>
-                    {ambiguousThreads.length > 1
-                      ? `Multiple repositories match thread ${threadId}. Choose a repository to view and reply:`
-                      : `History for thread ${threadId} is incomplete or spans multiple pages; confirm a repository scope before replying:`}
+                    {confirmOrphanedPin
+                      ? `The original repository for saved thread ${threadId} is no longer mounted. Confirm a repository to rebind and open it:`
+                      : ambiguousThreads.length > 1
+                        ? `Multiple repositories match thread ${threadId}. Choose a repository to view and reply:`
+                        : `History for thread ${threadId} is incomplete or spans multiple pages; confirm a repository scope before replying:`}
                   </p>
                   <div className="msgb-actions-row">
                     {ambiguousThreads.map((cand) => {
@@ -877,6 +882,15 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   resolveRepoRef.current = resolveRepo;
   const mountedRepos = useMemo(() => mountedRepoKeys(overviewRef.current), [overviewKey]);
   const canonicalRepos = useMemo(() => canonicalRepoNames(overviewRef.current), [overviewKey]);
+  const isOrphanedConfirmedPin = (item: PinnedThreadMeta): boolean => Boolean(
+    item.repoConfirmed
+    && typeof item.repo === 'string'
+    && item.repo.trim() !== ''
+    && hasOverview
+    && !canonicalRepos.has(threadKeyOf(item.repo)),
+  );
+  const resolvingPinItem = resolvingLegacyPinKey ? pinnedMap.get(resolvingLegacyPinKey) : undefined;
+  const isResolvingOrphanedPin = Boolean(resolvingPinItem && isOrphanedConfirmedPin(resolvingPinItem));
   const channels = useMemo(() => buildChannels(allMessages, state.repo || '', resolveRepo), [allMessages, state.repo, resolveRepo]);
   const allThreads = useMemo(() => groupThreads(allMessages, resolveRepo), [allMessages, resolveRepo]);
 
@@ -1125,7 +1139,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       }
       const candidates = groupThreads([...mergedById.values()], resolveRepo)
         .filter((t) => threadKeyOf(t.id) === activeThreadKey);
-      if (candidates.length > 1 || (candidates.length === 1 && discoveryTruncated)) {
+      if (candidates.length > 1 || (candidates.length === 1 && (discoveryTruncated || isResolvingOrphanedPin))) {
         return {
           activeThread: null,
           ambiguousUnscopedThreads: candidates,
@@ -1176,7 +1190,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       };
     }
     return { activeThread: null, ambiguousUnscopedThreads: [], partialUnscopedHistory: false, pendingUnscopedLock: null };
-  }, [activeThreadKey, activeCacheKey, discoveryCacheKey, discoveryToken, discoveryCompletedToken, discoveryTruncated, activeLock, lockNeedsDiscoveryReset, effectiveThreadScope, repoScopeKey, allThreads, threadsByRepoAndKey, fetchedThreadMsgs, resolveRepo, hasOverview, overviewKey]);
+  }, [activeThreadKey, activeCacheKey, discoveryCacheKey, discoveryToken, discoveryCompletedToken, discoveryTruncated, activeLock, lockNeedsDiscoveryReset, effectiveThreadScope, repoScopeKey, allThreads, threadsByRepoAndKey, fetchedThreadMsgs, resolveRepo, hasOverview, overviewKey, isResolvingOrphanedPin]);
 
   useEffect(() => {
     if (!pendingUnscopedLock) return;
@@ -1305,14 +1319,6 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     }
   };
 
-  const isOrphanedConfirmedPin = (item: PinnedThreadMeta): boolean => Boolean(
-    item.repoConfirmed
-    && typeof item.repo === 'string'
-    && item.repo.trim() !== ''
-    && hasOverview
-    && !canonicalRepos.has(threadKeyOf(item.repo)),
-  );
-
   const isAmbiguousLegacyPin = (pinKey: string, item: PinnedThreadMeta): boolean => {
     if (pinKey.startsWith('legacy_id:\0') || typeof item.repo === 'string') return false;
     const rawChan = String(item.channel || '').trim();
@@ -1353,6 +1359,11 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           channel: mergedRepo || (!isSpecialChannel(meta.channel) ? meta.channel : existing.channel) || meta.channel,
         };
         if (mergedRepo !== undefined) merged.repo = mergedRepo;
+        if (mergedRepo && (existing.repoConfirmed || meta.repoConfirmed)) {
+          merged.repoConfirmed = true;
+        } else {
+          delete merged.repoConfirmed;
+        }
         next.set(targetKey, merged);
       };
       const mergeWithLive = (old: PinnedThreadMeta, live: BoardThread) => {
@@ -1382,11 +1393,12 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           if (isOrphanedConfirmedPin(old)) {
             // Established canonical repo disappeared (even if another repo now claims its
             // former canonical name as an alias): never silently rewrite or merge the pin;
-            // only rebind when the user explicitly selects a replacement repository.
+            // only rebind when the user explicitly selects a replacement repository from
+            // the picker (effectiveThreadScope, never an inferred discovery lock).
             const confirmedRebind = resolvingLegacyPinKey === pinKey
               && activeThread
               && threadKeyOf(activeThread.id) === tidKey
-              && (resolvedThreadScope.kind === 'repo' || resolvedThreadScope.kind === 'empty');
+              && (effectiveThreadScope.kind === 'repo' || effectiveThreadScope.kind === 'empty');
             if (confirmedRebind) {
               mergeWithLive(old, activeThread);
             } else {
@@ -1451,10 +1463,12 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         if (live) {
           mergeWithLive(old, live);
         } else {
+          const confirmed = Boolean(old.repoConfirmed || (hasOverview && oldRepoKey && canonicalRepos.has(oldRepoKey)));
           const targetKey = repoThreadKey(old.id, oldRepo, resolveRepo);
           const nextMeta: PinnedThreadMeta = oldRepo
-            ? { ...old, repo: oldRepo, channel: oldRepo }
+            ? { ...old, repo: oldRepo, channel: oldRepo, ...(confirmed ? { repoConfirmed: true } : {}) }
             : { ...old, repo: '', channel: isSpecialChannel(rawChan) ? rawChan : '#all' };
+          if (!oldRepo) delete nextMeta.repoConfirmed;
           mergeIntoNext(targetKey, nextMeta);
         }
       }
@@ -1469,6 +1483,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             || old.subject !== v.subject
             || old.channel !== v.channel
             || old.repo !== v.repo
+            || Boolean(old.repoConfirmed) !== Boolean(v.repoConfirmed)
           ) {
             changed = true;
             break;
@@ -1478,7 +1493,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       if (changed) savePinnedMap(next);
       return changed ? next : prev;
     });
-  }, [hasOverview, mountedRepos, canonicalRepos, threadsByRepoAndKey, activeThread, activeLock, pendingUnscopedLock, resolvingLegacyPinKey, fetchThreadScope, resolvedThreadScope, repoScopeKey, resolveRepo]);
+  }, [hasOverview, mountedRepos, canonicalRepos, threadsByRepoAndKey, activeThread, activeLock, pendingUnscopedLock, resolvingLegacyPinKey, fetchThreadScope, effectiveThreadScope, resolvedThreadScope, repoScopeKey, resolveRepo]);
 
   const globalQuery = (state.search || '').trim();
   const quickQuery = inlineQuery.trim();
@@ -2212,6 +2227,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             thread={activeThread}
             ambiguousThreads={ambiguousUnscopedThreads}
             partialUnscopedHistory={partialUnscopedHistory}
+            confirmOrphanedPin={isResolvingOrphanedPin}
             threadId={activeThreadId}
             draftStorageKey={replyDraftStorageKey}
             loading={threadFetchBusy}

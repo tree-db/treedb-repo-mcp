@@ -2994,6 +2994,7 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "before_id requires before_created_at"})
 		return
 	}
+	excludeRoot := parseTruthyQueryParam(q.Get("exclude_root"))
 	repoParam := q.Get("repo")
 	if noRepo && strings.TrimSpace(repoParam) != "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo and no_repo cannot both be specified"})
@@ -3008,8 +3009,8 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "discover_repos is not supported with inbox=true"})
 			return
 		}
-		if beforeCreatedAt > 0 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "before_created_at is not supported with inbox=true"})
+		if beforeCreatedAt > 0 || excludeRoot {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "before_created_at and exclude_root are not supported with inbox=true"})
 			return
 		}
 		limit := 100
@@ -3067,6 +3068,10 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	threadID := strings.TrimSpace(q.Get("thread_id"))
+	if excludeRoot && threadID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "exclude_root requires thread_id"})
+		return
+	}
 	preserveRoot := threadID != ""
 	if raw := strings.TrimSpace(q.Get("preserve_root")); raw != "" {
 		preserveRoot = parseTruthyQueryParam(raw)
@@ -3089,6 +3094,7 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		SinceUnix:       sinceUnix,
 		IncludeExpired:  includeExpired,
 		PreserveRoot:    preserveRoot,
+		ExcludeRoot:     excludeRoot,
 		BeforeCreatedAt: beforeCreatedAt,
 		BeforeID:        beforeID,
 		Offset:          offset,
@@ -3103,8 +3109,8 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "discover_repos cannot be combined with repo or no_repo"})
 			return
 		}
-		if offset > 0 || beforeCreatedAt > 0 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "offset and before_created_at are not supported with discover_repos=true"})
+		if offset > 0 || beforeCreatedAt > 0 || excludeRoot {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "offset, exclude_root, and before_created_at are not supported with discover_repos=true"})
 			return
 		}
 	}
@@ -3162,15 +3168,35 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 			// Emit a filter-preserving keyset continuation cursor from the oldest
 			// non-root row on this page so callers can always advance past deep
 			// offset budgets in a single pass (offset=0&before_created_at=...&before_id=...).
+			// For root-preserving thread pagination, also emit next_exclude_root=true
+			// (including on a limit=1 root-only first page without a timestamp cutoff)
+			// so continuation pages never duplicate an older root or skip newer replies.
+			emittedRoot := false
+			foundNonRoot := false
+			var (
+				cursorCreatedAt int64
+				cursorID        string
+			)
 			for i := len(msgs) - 1; i >= 0; i-- {
-				if preserveRoot && threadID != "" && strings.EqualFold(strings.TrimSpace(msgs[i].ID), threadID) {
+				if (preserveRoot || excludeRoot) && threadID != "" && strings.EqualFold(strings.TrimSpace(msgs[i].ID), threadID) {
+					emittedRoot = true
 					continue
 				}
 				if msgs[i].CreatedAt > 0 {
-					resp["next_before_created_at"] = msgs[i].CreatedAt
-					resp["next_before_id"] = msgs[i].ID
+					cursorCreatedAt = msgs[i].CreatedAt
+					cursorID = msgs[i].ID
+					foundNonRoot = true
 				}
 				break
+			}
+			if foundNonRoot {
+				resp["next_before_created_at"] = cursorCreatedAt
+				resp["next_before_id"] = cursorID
+				if (preserveRoot || excludeRoot) && threadID != "" {
+					resp["next_exclude_root"] = true
+				}
+			} else if emittedRoot && preserveRoot && threadID != "" {
+				resp["next_exclude_root"] = true
 			}
 		}
 	}
