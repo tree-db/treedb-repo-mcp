@@ -2287,6 +2287,13 @@ func preparePinnedGitBoundaryEnv(snap gitHistoryBoundarySnapshot) (extraEnv []st
 	return extraEnv, cleanup, isShallow, nil
 }
 
+// ResolveUniqueMergeBase resolves the unique merge base between baseSHA and
+// headSHA while failing closed on active commit grafts, reachable shallow
+// boundaries, ambiguous criss-cross merge bases, or concurrent metadata churn.
+func ResolveUniqueMergeBase(ctx context.Context, repoDir, baseSHA, headSHA string) (string, error) {
+	return gitResolveUniqueMergeBaseScrubbed(ctx, repoDir, baseSHA, headSHA)
+}
+
 // gitResolveUniqueMergeBaseScrubbed resolves a unique merge base between indexedSHA
 // and headSHA while pinning both merge-base selection and the
 // (mergeBase..indexedSHA) U (mergeBase..headSHA) boundary walk to the exact

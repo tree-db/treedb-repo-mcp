@@ -16,6 +16,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
@@ -2098,12 +2099,12 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 
 	// The target tip is retained for the record and poster. The reviewer
 	// needs the same unique merge base as the PR diff, including after
-	// target-only commits. Reject ambiguous merge bases like diff --merge-base.
-	bases, err := runGitCommand(ctx, repoDir, "merge-base", "--all", baseNorm, headNorm)
+	// target-only commits. Reject ambiguous, grafted, or shallow-boundary
+	// merge bases fail-closed before marking BaseVerified=true.
+	reviewBase, err := search.ResolveUniqueMergeBase(ctx, repoDir, baseNorm, headNorm)
 	if err != nil {
 		return handleStepErr(err, ReviewOutput{}, nil, "")
 	}
-	reviewBase := strings.TrimSpace(string(bases))
 	if !IsValidCommitSHA(reviewBase) {
 		return handleStepErr(errors.New("review requires one merge base"), ReviewOutput{}, nil, "")
 	}
@@ -2139,7 +2140,9 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		Repo:           normRepo,
 		RepoDir:        repoDir,
 		PRNumber:       cand.PRNumber,
+		TargetSHA:      baseNorm,
 		BaseSHA:        reviewBase,
+		BaseVerified:   true,
 		HeadSHA:        headNorm,
 		PRTitle:        cand.PRTitle,
 		PRBody:         cand.PRBody,

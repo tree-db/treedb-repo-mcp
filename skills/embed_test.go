@@ -63,6 +63,7 @@ func TestBundledCodeReviewSkill(t *testing.T) {
 		"PR-caused attribution & minimal-boundary guidance",
 		"untouched pre-existing subsystem debt",
 		"minimal fail-closed boundary",
+		"PR merge-base ancestry could not be verified fail-closed",
 		"zero findings",
 	} {
 		if !strings.Contains(md, want) {

@@ -651,9 +651,68 @@ func TestPiDossier_ScopeAttributionAndFollowUpBaseRefGuidance(t *testing.T) {
 		"inspect base_sha to verify whether the behavior or debt already existed unchanged before the PR",
 		"Do NOT report untouched pre-existing subsystem debt or target-branch-only commits as actionable PR findings.",
 		"prefer minimal fail-closed boundary suggestions at the changed seam over broad subsystem rewrites.",
+		"State dual invariants on loop/cursor/validation suggestions",
+		"PR merge-base ancestry could not be verified fail-closed from available MCP metadata",
 	} {
 		if !strings.Contains(augmented, want) {
 			t.Fatalf("augmentPiPrompt missing %q:\n%s", want, augmented)
+		}
+	}
+}
+
+func TestBuildReviewPrompt_EmitsTargetSHAAndBaseVerifiedMetadata(t *testing.T) {
+	t.Parallel()
+
+	targetSHA := strings.Repeat("a", 40)
+	baseSHA := strings.Repeat("b", 40)
+	headSHA := strings.Repeat("c", 40)
+
+	verified := BuildReviewPrompt("", ReviewRequest{
+		Repo:         "tree-db/demo",
+		PRNumber:     42,
+		TargetSHA:    strings.ToUpper(targetSHA),
+		BaseSHA:      baseSHA,
+		BaseVerified: true,
+		HeadSHA:      headSHA,
+		Diff:         "diff --git a/x.go b/x.go\n",
+	})
+	for _, want := range []string{
+		"- target_sha: " + targetSHA + "\n",
+		"- base_sha: " + baseSHA + "\n",
+		"- base_verified: true\n",
+		"- head_sha: " + headSHA + "\n",
+	} {
+		if !strings.Contains(verified, want) {
+			t.Fatalf("verified prompt missing %q:\n%s", want, verified)
+		}
+	}
+
+	unverified := BuildReviewPrompt("", ReviewRequest{
+		Repo:     "tree-db/demo",
+		PRNumber: 42,
+		BaseSHA:  baseSHA,
+		HeadSHA:  headSHA,
+		Diff:     "diff --git a/x.go b/x.go\n",
+	})
+	if strings.Contains(unverified, "- base_verified:") {
+		t.Fatalf("unverified prompt must omit base_verified:\n%s", unverified)
+	}
+	if strings.Contains(unverified, "- target_sha:") {
+		t.Fatalf("prompt without TargetSHA must omit target_sha:\n%s", unverified)
+	}
+}
+
+func TestGitEnvNonInteractive_ScrubsShallowGraftAndReplaceOverrides(t *testing.T) {
+	t.Setenv("GIT_SHALLOW_FILE", "/tmp/poison.shallow")
+	t.Setenv("GIT_GRAFT_FILE", "/tmp/poison.grafts")
+	t.Setenv("GIT_REPLACE_REF_BASE", "refs/poison/")
+
+	env := gitEnvNonInteractive()
+	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		switch strings.ToUpper(key) {
+		case "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE":
+			t.Fatalf("gitEnvNonInteractive failed to scrub %q", kv)
 		}
 	}
 }

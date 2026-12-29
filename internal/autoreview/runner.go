@@ -49,7 +49,9 @@ type ReviewRequest struct {
 	Repo           string
 	RepoDir        string
 	PRNumber       int
+	TargetSHA      string // optional PR target-branch tip SHA used to compute BaseSHA
 	BaseSHA        string // merge base of the supplied PR diff
+	BaseVerified   bool   // true when BaseSHA passed fail-closed unique/no-graft/no-shallow ancestry verification
 	HeadSHA        string
 	PRTitle        string
 	PRBody         string
@@ -423,7 +425,13 @@ Return ONLY a single valid JSON object (no markdown commentary outside JSON) wit
 		b.WriteString("\n\n## Pull Request Metadata (Trusted)\n")
 		fmt.Fprintf(&b, "- repo: %s\n", strings.TrimSpace(req.Repo))
 		fmt.Fprintf(&b, "- pr_number: %d\n", req.PRNumber)
+		if targetNorm := strings.ToLower(strings.TrimSpace(req.TargetSHA)); IsValidCommitSHA(targetNorm) {
+			fmt.Fprintf(&b, "- target_sha: %s\n", targetNorm)
+		}
 		fmt.Fprintf(&b, "- base_sha: %s\n", strings.ToLower(strings.TrimSpace(req.BaseSHA)))
+		if req.BaseVerified {
+			b.WriteString("- base_verified: true\n")
+		}
 		fmt.Fprintf(&b, "- head_sha: %s\n", strings.ToLower(strings.TrimSpace(req.HeadSHA)))
 		fmt.Fprintf(&b, "- min_severity: %s\n", minSev)
 		diffComplete := !diffTruncated && strings.TrimSpace(diffText) != "" && diffText == req.Diff

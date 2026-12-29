@@ -174,6 +174,9 @@ var repoLocalGitEnvKeys = map[string]struct{}{
 	"GIT_NAMESPACE":                    {},
 	"GIT_SUPER_PREFIX":                 {},
 	"GIT_PREFIX":                       {},
+	"GIT_SHALLOW_FILE":                 {},
+	"GIT_GRAFT_FILE":                   {},
+	"GIT_REPLACE_REF_BASE":             {},
 	"GIT_NO_REPLACE_OBJECTS":           {},
 	"GIT_TERMINAL_PROMPT":              {},
 }
