@@ -189,7 +189,7 @@ export function buildChannels(
   resolveRepo: (raw: string) => string = (r) => r,
 ): BoardChannel[] {
   let broadcastCount = 0;
-  const repoBuckets = new Map<string, { label: string; count: number }>();
+  const repoBuckets = new Map<string, { id: string; label: string; count: number }>();
 
   const addRepo = (raw: string, delta: number) => {
     const clean = String(raw || '').trim();
@@ -200,12 +200,16 @@ export function buildChannels(
     const existing = repoBuckets.get(key);
     if (existing) {
       existing.count += delta;
-      // Prefer a non-aliased display label if one appears later.
-      if (existing.label.toLowerCase() !== key && display.toLowerCase() === key) {
+      // Prefer canonical display label (preserving mixed casing over all-lowercase).
+      const existingMatchesKey = existing.label.toLowerCase() === key;
+      const displayMatchesKey = display.toLowerCase() === key;
+      if (!existingMatchesKey && displayMatchesKey) {
+        existing.label = display;
+      } else if (existingMatchesKey && displayMatchesKey && existing.label === key && display !== key) {
         existing.label = display;
       }
     } else {
-      repoBuckets.set(key, { label: display, count: delta });
+      repoBuckets.set(key, { id: key, label: display, count: delta });
     }
   };
 
@@ -223,9 +227,9 @@ export function buildChannels(
   }
 
   const repoChannels: BoardChannel[] = [...repoBuckets.values()]
-    .sort((a, b) => (b.count - a.count) || a.label.localeCompare(b.label))
-    .map(({ label, count }) => ({
-      id: label,
+    .sort((a, b) => (b.count - a.count) || a.id.localeCompare(b.id))
+    .map(({ id, label, count }) => ({
+      id,
       label,
       kind: 'repo',
       repo: label,

@@ -737,3 +737,53 @@ test('canonicalizes pin state and pre-existing alias-keyed pins for alias-backed
   expect($('[data-saved-thread="alias-old-1"]').textContent).toContain('tree-db/treedb-strategy');
   expect($('[data-saved-thread="alias-old-1"]').textContent).not.toContain('snissn/treedb-strategy');
 });
+
+test('keeps stable canonical channel IDs across message ordering, repo-chip clicks, and pin collision merges', async () => {
+  const overview = {
+    repos_list: [{
+      name: 'Tree-DB/Project',
+      github_repo: 'Tree-DB/Project',
+      aliases: ['legacy/project'],
+      lookup_keys: ['tree-db/project', 'legacy/project'],
+    }],
+  };
+  const resolveRepo = buildRepoResolver(overview);
+  const canonicalMsg = message('m-canon', { repo: 'Tree-DB/Project', subject: 'Canonical msg', created_at: NOW - 30 });
+  const aliasMsg = message('m-alias', { repo: 'legacy/project', subject: 'Alias msg', created_at: NOW - 10 });
+
+  // 1. Channel ID stays canonical lowercase regardless of message order while preserving mixed-case label.
+  const chCanonFirst = buildChannels([canonicalMsg, aliasMsg], '', resolveRepo).find((c) => c.kind === 'repo');
+  const chAliasFirst = buildChannels([aliasMsg, canonicalMsg], '', resolveRepo).find((c) => c.kind === 'repo');
+  expect(chCanonFirst?.id).toBe('tree-db/project');
+  expect(chAliasFirst?.id).toBe('tree-db/project');
+  expect(chCanonFirst?.label).toBe('Tree-DB/Project');
+  expect(chAliasFirst?.label).toBe('Tree-DB/Project');
+
+  // 2. Clicking an alias-backed message repo chip selects the matching canonical sidebar channel.
+  await show(answer([aliasMsg]), { overview, repo: '', params: {} });
+  const repoChip = $$('#msgBetaFeed button').find((b) => (b.textContent || '').includes('legacy/project'));
+  expect(repoChip).toBeTruthy();
+  repoChip!.click();
+  await tick();
+  expect($('[data-channel="tree-db/project"]').getAttribute('aria-pressed')).toBe('true');
+
+  // 3. Colliding alias + canonical saved pins retain max replyCount and lastAt regardless of order.
+  for (const entries of [
+    [
+      { id: 'm-alias', subject: 'Alias pin', channel: 'legacy/project', replyCount: 10, lastAt: NOW + 1000 },
+      { id: 'm-alias', subject: 'Canon pin', channel: 'tree-db/project', replyCount: 1, lastAt: NOW - 500 },
+    ],
+    [
+      { id: 'm-alias', subject: 'Canon pin', channel: 'tree-db/project', replyCount: 1, lastAt: NOW - 500 },
+      { id: 'm-alias', subject: 'Alias pin', channel: 'legacy/project', replyCount: 10, lastAt: NOW + 1000 },
+    ],
+  ]) {
+    page.unmount();
+    localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(entries));
+    page.mount(t.frame);
+    await show(answer([aliasMsg]), { overview, repo: '', params: {} });
+    const saved = $$('[data-saved-thread="m-alias"]');
+    expect(saved).toHaveLength(1);
+    expect(saved[0].textContent).toContain('10r');
+  }
+});
