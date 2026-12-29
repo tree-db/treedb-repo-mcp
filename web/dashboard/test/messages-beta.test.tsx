@@ -1,0 +1,575 @@
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import page from '../src/pages/messages_beta';
+import {
+  buildBetaMessagesPath,
+  buildChannels,
+  buildRepoResolver,
+  composerTargetFor,
+  DENSITY_STORAGE_KEY,
+  draftKeyFor,
+  filterThreads,
+  groupThreads,
+  loadPinnedEntries,
+  PINNED_STORAGE_KEY,
+  presenceOf,
+  replyRecipientFor,
+  senderKind,
+  senderMonogram,
+  sortPinnedThreads,
+} from '../src/rules/messages-beta-rules';
+import { VALID_VIEWS, viewHeading } from '../src/shell/state';
+import { inFrame, tick } from './tools';
+
+const t = inFrame(page as any);
+const { $, $$, api, at, ui } = t;
+const NOW = Math.floor(Date.now() / 1000);
+
+const agent = (id: string, more = {}) => ({ agent_id: id, push_connected: true, repo: `org/${id}`, ...more });
+const message = (id: string, more = {}) => ({
+  id,
+  from_agent_id: 'worker-alpha',
+  to_agent_id: 'worker-beta',
+  subject: `Subject ${id}`,
+  body: `Body ${id}`,
+  priority: 'normal',
+  created_at: NOW,
+  ...more,
+});
+
+const answer = (messages: object[] | string, agents: object[] | null = [agent('worker-alpha')]) => ({
+  results: {
+    messages: typeof messages === 'string'
+      ? { status: 503, body: { error: messages } }
+      : { status: 200, body: { messages } },
+    agents: agents ? { status: 200, body: { agents } } : { status: 503, body: {} },
+  },
+});
+
+const show = async (one: object, change = {}) => {
+  api.batch.mockResolvedValueOnce(one);
+  await page.refresh(at(change));
+  await tick();
+};
+
+const setVal = async (id: string, value: string, event = 'input') => {
+  const node = $<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`#${id}`);
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value')!.set!.call(node, value);
+  node.dispatchEvent(new Event(event, { bubbles: true }));
+  await tick();
+};
+
+beforeEach(() => {
+  localStorage.clear();
+  api.get.mockResolvedValue({ messages: [] });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+test('pure rules build channels, group threads, classify presence, and sort pins', () => {
+  const msgs = [
+    message('m1', { from_agent_id: 'owner', to_agent_id: '*', broadcast: true, repo: 'tree-db/repo-a', created_at: NOW - 100 }),
+    message('m2', { thread_id: 'm1', from_agent_id: 'worker-1', to_agent_id: 'owner', repo: 'tree-db/repo-a', created_at: NOW - 50, priority: 'urgent' }),
+    message('m3', { from_agent_id: 'worker-2', to_agent_id: 'worker-1', repo: 'tree-db/repo-b', created_at: NOW - 10 }),
+  ];
+
+  const channels = buildChannels(msgs);
+  expect(channels.map((c) => [c.id, c.count])).toEqual([
+    ['#all', 3],
+    ['#broadcasts', 1],
+    ['tree-db/repo-a', 2],
+    ['tree-db/repo-b', 1],
+  ]);
+
+  const threads = groupThreads(msgs);
+  expect(threads).toHaveLength(2);
+  expect(threads[0].id).toBe('m3');
+  expect(threads[1].id).toBe('m1');
+  expect(threads[1].replyCount).toBe(1);
+  expect(threads[1].hasUrgent).toBe(true);
+  expect(threads[1].isBroadcast).toBe(true);
+  expect(threads[1].participants).toEqual(['owner', 'worker-1']);
+  expect(replyRecipientFor(threads[1])).toBe('worker-1');
+
+  expect(filterThreads(threads, { channel: '#broadcasts', dmAgent: '', sender: '', priority: 'all', query: '' }).map((x) => x.id)).toEqual(['m1']);
+  expect(filterThreads(threads, { channel: '#all', dmAgent: 'worker-2', sender: '', priority: 'all', query: '' }).map((x) => x.id)).toEqual(['m3']);
+  expect(filterThreads(threads, { channel: 'tree-db/repo-a', dmAgent: '', sender: 'worker-1', priority: 'urgent', query: 'm2' }).map((x) => x.id)).toEqual(['m1']);
+
+  expect(senderKind('owner')).toBe('human');
+  expect(senderKind('worker-alpha')).toBe('agent');
+  expect(senderMonogram('worker-alpha')).toBe('WA');
+  expect(presenceOf({ push_connected: true })).toBe('live_push');
+  expect(presenceOf({ watch_connected: true })).toBe('watch');
+  expect(presenceOf({})).toBe('offline');
+  expect(draftKeyFor('tree-db/repo-a', '')).toBe('chan:tree-db/repo-a');
+  expect(draftKeyFor('tree-db/repo-a', 'worker-1')).toBe('dm:worker-1');
+  expect(composerTargetFor('#broadcasts', '')).toEqual({ to: '*', repo: '', label: '#broadcasts' });
+  expect(composerTargetFor('tree-db/repo-a', '')).toEqual({ to: '*', repo: 'tree-db/repo-a', label: '#tree-db/repo-a' });
+  expect(composerTargetFor('#all', 'worker-1')).toEqual({ to: 'worker-1', repo: '', label: '@worker-1' });
+
+  const threadMap = new Map(threads.map((th) => [th.id, th]));
+  const sortedPins = sortPinnedThreads(['m1', 'm3'], threadMap, {});
+  expect(sortedPins.map((p) => p.id)).toEqual(['m3', 'm1']);
+
+  // Case-insensitive thread grouping merges mixed-case thread IDs into one conversation.
+  const mixed = groupThreads([
+    message('Build-CI', { subject: 'CI issue', created_at: NOW - 20 }),
+    message('rep-ci', { thread_id: 'build-ci', from_agent_id: 'worker-1', created_at: NOW - 10 }),
+  ]);
+  expect(mixed).toHaveLength(1);
+  expect(mixed[0].id).toBe('Build-CI');
+  expect(mixed[0].replyCount).toBe(1);
+
+  // buildBetaMessagesPath keeps priority/search client-side so full conversations stay intact.
+  expect(buildBetaMessagesPath({ state: { repo: 'org/a', search: 'urgent-word', window: '24h' } }, { priority: 'urgent', includeExpired: false }))
+    .toBe('/api/messages?limit=200&repo=org%2Fa&window=24h');
+
+  // Legacy string-only pin storage migrates cleanly alongside metadata entries.
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(['legacy-id', { id: 'saved-1', subject: 'Saved', channel: '#all', replyCount: 2, lastAt: 100 }]));
+  expect(loadPinnedEntries()).toEqual({
+    ids: ['legacy-id', 'saved-1'],
+    meta: { 'saved-1': { id: 'saved-1', subject: 'Saved', channel: '#all', replyCount: 2, lastAt: 100 } },
+  });
+});
+
+test('messages_beta is registered in shell state with unique heading', () => {
+  expect(VALID_VIEWS).toContain('messages_beta');
+  expect(VALID_VIEWS).toContain('messages');
+  expect(viewHeading({ view: 'messages_beta' })).toBe('Messages Beta');
+  expect(viewHeading({ view: 'messages' })).toBe('Messages');
+});
+
+test('renders 3-pane board with channels, live agents, grouped threads, and safe rich text', async () => {
+  expect($('.skeleton-stack')).toBeTruthy();
+
+  const xss = '<img src=x onerror=alert(1)><script>alert(1)</script>';
+  await show(answer(
+    [
+      message('root1', {
+        from_agent_id: 'owner',
+        to_agent_id: '*',
+        broadcast: true,
+        repo: 'tree-db/treedb',
+        task_ref: '#42',
+        priority: 'urgent',
+        subject: 'Ship messages beta',
+        body: `Please review **this** and \`code\`\n${xss}`,
+        pushed_live_count: 2,
+        ack_count: 1,
+        ack_by: { 'worker-alpha': 1 },
+        created_at: NOW - 120,
+      }),
+      message('rep1', {
+        thread_id: 'root1',
+        from_agent_id: 'worker-alpha',
+        to_agent_id: 'owner',
+        repo: 'tree-db/treedb',
+        subject: 'Re: Ship messages beta',
+        body: 'On it now!',
+        created_at: NOW - 60,
+      }),
+      message('dm1', {
+        from_agent_id: 'worker-beta',
+        to_agent_id: 'owner',
+        repo: 'tree-db/other',
+        subject: 'Quick question',
+        body: 'Ready to push?',
+        created_at: NOW - 30,
+      }),
+    ],
+    [
+      agent('worker-alpha', { push_connected: true }),
+      agent('worker-beta', { push_connected: false, watch_connected: true }),
+      agent('worker-gamma', { push_connected: false, watch_connected: false }),
+    ],
+  ));
+
+  expect($('#msgBetaSidebar')).toBeTruthy();
+  expect($('#msgBetaFeed')).toBeTruthy();
+  expect($('#msgBetaThread')).toBeNull();
+
+  // Untrusted HTML must never be injected
+  expect($$('img, script')).toEqual([]);
+  expect($('#msgBetaFeed').textContent).toContain(xss);
+
+  // Channels & counts
+  expect($$('[data-channel]').map((b) => b.dataset.channel)).toEqual([
+    '#all',
+    '#broadcasts',
+    'tree-db/treedb',
+    'tree-db/other',
+  ]);
+  expect($('[data-channel="#all"]').textContent).toContain('3');
+  expect($('[data-channel="#broadcasts"]').textContent).toContain('1');
+
+  // Agent presence labels
+  expect($('[data-dm-agent="worker-alpha"]').textContent).toContain('live');
+  expect($('[data-dm-agent="worker-beta"]').textContent).toContain('watch');
+  expect($('[data-dm-agent="worker-gamma"]').textContent).toContain('offline');
+
+  // Root thread card shows reply count badge and ref link
+  expect($$('[data-thread-card]')).toHaveLength(2);
+  expect($('[data-open-thread="root1"]').textContent).toContain('1 reply');
+  expect($('[data-thread-card="root1"]').textContent).toContain('human');
+  expect($('[data-thread-card="root1"] a.ref-link').getAttribute('href')).toBe('https://github.com/tree-db/treedb/issues/42');
+  expect(ui.setSearchSummary).toHaveBeenLastCalledWith(2, 2, 'threads');
+});
+
+test('supports channel switching, DM scoping, sender filter, pin persistence, and density toggle', async () => {
+  await show(answer(
+    [
+      message('t1', { from_agent_id: 'owner', to_agent_id: '*', broadcast: true, repo: 'org/a', subject: 'Alpha post', created_at: NOW - 100 }),
+      message('t2', { from_agent_id: 'worker-b', to_agent_id: 'owner', repo: 'org/b', subject: 'Beta DM', created_at: NOW - 20 }),
+    ],
+    [agent('worker-b')],
+  ));
+
+  // Switch to #broadcasts
+  $('[data-channel="#broadcasts"]').click();
+  await tick();
+  expect($$('[data-thread-card]').map((el) => el.dataset.threadCard)).toEqual(['t1']);
+
+  // Click DM agent worker-b
+  $('[data-dm-agent="worker-b"]').click();
+  await tick();
+  expect($$('[data-thread-card]').map((el) => el.dataset.threadCard)).toEqual(['t2']);
+
+  // Clear DM and return to #all
+  $('[data-channel="#all"]').click();
+  await tick();
+  expect($$('[data-thread-card]')).toHaveLength(2);
+
+  // Filter by sender
+  $('[data-thread-card="t2"] [data-filter-sender="worker-b"]').click();
+  await tick();
+  expect($$('[data-thread-card]').map((el) => el.dataset.threadCard)).toEqual(['t2']);
+
+  // Pin thread t2 and verify persisted metadata + Saved Threads rail
+  $('[data-pin-thread="t2"]').click();
+  await tick();
+  const savedPins = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(savedPins).toHaveLength(1);
+  expect(savedPins[0]).toMatchObject({ id: 't2', subject: 'Beta DM', channel: 'org/b', replyCount: 0 });
+  expect($('[data-saved-thread="t2"]')).toBeTruthy();
+
+  // Unpin via Saved Threads rail remove button
+  $('button[aria-label="Unpin Beta DM"]').click();
+  await tick();
+  expect(JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]')).toEqual([]);
+
+  // Toggle density and verify persistence
+  $('[data-density="compact"]').click();
+  await tick();
+  expect(localStorage.getItem(DENSITY_STORAGE_KEY)).toBe('compact');
+  expect($('#msgBetaLayout').classList.contains('density-compact')).toBe(true);
+});
+
+test('keeps composer drafts per channel and posts messages + thread replies', async () => {
+  await show(answer(
+    [
+      message('th1', {
+        from_agent_id: 'worker-alpha',
+        to_agent_id: 'owner',
+        repo: 'tree-db/repo',
+        task_ref: '#99',
+        subject: 'Investigate CI',
+        body: 'Looking into flake',
+        created_at: NOW - 50,
+      }),
+    ],
+    [agent('worker-alpha')],
+  ));
+
+  // Draft in #all
+  await setVal('msgBetaBody', 'Draft for all');
+  // Switch to #tree-db/repo and write separate draft
+  $('[data-channel="tree-db/repo"]').click();
+  await tick();
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('');
+  await setVal('msgBetaBody', 'Draft for repo');
+
+  // Switch back to #all -> draft preserved
+  $('[data-channel="#all"]').click();
+  await tick();
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Draft for all');
+
+  // Send from #tree-db/repo
+  $('[data-channel="tree-db/repo"]').click();
+  await tick();
+  api.post.mockResolvedValueOnce({ delivery_mode: 'live_push', pushed_live_count: 1 });
+  api.batch.mockResolvedValueOnce(answer([message('th1', { from_agent_id: 'worker-alpha', repo: 'tree-db/repo', task_ref: '#99', subject: 'Investigate CI' })]));
+  $('#msgBetaComposer').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  expect(api.post).toHaveBeenCalledWith('/api/messages', {
+    from_agent_id: 'owner',
+    to_agent_id: '*',
+    priority: 'normal',
+    body: 'Draft for repo',
+    repo: 'tree-db/repo',
+  });
+  expect($('#msgBetaComposeStatus').textContent).toBe('Sent · live push (1)');
+
+  // Open side-by-side thread panel and reply
+  $('[data-open-thread="th1"]').click();
+  await tick();
+  expect($('#msgBetaThread')).toBeTruthy();
+  expect($('#msgBetaLayout').classList.contains('has-thread')).toBe(true);
+  await setVal('msgBetaReplyBody', 'Thanks, keep me posted');
+  api.post.mockResolvedValueOnce({ delivery_mode: 'piggyback' });
+  api.batch.mockResolvedValueOnce(answer([
+    message('th1', { from_agent_id: 'worker-alpha', repo: 'tree-db/repo', subject: 'Investigate CI' }),
+    message('th2', { thread_id: 'th1', from_agent_id: 'owner', to_agent_id: 'worker-alpha', repo: 'tree-db/repo', body: 'Thanks, keep me posted' }),
+  ]));
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  expect(api.post).toHaveBeenLastCalledWith('/api/messages', {
+    from_agent_id: 'owner',
+    to_agent_id: 'worker-alpha',
+    priority: 'normal',
+    body: 'Thanks, keep me posted',
+    subject: 'Re: Investigate CI',
+    thread_id: 'th1',
+    repo: 'tree-db/repo',
+    task_ref: '#99',
+  });
+
+  // Close thread panel
+  $('[data-close-thread]').click();
+  await tick();
+  expect($('#msgBetaThread')).toBeNull();
+});
+
+test('copy ID action writes message ID to clipboard and emits toast', async () => {
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+  await show(answer([message('msg-copy-1')]));
+  $('[data-copy-id="msg-copy-1"]').click();
+  await tick();
+  expect(writeText).toHaveBeenCalledWith('msg-copy-1');
+  expect(ui.emitToast).toHaveBeenCalledWith('Copied msg-copy-1', 'ok');
+});
+
+test('handles inherited Object property thread IDs and keeps reply recipient stable during fetch', async () => {
+  let resolveHistory!: (val: unknown) => void;
+  api.get.mockImplementationOnce(() => new Promise((res) => { resolveHistory = res; }));
+  await show(answer([
+    message('constructor', { from_agent_id: 'agent-a', to_agent_id: 'owner', subject: 'Reserved key', created_at: NOW - 40 }),
+  ]), {});
+
+  $('[data-open-thread="constructor"]').click();
+  await tick();
+  expect($('#msgBetaThread')).toBeTruthy();
+  expect($<HTMLInputElement>('#msgBetaReplyTo').value).toBe('agent-a');
+
+  // Begin drafting before deferred history arrives with a newer reply from agent-b.
+  await setVal('msgBetaReplyBody', 'Drafting to agent-a');
+  resolveHistory({
+    messages: [
+      message('rep-b', { thread_id: 'constructor', from_agent_id: 'agent-b', to_agent_id: 'owner', created_at: NOW - 5 }),
+    ],
+  });
+  await tick();
+  expect($<HTMLInputElement>('#msgBetaReplyTo').value).toBe('agent-a');
+});
+
+test('preserves repo and task_ref on synthetic pr-gate thread replies and clears deep links when removed', async () => {
+  api.get.mockResolvedValue({ messages: [] });
+  await show(answer([
+    message('notif-1', {
+      thread_id: 'pr-gate:tree-db/repo#77',
+      from_agent_id: 'treedb-pr-gate',
+      to_agent_id: 'owner',
+      repo: 'tree-db/repo',
+      task_ref: 'pr:tree-db/repo#77',
+      subject: 'PR gate update',
+      created_at: NOW - 30,
+    }),
+  ]), { params: { thread_id: 'pr-gate:tree-db/repo#77', to: 'treedb-pr-gate' } });
+
+  expect($('#msgBetaThread')).toBeTruthy();
+  await setVal('msgBetaReplyBody', 'Acknowledged');
+  api.post.mockResolvedValueOnce({ delivery_mode: 'piggyback' });
+  api.batch.mockResolvedValueOnce(answer([]));
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  expect(api.post).toHaveBeenLastCalledWith('/api/messages', {
+    from_agent_id: 'owner',
+    to_agent_id: 'treedb-pr-gate',
+    priority: 'normal',
+    body: 'Acknowledged',
+    thread_id: 'pr-gate:tree-db/repo#77',
+    repo: 'tree-db/repo',
+    task_ref: 'pr:tree-db/repo#77',
+  });
+
+  // Same-view navigation removing thread_id and to clears both selections.
+  await show(answer([]), { params: {} });
+  expect($('#msgBetaThread')).toBeNull();
+  expect($('#msgBetaComposer').textContent).toContain('#all');
+});
+
+test('scopes thread history cache by repository and refreshes open thread on board Refresh', async () => {
+  api.get.mockClear();
+  api.get
+    .mockResolvedValueOnce({ messages: [message('rel-a', { thread_id: 'release', repo: 'org/a', from_agent_id: 'agent-a', body: 'Repo A release' })] })
+    .mockResolvedValueOnce({ messages: [message('rel-a-2', { thread_id: 'release', repo: 'org/a', from_agent_id: 'agent-a', body: 'Repo A refresh' })] })
+    .mockResolvedValueOnce({ messages: [message('rel-b', { thread_id: 'release', repo: 'org/b', from_agent_id: 'agent-b', body: 'Repo B release' })] });
+
+  await show(answer([]), { repo: 'org/a', params: { thread_id: 'release' } });
+  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fa&include_expired=true&limit=200');
+  expect($('#msgBetaThread').textContent).toContain('Repo A release');
+
+  // Board-local Refresh button refetches active thread history alongside feed.
+  api.batch.mockResolvedValueOnce(answer([]));
+  $('#msgBetaRefreshBtn').click();
+  await tick();
+  expect($('#msgBetaThread').textContent).toContain('Repo A refresh');
+
+  // Switching repo scope fetches org/b's thread instead of reusing org/a's cache.
+  await show(answer([]), { repo: 'org/b', params: { thread_id: 'release' } });
+  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fb&include_expired=true&limit=200');
+  expect($('#msgBetaThread').textContent).toContain('Repo B release');
+  expect($('#msgBetaThread').textContent).not.toContain('Repo A');
+});
+
+test('keeps pins separate for identical synthetic thread IDs in different repositories', async () => {
+  await show(answer([
+    message('rel-a', { thread_id: 'release', repo: 'org/a', subject: 'Release A', created_at: NOW - 20 }),
+    message('rel-b', { thread_id: 'release', repo: 'org/b', subject: 'Release B', created_at: NOW - 10 }),
+  ]), { repo: '', params: {} });
+
+  const pinButtons = $$('[data-pin-thread="release"]');
+  expect(pinButtons).toHaveLength(2);
+  pinButtons[0].click();
+  await tick();
+  pinButtons[1].click();
+  await tick();
+  expect($$('[data-saved-thread="release"]')).toHaveLength(2);
+});
+
+test('buildRepoResolver groups legacy alias roots with canonical repo replies', () => {
+  const resolveRepo = buildRepoResolver({
+    repos_list: [{ name: 'treedb-alias', github_repo: 'tree-db/treedb', aliases: ['legacy/treedb'] }],
+  });
+  const grouped = groupThreads([
+    message('root-1', { repo: 'legacy/treedb', subject: 'Canonical root', created_at: NOW - 20 }),
+    message('rep-1', { thread_id: 'root-1', repo: 'tree-db/treedb', body: 'Reply on canonical', created_at: NOW - 10 }),
+  ], resolveRepo);
+  expect(grouped).toHaveLength(1);
+  expect(grouped[0].replies).toHaveLength(1);
+  expect(grouped[0].root.id).toBe('root-1');
+});
+
+test('opens pinned thread in its own repo without showing another repo thread while loading or empty', async () => {
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([{
+    id: 'release',
+    subject: 'Release B',
+    channel: 'org/b',
+    replyCount: 1,
+    lastAt: NOW - 5,
+  }]));
+  page.mount(t.frame);
+  api.get.mockClear();
+  let resolveHistory!: (v: unknown) => void;
+  api.get.mockImplementationOnce(() => new Promise((res) => { resolveHistory = res; }));
+
+  await show(answer([
+    message('rel-a', { thread_id: 'release', repo: 'org/a', subject: 'Release A', body: 'Wrong repo body', created_at: NOW - 10 }),
+  ]), { repo: '', params: {} });
+
+  $('[data-saved-thread="release"]').click();
+  await tick();
+  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fb&include_expired=true&limit=200');
+  expect($('#msgBetaThread').textContent).not.toContain('Wrong repo body');
+
+  resolveHistory({ messages: [] });
+  await tick();
+  expect($('#msgBetaThread').textContent).not.toContain('Wrong repo body');
+  expect($('#msgBetaThread').textContent).toContain('Thread not found');
+});
+
+test('releases automatic reply recipient after sending without overriding manual edits', async () => {
+  api.get.mockResolvedValueOnce({
+    messages: [message('t1', { from_agent_id: 'agent-1', body: 'First', created_at: NOW - 20 })],
+  });
+  await show(answer([
+    message('t1', { from_agent_id: 'agent-1', body: 'First', created_at: NOW - 20 }),
+  ]), { params: { thread_id: 't1' } });
+  expect($<HTMLInputElement>('#msgBetaReplyTo').value).toBe('agent-1');
+
+  await setVal('msgBetaReplyBody', 'First reply');
+  api.post.mockResolvedValueOnce({ delivery_mode: 'piggyback' });
+  api.batch.mockResolvedValueOnce(answer([
+    message('t1', { from_agent_id: 'agent-1', body: 'First', created_at: NOW - 20 }),
+    message('t1-r2', { thread_id: 't1', from_agent_id: 'agent-2', body: 'Follow-up', created_at: NOW - 5 }),
+  ]));
+  api.get.mockResolvedValueOnce({
+    messages: [
+      message('t1', { from_agent_id: 'agent-1', body: 'First', created_at: NOW - 20 }),
+      message('t1-r2', { thread_id: 't1', from_agent_id: 'agent-2', body: 'Follow-up', created_at: NOW - 5 }),
+    ],
+  });
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  await tick();
+  expect($<HTMLInputElement>('#msgBetaReplyTo').value).toBe('agent-2');
+});
+
+test('migrates legacy ID-only pin keys on refresh and removes by exact key', async () => {
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(['t-legacy']));
+  page.mount(t.frame);
+  await show(answer([
+    message('t-legacy', { repo: 'org/legacy', subject: 'Migrated pin', created_at: NOW - 10 }),
+  ]), { repo: '', params: {} });
+
+  expect($$('[data-saved-thread="t-legacy"]')).toHaveLength(1);
+  $('[aria-label="Unpin Migrated pin"]').click();
+  await tick();
+  expect($$('[data-saved-thread="t-legacy"]')).toHaveLength(0);
+});
+
+test('preserves saved pin repo when unscoped feed only contains same ID in another repo', async () => {
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([{
+    id: 'release',
+    subject: 'Release B',
+    channel: 'org/b',
+    replyCount: 2,
+    lastAt: NOW - 5,
+  }]));
+  page.mount(t.frame);
+  await show(answer([
+    message('rel-a', { thread_id: 'release', repo: 'org/a', subject: 'Release A', created_at: NOW - 1 }),
+  ]), { repo: '', params: {} });
+
+  const pinText = $('[data-saved-thread="release"]').textContent || '';
+  expect(pinText).toContain('Release B');
+  expect(pinText).toContain('org/b');
+  expect(pinText).not.toContain('org/a');
+});
+
+test('normalizes repository aliases before rejecting rootless thread replies', async () => {
+  const overview = {
+    repos_list: [{ name: 'alias-a', github_repo: 'org/a', aliases: ['legacy/a'] }],
+  };
+  api.get.mockResolvedValueOnce({
+    messages: [
+      message('r1', { thread_id: 'syn-alias', repo: 'legacy/a', from_agent_id: 'agent-a', body: 'First', created_at: NOW - 20 }),
+      message('r2', { thread_id: 'syn-alias', repo: 'org/a', from_agent_id: 'agent-a', body: 'Second', created_at: NOW - 10 }),
+    ],
+  });
+  await show(answer([]), { overview, repo: 'org/a', params: { thread_id: 'syn-alias' } });
+  await setVal('msgBetaReplyBody', 'Reply on canonical alias');
+  api.post.mockResolvedValueOnce({ delivery_mode: 'piggyback' });
+  api.batch.mockResolvedValueOnce(answer([]));
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  expect(api.post).toHaveBeenCalledWith('/api/messages', expect.objectContaining({
+    thread_id: 'syn-alias',
+    body: 'Reply on canonical alias',
+  }));
+});
