@@ -351,6 +351,7 @@ interface ReplyDraftEntry {
   priority: string;
   toOverride: string | null;
   autoTo: string | null;
+  hadOverview?: boolean;
 }
 
 interface ThreadPanelProps {
@@ -833,6 +834,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const seededLockedCacheRef = useRef('');
   const discoveryCompletedTokenRef = useRef<Map<string, string>>(new Map());
   const threadReplyDraftsRef = useRef<Map<string, ReplyDraftEntry>>(new Map());
+  const hydratedOverviewRef = useRef(false);
   const nextReplyDraftIdRef = useRef(1);
   const nextReplyDraftRevRef = useRef(1);
   const [clearedReplyDraft, setClearedReplyDraft] = useState<{ key: string; draftId: number; draftRev: number; body: string; seq: number } | null>(null);
@@ -898,6 +900,34 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   resolveRepoRef.current = resolveRepo;
   const mountedRepos = useMemo(() => mountedRepoKeys(overviewRef.current), [overviewKey]);
   const canonicalRepos = useMemo(() => canonicalRepoNames(overviewRef.current), [overviewKey]);
+  // On the very first overview hydration (false -> true), migrate ALL stored
+  // pre-overview alias-keyed reply drafts (including inactive/closed threads) to
+  // their resolved canonical repository keys. Subsequent overview changes never
+  // migrate entries because hydratedOverviewRef.current is already true and every
+  // entry records hadOverview:true.
+  if (!hydratedOverviewRef.current && hasOverview) {
+    hydratedOverviewRef.current = true;
+    const migrated = new Map<string, ReplyDraftEntry>();
+    for (const [k, entry] of threadReplyDraftsRef.current.entries()) {
+      if (!entry.hadOverview && k.startsWith('scope:')) {
+        const sep = k.indexOf('\0');
+        if (sep > 'scope:'.length) {
+          const rawRepoKey = k.slice('scope:'.length, sep);
+          const tidKey = k.slice(sep + 1);
+          const resolvedKey = threadKeyOf(resolveRepo(rawRepoKey));
+          if (resolvedKey && resolvedKey !== rawRepoKey) {
+            const toKey = `scope:${resolvedKey}\0${tidKey}`;
+            if (!migrated.has(toKey) && !threadReplyDraftsRef.current.has(toKey)) {
+              migrated.set(toKey, { ...entry, hadOverview: true });
+            }
+            continue;
+          }
+        }
+      }
+      migrated.set(k, entry.hadOverview ? entry : { ...entry, hadOverview: true });
+    }
+    threadReplyDraftsRef.current = migrated;
+  }
   const isOrphanedConfirmedPin = (item: PinnedThreadMeta): boolean => Boolean(
     item.repoConfirmed
     && typeof item.repo === 'string'
@@ -2278,7 +2308,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
               if (draft.body || draft.priority !== 'normal' || draft.toOverride !== null) {
                 const prev = threadReplyDraftsRef.current.get(replyDraftStorageKey);
                 const id = prev ? prev.id : nextReplyDraftIdRef.current++;
-                threadReplyDraftsRef.current.set(replyDraftStorageKey, { id, rev, ...draft });
+                threadReplyDraftsRef.current.set(replyDraftStorageKey, { id, rev, ...draft, hadOverview: hasOverview });
                 return { id, rev };
               }
               threadReplyDraftsRef.current.delete(replyDraftStorageKey);

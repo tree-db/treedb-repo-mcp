@@ -4433,6 +4433,32 @@ func TestListMessagesFeed_DenseRecentWindowBoundsDocReads(t *testing.T) {
 	if reads > 6 {
 		t.Fatalf("dense recent feed read %d documents, want <= 6 (must stop in narrow probe without decoding 30m-old rows)", reads)
 	}
+
+	// Same-second burst of 60 messages at `now`: ListMessagesFeed(Limit=3) walks
+	// collected IDs newest-first and reads EXACTLY 4 documents (limit+1), never all 60!
+	svc.SetNowFunc(func() time.Time { return now })
+	var burstIDs []string
+	for i := 0; i < 60; i++ {
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice", ToAgentID: "bob", Repo: "tree-db/burst", Body: fmt.Sprintf("burst-%02d", i),
+		})
+		if err != nil {
+			t.Fatalf("SendMessage burst %d: %v", i, err)
+		}
+		burstIDs = append(burstIDs, rec.ID)
+	}
+	sort.Strings(burstIDs)
+	reads = 0
+	pgBurst, err := svc.ListMessagesFeed(ctx, MessageListOptions{Limit: 3})
+	if err != nil {
+		t.Fatalf("ListMessagesFeed(burst, Limit=3): %v", err)
+	}
+	if !pgBurst.HasMore || len(pgBurst.Messages) != 3 || pgBurst.Messages[0].ID != burstIDs[len(burstIDs)-1] {
+		t.Fatalf("unexpected burst feed page: %+v", pgBurst)
+	}
+	if reads != 4 {
+		t.Fatalf("same-second burst feed read %d documents, want exactly 4 (limit+1)", reads)
+	}
 }
 
 func TestListMessagesPage_LegacyOverflowFallbackRetainsBoundsPreDecode(t *testing.T) {
@@ -4460,8 +4486,6 @@ func TestListMessagesPage_LegacyOverflowFallbackRetainsBoundsPreDecode(t *testin
 	// Extra newer rows at t=100..t=120 beyond the cursor cutoff.
 	cutoff := base.Add(55 * time.Second).Unix()
 	svc.SetNowFunc(func() time.Time { return base.Add(200 * time.Second) })
-	svc.testMaxIndexedCandidates = 2
-	svc.testMaxTimeOrderSelectorIDs = 2
 	svc.testReadMessageErr = func(id []byte) error {
 		switch string(id) {
 		case "leg-ov-06", "leg-ov-07":
@@ -4475,6 +4499,23 @@ func TestListMessagesPage_LegacyOverflowFallbackRetainsBoundsPreDecode(t *testin
 		svc.testReadMessageErr = nil
 	}()
 
+	// 1. When both legacyOverflow and time-order caps decline on a small nonstandard set
+	// (<= legacyCap), the single-pass filterIDSetByCreatedAt flush retains timestamp bounds
+	// pre-decode with zero rescan loops.
+	svc.testMaxIndexedCandidates = 2
+	svc.testMaxTimeOrderSelectorIDs = 2
+	if _, err := svc.ListMessagesPage(ctx, MessageListOptions{
+		Repo:            "tree-db/legov",
+		IncludeExpired:  true,
+		BeforeCreatedAt: cutoff,
+		Limit:           2,
+	}); !errors.Is(err, ErrDeepOffsetBudgetExceeded) {
+		t.Fatalf("exceeding single-pass legacy filter budget err = %v, want ErrDeepOffsetBudgetExceeded (no rescan loop)", err)
+	}
+
+	// 2. When nonstandard legacy IDs fit within legacyCap, the single flush prunes leg-ov-06/07 pre-decode.
+	svc.testMaxIndexedCandidates = 10
+	svc.testMaxTimeOrderSelectorIDs = 2
 	pg, err := svc.ListMessagesPage(ctx, MessageListOptions{
 		Repo:            "tree-db/legov",
 		IncludeExpired:  true,
@@ -4538,5 +4579,25 @@ func TestListMessagesPage_NarrowBoundedWindowSkipsHistoricalPostingCursors(t *te
 	}
 	if pg.Total != 1 || len(pg.Messages) != 1 || pg.Messages[0].ID != target.ID {
 		t.Fatalf("narrow bounded window page = %+v, want [%s] total=1", pg, target.ID)
+	}
+
+	// Open-ended short window (SinceUnix within 1h, no BeforeCreatedAt) on broad Repo
+	// selector starts selector-first (zero range scans on selective repos) and switches
+	// to the row-capped time-first scan once out-of-window created_at lookups exceed 8.
+	createdAtLookups = 0
+	pgOpen, err := svc.ListMessagesPage(ctx, MessageListOptions{
+		Repo:           "tree-db/narrow",
+		SinceUnix:      winStart.Unix(),
+		IncludeExpired: true,
+		Limit:          5,
+	})
+	if err != nil {
+		t.Fatalf("open-ended short window page failed: %v", err)
+	}
+	if createdAtLookups > 9 {
+		t.Fatalf("open-ended short window opened %d created_at per-second equality lookups, want <= 9", createdAtLookups)
+	}
+	if pgOpen.Total != 1 || len(pgOpen.Messages) != 1 || pgOpen.Messages[0].ID != target.ID {
+		t.Fatalf("open-ended short window page = %+v, want [%s] total=1", pgOpen, target.ID)
 	}
 }

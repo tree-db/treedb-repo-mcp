@@ -2201,4 +2201,31 @@ test('preserves pin confirmation pre-overview, isolates drafts on close, restore
   await tick();
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft meant for agent-first');
   expect($<HTMLSelectElement>('#msgBetaReplyPriority').value).toBe('urgent');
+
+  // 32. Inactive reply draft created in an alias-scoped thread before overview loads
+  // is migrated to its canonical key on initial overview hydration even when closed.
+  page.unmount();
+  at({ overview: undefined, repo: '', params: {} });
+  page.mount(t.frame);
+  api.get.mockReset();
+  api.get.mockResolvedValue({
+    messages: [message('inact-1', { thread_id: 'inactive-alias-th', repo: 'legacy/alias-a', from_agent_id: 'agent-a', body: 'Alias root', created_at: NOW - 15 })],
+    has_more: false,
+  });
+  await show(answer([]), { overview: undefined, repo: 'legacy/alias-a', params: { thread_id: 'inactive-alias-th' } });
+  await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
+  await setVal('msgBetaReplyBody', 'Draft while closed before overview');
+  $('[data-close-thread]').click();
+  await tick();
+  // Overview hydrates while thread A is closed, resolving legacy/alias-a -> org/canon-a.
+  const aliasHydrateOverview = {
+    repos_list: [
+      { name: 'org/canon-a', github_repo: 'org/canon-a', aliases: ['legacy/alias-a'], lookup_keys: ['org/canon-a', 'legacy/alias-a'] },
+    ],
+  };
+  await show(answer([]), { overview: aliasHydrateOverview, repo: 'legacy/alias-a', params: {} });
+  // Reopen thread A after overview resolved -> draft MUST still be present!
+  await show(answer([]), { overview: aliasHydrateOverview, repo: 'legacy/alias-a', params: { thread_id: 'inactive-alias-th' } });
+  await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft while closed before overview');
 });

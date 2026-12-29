@@ -2455,6 +2455,8 @@ func visitCreatedAtWindowIDs(
 	return err
 }
 
+var errBroadSelectorTimeFirst = errors.New("coord: broad selector exceeded out-of-window created_at lookup budget")
+
 // createdAtSecondVerifier verifies standard SendMessage IDs against the created_at
 // secondary index using a single forward-only streaming cursor per timestamp second.
 // Because standard "msg_<16-lowercase-hex-ns>_<rand>" IDs arrive in strictly ascending
@@ -2462,14 +2464,18 @@ func visitCreatedAtWindowIDs(
 // and ascending — verifying N same-second messages traverses that second's posting list
 // at most once (O(N) total instead of O(N^2) per-ID restarts).
 type createdAtSecondVerifier struct {
-	ctx             context.Context
-	view            *collections.CollectionReadView
-	lower           collections.IndexRangeBound
-	upper           collections.IndexRangeBound
-	beforeCreatedAt int64
-	beforeID        string
-	onVisit         func(index string)
-	injectErr       func(index string, visits int) error
+	ctx                context.Context
+	view               *collections.CollectionReadView
+	lower              collections.IndexRangeBound
+	upper              collections.IndexRangeBound
+	beforeCreatedAt    int64
+	beforeID           string
+	maxOutOfWindowSecs int
+	outOfWindowSecs    int
+	lastOutOfWindowSec int64
+	hasOutOfWindowSec  bool
+	onVisit            func(index string)
+	injectErr          func(index string, visits int) error
 
 	hasSec  bool
 	curSec  int64
@@ -2556,6 +2562,16 @@ func (v *createdAtSecondVerifier) check(id string) (inWindow bool, resolved bool
 	inWin := createdAtBoundsMatch(ts, v.lower, v.upper)
 	if inWin && v.beforeCreatedAt > 0 && ts == v.beforeCreatedAt && (v.beforeID == "" || id >= v.beforeID) {
 		inWin = false
+	}
+	if !inWin && v.maxOutOfWindowSecs > 0 {
+		if !v.hasOutOfWindowSec || ts != v.lastOutOfWindowSec {
+			v.hasOutOfWindowSec = true
+			v.lastOutOfWindowSec = ts
+			v.outOfWindowSecs++
+			if v.outOfWindowSecs > v.maxOutOfWindowSecs {
+				return false, false, errBroadSelectorTimeFirst
+			}
+		}
 	}
 	return inWin, true, nil
 }
@@ -3231,18 +3247,21 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 	// retained memory stays strictly bounded by O(limit).
 	if len(selectors) > 0 {
 		// For narrow bounded [lower, upper] windows (<= 1h) paired with selectors,
-		// try a single bounded created_at scan first so broad selectors do not open
-		// posting cursors across unrelated historical seconds.
+		// try a single row-capped created_at scan first so broad selectors do not open
+		// posting cursors across unrelated historical seconds. For open-ended recent
+		// SinceUnix windows on broad (non-thread/non-sender) selectors, start
+		// selector-first (zero range scans on selective repos) and switch once to
+		// the row-capped time-first scan if > 8 out-of-window seconds are hit.
+		maxTimeAllowed := defaultMaxTimeOrderSelectorIDs
+		if s.testMaxTimeOrderSelectorIDs > 0 {
+			maxTimeAllowed = s.testMaxTimeOrderSelectorIDs
+		}
 		if hasCreatedAtIdx && !lower.Unbounded && !upper.Unbounded {
 			if lv, ok1 := lower.Value.(int64); ok1 {
 				if uv, ok2 := upper.Value.(int64); ok2 && uv >= lv && uv-lv <= 3600 {
-					maxAllowed := defaultMaxTimeOrderSelectorIDs
-					if s.testMaxTimeOrderSelectorIDs > 0 {
-						maxAllowed = s.testMaxTimeOrderSelectorIDs
-					}
 					nPage, nOK, nErr := s.scanCreatedAtSingleWindowWithSelectorsOnReadView(
 						ctx, view, selectors, lower, upper, beforeCreatedAt, beforeID,
-						offset, limit, preserveRootID, maxAllowed, false, 0, false, readAndMatch,
+						offset, limit, preserveRootID, maxTimeAllowed, false, 0, false, readAndMatch,
 					)
 					if nOK {
 						nUsed := []string{"created_at"}
@@ -3259,6 +3278,25 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 			}
 		}
 
+		allowOpenShortTimeFirst := false
+		if hasCreatedAtIdx && !lower.Unbounded && upper.Unbounded {
+			if lv, ok1 := lower.Value.(int64); ok1 && nowUnix >= lv && nowUnix-lv <= 3600 {
+				isSelective := false
+				for _, sel := range selectors {
+					for _, idx := range sel.indexes {
+						if idx == "thread_lower" || idx == "from_lower" || idx == "to_lower" {
+							isSelective = true
+							break
+						}
+					}
+					if isSelective {
+						break
+					}
+				}
+				allowOpenShortTimeFirst = !isSelective
+			}
+		}
+
 		legacyCap := defaultMaxDirectIndexedCandidates
 		if s.testMaxIndexedCandidates > 0 {
 			legacyCap = s.testMaxIndexedCandidates
@@ -3267,18 +3305,24 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 			usedIndexes    []string
 			usedCreatedAt  bool
 			legacyOverflow bool
+			timeFirstTried bool
 		)
 		stream := func(emit func(id string) error) (bool, bool, error) {
 			var legacyBatch map[string]string
+			maxOOW := 0
+			if allowOpenShortTimeFirst && !timeFirstTried {
+				maxOOW = 8
+			}
 			secVerifier := &createdAtSecondVerifier{
-				ctx:             ctx,
-				view:            view,
-				lower:           lower,
-				upper:           upper,
-				beforeCreatedAt: beforeCreatedAt,
-				beforeID:        beforeID,
-				onVisit:         s.testOnIndexPostingVisit,
-				injectErr:       s.testPostingCursorErr,
+				ctx:                ctx,
+				view:               view,
+				lower:              lower,
+				upper:              upper,
+				beforeCreatedAt:    beforeCreatedAt,
+				beforeID:           beforeID,
+				maxOutOfWindowSecs: maxOOW,
+				onVisit:            s.testOnIndexPostingVisit,
+				injectErr:          s.testPostingCursorErr,
 			}
 			defer secVerifier.close()
 			flushLegacy := func() error {
@@ -3353,6 +3397,10 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 				legacyOverflow = true
 				return false, false, nil
 			}
+			if errors.Is(iErr, errBroadSelectorTimeFirst) {
+				timeFirstTried = true
+				return false, false, nil
+			}
 			if len(usedIndexes) == 0 && len(used) > 0 {
 				usedIndexes = used
 			}
@@ -3400,6 +3448,33 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 				usedIndexes = append(usedIndexes, "created_at")
 			}
 			return page, usedIndexes, true, sErr
+		}
+		if timeFirstTried && hasCreatedAtIdx {
+			nPage, nOK, nErr := s.scanCreatedAtSingleWindowWithSelectorsOnReadView(
+				ctx, view, selectors, lower, upper, beforeCreatedAt, beforeID,
+				offset, limit, preserveRootID, maxTimeAllowed, false, 0, false, readAndMatch,
+			)
+			if nOK {
+				nUsed := []string{"created_at"}
+				for _, sel := range selectors {
+					for _, idx := range sel.indexes {
+						if !slices.Contains(nUsed, idx) {
+							nUsed = append(nUsed, idx)
+						}
+					}
+				}
+				return nPage, nUsed, true, nErr
+			}
+			page, handled, sErr = selectPageFromIDStream(
+				ctx, offset, limit, preserveRootID, s.testSelectionWindowCap,
+				s.testOnRetainedCandidates, s.testOnStreamPass, stream, tryTimeOrdered, readAndMatch,
+			)
+			if handled {
+				if usedCreatedAt && !slices.Contains(usedIndexes, "created_at") {
+					usedIndexes = append(usedIndexes, "created_at")
+				}
+				return page, usedIndexes, true, sErr
+			}
 		}
 		if legacyOverflow && hasCreatedAtIdx {
 			page, used, ok, err := s.selectTimeOrderedPageWithSelectorsOnReadView(
@@ -3474,13 +3549,18 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 							}
 							return emit(id)
 						}
+						if upper.Unbounded {
+							// Open-ended SinceUnix-only fallback: stream directly in O(limit) memory
+							// with zero timestamp range rescans (matches(rec) enforces SinceUnix).
+							return emit(id)
+						}
 						if nonStdBatch == nil {
 							nonStdBatch = make(map[string]string, min(legacyCap, 16))
 						}
-						nonStdBatch[id] = id
 						if len(nonStdBatch) >= legacyCap {
-							return flushNonStd()
+							return fmt.Errorf("%w: time-bounded query exceeded single-pass legacy ID filter budget (%d); narrow the time window or add a selective filter", ErrDeepOffsetBudgetExceeded, legacyCap)
 						}
+						nonStdBatch[id] = id
 						return nil
 					},
 				)
@@ -3621,11 +3701,20 @@ func (s *Service) scanCreatedAtRecentSliceOnReadView(
 		}
 
 		rem := target - len(collected)
-		ring := make([]MessageRecord, rem)
-		winCount := 0
 		if s.testOnCreatedAtRangeScan != nil {
 			s.testOnCreatedAtRangeScan()
 		}
+		// TreeDB's VisitIndexRangeIDs iterates ascending (rejects Desc). Collect up to
+		// maxWinIDs raw IDs for this window (zero document reads), then walk backwards
+		// newest-first stopping immediately after rem matches so a dense same-second
+		// burst only decodes limit+1 documents instead of the entire burst. If a window
+		// exceeds maxWinIDs, fall back cleanly to the bounded O(rem) ring buffer.
+		const maxWinIDs = defaultMaxTimeOrderSelectorIDs
+		winIDs := make([]string, 0, min(rem*4, 256))
+		overflowed := false
+		var ring []MessageRecord
+		winCount := 0
+		var idBuf []byte
 		rangeVisits := 0
 		if err := visitCreatedAtWindowIDs(ctx, view, wLower, upper, beforeCreatedAt, beforeID, func(id []byte) (bool, error) {
 			if err := ctx.Err(); err != nil {
@@ -3636,6 +3725,26 @@ func (s *Service) scanCreatedAtRecentSliceOnReadView(
 				if pErr := s.testPostingCursorErr("created_at", rangeVisits); pErr != nil {
 					return false, pErr
 				}
+			}
+			if !overflowed {
+				if len(winIDs) < maxWinIDs {
+					winIDs = append(winIDs, string(id))
+					return true, nil
+				}
+				overflowed = true
+				ring = make([]MessageRecord, rem)
+				for _, prevID := range winIDs {
+					idBuf = append(idBuf[:0], prevID...)
+					rec, ok, rErr := readAndMatch(idBuf)
+					if rErr != nil {
+						return false, rErr
+					}
+					if ok {
+						ring[winCount%rem] = rec
+						winCount++
+					}
+				}
+				winIDs = nil
 			}
 			rec, ok, rErr := readAndMatch(id)
 			if rErr != nil {
@@ -3655,9 +3764,25 @@ func (s *Service) scanCreatedAtRecentSliceOnReadView(
 		if err := ctx.Err(); err != nil {
 			return MessageListPage{}, true, err
 		}
-		n := min(winCount, rem)
-		for j := 0; j < n; j++ {
-			collected = append(collected, ring[(winCount-1-j)%rem])
+		if !overflowed {
+			for j := len(winIDs) - 1; j >= 0 && len(collected) < target; j-- {
+				if err := ctx.Err(); err != nil {
+					return MessageListPage{}, true, err
+				}
+				idBuf = append(idBuf[:0], winIDs[j]...)
+				rec, ok, rErr := readAndMatch(idBuf)
+				if rErr != nil {
+					return MessageListPage{}, true, rErr
+				}
+				if ok {
+					collected = append(collected, rec)
+				}
+			}
+		} else {
+			n := min(winCount, rem)
+			for j := 0; j < n; j++ {
+				collected = append(collected, ring[(winCount-1-j)%rem])
+			}
 		}
 		if isFinal {
 			break
