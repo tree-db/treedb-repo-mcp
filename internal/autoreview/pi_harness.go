@@ -2591,6 +2591,7 @@ func isRetryableInfraErrorText(msg string) bool {
 		"socket hang up",
 		"transport closed",
 		"stream closed",
+		"shallow.lock",
 	} {
 		if needle == "failed closed" && (isBadRequestedGitRefError(low) || isReviewContextParamFailedClosed(low) || isDeterministicCommitPinnedLimitOrOutlineError(low)) {
 			continue

@@ -924,7 +924,7 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 			baseSHARejected.Store(true)
 			return nil, errors.New("git fetch: server does not allow request for unadvertised object")
 		}
-		if len(args) >= 5 && args[0] == "fetch" && strings.HasPrefix(args[2], "--depth=") && args[4] == "refs/heads/release/1.0" {
+		if len(args) >= 5 && args[0] == "fetch" && strings.HasPrefix(args[2], "--deepen=") && args[4] == "refs/heads/release/1.0" {
 			baseNamedBoundedFetched.Store(true)
 		}
 		return origFetchFn(fctx, dir, args...)
@@ -933,13 +933,23 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 		t.Fatalf("ensureBaseCommitAvailableWithRef(release/1.0) failed: %v", err)
 	}
 	if !baseSHARejected.Load() || !baseNamedBoundedFetched.Load() {
-		t.Fatalf("expected base SHA rejection (%v) and bounded named branch fetch (%v)", baseSHARejected.Load(), baseNamedBoundedFetched.Load())
+		t.Fatalf("expected base SHA rejection (%v) and relative --deepen named branch fetch (%v)", baseSHARejected.Load(), baseNamedBoundedFetched.Load())
 	}
 
 	// Verify ErrShallowHistoryUncertain is terminal (not retried as infra error)
 	// once returned to worker after recovery fails or on unmanaged checkouts.
 	if IsRetryableInfraError(fmt.Errorf("review_context failed closed: %w", search.ErrShallowHistoryUncertain)) {
 		t.Fatalf("ErrShallowHistoryUncertain must not be classified as retryable infra error")
+	}
+
+	// Verify git shallow.lock contention is classified as retryable and preserved
+	// through deepenManagedMirrorForMergeBase so worker schedules an infra retry.
+	runGitFetchFn = func(fctx context.Context, dir string, args ...string) ([]byte, error) {
+		return nil, errors.New("git fetch: exit status 128: fatal: Unable to create '/tmp/repo/.git/shallow.lock': File exists.")
+	}
+	_, lockErr := deepenManagedMirrorForMergeBase(ctx, freshDir, 606, "release/1.0", targetTip, prHead)
+	if lockErr == nil || !IsRetryableInfraError(lockErr) || errors.Is(lockErr, search.ErrShallowHistoryUncertain) {
+		t.Fatalf("expected retryable shallow.lock error, got: %v", lockErr)
 	}
 
 	// Verify timeout returned by runGitFetchFn aborts deepen immediately as a
