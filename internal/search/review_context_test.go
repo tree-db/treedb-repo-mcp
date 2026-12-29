@@ -2604,4 +2604,147 @@ func TestReviewContext_DefaultBaseRefShallowHistoryBoundary(t *testing.T) {
 			t.Fatalf("expected bounded 4 shallow-sync attempts, got %d", churnCalls)
 		}
 	})
+
+	t.Run("InheritedShallowAndGraftEnvOverridesAreScrubbed", func(t *testing.T) {
+		tmp := t.TempDir()
+		origDir := filepath.Join(tmp, "origin-env")
+		if err := os.MkdirAll(origDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, origDir, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(origDir, "root.go"), []byte("package demo\n\nfunc Root() int { return 0 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, origDir, "add", ".")
+		runGitCommit(t, origDir, "commit", "-m", "root")
+		rootSHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
+
+		runGitCommit(t, origDir, "checkout", "-b", "side-a", rootSHA)
+		if err := os.WriteFile(filepath.Join(origDir, "a.go"), []byte("package demo\n\nfunc BaseA() int { return 1 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, origDir, "add", "a.go")
+		runGitCommit(t, origDir, "commit", "-m", "baseA")
+		baseASHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
+
+		runGitCommit(t, origDir, "checkout", "-b", "side-b", rootSHA)
+		if err := os.WriteFile(filepath.Join(origDir, "b.go"), []byte("package demo\n\nfunc BaseB() int { return 2 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, origDir, "add", "b.go")
+		runGitCommit(t, origDir, "commit", "-m", "baseB")
+		baseBSHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
+
+		if err := os.WriteFile(filepath.Join(origDir, "mid_b.go"), []byte("package demo\n\nfunc MidB() int { return 3 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, origDir, "add", "mid_b.go")
+		runGitCommit(t, origDir, "commit", "-m", "midB")
+		midBSHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
+
+		runGitCommit(t, origDir, "checkout", "main")
+		runGitCommit(t, origDir, "reset", "--hard", baseASHA)
+		runGitCommit(t, origDir, "merge", "--no-ff", "-m", "indexed merge(baseA, midB)", midBSHA)
+		indexedSHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
+
+		runGitCommit(t, origDir, "checkout", "-b", "pr", baseASHA)
+		runGitCommit(t, origDir, "merge", "--no-ff", "-m", "head merge(baseA, baseB)", baseBSHA)
+		if err := os.WriteFile(filepath.Join(origDir, "pr_only.go"), []byte("package demo\n\nfunc PROnly() int { return 4 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, origDir, "add", "pr_only.go")
+		runGitCommit(t, origDir, "commit", "--amend", "--no-edit")
+		crissHeadSHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
+
+		// Also create an orphan commit in the same repo to test GIT_GRAFT_FILE & info/grafts.
+		runGitCommit(t, origDir, "checkout", "--orphan", "orphan-pr")
+		runGitCommit(t, origDir, "rm", "-rf", ".")
+		if err := os.WriteFile(filepath.Join(origDir, "orphan.go"), []byte("package demo\n\nfunc Orphan() int { return 9 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, origDir, "add", "orphan.go")
+		runGitCommit(t, origDir, "commit", "-m", "orphan head")
+		orphanSHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
+		runGitCommit(t, origDir, "checkout", "main")
+
+		cfg, err := config.DefaultConfig(origDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(tmp, "data-env")
+		cfg.DisableGitHub = true
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo: %v", err)
+		}
+		eng := search.NewEngine(st)
+
+		// Resolve the real repository info/grafts path BEFORE poisoning GIT_GRAFT_FILE
+		// in the test process environment (since git rev-parse --git-path info/grafts
+		// honors GIT_GRAFT_FILE when unscrubbed in runGitCommit).
+		graftsRel := strings.TrimSpace(runGitCommit(t, origDir, "rev-parse", "--git-path", "info/grafts"))
+		graftsPath := graftsRel
+		if !filepath.IsAbs(graftsPath) {
+			graftsPath = filepath.Join(origDir, graftsPath)
+		}
+
+		// 1. Poison GIT_SHALLOW_FILE with midBSHA (which would hide baseB in criss-cross
+		// merge-base --all while default .git/shallow is absent) and GIT_GRAFT_FILE with
+		// a forged parent edge orphanSHA -> indexedSHA.
+		poisonShallow := filepath.Join(tmp, "poison.shallow")
+		if err := os.WriteFile(poisonShallow, []byte(midBSHA+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		poisonGraft := filepath.Join(tmp, "poison.grafts")
+		if err := os.WriteFile(poisonGraft, []byte(orphanSHA+" "+indexedSHA+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_SHALLOW_FILE", poisonShallow)
+		t.Setenv("GIT_GRAFT_FILE", poisonGraft)
+
+		if _, err := eng.ReviewContext(ctx, search.ReviewContextOptions{Ref: crissHeadSHA}); err == nil ||
+			!strings.Contains(err.Error(), "review requires one merge base") {
+			t.Fatalf("expected scrubbed GIT_SHALLOW_FILE to preserve 2 criss-cross bases and fail closed, got: %v", err)
+		}
+		if _, err := eng.ReviewContext(ctx, search.ReviewContextOptions{Ref: orphanSHA}); err == nil ||
+			!strings.Contains(err.Error(), "review requires one merge base") {
+			t.Fatalf("expected scrubbed GIT_GRAFT_FILE to reject orphan branch without forged parent, got: %v", err)
+		}
+
+		// 2. Repository-local info/grafts forging indexedSHA as a parent of orphanSHA
+		// (which would otherwise yield mergeBase == indexedSHA) MUST fail closed for
+		// implicit BaseRef == "" while preserving explicit BaseRef comparisons.
+		if err := os.MkdirAll(filepath.Dir(graftsPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(graftsPath, []byte(orphanSHA+" "+indexedSHA+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(graftsPath) })
+
+		if _, err := eng.PrepareReviewContext(ctx, search.ReviewContextOptions{Ref: orphanSHA}); err == nil ||
+			!strings.Contains(err.Error(), "info/grafts") ||
+			!strings.Contains(err.Error(), "base_ref") {
+			t.Fatalf("expected repository info/grafts to fail closed for implicit BaseRef, got: %v", err)
+		}
+		if explicitRes, err := eng.ReviewContext(ctx, search.ReviewContextOptions{
+			BaseRef: indexedSHA,
+			Ref:     orphanSHA,
+		}); err != nil || explicitRes.Snapshot == nil || explicitRes.Snapshot.BaseCommit != indexedSHA || explicitRes.Snapshot.VerifiedCommit != orphanSHA {
+			t.Fatalf("expected explicit BaseRef to remain unaffected by info/grafts, res=%+v err=%v", explicitRes.Snapshot, err)
+		}
+
+		// Comment-only info/grafts has zero active grafts and does not block valid history.
+		if err := os.WriteFile(graftsPath, []byte("# comment only\n\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.ReviewContext(ctx, search.ReviewContextOptions{Ref: orphanSHA}); err == nil ||
+			!strings.Contains(err.Error(), "review requires one merge base") {
+			t.Fatalf("expected comment-only info/grafts to allow normal orphan merge-base rejection, got: %v", err)
+		}
+	})
 }

@@ -1893,6 +1893,9 @@ func scrubbedGitEnv() []string {
 			continue
 		}
 		key := strings.ToUpper(kv[:eq])
+		if strings.HasPrefix(key, "GIT_CONFIG_KEY_") || strings.HasPrefix(key, "GIT_CONFIG_VALUE_") {
+			continue
+		}
 		switch key {
 		case "GIT_DIR",
 			"GIT_WORK_TREE",
@@ -1903,6 +1906,10 @@ func scrubbedGitEnv() []string {
 			"GIT_SUPER_PREFIX",
 			"GIT_PREFIX",
 			"GIT_NAMESPACE",
+			"GIT_SHALLOW_FILE",
+			"GIT_GRAFT_FILE",
+			"GIT_REPLACE_REF_BASE",
+			"GIT_NO_REPLACE_OBJECTS",
 			"GIT_CONFIG",
 			"GIT_CONFIG_PARAMETERS",
 			"GIT_CONFIG_COUNT",
@@ -2051,8 +2058,8 @@ func (s shallowFileSnapshot) sameStable(other shallowFileSnapshot) bool {
 	return bytes.Equal(s.raw, other.raw)
 }
 
-func readShallowSnapshot(shallowPath string) (shallowFileSnapshot, error) {
-	fiBefore, err := os.Lstat(shallowPath)
+func readMetadataFileSnapshot(filePath string, parseHexSHAs bool) (shallowFileSnapshot, error) {
+	fiBefore, err := os.Lstat(filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return shallowFileSnapshot{exists: false}, nil
@@ -2060,13 +2067,13 @@ func readShallowSnapshot(shallowPath string) (shallowFileSnapshot, error) {
 		return shallowFileSnapshot{}, err
 	}
 	if !fiBefore.Mode().IsRegular() {
-		return shallowFileSnapshot{}, fmt.Errorf("git shallow path %q is not a regular file", shallowPath)
+		return shallowFileSnapshot{}, fmt.Errorf("git metadata path %q is not a regular file", filePath)
 	}
 	if fiBefore.Size() > maxReviewShallowFileBytes {
-		return shallowFileSnapshot{}, fmt.Errorf("git shallow file exceeds %d MiB safety limit", maxReviewShallowFileBytes>>20)
+		return shallowFileSnapshot{}, fmt.Errorf("git metadata file %q exceeds %d MiB safety limit", filePath, maxReviewShallowFileBytes>>20)
 	}
 
-	f, err := os.Open(shallowPath)
+	f, err := os.Open(filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return shallowFileSnapshot{exists: false, unstable: true}, nil
@@ -2083,7 +2090,7 @@ func readShallowSnapshot(shallowPath string) (shallowFileSnapshot, error) {
 		return shallowFileSnapshot{exists: true, unstable: true}, nil
 	}
 	if fiOpen.Size() > maxReviewShallowFileBytes {
-		return shallowFileSnapshot{}, fmt.Errorf("git shallow file exceeds %d MiB safety limit", maxReviewShallowFileBytes>>20)
+		return shallowFileSnapshot{}, fmt.Errorf("git metadata file %q exceeds %d MiB safety limit", filePath, maxReviewShallowFileBytes>>20)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxReviewShallowFileBytes+1))
@@ -2091,10 +2098,10 @@ func readShallowSnapshot(shallowPath string) (shallowFileSnapshot, error) {
 		return shallowFileSnapshot{}, err
 	}
 	if int64(len(raw)) > maxReviewShallowFileBytes {
-		return shallowFileSnapshot{}, fmt.Errorf("git shallow file exceeds %d MiB safety limit", maxReviewShallowFileBytes>>20)
+		return shallowFileSnapshot{}, fmt.Errorf("git metadata file %q exceeds %d MiB safety limit", filePath, maxReviewShallowFileBytes>>20)
 	}
 
-	fiAfter, err := os.Lstat(shallowPath)
+	fiAfter, err := os.Lstat(filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return shallowFileSnapshot{exists: true, unstable: true}, nil
@@ -2105,50 +2112,132 @@ func readShallowSnapshot(shallowPath string) (shallowFileSnapshot, error) {
 		return shallowFileSnapshot{exists: true, unstable: true}, nil
 	}
 
-	shallowSet := make(map[string]struct{})
-	invalidSHA := false
-	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		sha := strings.TrimSpace(line)
-		if sha == "" {
+	snap := shallowFileSnapshot{
+		exists:  true,
+		size:    fiOpen.Size(),
+		modTime: fiOpen.ModTime(),
+		fi:      fiOpen,
+		raw:     raw,
+	}
+	if parseHexSHAs {
+		shallowSet := make(map[string]struct{})
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			sha := strings.TrimSpace(line)
+			if sha == "" {
+				continue
+			}
+			if !isValidCommitSHAHex(sha) {
+				snap.invalidSHA = true
+				break
+			}
+			shallowSet[strings.ToLower(sha)] = struct{}{}
+		}
+		snap.shallowSet = shallowSet
+	}
+	return snap, nil
+}
+
+type gitHistoryBoundarySnapshot struct {
+	shallow shallowFileSnapshot
+	grafts  shallowFileSnapshot
+}
+
+func readGitHistoryBoundarySnapshot(shallowPath, graftsPath string) (gitHistoryBoundarySnapshot, error) {
+	sh, err := readMetadataFileSnapshot(shallowPath, true)
+	if err != nil {
+		return gitHistoryBoundarySnapshot{}, err
+	}
+	gr, err := readMetadataFileSnapshot(graftsPath, false)
+	if err != nil {
+		return gitHistoryBoundarySnapshot{}, err
+	}
+	return gitHistoryBoundarySnapshot{shallow: sh, grafts: gr}, nil
+}
+
+func (s gitHistoryBoundarySnapshot) unstable() bool {
+	return s.shallow.unstable || s.grafts.unstable
+}
+
+func (s gitHistoryBoundarySnapshot) sameStable(other gitHistoryBoundarySnapshot) bool {
+	return s.shallow.sameStable(other.shallow) && s.grafts.sameStable(other.grafts)
+}
+
+func hasActiveCommitGrafts(graftsSnap shallowFileSnapshot) bool {
+	if !graftsSnap.exists {
+		return false
+	}
+	if bytes.IndexByte(graftsSnap.raw, 0) >= 0 {
+		return true
+	}
+	for _, line := range strings.Split(string(graftsSnap.raw), "\n") {
+		trimmedRight := strings.TrimRight(line, " \t\r")
+		if strings.TrimSpace(trimmedRight) == "" {
 			continue
 		}
-		if !isValidCommitSHAHex(sha) {
-			invalidSHA = true
-			break
+		if strings.HasPrefix(trimmedRight, "#") {
+			continue
 		}
-		shallowSet[strings.ToLower(sha)] = struct{}{}
+		return true
 	}
-	return shallowFileSnapshot{
-		exists:     true,
-		size:       fiOpen.Size(),
-		modTime:    fiOpen.ModTime(),
-		fi:         fiOpen,
-		raw:        raw,
-		invalidSHA: invalidSHA,
-		shallowSet: shallowSet,
-	}, nil
+	return false
+}
+
+func resolveGitHistoryBoundaryPathsScrubbed(ctx context.Context, repoDir string) (shallowPath, graftsPath string, err error) {
+	resolveAbs := func(p string) string {
+		if !filepath.IsAbs(p) {
+			return filepath.Join(repoDir, p)
+		}
+		return p
+	}
+	out, err := gitRunStdoutScrubbed(ctx, repoDir, nil, "rev-parse", "--git-path", "shallow", "--git-path", "info/grafts")
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		return "", "", fmt.Errorf("review_context failed closed: resolve git metadata paths: %w", err)
+	}
+	trimmed := strings.TrimSuffix(string(out), "\n")
+	if parts := strings.Split(trimmed, "\n"); len(parts) == 2 {
+		p0 := strings.TrimSuffix(parts[0], "\r")
+		p1 := strings.TrimSuffix(parts[1], "\r")
+		if p0 != "" && p1 != "" {
+			return resolveAbs(p0), resolveAbs(p1), nil
+		}
+	}
+	sOut, err := gitRunStdoutScrubbed(ctx, repoDir, nil, "rev-parse", "--git-path", "shallow")
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		return "", "", fmt.Errorf("review_context failed closed: resolve git shallow file: %w", err)
+	}
+	gOut, err := gitRunStdoutScrubbed(ctx, repoDir, nil, "rev-parse", "--git-path", "info/grafts")
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		return "", "", fmt.Errorf("review_context failed closed: resolve git grafts file: %w", err)
+	}
+	sPath := strings.TrimRight(string(sOut), "\r\n")
+	gPath := strings.TrimRight(string(gOut), "\r\n")
+	if sPath == "" || gPath == "" {
+		return "", "", errors.New("review_context failed closed: empty git metadata path")
+	}
+	return resolveAbs(sPath), resolveAbs(gPath), nil
 }
 
 // gitResolveUniqueMergeBaseScrubbed resolves a unique merge base between indexedSHA
 // and headSHA while holding a verified stable snapshot of the repository's shallow
-// boundary file across both merge-base selection and the (mergeBase..indexedSHA) U
-// (mergeBase..headSHA) boundary walk. If a concurrent fetch deepens or unshallows
-// the repository mid-check, it retries up to maxReviewShallowSyncAttempts times and
-// fails closed if shallow state remains unstable or exposes != 1 merge bases.
+// and info/grafts boundary files across both merge-base selection and the
+// (mergeBase..indexedSHA) U (mergeBase..headSHA) boundary walk. If active commit
+// grafts exist in info/grafts, implicit merge-base derivation fails closed. If a
+// concurrent fetch deepens or unshallows the repository mid-check, it retries up to
+// maxReviewShallowSyncAttempts times and fails closed if state remains unstable or
+// exposes != 1 merge bases.
 func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA, headSHA string) (string, error) {
-	pathOut, err := gitRunStdoutScrubbed(ctx, repoDir, nil, "rev-parse", "--git-path", "shallow")
+	shallowPath, graftsPath, err := resolveGitHistoryBoundaryPathsScrubbed(ctx, repoDir)
 	if err != nil {
-		if ctx != nil && ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		return "", fmt.Errorf("review_context failed closed: resolve git shallow file: %w", err)
-	}
-	shallowPath := strings.TrimSpace(string(pathOut))
-	if shallowPath == "" {
-		return "", errors.New("review_context failed closed: empty git shallow path")
-	}
-	if !filepath.IsAbs(shallowPath) {
-		shallowPath = filepath.Join(repoDir, shallowPath)
+		return "", err
 	}
 
 	for attempt := 0; attempt < maxReviewShallowSyncAttempts; attempt++ {
@@ -2157,12 +2246,25 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 				return "", err
 			}
 		}
-		snapBefore, err := readShallowSnapshot(shallowPath)
+		snapBefore, err := readGitHistoryBoundarySnapshot(shallowPath, graftsPath)
 		if err != nil {
-			return "", fmt.Errorf("review_context failed closed: inspect git shallow state: %w", err)
+			return "", fmt.Errorf("review_context failed closed: inspect git shallow/graft state: %w", err)
 		}
-		if snapBefore.unstable {
+		if snapBefore.unstable() {
 			continue
+		}
+		if hasActiveCommitGrafts(snapBefore.grafts) {
+			snapConfirm, cErr := readGitHistoryBoundarySnapshot(shallowPath, graftsPath)
+			if cErr != nil {
+				return "", fmt.Errorf("review_context failed closed: inspect git shallow/graft state: %w", cErr)
+			}
+			if !snapBefore.sameStable(snapConfirm) {
+				continue
+			}
+			return "", fmt.Errorf(
+				"review_context failed closed: commit grafts in info/grafts make implicit merge base between %s and %s uncertain; remove grafts or supply explicit base_ref",
+				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+			)
 		}
 
 		out, mbErr := gitRunStdoutScrubbed(ctx, repoDir, nil, "merge-base", "--all", indexedSHA, headSHA)
@@ -2173,16 +2275,16 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 			(*hookPtr)()
 		}
 
-		snapMid, err := readShallowSnapshot(shallowPath)
+		snapMid, err := readGitHistoryBoundarySnapshot(shallowPath, graftsPath)
 		if err != nil {
-			return "", fmt.Errorf("review_context failed closed: inspect git shallow state: %w", err)
+			return "", fmt.Errorf("review_context failed closed: inspect git shallow/graft state: %w", err)
 		}
 		if !snapBefore.sameStable(snapMid) {
 			continue
 		}
 
-		isShallow := snapBefore.exists && (len(snapBefore.shallowSet) > 0 || snapBefore.invalidSHA)
-		if snapBefore.invalidSHA {
+		isShallow := snapBefore.shallow.exists && (len(snapBefore.shallow.shallowSet) > 0 || snapBefore.shallow.invalidSHA)
+		if snapBefore.shallow.invalidSHA {
 			return "", fmt.Errorf(
 				"review_context failed closed: shallow history makes merge base between %s and %s uncertain; deepen checkout or supply explicit base_ref",
 				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
@@ -2223,9 +2325,9 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 			return "", ctx.Err()
 		}
 
-		snapAfter, err := readShallowSnapshot(shallowPath)
+		snapAfter, err := readGitHistoryBoundarySnapshot(shallowPath, graftsPath)
 		if err != nil {
-			return "", fmt.Errorf("review_context failed closed: inspect git shallow state: %w", err)
+			return "", fmt.Errorf("review_context failed closed: inspect git shallow/graft state: %w", err)
 		}
 		if !snapBefore.sameStable(snapAfter) {
 			continue
@@ -2247,7 +2349,7 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 					shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
 				)
 			}
-			if _, grafted := snapBefore.shallowSet[sha]; grafted {
+			if _, grafted := snapBefore.shallow.shallowSet[sha]; grafted {
 				return "", fmt.Errorf(
 					"review_context failed closed: shallow history makes merge base between %s and %s uncertain; deepen checkout or supply explicit base_ref",
 					shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
