@@ -6557,3 +6557,148 @@ func TestManager_RepoPriorityTiers(t *testing.T) {
 		}
 	})
 }
+
+func TestManager_QuotaWakeupReadsClockUnderLock(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9881, 9882)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	t0 := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	clock := m8NewManualClock(t0)
+
+	var (
+		mgr                *Manager
+		armed              atomic.Bool
+		insideLockCalls    atomic.Int32
+		calls              atomic.Int32
+		orderMu            sync.Mutex
+		order              []int
+		sampledOutsideLock = make(chan struct{})
+		releaseNow         = make(chan struct{})
+		doneAll            = make(chan struct{})
+	)
+
+	mgr, err = NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:           true,
+			Mode:              config.AutoReviewModeShadow,
+			Allowlist:         []string{"tree-db/*"},
+			HighPriorityRepos: []string{"tree-db/treedb"},
+			MaxConcurrency:    1,
+		},
+		NowFn: func() time.Time {
+			if armed.Load() {
+				if mgr.mu.TryLock() {
+					mgr.mu.Unlock()
+					if armed.CompareAndSwap(true, false) {
+						captured := clock.Now()
+						close(sampledOutsideLock)
+						select {
+						case <-releaseNow:
+						case <-time.After(2 * time.Second):
+						}
+						return captured
+					}
+				} else {
+					insideLockCalls.Add(1)
+				}
+			}
+			return clock.Now()
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+			if calls.Add(1) == 1 {
+				return ReviewOutput{}, errors.New("Codex error: The usage limit has been reached")
+			}
+			orderMu.Lock()
+			order = append(order, req.PRNumber)
+			if len(order) == 2 {
+				close(doneAll)
+			}
+			orderMu.Unlock()
+			return ReviewOutput{Summary: fmt.Sprintf("recovered-%d", req.PRNumber)}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	tripCand := fx.Cands[0]
+	tripCand.Repo = "tree-db/demo"
+	if !mgr.Submit(tripCand) {
+		t.Fatal("submit tripCand failed")
+	}
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		s := mgr.StatusSnapshot()
+		if s.QuotaPaused && s.QueuedNormal == 1 {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("timed out waiting for quota circuit breaker to trip; snap=%+v", s)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Arm stale-clock detection while the breaker is paused.
+	// nextWorkerPermit, StatusSnapshot, and WakeQuotaWaiters must all sample
+	// m.now() while holding mgr.mu so a concurrent Advance + WakeQuotaWaiters
+	// can never leave a worker asleep on a post-wake notify channel with a stale timestamp.
+	armed.Store(true)
+	wakeCand := fx.Cands[1]
+	wakeCand.Repo = "tree-db/treedb"
+	if res, _ := mgr.TrySubmit(wakeCand); res != SubmitQueued {
+		t.Fatalf("submit wakeCand = %q, want queued", res)
+	}
+
+	select {
+	case <-sampledOutsideLock:
+		clock.Advance(DefaultProviderQuotaCooldown)
+		mgr.WakeQuotaWaiters()
+		close(releaseNow)
+		t.Errorf("m.now() was sampled outside mgr.mu during quota wakeup (TOCTOU)")
+	case <-time.After(150 * time.Millisecond):
+		// Also verify synchronous callers sample m.now() under mgr.mu.
+		_ = mgr.StatusSnapshot()
+		mgr.WakeQuotaWaiters()
+		select {
+		case <-sampledOutsideLock:
+			close(releaseNow)
+			t.Errorf("m.now() was sampled outside mgr.mu in StatusSnapshot or WakeQuotaWaiters (TOCTOU)")
+		default:
+		}
+		armed.Store(false)
+		clock.Advance(DefaultProviderQuotaCooldown)
+		mgr.WakeQuotaWaiters()
+	}
+
+	select {
+	case <-doneAll:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for quota recovery drain")
+	}
+
+	if got := insideLockCalls.Load(); got < 3 {
+		t.Fatalf("expected at least 3 in-lock clock reads (StatusSnapshot, WakeQuotaWaiters, nextWorkerPermit), got %d", got)
+	}
+
+	orderMu.Lock()
+	gotOrder := append([]int(nil), order...)
+	orderMu.Unlock()
+	if len(gotOrder) != 2 || gotOrder[0] != 9882 || gotOrder[1] != 9881 {
+		t.Fatalf("recovery order = %v, want [9882 9881]", gotOrder)
+	}
+}
