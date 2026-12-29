@@ -857,6 +857,24 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 	case "/api/auto-reviews/run":
 		h.handleAutoReviewsRun(w, r)
 
+	case "/api/auto-reviews/queue":
+		h.handleAutoReviewsQueue(w, r)
+
+	case "/api/auto-reviews/queue/move-top":
+		h.handleAutoReviewsQueueMoveTop(w, r)
+
+	case "/api/auto-reviews/queue/priority":
+		h.handleAutoReviewsQueuePriority(w, r)
+
+	case "/api/auto-reviews/queue/cancel":
+		h.handleAutoReviewsQueueCancel(w, r)
+
+	case "/api/auto-reviews/queue/pause":
+		h.handleAutoReviewsQueuePause(w, r)
+
+	case "/api/auto-reviews/queue/resume":
+		h.handleAutoReviewsQueueResume(w, r)
+
 	case "/api/s3":
 		h.handleS3Status(w, r)
 
