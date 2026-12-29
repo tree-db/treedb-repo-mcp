@@ -3602,7 +3602,9 @@ func TestListMessagesFeed_IndexedReadAndScanErrorsPropagateAndFullScanSkipsCorru
 	}
 	svc.SetIndexPostingErrorHookForTest(nil)
 
-	// 1b. Indexed document read error (GetIntoWithFormat) must fail ListMessagesFeed (not drop m2 and return wrong has_more).
+	// 1b. Isolated indexed document read error (GetIntoWithFormat) is skipped best-effort by
+	// ListMessagesFeed and ListMessagesPageBestEffort so legacy requests & feeds retain
+	// readable rows, while strict ListMessagesPage fails and context cancellation propagates.
 	readErr := errors.New("injected-doc-read-err")
 	svc.SetMessageReadErrorHookForTest(func(id []byte) error {
 		if string(id) == m2.ID {
@@ -3610,8 +3612,27 @@ func TestListMessagesFeed_IndexedReadAndScanErrorsPropagateAndFullScanSkipsCorru
 		}
 		return nil
 	})
-	if _, err := svc.ListMessagesFeed(ctx, MessageListOptions{IncludeExpired: true, Limit: 2}); !errors.Is(err, readErr) {
-		t.Fatalf("ListMessagesFeed doc read err = %v, want %v", err, readErr)
+	feedReadSkip, err := svc.ListMessagesFeed(ctx, MessageListOptions{IncludeExpired: true, Limit: 10})
+	if err != nil {
+		t.Fatalf("ListMessagesFeed failed on isolated doc read error: %v", err)
+	}
+	if feedReadSkip.HasMore || len(feedReadSkip.Messages) != 2 || feedReadSkip.Messages[0].ID != m3.ID || feedReadSkip.Messages[1].ID != m1.ID {
+		t.Fatalf("ListMessagesFeed isolated doc read skip = %+v, want [%s, %s] has_more=false", feedReadSkip, m3.ID, m1.ID)
+	}
+	bestReadSkip, err := svc.ListMessagesPageBestEffort(ctx, MessageListOptions{IncludeExpired: true, Limit: 10})
+	if err != nil {
+		t.Fatalf("ListMessagesPageBestEffort failed on isolated doc read error: %v", err)
+	}
+	if bestReadSkip.Total != 2 || len(bestReadSkip.Messages) != 2 || bestReadSkip.Messages[0].ID != m3.ID || bestReadSkip.Messages[1].ID != m1.ID {
+		t.Fatalf("ListMessagesPageBestEffort isolated doc read skip = %+v, want [%s, %s] total=2", bestReadSkip, m3.ID, m1.ID)
+	}
+	if _, err := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Limit: 10}); !errors.Is(err, readErr) {
+		t.Fatalf("strict ListMessagesPage doc read err = %v, want %v", err, readErr)
+	}
+	canceledCtx, cancelFn := context.WithCancel(ctx)
+	cancelFn()
+	if _, err := svc.ListMessagesFeed(canceledCtx, MessageListOptions{IncludeExpired: true, Limit: 2}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ListMessagesFeed err = %v, want context.Canceled", err)
 	}
 	svc.SetMessageReadErrorHookForTest(nil)
 
@@ -4499,17 +4520,24 @@ func TestListMessagesPage_LegacyOverflowFallbackRetainsBoundsPreDecode(t *testin
 		svc.testReadMessageErr = nil
 	}()
 
-	// 1. Strict exact-total cursor query exceeding single-pass legacy filter budget fails closed
-	// with ErrDeepOffsetBudgetExceeded (no rescan loop, no corrupt out-of-window decode).
+	// 1. Strict exact-total cursor query exceeding single-pass legacy filter budget drains
+	// the buffer once (no rescan loop) and streams remaining unresolved legacy IDs directly
+	// so emitted strict cursors remain usable at any legacy history size.
 	svc.testMaxIndexedCandidates = 2
 	svc.testMaxTimeOrderSelectorIDs = 2
-	if _, err := svc.ListMessagesPage(ctx, MessageListOptions{
+	svc.testReadMessageErr = nil
+	pgStrictOver, err := svc.ListMessagesPage(ctx, MessageListOptions{
 		Repo:            "tree-db/legov",
 		IncludeExpired:  true,
 		BeforeCreatedAt: cutoff,
 		Limit:           2,
-	}); !errors.Is(err, ErrDeepOffsetBudgetExceeded) {
-		t.Fatalf("exceeding single-pass legacy filter budget err = %v, want ErrDeepOffsetBudgetExceeded (no rescan loop)", err)
+	})
+	if err != nil {
+		t.Fatalf("strict legacy-overflow cursor replay failed: %v", err)
+	}
+	if pgStrictOver.Total != 6 || !pgStrictOver.HasMore || len(pgStrictOver.Messages) != 2 ||
+		pgStrictOver.Messages[0].ID != "leg-ov-05" || pgStrictOver.Messages[1].ID != "leg-ov-04" {
+		t.Fatalf("strict legacy-overflow cursor page = %+v, want [leg-ov-05 leg-ov-04] total=6", pgStrictOver)
 	}
 
 	// 1b. Best-effort cursor replay (default omitted include_total) on the SAME oversized
@@ -4747,6 +4775,9 @@ func TestListMessagesFeed_RepoScopedRecentSliceSkipsFullHistory(t *testing.T) {
 		t.Fatalf("busy-repo fallback feed = %+v, want newest 3 with has_more=true", pgBusyFallback)
 	}
 
+	// An isolated document read error on a matching row is skipped best-effort by
+	// ListMessagesFeed (returning the remaining readable rows), while strict
+	// ListMessagesPage MUST still fail with that error.
 	targetErr := fmt.Errorf("injected target doc read error")
 	svc.testReadMessageErr = func(id []byte) error {
 		if string(id) == wantBusy[3] {
@@ -4754,12 +4785,23 @@ func TestListMessagesFeed_RepoScopedRecentSliceSkipsFullHistory(t *testing.T) {
 		}
 		return nil
 	}
-	if _, err := svc.ListMessagesFeed(ctx, MessageListOptions{
+	pgBusySkip, err := svc.ListMessagesFeed(ctx, MessageListOptions{
+		Repo:           "tree-db/busy-repo",
+		IncludeExpired: true,
+		Limit:          3,
+	})
+	if err != nil {
+		t.Fatalf("busy-repo feed failed on isolated matching doc read error: %v", err)
+	}
+	if !pgBusySkip.HasMore || len(pgBusySkip.Messages) != 3 || pgBusySkip.Messages[0].ID != wantBusy[2] {
+		t.Fatalf("busy-repo skip feed = %+v, want [%s %s %s] has_more=true", pgBusySkip, wantBusy[2], wantBusy[1], wantBusy[0])
+	}
+	if _, err := svc.ListMessagesPage(ctx, MessageListOptions{
 		Repo:           "tree-db/busy-repo",
 		IncludeExpired: true,
 		Limit:          3,
 	}); !errors.Is(err, targetErr) {
-		t.Fatalf("busy-repo feed err on matching doc = %v, want %v", err, targetErr)
+		t.Fatalf("strict busy-repo page err on matching doc = %v, want %v", err, targetErr)
 	}
 }
 

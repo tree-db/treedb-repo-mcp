@@ -2550,3 +2550,110 @@ test('confirmed draft owner prevents cross-repo leak after alias takeover and pr
   await vi.waitFor(() => expect($('[data-conflicting-draft]')).toBeNull());
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Alias colliding draft');
 });
+
+test('quarantines colliding reply drafts from new alias owners and ties composer drafts to confirmed owner', async () => {
+  // 1. Confirmed composer draft written for repo A must NOT surface in repo B's
+  // [data-conflicting-composer-draft] after A unmounts and B claims A's name as an alias.
+  page.unmount();
+  at({ overview: undefined, repo: '', params: {} });
+  page.mount(t.frame);
+  const ovCompA = {
+    repos_list: [
+      { name: 'org/comp-a', github_repo: 'org/comp-a', lookup_keys: ['org/comp-a'] },
+    ],
+  };
+  await show(
+    answer([message('ca-m1', { repo: 'org/comp-a', from_agent_id: 'agent-a', body: 'hi A', created_at: NOW - 10 })]),
+    { overview: ovCompA, repo: '', params: {} },
+  );
+  $$('[data-channel]').find((b) => (b.textContent || '').includes('org/comp-a'))!.click();
+  await tick();
+  await setVal('msgBetaBody', 'Secret composer draft for A');
+
+  // Unmount org/comp-a and let org/comp-b claim org/comp-a as an alias.
+  const ovCompB = {
+    repos_list: [
+      { name: 'org/comp-b', github_repo: 'org/comp-b', aliases: ['org/comp-a'], lookup_keys: ['org/comp-b', 'org/comp-a'] },
+    ],
+  };
+  await show(
+    answer([message('cb-m1', { repo: 'org/comp-b', from_agent_id: 'agent-b', body: 'hi B', created_at: NOW - 5 })]),
+    { overview: ovCompB, repo: '', params: {} },
+  );
+  $$('[data-channel]').find((b) => (b.textContent || '').includes('org/comp-b'))!.click();
+  await tick();
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('');
+  expect($('[data-conflicting-composer-draft]')).toBeNull();
+
+  // 2. Quarantined pre-overview colliding alias reply draft (confirmed for org/q-canon)
+  // must NOT be loaded via initialReplyDraft when a new repo later mounts under legacy/q-alias.
+  page.unmount();
+  at({ overview: undefined, repo: '', params: {} });
+  page.mount(t.frame);
+  api.get.mockReset();
+  api.get.mockImplementation(async (_url: string, opts?: Record<string, unknown>) => {
+    const q = (opts?.query || opts || {}) as Record<string, string>;
+    if (q.repo === 'legacy/q-alias') {
+      return {
+        messages: [message('q-1', { thread_id: 'quar-th', repo: 'legacy/q-alias', from_agent_id: 'agent-a', body: 'Alias root', created_at: NOW - 15 })],
+        repo_samples: [],
+        repo_discovery_complete: true,
+        has_more: false,
+      };
+    }
+    return {
+      messages: [message('q-2', { thread_id: 'quar-th', repo: 'org/q-canon', from_agent_id: 'agent-b', body: 'Canon root', created_at: NOW - 10 })],
+      repo_samples: [],
+      repo_discovery_complete: true,
+      has_more: false,
+    };
+  });
+  await show(
+    answer([message('q-1', { thread_id: 'quar-th', repo: 'legacy/q-alias', from_agent_id: 'agent-a', body: 'Alias root', created_at: NOW - 15 })]),
+    { overview: undefined, repo: 'legacy/q-alias', params: { thread_id: 'quar-th' } },
+  );
+  await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
+  await setVal('msgBetaReplyBody', 'Quarantined draft for q-canon');
+  $('[data-close-thread]').click();
+  await tick();
+  await show(
+    answer([message('q-2', { thread_id: 'quar-th', repo: 'org/q-canon', from_agent_id: 'agent-b', body: 'Canon root', created_at: NOW - 10 })]),
+    { overview: undefined, repo: 'org/q-canon', params: { thread_id: 'quar-th' } },
+  );
+  await vi.waitFor(() => expect($('[data-open-thread="quar-th"]')).toBeTruthy());
+  $('[data-open-thread="quar-th"]').click();
+  await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
+  await setVal('msgBetaReplyBody', 'Canonical draft for q-canon');
+
+  // Hydrate overview resolving legacy/q-alias -> org/q-canon (quarantines alias draft).
+  const ovQ = {
+    repos_list: [
+      { name: 'org/q-canon', github_repo: 'org/q-canon', aliases: ['legacy/q-alias'], lookup_keys: ['org/q-canon', 'legacy/q-alias'] },
+    ],
+  };
+  await show(
+    answer([message('q-2', { thread_id: 'quar-th', repo: 'org/q-canon', from_agent_id: 'agent-b', body: 'Canon root', created_at: NOW - 10 })]),
+    { overview: ovQ, repo: 'org/q-canon', params: { thread_id: 'quar-th' } },
+  );
+  await vi.waitFor(() => expect($('[data-conflicting-draft]')).toBeTruthy());
+
+  // Now mount a brand-new standalone repo named literally legacy/q-alias and open quar-th:
+  // it MUST see an empty reply box (NOT the quarantined draft belonging to org/q-canon).
+  const ovNewOwner = {
+    repos_list: [
+      { name: 'org/q-canon', github_repo: 'org/q-canon', lookup_keys: ['org/q-canon'] },
+      { name: 'legacy/q-alias', github_repo: 'legacy/q-alias', lookup_keys: ['legacy/q-alias'] },
+    ],
+  };
+  $('[data-close-thread]').click();
+  await tick();
+  await show(
+    answer([message('q-1', { thread_id: 'quar-th', repo: 'legacy/q-alias', from_agent_id: 'agent-n', body: 'New standalone alias repo', created_at: NOW - 2 })]),
+    { overview: ovNewOwner, repo: 'legacy/q-alias', params: { thread_id: 'quar-th' } },
+  );
+  await vi.waitFor(() => expect($('[data-open-thread="quar-th"]')).toBeTruthy());
+  $('[data-open-thread="quar-th"]').click();
+  await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('');
+  expect($('[data-conflicting-draft]')).toBeNull();
+});

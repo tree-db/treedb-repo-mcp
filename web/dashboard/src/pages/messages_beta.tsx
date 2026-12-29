@@ -84,6 +84,7 @@ interface DraftState {
   toOverride: string;
   from: string;
   taskRef: string;
+  confirmedOwner?: string;
 }
 
 const EMPTY_DRAFT: DraftState = {
@@ -1011,8 +1012,10 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       if (!migrated.has(item.toKey)) {
         migrated.set(item.toKey, item.entry);
       } else {
-        // Collision: keep the alias draft under its original key (never drop it).
-        migrated.set(item.fromKey, item.entry);
+        // Collision: quarantine the alias draft under its confirmed owner so a
+        // repository mounted later under that alias name cannot load or overwrite it.
+        const owner = item.entry.confirmedOwner || '';
+        migrated.set(`collision:${owner}\0${item.fromKey}`, item.entry);
       }
     }
     threadReplyDraftsRef.current = migrated;
@@ -1085,16 +1088,37 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         const sel = parseChannelSelection(rawChan);
         if (sel.kind !== 'repo') continue;
         const canon = displayRepoForChannel(sel.repo, resolveRepo);
-        if (!canon || threadKeyOf(canon) === threadKeyOf(sel.repo)) continue;
+        const owner = threadKeyOf(canon);
+        if (!canon || owner === threadKeyOf(sel.repo)) {
+          if (owner && next[k].confirmedOwner !== owner) {
+            next[k] = { ...next[k], confirmedOwner: owner };
+            changed = true;
+          }
+          continue;
+        }
         const nextScope = rawScope
           ? (threadKeyOf(rawScope) === threadKeyOf(sel.repo) ? canon : displayRepoForChannel(rawScope, resolveRepo))
           : '';
         const targetKey = draftKeyFor(repoChannelId(canon), '', nextScope);
-        if (targetKey === k) continue;
+        if (targetKey === k) {
+          if (owner && next[k].confirmedOwner !== owner) {
+            next[k] = { ...next[k], confirmedOwner: owner };
+            changed = true;
+          }
+          continue;
+        }
+        const stamped: DraftState = { ...next[k], confirmedOwner: owner };
         if (!next[targetKey]) {
-          next[targetKey] = next[k];
+          next[targetKey] = stamped;
           delete next[k];
           composerDraftKeyMapRef.current.set(k, targetKey);
+          changed = true;
+        } else {
+          // Quarantine colliding alias draft under its confirmed owner so a later
+          // alias reassignment cannot load or overwrite it.
+          const collisionKey = `collision:${owner}\0${k}`;
+          next[collisionKey] = stamped;
+          delete next[k];
           changed = true;
         }
       }
@@ -1491,8 +1515,13 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           threadReplyDraftsRef.current.set(toDraftKey, { ...existing, hadOverview: true, confirmedOwner: currentResolvedDraftOwner });
           threadReplyDraftsRef.current.delete(fromDraftKey);
         } else {
-          // Collision: preserve BOTH drafts instead of discarding the alias draft.
-          threadReplyDraftsRef.current.set(fromDraftKey, { ...existing, hadOverview: true, confirmedOwner: currentResolvedDraftOwner });
+          // Collision: quarantine the alias draft under its confirmed owner so a
+          // repository mounted later under that alias name cannot load or overwrite it.
+          threadReplyDraftsRef.current.set(
+            `collision:${currentResolvedDraftOwner}\0${fromDraftKey}`,
+            { ...existing, hadOverview: true, confirmedOwner: currentResolvedDraftOwner },
+          );
+          threadReplyDraftsRef.current.delete(fromDraftKey);
           prevDraftOwner.epoch += 1;
         }
       }
@@ -1517,11 +1546,18 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     if (!hasOverview || resolvedThreadScope.kind !== 'repo' || !activeThreadKey) return null;
     const canonKey = threadKeyOf(resolvedThreadScope.repo);
     for (const [k, entry] of threadReplyDraftsRef.current.entries()) {
-      if (k === replyDraftStorageKey || !k.startsWith('scope:')) continue;
-      const sep = k.indexOf('\0');
+      if (k === replyDraftStorageKey) continue;
+      let innerKey = k;
+      if (k.startsWith('collision:')) {
+        const colSep = k.indexOf('\0');
+        if (colSep <= 'collision:'.length) continue;
+        innerKey = k.slice(colSep + 1);
+      }
+      if (!innerKey.startsWith('scope:')) continue;
+      const sep = innerKey.indexOf('\0');
       if (sep <= 'scope:'.length) continue;
-      const rawRepoKey = k.slice('scope:'.length, sep);
-      const tidKey = k.slice(sep + 1);
+      const rawRepoKey = innerKey.slice('scope:'.length, sep);
+      const tidKey = innerKey.slice(sep + 1);
       if (tidKey !== activeThreadKey) continue;
       // Only offer drafts verified to belong to the active canonical owner; never
       // infer ownership from the current alias map (prevents cross-repo leak after
@@ -1999,7 +2035,19 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
 
   const target = composerTargetFor(activeChannel, dmAgent, state.repo || '');
   const draftKey = draftKeyFor(activeChannel, dmAgent, target.repo);
-  const draft = draftsByKey[draftKey] || EMPTY_DRAFT;
+  const activeComposerOwner = (() => {
+    if (!hasOverview || dmAgent) return '';
+    const sel = parseChannelSelection(activeChannel);
+    if (sel.kind !== 'repo') return '';
+    return threadKeyOf(resolveRepo(sel.repo));
+  })();
+  const rawComposerDraft = draftsByKey[draftKey];
+  const isForeignComposerDraft = Boolean(
+    activeComposerOwner
+    && rawComposerDraft?.confirmedOwner
+    && rawComposerDraft.confirmedOwner !== activeComposerOwner,
+  );
+  const draft = isForeignComposerDraft ? EMPTY_DRAFT : (rawComposerDraft || EMPTY_DRAFT);
   const composerStatus = composerStatusByKey.get(draftKey) || { text: '', tone: 'neutral' };
   const setStatusFor = (key: string, next: { text: string; tone: string }) => {
     setComposerStatusByKey((prev) => {
@@ -2009,7 +2057,21 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     });
   };
   const updateDraft = (patch: Partial<DraftState>) => {
-    setDraftsByKey((prev) => ({ ...prev, [draftKey]: { ...(prev[draftKey] || EMPTY_DRAFT), ...patch } }));
+    setDraftsByKey((prev) => {
+      const existing = prev[draftKey];
+      const next: Record<string, DraftState> = { ...prev };
+      let base: DraftState = existing || EMPTY_DRAFT;
+      if (activeComposerOwner && existing?.confirmedOwner && existing.confirmedOwner !== activeComposerOwner) {
+        next[`collision:${existing.confirmedOwner}\0${draftKey}`] = existing;
+        base = EMPTY_DRAFT;
+      }
+      next[draftKey] = {
+        ...base,
+        ...patch,
+        confirmedOwner: activeComposerOwner || base.confirmedOwner,
+      };
+      return next;
+    });
   };
 
   const submitComposer = async (ev?: FormEvent) => {
@@ -2444,14 +2506,23 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
               const curCanon = threadKeyOf(resolveRepo(curSel.repo));
               let found: { key: string; label: string; draft: DraftState } | null = null;
               for (const [k, d] of Object.entries(draftsByKey)) {
-                if (k === draftKey || !k.startsWith('chan:')) continue;
+                if (k === draftKey) continue;
                 if (!d || !(d.body || d.subject || d.taskRef)) continue;
-                const rest = k.slice('chan:'.length);
+                let innerKey = k;
+                if (k.startsWith('collision:')) {
+                  const colSep = k.indexOf('\0');
+                  if (colSep <= 'collision:'.length) continue;
+                  innerKey = k.slice(colSep + 1);
+                }
+                if (!innerKey.startsWith('chan:')) continue;
+                const rest = innerKey.slice('chan:'.length);
                 const atIdx = rest.indexOf('@');
                 const rawChan = atIdx >= 0 ? rest.slice(0, atIdx) : rest;
                 const sel = parseChannelSelection(rawChan);
                 if (sel.kind !== 'repo') continue;
-                if (threadKeyOf(resolveRepo(sel.repo)) === curCanon) {
+                // Strictly require the draft's recorded canonical owner to match so
+                // reassigning an alias from repo A to repo B never leaks A's draft.
+                if (d.confirmedOwner === curCanon) {
                   found = { key: k, label: sel.repo, draft: d };
                   break;
                 }
@@ -2466,7 +2537,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
                     className="btn btn-ghost btn-sm"
                     disabled={composerSending}
                     onClick={() => {
-                      if (composerBusy.current) return;
+                      if (composerBusy.current || hit.draft.confirmedOwner !== curCanon) return;
                       setDraftsByKey((prev) => {
                         const cur = prev[draftKey];
                         const next = { ...prev, [draftKey]: hit.draft };
@@ -2551,20 +2622,35 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             pinned={canPinActiveThread && canonicalPinnedKeys.has(repoThreadKey(activeThreadId, resolvedThreadScope.kind === 'empty' ? '' : (activeThread ? (activeThread.root.repo || '') : resolvedScopeRepo), resolveRepo))}
             canPin={canPinActiveThread}
             canReply={canPinActiveThread}
-            initialReplyDraft={threadReplyDraftsRef.current.get(replyDraftStorageKey)}
+            initialReplyDraft={(() => {
+              const entry = threadReplyDraftsRef.current.get(replyDraftStorageKey);
+              if (!entry) return undefined;
+              if (hasOverview && resolvedThreadScope.kind === 'repo' && entry.confirmedOwner && entry.confirmedOwner !== threadKeyOf(resolvedThreadScope.repo)) {
+                return undefined;
+              }
+              return entry;
+            })()}
             clearedReplyDraft={clearedReplyDraft}
             onReplyDraftChange={(draft) => {
               const rev = nextReplyDraftRevRef.current++;
+              const existing = threadReplyDraftsRef.current.get(replyDraftStorageKey);
+              const activeOwner = hasOverview && resolvedThreadScope.kind === 'repo'
+                ? threadKeyOf(resolvedThreadScope.repo)
+                : '';
+              const isForeign = Boolean(activeOwner && existing?.confirmedOwner && existing.confirmedOwner !== activeOwner);
+              if (isForeign && existing) {
+                threadReplyDraftsRef.current.set(`collision:${existing.confirmedOwner}\0${replyDraftStorageKey}`, existing);
+              }
               if (draft.body || draft.priority !== 'normal' || draft.toOverride !== null) {
-                const prev = threadReplyDraftsRef.current.get(replyDraftStorageKey);
-                const id = prev ? prev.id : nextReplyDraftIdRef.current++;
-                const confirmedOwner = hasOverview && resolvedThreadScope.kind === 'repo'
-                  ? threadKeyOf(resolvedThreadScope.repo)
-                  : prev?.confirmedOwner;
+                const base = isForeign ? undefined : existing;
+                const id = base ? base.id : nextReplyDraftIdRef.current++;
+                const confirmedOwner = activeOwner || base?.confirmedOwner;
                 threadReplyDraftsRef.current.set(replyDraftStorageKey, { id, rev, ...draft, hadOverview: hasOverview, confirmedOwner });
                 return { id, rev };
               }
-              threadReplyDraftsRef.current.delete(replyDraftStorageKey);
+              if (!isForeign) {
+                threadReplyDraftsRef.current.delete(replyDraftStorageKey);
+              }
               return { id: 0, rev };
             }}
             onReplyDraftClear={clearSubmittedReplyDraft}

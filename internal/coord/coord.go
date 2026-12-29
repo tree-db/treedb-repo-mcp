@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"iter"
 	randv2 "math/rand/v2"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	treedb "treedb.dev"
 	"treedb.dev/collections"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
@@ -3211,7 +3213,7 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 			}
 		}
 		if gErr != nil {
-			if strictStoreErr || strictRecordDecode {
+			if strictRecordDecode || (strictStoreErr && (ctx.Err() != nil || isStoreWideErr(gErr))) {
 				return zero, false, gErr
 			}
 			return zero, false, nil
@@ -3548,7 +3550,10 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 					injectErr:       s.testPostingCursorErr,
 				}
 				defer secVerifier.close()
-				var nonStdBatch map[string]string
+				var (
+					nonStdBatch      map[string]string
+					nonStdOverflowed bool
+				)
 				flushNonStd := func() error {
 					if len(nonStdBatch) == 0 {
 						return nil
@@ -3577,6 +3582,23 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 					clear(nonStdBatch)
 					return nil
 				}
+				drainNonStdDirect := func() error {
+					if len(nonStdBatch) == 0 {
+						return nil
+					}
+					ids := make([]string, 0, len(nonStdBatch))
+					for id := range nonStdBatch {
+						ids = append(ids, id)
+					}
+					clear(nonStdBatch)
+					slices.Sort(ids)
+					for _, id := range ids {
+						if err := emit(id); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
 				u, h, iErr := streamIntersectedSelectorsOnReadView(
 					ctx, view, selectors, s.testOnIndexPostingVisit, s.testPostingCursorErr,
 					func(id string) error {
@@ -3596,17 +3618,26 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 							}
 							return emit(id)
 						}
-						if upper.Unbounded || !strictRecordDecode {
-							// Open-ended or best-effort fallback: stream unresolved legacy IDs
-							// directly in O(limit) memory with zero timestamp range rescans
-							// (matches(rec) enforces bounds and unreadable records skip cleanly).
+						if upper.Unbounded || !strictRecordDecode || nonStdOverflowed {
+							// Open-ended, best-effort, or post-overflow continuation: stream
+							// unresolved legacy IDs directly in O(limit) memory with zero
+							// timestamp range rescans (matches(rec) enforces bounds and strict
+							// callers still propagate decode/read errors).
 							return emit(id)
 						}
 						if nonStdBatch == nil {
 							nonStdBatch = make(map[string]string, min(legacyCap, 16))
 						}
 						if len(nonStdBatch) >= legacyCap {
-							return fmt.Errorf("%w: time-bounded query exceeded single-pass legacy ID filter budget (%d); narrow the time window or add a selective filter", ErrDeepOffsetBudgetExceeded, legacyCap)
+							// Overflowed the single-pass legacy pre-filter buffer: drain what
+							// we buffered without restarting range scans and stream remaining
+							// unresolved legacy IDs directly so emitted strict cursors remain
+							// usable at any legacy history size.
+							nonStdOverflowed = true
+							if err := drainNonStdDirect(); err != nil {
+								return err
+							}
+							return emit(id)
 						}
 						nonStdBatch[id] = id
 						return nil
@@ -4331,12 +4362,25 @@ func (s *Service) ListMessages(ctx context.Context, opts MessageListOptions) []M
 	return page.Messages
 }
 
+// isStoreWideErr reports whether an error reflects cancellation or a closed/unavailable
+// store (rather than an isolated per-record read error).
+func isStoreWideErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, treedb.ErrClosed) ||
+		errors.Is(err, os.ErrClosed)
+}
+
 // ListMessagesFeed serves dashboard feed refreshes that do not require an exact total:
-//   - Unfiltered first-page reads walk disjoint backward recency windows stopping at
-//     Limit+1 matches to compute HasMore without decoding the entire archive.
-//   - Individual unreadable/corrupt documents are skipped best-effort so one bad archive
-//     row cannot take down the feed, while store-level failures and context cancellation
-//     still propagate as errors.
+//   - Unfiltered and repository-scoped first-page reads walk disjoint backward recency
+//     windows stopping at Limit+1 matches to compute HasMore without decoding the entire
+//     archive.
+//   - Individual unreadable/corrupt records (including isolated document read errors)
+//     are skipped best-effort so one bad row cannot take down the feed, while store-wide
+//     failures (closed DB, index scan errors) and context cancellation still propagate.
 func (s *Service) ListMessagesFeed(ctx context.Context, opts MessageListOptions) (MessageListPage, error) {
 	return s.listMessagesPageWithOptions(ctx, opts, false, true, false, true)
 }
@@ -4353,9 +4397,10 @@ func (s *Service) ListMessagesPage(ctx context.Context, opts MessageListOptions)
 }
 
 // ListMessagesPageBestEffort returns an exact-total paginated slice while
-// skipping individual unreadable/corrupt records so legacy callers omitting
-// include_total preserve backward-compatible resilience alongside totals.
-// Store-level failures and context cancellation still propagate as errors.
+// skipping individual unreadable/corrupt records (including isolated document
+// read errors) so legacy callers omitting include_total preserve backward-compatible
+// resilience alongside totals. Store-wide failures and context cancellation still
+// propagate as errors.
 func (s *Service) ListMessagesPageBestEffort(ctx context.Context, opts MessageListOptions) (MessageListPage, error) {
 	return s.listMessagesPageWithOptions(ctx, opts, false, true, true, false)
 }
