@@ -259,6 +259,10 @@ export function reviewRunnerModelOptions(
     const hasModel = Boolean(String(g.model || '').trim());
     add(g.runner, g.model, !hasModel);
   }
+  for (const g of rollups || []) {
+    const r = String(g.runner || '').trim();
+    if (r) add(r, '', false);
+  }
   if (current?.runner?.trim() || current?.model?.trim() || current?.emptyModel) {
     add(current.runner, current.model, Boolean(current.emptyModel));
   }

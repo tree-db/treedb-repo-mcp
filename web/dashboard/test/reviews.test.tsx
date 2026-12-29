@@ -113,17 +113,19 @@ describe('review-rules helpers', () => {
       { value: 'pi::', runner: 'pi', model: '', emptyModel: true, label: 'pi / (no model)' },
       { value: '::', runner: '', model: '', emptyModel: true, label: 'All runners / (no model)' },
       { value: 'codex::m2', runner: 'codex', model: 'm2', emptyModel: false, label: 'codex / m2' },
+      { value: 'pi', runner: 'pi', model: '', emptyModel: false, label: 'pi (all models)' },
+      { value: 'codex', runner: 'codex', model: '', emptyModel: false, label: 'codex (all models)' },
       { value: 'custom::m3', runner: 'custom', model: 'm3', emptyModel: false, label: 'custom / m3' },
     ]);
 
     const runnerOnlyOpts = reviewRunnerModelOptions(
-      [{ runner: 'pi', model: 'm1' }, { runner: 'pi', model: '' }],
-      { runner: 'pi', model: '', emptyModel: false },
+      [{ runner: 'pi', model: 'opus' }, { runner: 'pi', model: '' }, { runner: '', model: '' }],
     );
-    expect(runnerOnlyOpts.map((o) => [o.value, o.label, o.emptyModel])).toEqual([
-      ['pi::m1', 'pi / m1', false],
-      ['pi::', 'pi / (no model)', true],
-      ['pi', 'pi (all models)', false],
+    expect(runnerOnlyOpts).toEqual([
+      { value: 'pi::opus', runner: 'pi', model: 'opus', emptyModel: false, label: 'pi / opus' },
+      { value: 'pi::', runner: 'pi', model: '', emptyModel: true, label: 'pi / (no model)' },
+      { value: '::', runner: '', model: '', emptyModel: true, label: 'All runners / (no model)' },
+      { value: 'pi', runner: 'pi', model: '', emptyModel: false, label: 'pi (all models)' },
     ]);
 
     const missingEmptyOpts = reviewRunnerModelOptions(
@@ -132,6 +134,7 @@ describe('review-rules helpers', () => {
     );
     expect(missingEmptyOpts.map((o) => [o.value, o.label, o.emptyModel])).toEqual([
       ['pi::m1', 'pi / m1', false],
+      ['pi', 'pi (all models)', false],
       ['::', 'All runners / (no model)', true],
     ]);
 
@@ -323,13 +326,17 @@ describe('top-level Reviews page', () => {
     });
 
     // 1. Selecting pi:: persists runner=pi & empty_model=1 (not blank model=),
-    // and selecting "All runners / (no model)" (::) persists empty_model=1 with empty runner/model.
+    // selecting "All runners / (no model)" (::) persists empty_model=1 with empty runner/model,
+    // and selecting "pi (all models)" (pi) persists runner=pi with neither model nor empty_model.
     at({ overview: { allow_repo_admin: true }, repo: '', search: '', params: {} });
     await page.refresh(t.frame);
     const runnerSelect = $<HTMLSelectElement>('#reviewsRunnerFilter');
     const optionPairs = [...runnerSelect.options].map((o) => [o.value, o.textContent]);
+    expect(optionPairs).toContainEqual(['pi::opus', 'pi / opus']);
     expect(optionPairs).toContainEqual(['pi::', 'pi / (no model)']);
     expect(optionPairs).toContainEqual(['::', 'All runners / (no model)']);
+    expect(optionPairs).toContainEqual(['pi', 'pi (all models)']);
+    expect(optionPairs.filter(([v]) => v === 'pi')).toHaveLength(1);
 
     runnerSelect.value = 'pi::';
     runnerSelect.dispatchEvent(new Event('change', { bubbles: true }));
@@ -347,6 +354,15 @@ describe('top-level Reviews page', () => {
       repo: '',
       search: '',
       params: { empty_model: '1' },
+    });
+
+    runnerSelect.value = 'pi';
+    runnerSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+    expect(ui.navigate).toHaveBeenLastCalledWith('reviews', {
+      repo: '',
+      search: '',
+      params: { runner: 'pi' },
     });
 
     // 2. Loading with empty_model=1 and empty runner (::) does NOT overwrite facets with filtered rollups,
