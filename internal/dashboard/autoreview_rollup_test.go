@@ -445,4 +445,31 @@ func TestDashboardAutoReviewsRollupsOnlyHonorsPRSHAStatusFilters(t *testing.T) {
 	if normal.Counts.Total != 2 || normal.Counts.Completed != 1 || normal.Counts.Failed != 1 {
 		t.Fatalf("ordinary list counts must stay independent of status filter: %+v", normal.Counts)
 	}
+
+	// Malformed query strings alongside valid params must fail closed with HTTP 400
+	// rather than silently dropping the malformed filter via r.URL.Query().
+	for _, rawQuery := range []string{
+		"repo=tree-db/alpha&empty_model=%ZZ",
+		"repo=tree-db/alpha&rollups_only=%ZZ",
+		"repo=tree-db/alpha;empty_model=1",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/auto-reviews", nil)
+		req.URL.RawQuery = rawQuery
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET /api/auto-reviews?%s status=%d body=%s, want 400", rawQuery, rec.Code, rec.Body.String())
+		}
+		if listCalls != 1 {
+			t.Fatalf("malformed query %q must not invoke listAutoReviewsPage (calls=%d)", rawQuery, listCalls)
+		}
+
+		reqNil := httptest.NewRequest(http.MethodGet, "/api/auto-reviews", nil)
+		reqNil.URL.RawQuery = rawQuery
+		recNil := httptest.NewRecorder()
+		New(nil).ServeHTTP(recNil, reqNil)
+		if recNil.Code != http.StatusBadRequest {
+			t.Fatalf("nil-daemon GET /api/auto-reviews?%s status=%d body=%s, want 400", rawQuery, recNil.Code, recNil.Body.String())
+		}
+	}
 }

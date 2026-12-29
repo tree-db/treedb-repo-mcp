@@ -251,7 +251,7 @@ export function reviewRunnerModelOptions(
     seen.add(value);
     let label: string;
     if (m) label = `${r || '—'} / ${m}`;
-    else if (isEmptyModel) label = `${r || '—'} / (no model)`;
+    else if (isEmptyModel) label = r ? `${r} / (no model)` : 'All runners / (no model)';
     else label = `${r} (all models)`;
     out.push({ value, runner: r, model: m, emptyModel: isEmptyModel, label });
   };

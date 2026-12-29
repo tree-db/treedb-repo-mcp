@@ -75,6 +75,18 @@ function buildFilterParams(next: FilterValues): Record<string, string> {
   return params;
 }
 
+function sameFilters(a: FilterValues, b: FilterValues): boolean {
+  return a.repo === b.repo
+    && a.q === b.q
+    && a.status === b.status
+    && a.since === b.since
+    && a.runner === b.runner
+    && a.model === b.model
+    && a.emptyModel === b.emptyModel
+    && a.offset === b.offset
+    && a.limit === b.limit;
+}
+
 function pathOf(frame: Frame): string {
   const f = readFilters(frame.state);
   return buildAutoReviewsPath({
@@ -193,13 +205,15 @@ function ReviewsContent({
   admin,
   stale = false,
   filters,
+  renderedFilters,
   onUpdate,
 }: {
   part?: ReviewsPart;
   admin: boolean;
   stale?: boolean;
   filters: FilterValues;
-  onUpdate: (patch: Partial<FilterValues>, resetOffset?: boolean) => void;
+  renderedFilters: FilterValues;
+  onUpdate: (patch: Partial<FilterValues>, resetOffset?: boolean, expected?: FilterValues) => void;
 }) {
   const frame = useFrame();
   const { ui } = frame;
@@ -478,11 +492,11 @@ function ReviewsContent({
                 disabled={stale}
                 onPage={(offset) => {
                   setExpandedId('');
-                  onUpdate({ offset }, false);
+                  onUpdate({ offset }, false, renderedFilters);
                 }}
                 onLimit={(limit) => {
                   setExpandedId('');
-                  onUpdate({ limit, offset: 0 }, false);
+                  onUpdate({ limit, offset: 0 }, false, renderedFilters);
                 }}
               />
             </>
@@ -498,12 +512,15 @@ function ReviewsPage({ loaded }: PageProps<ReviewsPart>) {
   const acts = useNewActs(async () => { await page.refresh(now); });
   if (isStandalone(frame)) return <Standalone />;
   const filters = readFilters(frame.state);
+  const renderedFilters = loaded ? readFilters(loaded.frame.state) : filters;
   const admin = adminAllowed(frame.state, null);
 
-  const onUpdate = (patch: Partial<FilterValues>, resetOffset = true) => {
+  const onUpdate = (patch: Partial<FilterValues>, resetOffset = true, expected?: FilterValues) => {
     frame.ui.patchRoute('reviews', (cur) => {
+      const live = readFilters(cur);
+      if (expected && !sameFilters(live, expected)) return null;
       const next: FilterValues = {
-        ...readFilters(cur),
+        ...live,
         ...patch,
         ...(resetOffset ? { offset: 0 } : {}),
       };
@@ -518,7 +535,14 @@ function ReviewsPage({ loaded }: PageProps<ReviewsPart>) {
   return (
     <div className="reviews-view" data-view="reviews" onKeyDown={onlyOnce}>
       <ActsProvider value={acts}>
-        <ReviewsContent part={loaded?.data} admin={admin} stale={Boolean(loaded && loaded.key !== pathOf(frame))} filters={filters} onUpdate={onUpdate} />
+        <ReviewsContent
+          part={loaded?.data}
+          admin={admin}
+          stale={Boolean(loaded && loaded.key !== pathOf(frame))}
+          filters={filters}
+          renderedFilters={renderedFilters}
+          onUpdate={onUpdate}
+        />
       </ActsProvider>
     </div>
   );

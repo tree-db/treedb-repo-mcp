@@ -100,8 +100,8 @@ describe('review-rules helpers', () => {
 
     const opts = reviewRunnerModelOptions(
       [
-        { runner: 'pi', model: 'm1' },
-        { runner: 'pi', model: 'm1' },
+        { runner: 'pi', model: 'gpt-6.2-sol' },
+        { runner: 'pi', model: 'gpt-6.2-sol' },
         { runner: 'pi', model: '' },
         { runner: '', model: '' },
         { runner: 'codex', model: 'm2' },
@@ -109,9 +109,9 @@ describe('review-rules helpers', () => {
       { runner: 'custom', model: 'm3' },
     );
     expect(opts).toEqual([
-      { value: 'pi::m1', runner: 'pi', model: 'm1', emptyModel: false, label: 'pi / m1' },
+      { value: 'pi::gpt-6.2-sol', runner: 'pi', model: 'gpt-6.2-sol', emptyModel: false, label: 'pi / gpt-6.2-sol' },
       { value: 'pi::', runner: 'pi', model: '', emptyModel: true, label: 'pi / (no model)' },
-      { value: '::', runner: '', model: '', emptyModel: true, label: '— / (no model)' },
+      { value: '::', runner: '', model: '', emptyModel: true, label: 'All runners / (no model)' },
       { value: 'codex::m2', runner: 'codex', model: 'm2', emptyModel: false, label: 'codex / m2' },
       { value: 'custom::m3', runner: 'custom', model: 'm3', emptyModel: false, label: 'custom / m3' },
     ]);
@@ -132,7 +132,7 @@ describe('review-rules helpers', () => {
     );
     expect(missingEmptyOpts.map((o) => [o.value, o.label, o.emptyModel])).toEqual([
       ['pi::m1', 'pi / m1', false],
-      ['::', '— / (no model)', true],
+      ['::', 'All runners / (no model)', true],
     ]);
 
     expect(reviewStatusTone('completed')).toBe('ok');
@@ -190,24 +190,59 @@ describe('top-level Reviews page', () => {
     await tick();
     expect(ui.navigate).toHaveBeenLastCalledWith('reviews', { repo: '', search: '', params: { since: '7d' } });
 
-    at({ repo: '', search: '', params: {} });
+    at({ repo: '', search: '', params: { offset: '50' } });
     const pageSize = $<HTMLSelectElement>('#reviewsPageSize');
     pageSize.value = '100';
     pageSize.dispatchEvent(new Event('change', { bubbles: true }));
     await tick();
     expect(ui.navigate).toHaveBeenLastCalledWith('reviews', { repo: '', search: '', params: { limit: '100' } });
 
-    at({ repo: '', search: '', params: {} });
+    at({ repo: '', search: '', params: { offset: '50' } });
     await press($('[data-action="reviews-next"]'));
     expect(ui.navigate).toHaveBeenLastCalledWith('reviews', { repo: '', search: '', params: { offset: '100' } });
 
-    at({ repo: '', search: '', params: {} });
+    at({ repo: '', search: '', params: { offset: '50' } });
     await press($('[data-action="reviews-prev"]'));
     expect(ui.navigate).toHaveBeenLastCalledWith('reviews', { repo: '', search: '', params: {} });
 
     await show({ items: [], total: 0 }, { repo: 'org/a', search: 'foo', params: { status: 'failed', since: '7d' } });
     await press($('[data-action="clear-review-filters"]'));
     expect(ui.navigate).toHaveBeenLastCalledWith('reviews', { repo: '', search: '', params: {} });
+  });
+
+  test('ignores stale pager clicks and page-size changes after a filter commits before refresh starts', async () => {
+    await show({
+      enabled: true,
+      counts: { total: 200, completed: 190, failed: 10 },
+      rollups: { by_runner_model: [{ runner: 'pi', model: 'opus', total: 200 }] },
+      items: [review('r1', { status: 'completed' })],
+      total: 200,
+      offset: 50,
+      limit: 50,
+      has_more: true,
+    }, { repo: '', search: '', params: { offset: '50' } });
+
+    // Commit a text filter into live route state while the old page (offset=50, q='') is still
+    // rendered and enabled (simulating a refresh already in flight / queued in the poll controller).
+    const searchInput = $<HTMLInputElement>('#reviewsSearchInput');
+    searchInput.value = 'timeout';
+    searchInput.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(ui.navigate).toHaveBeenLastCalledWith('reviews', { repo: '', search: 'timeout', params: {} });
+    expect(t.frame.state.search).toBe('timeout');
+    expect(t.frame.state.params).toEqual({});
+
+    ui.navigate.mockClear();
+    await press($('[data-action="reviews-next"]'));
+    await press($('[data-action="reviews-prev"]'));
+    const pageSize = $<HTMLSelectElement>('#reviewsPageSize');
+    pageSize.value = '100';
+    pageSize.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+
+    // All stale pager actions must no-op (patchRoute returns null) so the new filter keeps offset=0.
+    expect(ui.navigate).not.toHaveBeenCalled();
+    expect(t.frame.state.search).toBe('timeout');
+    expect(t.frame.state.params).toEqual({});
   });
 
   test('merges back-to-back filter commits against live route state before rerender', async () => {
@@ -287,10 +322,15 @@ describe('top-level Reviews page', () => {
       };
     });
 
-    // 1. Selecting pi:: persists runner=pi & empty_model=1 (not blank model=).
+    // 1. Selecting pi:: persists runner=pi & empty_model=1 (not blank model=),
+    // and selecting "All runners / (no model)" (::) persists empty_model=1 with empty runner/model.
     at({ overview: { allow_repo_admin: true }, repo: '', search: '', params: {} });
     await page.refresh(t.frame);
     const runnerSelect = $<HTMLSelectElement>('#reviewsRunnerFilter');
+    const optionPairs = [...runnerSelect.options].map((o) => [o.value, o.textContent]);
+    expect(optionPairs).toContainEqual(['pi::', 'pi / (no model)']);
+    expect(optionPairs).toContainEqual(['::', 'All runners / (no model)']);
+
     runnerSelect.value = 'pi::';
     runnerSelect.dispatchEvent(new Event('change', { bubbles: true }));
     await tick();
@@ -298,6 +338,15 @@ describe('top-level Reviews page', () => {
       repo: '',
       search: '',
       params: { runner: 'pi', empty_model: '1' },
+    });
+
+    runnerSelect.value = '::';
+    runnerSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+    expect(ui.navigate).toHaveBeenLastCalledWith('reviews', {
+      repo: '',
+      search: '',
+      params: { empty_model: '1' },
     });
 
     // 2. Loading with empty_model=1 and empty runner (::) does NOT overwrite facets with filtered rollups,

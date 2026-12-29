@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -139,7 +140,11 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	q := r.URL.Query()
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeAutoReviewError(w, http.StatusBadRequest, "invalid query string")
+		return
+	}
 	repoFilter := strings.TrimSpace(q.Get("repo"))
 	statusFilter := strings.TrimSpace(q.Get("status"))
 	shaFilter := strings.TrimSpace(q.Get("sha"))
