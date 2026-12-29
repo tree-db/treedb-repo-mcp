@@ -1388,3 +1388,117 @@ func TestOverviewAPI_RepoAliasesDoNotCollideWithOtherRepoIdentities(t *testing.T
 		})
 	}
 }
+
+func TestDashboardOverviewAndMessagesIntermediateAliasSuffix(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "widget")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc Main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		SocketPath:      filepath.Join(tmp, "multi.sock"),
+		ControlDBDir:    filepath.Join(tmp, "control-db"),
+		DisableTracesDB: true,
+		Defaults: config.RepoSettings{
+			DisableGitHub: &noGH,
+			DisableWatch:  &noWatch,
+		},
+		Repos: []config.RepoEntry{{
+			Name:    "tree-db/widget",
+			Aliases: []string{"legacy/team/widget"},
+			Path:    repoDir,
+			DataDir: filepath.Join(tmp, "data", "widget"),
+			Pinned:  true,
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{
+		DisableTracesDB: true,
+		Logf:            func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
+
+	// Seed a legacy message stored directly under the intermediate suffix "team/widget"
+	// (simulating pre-canonicalization storage by writing through a raw coord insert or uncanonicalized repo).
+	cs := md.ControlStore().Coord()
+	if cs == nil {
+		t.Fatal("expected Coord service")
+	}
+	// Bypass canonicalizer briefly so the stored record keeps the legacy intermediate spelling "team/widget".
+	cs.SetRepoCanonicalizer(nil)
+	sent, err := cs.SendMessage(context.Background(), coord.SendMessageInput{
+		FromAgentID: "alice",
+		ToAgentID:   "bob",
+		Repo:        "team/widget",
+		Subject:     "Legacy intermediate suffix msg",
+		Body:        "stored under team/widget",
+	})
+	cs.SetRepoCanonicalizer(md.CanonicalRepoName)
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	if sent.Repo != "team/widget" {
+		t.Fatalf("seeded repo = %q, want team/widget", sent.Repo)
+	}
+
+	h := New(md)
+
+	// 1. /api/overview lookup_keys must include the intermediate suffix "team/widget".
+	recOv := httptest.NewRecorder()
+	h.ServeHTTP(recOv, httptest.NewRequest(http.MethodGet, "/api/overview", nil))
+	if recOv.Code != http.StatusOK {
+		t.Fatalf("/api/overview status=%d body=%s", recOv.Code, recOv.Body.String())
+	}
+	var ov overviewResponse
+	if err := json.Unmarshal(recOv.Body.Bytes(), &ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if len(ov.ReposList) != 1 {
+		t.Fatalf("repos_list len=%d, want 1", len(ov.ReposList))
+	}
+	hasKey := func(list []string, want string) bool {
+		for _, v := range list {
+			if strings.EqualFold(v, want) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{"tree-db/widget", "legacy/team/widget", "team/widget", "widget"} {
+		if !hasKey(ov.ReposList[0].LookupKeys, want) {
+			t.Fatalf("overview lookup_keys = %q, missing %q", ov.ReposList[0].LookupKeys, want)
+		}
+	}
+
+	// 2. Indexed /api/messages?repo=tree-db/widget must match the legacy "team/widget" record.
+	recMsg := httptest.NewRecorder()
+	h.ServeHTTP(recMsg, httptest.NewRequest(http.MethodGet, "/api/messages?repo=tree-db/widget&limit=10", nil))
+	if recMsg.Code != http.StatusOK {
+		t.Fatalf("/api/messages status=%d body=%s", recMsg.Code, recMsg.Body.String())
+	}
+	var msgResp struct {
+		Total    int                   `json:"total"`
+		Messages []coord.MessageRecord `json:"messages"`
+	}
+	if err := json.Unmarshal(recMsg.Body.Bytes(), &msgResp); err != nil {
+		t.Fatalf("decode messages: %v", err)
+	}
+	if msgResp.Total != 1 || len(msgResp.Messages) != 1 || msgResp.Messages[0].ID != sent.ID {
+		t.Fatalf("/api/messages?repo=tree-db/widget = %+v, want [%s]", msgResp, sent.ID)
+	}
+}

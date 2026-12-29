@@ -189,14 +189,14 @@ func TestRepoAliasesForExcludesCollidingAndAmbiguousAliases(t *testing.T) {
 		Repos: []config.RepoEntry{
 			{
 				Name:    "org/repo-a",
-				Aliases: []string{"org/repo-b", "org/legacy-a", "shared-alias", "unique-a"},
+				Aliases: []string{"org/repo-b", "org/legacy-a", "legacy/team/widget-a", "legacy-a/shared/sub", "shared-alias", "unique-a"},
 				Path:    makeRepo("repo-a"),
 				DataDir: filepath.Join(tmp, "data", "repo-a"),
 				Pinned:  true,
 			},
 			{
 				Name:    "org/repo-b",
-				Aliases: []string{"shared-alias", "unique-b"},
+				Aliases: []string{"legacy-b/shared/sub", "shared-alias", "unique-b"},
 				Path:    makeRepo("repo-b"),
 				DataDir: filepath.Join(tmp, "data", "repo-b"),
 				Pinned:  true,
@@ -217,20 +217,23 @@ func TestRepoAliasesForExcludesCollidingAndAmbiguousAliases(t *testing.T) {
 	}
 	defer md.Close()
 
-	// 1. RepoAliasesFor("org/repo-a") must include unique aliases AND unambiguous alias
-	//    suffixes ("legacy-a" from "org/legacy-a"), and MUST NOT include "org/repo-b"
-	//    (collides with B's primary name), "repo-b" (ambiguous suffix), or "shared-alias" (ambiguous).
+	// 1. RepoAliasesFor("org/repo-a") must include unique aliases AND all unambiguous
+	//    slash-delimited suffixes ("legacy-a", "team/widget-a", "widget-a"), and MUST NOT
+	//    include "org/repo-b" (collides with B's primary name), "repo-b", "shared-alias",
+	//    or ambiguous intermediate suffix "shared/sub" / "sub".
 	aliasesA := md.RepoAliasesFor("org/repo-a")
-	for _, want := range []string{"org/repo-a", "unique-a", "repo-a", "org/legacy-a", "legacy-a"} {
+	for _, want := range []string{"org/repo-a", "unique-a", "repo-a", "org/legacy-a", "legacy-a", "legacy/team/widget-a", "team/widget-a", "widget-a"} {
 		if !slices.Contains(aliasesA, want) {
 			t.Fatalf("RepoAliasesFor(org/repo-a) = %v, missing expected unique alias/suffix %q", aliasesA, want)
 		}
 	}
-	if slices.Contains(aliasesA, "org/repo-b") || slices.Contains(aliasesA, "repo-b") {
-		t.Fatalf("RepoAliasesFor(org/repo-a) = %v, must NOT contain colliding primary name/suffix org/repo-b or repo-b", aliasesA)
+	for _, forbidden := range []string{"org/repo-b", "repo-b", "shared-alias", "shared/sub", "sub"} {
+		if slices.Contains(aliasesA, forbidden) {
+			t.Fatalf("RepoAliasesFor(org/repo-a) = %v, must NOT contain colliding/ambiguous %q", aliasesA, forbidden)
+		}
 	}
-	if slices.Contains(aliasesA, "shared-alias") {
-		t.Fatalf("RepoAliasesFor(org/repo-a) = %v, must NOT contain ambiguous shared-alias", aliasesA)
+	if got := md.CanonicalRepoName("team/widget-a"); got != "org/repo-a" {
+		t.Fatalf("CanonicalRepoName(team/widget-a) = %q, want org/repo-a", got)
 	}
 	if got := md.CanonicalRepoName("legacy-a"); got != "org/repo-a" {
 		t.Fatalf("CanonicalRepoName(legacy-a) = %q, want org/repo-a", got)

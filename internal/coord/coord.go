@@ -2,6 +2,7 @@ package coord
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -1837,7 +1838,10 @@ func messageMatchesQuery(rec MessageRecord, queryLower string) bool {
 
 const defaultMaxDirectIndexedCandidates = 512
 
-var errIndexedCandidateCapExceeded = errors.New("coord: indexed candidate cap exceeded")
+var (
+	errIndexedCandidateCapExceeded = errors.New("coord: indexed candidate cap exceeded")
+	errAllCandidatesMatched        = errors.New("coord: all candidates matched")
+)
 
 type messageIndexLookup struct {
 	index string
@@ -1848,6 +1852,288 @@ type messageIndexSelector struct {
 	indexes []string
 	seedIDs [][]byte
 	lookups []messageIndexLookup
+}
+
+func messageIsNewer(a, b MessageRecord) bool {
+	if a.CreatedAt != b.CreatedAt {
+		return a.CreatedAt > b.CreatedAt
+	}
+	return a.ID > b.ID
+}
+
+type messageMinHeap []MessageRecord
+
+func (h messageMinHeap) Len() int           { return len(h) }
+func (h messageMinHeap) Less(i, j int) bool { return messageIsNewer(h[j], h[i]) }
+func (h messageMinHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *messageMinHeap) Push(x any)        { *h = append(*h, x.(MessageRecord)) }
+func (h *messageMinHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
+type messageOrderKey struct {
+	createdAt int64
+	id        string
+}
+
+func filterBoundedCandidatesBySelector(
+	ctx context.Context,
+	view *collections.CollectionReadView,
+	cur map[string][]byte,
+	sel messageIndexSelector,
+) (map[string][]byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if len(cur) == 0 {
+		return cur, true, nil
+	}
+	keep := make(map[string][]byte, len(cur))
+	matchID := func(id []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if orig, ok := cur[string(id)]; ok {
+			keep[string(orig)] = orig
+			if len(keep) == len(cur) {
+				return errAllCandidatesMatched
+			}
+		}
+		return nil
+	}
+	for _, seed := range sel.seedIDs {
+		if err := matchID(seed); err != nil {
+			if errors.Is(err, errAllCandidatesMatched) {
+				return keep, true, nil
+			}
+			return nil, false, err
+		}
+	}
+	for _, lk := range sel.lookups {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		err := view.VisitIndexValueIDs(lk.index, lk.value, matchID)
+		if err != nil {
+			if errors.Is(err, errAllCandidatesMatched) {
+				return keep, true, nil
+			}
+			if errors.Is(err, collections.ErrIndexNotFound) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	return keep, true, nil
+}
+
+func streamThreadSelectorOnReadView(
+	ctx context.Context,
+	view *collections.CollectionReadView,
+	sel messageIndexSelector,
+	offset, limit int,
+	preserveRootID string,
+	readAndMatch func([]byte) (MessageRecord, bool, error),
+) (MessageListPage, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return MessageListPage{}, true, err
+	}
+	seedSeen := make(map[string]struct{}, len(sel.seedIDs))
+	visitThreadIDs := func(fn func([]byte) error) error {
+		for _, seed := range sel.seedIDs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if len(seed) == 0 {
+				continue
+			}
+			if _, dup := seedSeen[string(seed)]; dup {
+				continue
+			}
+			seedSeen[string(seed)] = struct{}{}
+			if err := fn(seed); err != nil {
+				return err
+			}
+		}
+		for _, lk := range sel.lookups {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := view.VisitIndexValueIDs(lk.index, lk.value, func(id []byte) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if _, dup := seedSeen[string(id)]; dup {
+					return nil
+				}
+				return fn(id)
+			}); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+
+	var (
+		rootRec MessageRecord
+		hasRoot bool
+	)
+
+	if offset == 0 {
+		var (
+			top          messageMinHeap
+			nonRootTotal int
+		)
+		pushNonRoot := func(rec MessageRecord) {
+			nonRootTotal++
+			if limit <= 0 {
+				return
+			}
+			if len(top) < limit {
+				heap.Push(&top, rec)
+			} else if messageIsNewer(rec, top[0]) {
+				top[0] = rec
+				heap.Fix(&top, 0)
+			}
+		}
+		if err := visitThreadIDs(func(id []byte) error {
+			rec, ok, rErr := readAndMatch(id)
+			if rErr != nil {
+				return rErr
+			}
+			if !ok {
+				return nil
+			}
+			if preserveRootID != "" && strings.ToLower(strings.TrimSpace(rec.ID)) == preserveRootID {
+				if !hasRoot {
+					rootRec = rec
+					hasRoot = true
+				} else if messageIsNewer(rec, rootRec) {
+					pushNonRoot(rootRec)
+					rootRec = rec
+				} else {
+					pushNonRoot(rec)
+				}
+				return nil
+			}
+			pushNonRoot(rec)
+			return nil
+		}); err != nil {
+			if errors.Is(err, collections.ErrIndexNotFound) {
+				return MessageListPage{}, false, nil
+			}
+			return MessageListPage{}, true, err
+		}
+		total := nonRootTotal
+		if hasRoot {
+			total++
+		}
+		if total == 0 {
+			return MessageListPage{Total: 0, Offset: 0, Limit: limit}, true, nil
+		}
+		if limit <= 0 {
+			return MessageListPage{Total: total, Offset: 0, Limit: limit, HasMore: total > 0}, true, nil
+		}
+		sort.Slice(top, func(i, j int) bool { return messageIsNewer(top[i], top[j]) })
+		pageCap := min(total, limit)
+		page := make([]MessageRecord, 0, pageCap)
+		rem := limit
+		if hasRoot {
+			page = append(page, rootRec)
+			rem--
+		}
+		if rem > 0 && len(top) > 0 {
+			page = append(page, top[:min(len(top), rem)]...)
+		}
+		if err := ctx.Err(); err != nil {
+			return MessageListPage{}, true, err
+		}
+		return MessageListPage{
+			Messages: page,
+			Total:    total,
+			Offset:   0,
+			Limit:    limit,
+			HasMore:  len(page) < total,
+		}, true, nil
+	}
+
+	// offset > 0: keep only lightweight (CreatedAt, ID) keys in Pass 1 and fetch
+	// solely the <= limit page documents in Pass 2 on the same pinned snapshot.
+	var keys []messageOrderKey
+	if err := visitThreadIDs(func(id []byte) error {
+		rec, ok, rErr := readAndMatch(id)
+		if rErr != nil {
+			return rErr
+		}
+		if !ok {
+			return nil
+		}
+		if preserveRootID != "" && strings.ToLower(strings.TrimSpace(rec.ID)) == preserveRootID {
+			if !hasRoot {
+				rootRec = rec
+				hasRoot = true
+			} else if messageIsNewer(rec, rootRec) {
+				keys = append(keys, messageOrderKey{createdAt: rootRec.CreatedAt, id: rootRec.ID})
+				rootRec = rec
+			} else {
+				keys = append(keys, messageOrderKey{createdAt: rec.CreatedAt, id: rec.ID})
+			}
+			return nil
+		}
+		keys = append(keys, messageOrderKey{createdAt: rec.CreatedAt, id: rec.ID})
+		return nil
+	}); err != nil {
+		if errors.Is(err, collections.ErrIndexNotFound) {
+			return MessageListPage{}, false, nil
+		}
+		return MessageListPage{}, true, err
+	}
+	total := len(keys)
+	if hasRoot {
+		total++
+	}
+	if total == 0 || offset >= total {
+		return MessageListPage{Total: total, Offset: offset, Limit: limit}, true, nil
+	}
+	nonRootOffset := offset
+	if hasRoot {
+		nonRootOffset = offset - 1
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].createdAt != keys[j].createdAt {
+			return keys[i].createdAt > keys[j].createdAt
+		}
+		return keys[i].id > keys[j].id
+	})
+	wantEnd := min(len(keys), nonRootOffset+limit)
+	wantKeys := keys[nonRootOffset:wantEnd]
+	page := make([]MessageRecord, 0, len(wantKeys))
+	for _, k := range wantKeys {
+		rec, ok, rErr := readAndMatch([]byte(k.id))
+		if rErr != nil {
+			return MessageListPage{}, true, rErr
+		}
+		if ok {
+			page = append(page, rec)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return MessageListPage{}, true, err
+	}
+	return MessageListPage{
+		Messages: page,
+		Total:    total,
+		Offset:   offset,
+		Limit:    limit,
+		HasMore:  offset+len(page) < total,
+	}, true, nil
 }
 
 func collectBoundedSelectorIDs(
@@ -2069,11 +2355,14 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 	}
 
 	// 1. Selective bounded secondary-index fast path (e.g. thread_lower, from_lower, repo_lower).
+	// Once a selector fits within maxCandidates, intersect every remaining applicable
+	// indexed selector on the pinned view BEFORE fetching rows so excluded rows are
+	// never read and cannot surface row-read errors.
 	maxCandidates := defaultMaxDirectIndexedCandidates
 	if s.testMaxIndexedCandidates > 0 {
 		maxCandidates = s.testMaxIndexedCandidates
 	}
-	for _, sel := range selectors {
+	for i, sel := range selectors {
 		ids, fits, sErr := collectBoundedSelectorIDs(ctx, view, sel, maxCandidates)
 		if sErr != nil {
 			if errors.Is(sErr, collections.ErrIndexNotFound) {
@@ -2087,18 +2376,59 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 		if !fits {
 			continue
 		}
+		usedIndexes := append([]string(nil), sel.indexes...)
+		if len(ids) > 0 && len(selectors) > 1 {
+			cur := make(map[string][]byte, len(ids))
+			for _, id := range ids {
+				cur[string(id)] = id
+			}
+			for j, other := range selectors {
+				if j == i {
+					continue
+				}
+				filtered, ok, fErr := filterBoundedCandidatesBySelector(ctx, view, cur, other)
+				if fErr != nil {
+					if strictErrors || ctx.Err() != nil {
+						return MessageListPage{}, append(usedIndexes, other.indexes...), true, fErr
+					}
+					continue
+				}
+				if !ok {
+					continue
+				}
+				cur = filtered
+				usedIndexes = append(usedIndexes, other.indexes...)
+				if len(cur) == 0 {
+					break
+				}
+			}
+			ids = ids[:0]
+			for _, id := range cur {
+				ids = append(ids, id)
+			}
+		}
 		matched := make([]MessageRecord, 0, len(ids))
 		for _, id := range ids {
 			rec, ok, rErr := readAndMatch(id)
 			if rErr != nil {
-				return MessageListPage{}, sel.indexes, true, rErr
+				return MessageListPage{}, usedIndexes, true, rErr
 			}
 			if ok {
 				matched = append(matched, rec)
 			}
 		}
 		page, pErr := paginateMatchedMessages(ctx, matched, offset, limit, preserveRootID)
-		return page, sel.indexes, true, pErr
+		return page, usedIndexes, true, pErr
+	}
+
+	// 1b. Thread-scoped streaming fallback when a thread exceeds maxCandidates and
+	// no narrower selector fit, keeping cost proportional to the thread rather than
+	// scanning unrelated archive traffic via created_at.
+	if len(selectors) > 0 && len(selectors[0].indexes) == 1 && selectors[0].indexes[0] == "thread_lower" {
+		page, ok, tErr := streamThreadSelectorOnReadView(ctx, view, selectors[0], offset, limit, preserveRootID, readAndMatch)
+		if ok {
+			return page, selectors[0].indexes, true, tErr
+		}
 	}
 
 	if !hasCreatedAtIdx {

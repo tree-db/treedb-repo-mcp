@@ -1719,8 +1719,9 @@ func TestListMessagesPage_SelectiveThreadIndexAndCapFallback(t *testing.T) {
 		t.Fatalf("selective PreserveRoot p1 = %+v (cap=%d), want [r3 r2 r1] total=6 hasMore=false cap<=3", p1, cap(p1.Messages))
 	}
 
-	// 2. When selector cardinality exceeds cap, falls back seamlessly to bounded O(limit) created_at
-	// streaming on the same pinned snapshot, preserving exact PreserveRoot pagination across pages.
+	// 2. When a thread exceeds maxCandidates and no narrower selector fits, the
+	// thread-scoped streaming fallback stays proportional to the thread (6 reads at
+	// offset=0, 6+3 reads at offset=3) without scanning the 40 unrelated archive rows.
 	svc.testMaxIndexedCandidates = 3
 	reads = 0
 	f0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
@@ -1730,13 +1731,14 @@ func TestListMessagesPage_SelectiveThreadIndexAndCapFallback(t *testing.T) {
 		Offset:         0,
 		Limit:          3,
 	})
-	if reads != 46 {
-		t.Fatalf("cap-fallback offset=0 performed %d reads, want 46 (single-pass created_at ring)", reads)
+	if reads != 6 {
+		t.Fatalf("large-thread offset=0 performed %d reads, want 6 (must stay scoped to thread)", reads)
 	}
 	if f0.Total != 6 || !f0.HasMore || len(f0.Messages) != 3 || cap(f0.Messages) > 3 ||
 		f0.Messages[0].ID != root.ID || f0.Messages[1].ID != replies[4].ID || f0.Messages[2].ID != replies[3].ID {
-		t.Fatalf("cap-fallback p0 = %+v (cap=%d), want [root r5 r4] total=6 hasMore=true cap<=3", f0, cap(f0.Messages))
+		t.Fatalf("large-thread p0 = %+v (cap=%d), want [root r5 r4] total=6 hasMore=true cap<=3", f0, cap(f0.Messages))
 	}
+	reads = 0
 	f1 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
 		ThreadID:       root.ID,
 		IncludeExpired: true,
@@ -1744,8 +1746,83 @@ func TestListMessagesPage_SelectiveThreadIndexAndCapFallback(t *testing.T) {
 		Offset:         3,
 		Limit:          3,
 	})
+	if reads != 9 {
+		t.Fatalf("large-thread offset=3 performed %d reads, want 9 (6 key-scan + 3 page fetch)", reads)
+	}
 	if f1.Total != 6 || f1.HasMore || len(f1.Messages) != 3 || cap(f1.Messages) > 3 ||
 		f1.Messages[0].ID != replies[2].ID || f1.Messages[1].ID != replies[1].ID || f1.Messages[2].ID != replies[0].ID {
-		t.Fatalf("cap-fallback p1 = %+v (cap=%d), want [r3 r2 r1] total=6 hasMore=false cap<=3", f1, cap(f1.Messages))
+		t.Fatalf("large-thread p1 = %+v (cap=%d), want [r3 r2 r1] total=6 hasMore=false cap<=3", f1, cap(f1.Messages))
+	}
+
+	// 3. Broad non-thread selector exceeding maxCandidates falls back to bounded O(limit) created_at streaming.
+	reads = 0
+	broad0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Sender:         "noise-agent",
+		IncludeExpired: true,
+		Offset:         0,
+		Limit:          3,
+	})
+	if reads != 46 {
+		t.Fatalf("broad-sender fallback offset=0 performed %d reads, want 46 (single-pass created_at ring)", reads)
+	}
+	if broad0.Total != 40 || !broad0.HasMore || len(broad0.Messages) != 3 || cap(broad0.Messages) > 3 {
+		t.Fatalf("broad-sender fallback page = %+v (cap=%d), want total=40 hasMore=true len=3 cap<=3", broad0, cap(broad0.Messages))
+	}
+}
+
+func TestListMessagesPage_IntersectsIndexedSelectorsBeforeRowRead(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+
+	svc.SetNowFunc(func() time.Time { return base.Add(1 * time.Second) })
+	mAlpha, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice",
+		ToAgentID:   "bob",
+		Repo:        "tree-db/alpha",
+		ThreadID:    "shared-thread",
+		Subject:     "alpha-msg",
+		Body:        "alpha-body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage mAlpha: %v", err)
+	}
+
+	svc.SetNowFunc(func() time.Time { return base.Add(2 * time.Second) })
+	mBeta, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice",
+		ToAgentID:   "bob",
+		Repo:        "tree-db/beta",
+		ThreadID:    "shared-thread",
+		Subject:     "beta-msg",
+		Body:        "beta-body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage mBeta: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(10 * time.Second) })
+
+	// Inject a fatal row-read error on mBeta (which is in shared-thread but outside tree-db/alpha).
+	simErr := errors.New("corrupt beta row")
+	svc.testReadMessageErr = func(id []byte) error {
+		if string(id) == mBeta.ID {
+			return simErr
+		}
+		return nil
+	}
+	defer func() { svc.testReadMessageErr = nil }()
+
+	// Intersecting thread_lower with repo_lower on the pinned view must exclude mBeta
+	// before readAndMatch is ever invoked, so the query succeeds with [mAlpha].
+	pg := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		ThreadID:       "shared-thread",
+		Repo:           "tree-db/alpha",
+		IncludeExpired: true,
+		Limit:          10,
+	})
+	if pg.Total != 1 || len(pg.Messages) != 1 || pg.Messages[0].ID != mAlpha.ID {
+		t.Fatalf("intersected page = %+v, want [%s]", pg, mAlpha.ID)
 	}
 }
