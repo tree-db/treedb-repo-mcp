@@ -461,6 +461,10 @@ func TestDashboardAutoReviewsRollupsOnlyHonorsPRSHAStatusFilters(t *testing.T) {
 		"model=&empty_model=0",
 		"model=&empty_model=false",
 		"model=gpt-6.2-sol&empty_model=1",
+		"model=gpt-5&model=&empty_model=0",
+		"model=&model=gpt-5&empty_model=0",
+		"model=gpt-5&model=o3",
+		"model=&model=",
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/api/auto-reviews", nil)
 		req.URL.RawQuery = rawQuery
@@ -487,5 +491,8 @@ func TestDashboardAutoReviewsRollupsOnlyHonorsPRSHAStatusFilters(t *testing.T) {
 		if r := get(p); r.Total != 0 || len(r.Items) != 0 {
 			t.Fatalf("GET %s unexpected: %+v", p, r)
 		}
+	}
+	if r := get("/api/auto-reviews?model=gpt-5&empty_model=0"); r.Total != 1 || len(r.Items) != 1 || r.Items[0].PRNumber != 31 {
+		t.Fatalf("GET model=gpt-5&empty_model=0 unexpected: %+v", r)
 	}
 }

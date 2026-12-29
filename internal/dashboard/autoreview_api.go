@@ -152,6 +152,10 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		writeAutoReviewError(w, http.StatusBadRequest, "invalid query string")
 		return
 	}
+	if len(q["model"]) > 1 {
+		writeAutoReviewError(w, http.StatusBadRequest, "invalid model filter: duplicate model parameter")
+		return
+	}
 	repoFilter := strings.TrimSpace(q.Get("repo"))
 	statusFilter := strings.TrimSpace(q.Get("status"))
 	shaFilter := strings.TrimSpace(q.Get("sha"))
