@@ -1536,3 +1536,149 @@ func TestListMessagesPage_CreatedAtOffsetZeroSinglePassRing(t *testing.T) {
 		t.Fatalf("offset=3 limit=3 page = %+v, want [m2 m1] total=5 hasMore=false", pgPage2)
 	}
 }
+
+func TestListMessagesPage_CancelOnFinalRecordRead(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	var msgs []MessageRecord
+	for i := 1; i <= 4; i++ {
+		ts := base.Add(time.Duration(i) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts })
+		rec, err := svc.SendMessage(context.Background(), SendMessageInput{
+			FromAgentID: "alice",
+			ToAgentID:   "bob",
+			Repo:        "tree-db/alpha",
+			Subject:     fmt.Sprintf("cancel-%d", i),
+			Body:        fmt.Sprintf("body-%d", i),
+		})
+		if err != nil {
+			t.Fatalf("SendMessage %d: %v", i, err)
+		}
+		msgs = append(msgs, rec)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(10 * time.Second) })
+
+	// 1. Offset == 0: cancel ctx during the final record read of Pass 1.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	svc.testReadMessageErr = func(id []byte) error {
+		if string(id) == msgs[3].ID {
+			cancel1()
+		}
+		return nil
+	}
+	if _, err := svc.ListMessagesPage(ctx1, MessageListOptions{
+		Sender:         "alice",
+		Repo:           "tree-db/alpha",
+		IncludeExpired: true,
+		Offset:         0,
+		Limit:          2,
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("offset=0 cancel during final record read err = %v, want context.Canceled", err)
+	}
+
+	// 2. Offset > 0: cancel ctx during the final collected record read of Pass 2.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	reads := 0
+	svc.testReadMessageErr = func(id []byte) error {
+		reads++
+		// Pass 1 reads all 4 rows; Pass 2 reads rows 1..3 (stops at wantEnd=3, msgs[2]).
+		if reads > 4 && string(id) == msgs[2].ID {
+			cancel2()
+		}
+		return nil
+	}
+	if _, err := svc.ListMessagesPage(ctx2, MessageListOptions{
+		Sender:         "alice",
+		Repo:           "tree-db/alpha",
+		IncludeExpired: true,
+		Offset:         1,
+		Limit:          2,
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("offset=1 cancel during final Pass 2 read err = %v, want context.Canceled", err)
+	}
+	svc.testReadMessageErr = nil
+}
+
+func TestListMessagesPage_FilteredBoundedMemoryAndPreserveRoot(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+
+	svc.SetNowFunc(func() time.Time { return base.Add(1 * time.Second) })
+	root, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice",
+		ToAgentID:   "bob",
+		Repo:        "tree-db/alpha",
+		Subject:     "root",
+		Body:        "root-body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage root: %v", err)
+	}
+
+	var replies []MessageRecord
+	for i := 1; i <= 5; i++ {
+		ts := base.Add(time.Duration(i+1) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts })
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice",
+			ToAgentID:   "bob",
+			Repo:        "tree-db/alpha",
+			ThreadID:    root.ID,
+			Subject:     fmt.Sprintf("reply-%d", i),
+			Body:        fmt.Sprintf("reply-body-%d", i),
+		})
+		if err != nil {
+			t.Fatalf("SendMessage reply %d: %v", i, err)
+		}
+		replies = append(replies, rec)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(20 * time.Second) })
+
+	// Page 0 with PreserveRoot=true promotes root to index 0, retains newest replies,
+	// uses a single pass (6 row reads), and allocates backing array bounded to limit.
+	reads := 0
+	svc.testReadMessageErr = func([]byte) error {
+		reads++
+		return nil
+	}
+	defer func() { svc.testReadMessageErr = nil }()
+
+	p0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		ThreadID:       root.ID,
+		Sender:         "alice",
+		Repo:           "tree-db/alpha",
+		SinceUnix:      base.Unix(),
+		IncludeExpired: true,
+		PreserveRoot:   true,
+		Offset:         0,
+		Limit:          3,
+	})
+	if reads != 6 {
+		t.Fatalf("PreserveRoot offset=0 performed %d reads, want 6 (single pass)", reads)
+	}
+	if p0.Total != 6 || !p0.HasMore || len(p0.Messages) != 3 || cap(p0.Messages) > 3 ||
+		p0.Messages[0].ID != root.ID || p0.Messages[1].ID != replies[4].ID || p0.Messages[2].ID != replies[3].ID {
+		t.Fatalf("PreserveRoot p0 = %+v (cap=%d), want [root r5 r4] total=6 hasMore=true cap<=3", p0, cap(p0.Messages))
+	}
+
+	// Page 1 (offset=3, limit=3) delivers remaining [r3 r2 r1] without duplicating root.
+	p1 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		ThreadID:       root.ID,
+		Sender:         "alice",
+		Repo:           "tree-db/alpha",
+		SinceUnix:      base.Unix(),
+		IncludeExpired: true,
+		PreserveRoot:   true,
+		Offset:         3,
+		Limit:          3,
+	})
+	if p1.Total != 6 || p1.HasMore || len(p1.Messages) != 3 || cap(p1.Messages) > 3 ||
+		p1.Messages[0].ID != replies[2].ID || p1.Messages[1].ID != replies[1].ID || p1.Messages[2].ID != replies[0].ID {
+		t.Fatalf("PreserveRoot p1 = %+v (cap=%d), want [r3 r2 r1] total=6 hasMore=false cap<=3", p1, cap(p1.Messages))
+	}
+}

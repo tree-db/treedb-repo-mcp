@@ -696,7 +696,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
 
   const allMessages = messages || [];
   const resolveRepo = useMemo(() => buildRepoResolver(state.overview), [state.overview]);
-  const channels = useMemo(() => buildChannels(allMessages, state.repo || ''), [allMessages, state.repo]);
+  const channels = useMemo(() => buildChannels(allMessages, state.repo || '', resolveRepo), [allMessages, state.repo, resolveRepo]);
   const allThreads = useMemo(() => groupThreads(allMessages, resolveRepo), [allMessages, resolveRepo]);
 
   // Merge live feed threads with any cached thread-history responses keyed by canonical repo + thread ID.
@@ -821,7 +821,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       sender: senderFilter,
       priority: filters.priority,
       query: globalQuery,
-    });
+    }, resolveRepo);
     if (!quickQuery) return base;
     return filterThreads(base, {
       channel: '#all',
@@ -829,8 +829,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       sender: '',
       priority: 'all',
       query: quickQuery,
-    });
-  }, [allThreads, activeChannel, dmAgent, senderFilter, filters.priority, globalQuery, quickQuery]);
+    }, resolveRepo);
+  }, [allThreads, activeChannel, dmAgent, senderFilter, filters.priority, globalQuery, quickQuery, resolveRepo]);
 
   useLayoutEffect(() => {
     if (messages) ui.setSearchSummary(visibleThreads.length, allThreads.length, 'threads');

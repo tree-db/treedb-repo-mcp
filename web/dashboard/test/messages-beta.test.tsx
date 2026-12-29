@@ -640,3 +640,50 @@ test('normalizes repository aliases before rejecting rootless thread replies', a
     body: 'Reply on canonical alias',
   }));
 });
+
+test('resolves repository aliases in channel construction and channel filtering', async () => {
+  const overview = {
+    repos_list: [{
+      name: 'tree-db/treedb-strategy',
+      github_repo: 'tree-db/treedb-strategy',
+      aliases: ['snissn/treedb-strategy'],
+      lookup_keys: ['tree-db/treedb-strategy', 'snissn/treedb-strategy'],
+    }],
+  };
+  const resolveRepo = buildRepoResolver(overview);
+  const msgs = [
+    message('alias-root', { repo: 'snissn/treedb-strategy', subject: 'Alias-only thread', created_at: NOW - 20 }),
+    message('alias-rep', { thread_id: 'alias-root', repo: 'snissn/treedb-strategy', body: 'Alias reply', created_at: NOW - 10 }),
+    message('other-root', { repo: 'tree-db/other', subject: 'Other repo', created_at: NOW - 5 }),
+  ];
+
+  const channels = buildChannels(msgs, '', resolveRepo);
+  expect(channels.map((c) => [c.id, c.count])).toEqual([
+    ['#all', 3],
+    ['#broadcasts', 0],
+    ['tree-db/treedb-strategy', 2],
+    ['tree-db/other', 1],
+  ]);
+
+  const threads = groupThreads(msgs, resolveRepo);
+  const aliasThread = threads.find((th) => th.id === 'alias-root');
+  expect(aliasThread?.channel).toBe('tree-db/treedb-strategy');
+
+  const filtered = filterThreads(threads, {
+    channel: 'tree-db/treedb-strategy',
+    dmAgent: '',
+    sender: '',
+    priority: 'all',
+    query: '',
+  }, resolveRepo);
+  expect(filtered.map((th) => th.id)).toEqual(['alias-root']);
+
+  // Page integration: selecting the canonical repo channel retains the alias-only thread.
+  await show(answer(msgs), { overview, repo: '', params: {} });
+  const chanBtn = $('[data-channel="tree-db/treedb-strategy"]');
+  expect(chanBtn).toBeTruthy();
+  chanBtn.click();
+  await tick();
+  expect($('#msgBetaFeed').textContent).toContain('Alias-only thread');
+  expect($('#msgBetaFeed').textContent).not.toContain('Other repo');
+});

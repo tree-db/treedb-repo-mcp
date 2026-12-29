@@ -110,8 +110,19 @@ export function isBroadcastMessage(msg: Partial<BoardMessage>): boolean {
   return Boolean(msg.broadcast || msg.to_agent_id === '*');
 }
 
-export function channelOfMessage(msg: Partial<BoardMessage>): string {
-  const repo = String(msg.repo || '').trim();
+function displayRepoForChannel(raw: string, resolveRepo: (raw: string) => string): string {
+  const clean = String(raw || '').trim();
+  if (!clean) return '';
+  const resolved = String(resolveRepo(clean) || '').trim();
+  if (resolved && resolved.toLowerCase() !== clean.toLowerCase()) return resolved;
+  return clean;
+}
+
+export function channelOfMessage(
+  msg: Partial<BoardMessage>,
+  resolveRepo: (raw: string) => string = (r) => r,
+): string {
+  const repo = displayRepoForChannel(String(msg.repo || ''), resolveRepo);
   if (repo) return repo;
   return isBroadcastMessage(msg) ? '#broadcasts' : '#all';
 }
@@ -172,28 +183,52 @@ export function buildBetaMessagesPath(
   return '/api/messages?' + params.toString();
 }
 
-export function buildChannels(messages: BoardMessage[], scopeRepo = ''): BoardChannel[] {
+export function buildChannels(
+  messages: BoardMessage[],
+  scopeRepo = '',
+  resolveRepo: (raw: string) => string = (r) => r,
+): BoardChannel[] {
   let broadcastCount = 0;
-  const repoCounts = new Map<string, number>();
+  const repoBuckets = new Map<string, { label: string; count: number }>();
+
+  const addRepo = (raw: string, delta: number) => {
+    const clean = String(raw || '').trim();
+    if (!clean) return;
+    const key = threadKeyOf(resolveRepo(clean));
+    if (!key) return;
+    const display = displayRepoForChannel(clean, resolveRepo);
+    const existing = repoBuckets.get(key);
+    if (existing) {
+      existing.count += delta;
+      // Prefer a non-aliased display label if one appears later.
+      if (existing.label.toLowerCase() !== key && display.toLowerCase() === key) {
+        existing.label = display;
+      }
+    } else {
+      repoBuckets.set(key, { label: display, count: delta });
+    }
+  };
 
   for (const m of messages) {
     if (isBroadcastMessage(m)) broadcastCount += 1;
-    const repo = String(m.repo || '').trim();
-    if (repo) repoCounts.set(repo, (repoCounts.get(repo) || 0) + 1);
+    addRepo(String(m.repo || ''), 1);
   }
 
   const cleanScope = scopeRepo.trim();
-  if (cleanScope && !repoCounts.has(cleanScope)) {
-    repoCounts.set(cleanScope, 0);
+  if (cleanScope) {
+    const scopeKey = threadKeyOf(resolveRepo(cleanScope));
+    if (scopeKey && !repoBuckets.has(scopeKey)) {
+      addRepo(cleanScope, 0);
+    }
   }
 
-  const repoChannels: BoardChannel[] = [...repoCounts.entries()]
-    .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
-    .map(([repo, count]) => ({
-      id: repo,
-      label: repo,
+  const repoChannels: BoardChannel[] = [...repoBuckets.values()]
+    .sort((a, b) => (b.count - a.count) || a.label.localeCompare(b.label))
+    .map(({ label, count }) => ({
+      id: label,
+      label,
       kind: 'repo',
-      repo,
+      repo: label,
       count,
     }));
 
@@ -359,7 +394,7 @@ export function groupThreads(messages: BoardMessage[], resolveRepo: (raw: string
       all: sorted,
       replyCount: replies.length,
       lastAt,
-      channel: channelOfMessage(root),
+      channel: channelOfMessage(root, resolveRepo),
       participants: [...participantsSet],
       isBroadcast,
       hasUrgent,
@@ -369,8 +404,13 @@ export function groupThreads(messages: BoardMessage[], resolveRepo: (raw: string
   return threads.sort((a, b) => (b.lastAt - a.lastAt) || b.id.localeCompare(a.id));
 }
 
-export function filterThreads(threads: BoardThread[], opts: ThreadFilterOpts): BoardThread[] {
+export function filterThreads(
+  threads: BoardThread[],
+  opts: ThreadFilterOpts,
+  resolveRepo: (raw: string) => string = (r) => r,
+): BoardThread[] {
   const channel = (opts.channel || '#all').trim();
+  const channelRepoKey = channel && channel !== '#all' && channel !== '#broadcasts' ? threadKeyOf(resolveRepo(channel)) : '';
   const dm = opts.dmAgent.trim().toLowerCase();
   const sender = opts.sender.trim().toLowerCase();
   const prio = (opts.priority || 'all').trim().toLowerCase();
@@ -387,7 +427,10 @@ export function filterThreads(threads: BoardThread[], opts: ThreadFilterOpts): B
     } else if (channel === '#broadcasts') {
       if (!t.isBroadcast) return false;
     } else if (channel && channel !== '#all') {
-      const hasRepo = t.all.some((m) => String(m.repo || '').trim() === channel);
+      const hasRepo = t.all.some((m) => {
+        const rawRepo = String(m.repo || '').trim();
+        return rawRepo !== '' && threadKeyOf(resolveRepo(rawRepo)) === channelRepoKey;
+      });
       if (!hasRepo) return false;
     }
 
