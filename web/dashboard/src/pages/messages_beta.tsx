@@ -494,6 +494,11 @@ function ThreadPanel({
       <div className="msgb-thread-timeline">
         {loading && !thread && <Skeleton rows={3} />}
         {error && !thread && <ErrorState message={error} retry={onRetry} />}
+        {!loading && !error && !thread && (
+          <EmptyState title="Thread not found in this repository scope">
+            No matching messages were returned for this thread ID. It may have expired, been deleted, or belong to another repository.
+          </EmptyState>
+        )}
         {error && thread && (
           <div className="msgb-notice" role="alert">
             <span>Thread history may be incomplete: {error}</span>{' '}
@@ -615,6 +620,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [senderFilter, setSenderFilter] = useState('');
   const [inlineQuery, setInlineQuery] = useState('');
   const [activeThreadId, setActiveThreadId] = useState(() => pendingOpenThread ?? '');
+  const [activeThreadRepo, setActiveThreadRepo] = useState('');
   const [density, setDensity] = useState<DensityMode>(() => loadDensity());
   const [initialPins] = useState(() => loadPinnedEntries());
   const [pinnedIds, setPinnedIds] = useState<string[]>(initialPins.ids);
@@ -624,7 +630,10 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [threadFetchRev, setThreadFetchRev] = useState(0);
   const [threadFetchBusy, setThreadFetchBusy] = useState(false);
   const [threadFetchError, setThreadFetchError] = useState('');
-  const refreshActiveThread = () => setThreadFetchRev((n) => n + 1);
+  const openThread = (id: string, repo = '') => {
+    setActiveThreadId(id);
+    setActiveThreadRepo(repo.startsWith('#') ? '' : repo.trim());
+  };
   const [draftsByKey, setDraftsByKey] = useState<Record<string, DraftState>>({});
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [composerStatusByKey, setComposerStatusByKey] = useState<Map<string, { text: string; tone: string }>>(() => new Map());
@@ -669,23 +678,31 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const channels = useMemo(() => buildChannels(allMessages, state.repo || ''), [allMessages, state.repo]);
   const allThreads = useMemo(() => groupThreads(allMessages), [allMessages]);
 
-  const threadsById = useMemo(() => {
+  // Merge live feed threads with any cached thread-history responses keyed by repo + thread ID.
+  const threadsByRepoAndKey = useMemo(() => {
     const map = new Map<string, BoardThread>();
-    for (const t of allThreads) map.set(threadKeyOf(t.id), t);
+    for (const t of allThreads) {
+      map.set(`${threadKeyOf(t.root.repo || '')}\0${threadKeyOf(t.id)}`, t);
+    }
     return map;
   }, [allThreads]);
-
-  // Merge live feed threads with any cached thread-history responses for the current repo scope.
-  const repoScopeKey = threadKeyOf(state.repo || '');
+  const repoScopeKey = threadKeyOf(state.repo || activeThreadRepo || '');
   const activeThreadKey = threadKeyOf(activeThreadId);
   const activeCacheKey = `${repoScopeKey}\0${activeThreadKey}`;
+  const effectiveThreadRepo = (state.repo || activeThreadRepo || '').trim();
   const mergedThreadsById = useMemo(() => {
-    const map = new Map<string, BoardThread>(threadsById);
+    const map = new Map<string, BoardThread>();
+    for (const t of allThreads) {
+      const tRepo = threadKeyOf(t.root.repo || '');
+      if (state.repo && tRepo !== threadKeyOf(state.repo)) continue;
+      if (!state.repo && map.has(threadKeyOf(t.id))) continue;
+      map.set(threadKeyOf(t.id), t);
+    }
     const prefix = `${repoScopeKey}\0`;
     for (const [cacheKey, extra] of fetchedThreadMsgs.entries()) {
       if (!cacheKey.startsWith(prefix)) continue;
       const key = cacheKey.slice(prefix.length);
-      const fromFeed = threadsById.get(key);
+      const fromFeed = threadsByRepoAndKey.get(cacheKey);
       if (fromFeed && extra.length) {
         const merged = new Map<string, BoardMessage>();
         const put = (m: BoardMessage) => {
@@ -715,8 +732,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       }
     }
     return map;
-  }, [threadsById, fetchedThreadMsgs, repoScopeKey]);
+  }, [allThreads, state.repo, threadsByRepoAndKey, fetchedThreadMsgs, repoScopeKey]);
 
+  const refreshActiveThread = () => setThreadFetchRev((n) => n + 1);
   // Keep saved-thread metadata fresh (and persisted) using merged feed + fetched history,
   // never overwriting richer metadata with a partial feed snapshot.
   useEffect(() => {
@@ -772,13 +790,17 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     else if (error) ui.setSearchSummary(0, null);
   });
 
-  // Resolve active thread case-insensitively from merged feed + fetched history.
+  // Resolve active thread case-insensitively by repo + thread key from merged feed + fetched history.
   const activeThread = useMemo<BoardThread | null>(() => {
     if (!activeThreadKey) return null;
-    return mergedThreadsById.get(activeThreadKey) || null;
-  }, [activeThreadKey, mergedThreadsById]);
+    const direct = mergedThreadsById.get(activeThreadKey);
+    if (direct && (!effectiveThreadRepo || threadKeyOf(direct.root.repo || '') === repoScopeKey)) return direct;
+    const exactRepoThread = threadsByRepoAndKey.get(activeCacheKey);
+    if (exactRepoThread) return exactRepoThread;
+    return direct || null;
+  }, [activeThreadKey, activeCacheKey, effectiveThreadRepo, repoScopeKey, mergedThreadsById, threadsByRepoAndKey]);
 
-  // Always fetch thread replies scoped to the active repository (clamped to 200 by Service.ListMessages)
+  // Always fetch thread replies scoped to the thread/active repository (clamped to 200 by Service.ListMessages)
   // and merge with any root/fragment present in the current feed window.
   useEffect(() => {
     if (!activeThreadKey) {
@@ -789,7 +811,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     setThreadFetchBusy(true);
     setThreadFetchError('');
     const encoded = encodeURIComponent(activeThreadId);
-    const repoParam = state.repo ? `&repo=${encodeURIComponent(state.repo)}` : '';
+    const repoParam = effectiveThreadRepo ? `&repo=${encodeURIComponent(effectiveThreadRepo)}` : '';
     const cacheKey = `${repoScopeKey}\0${activeThreadKey}`;
     Promise.resolve(api.get(`/api/messages?thread_id=${encoded}${repoParam}&include_expired=true&limit=200`))
       .then((res) => {
@@ -815,7 +837,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         if (!cancelled && here.current) setThreadFetchBusy(false);
       });
     return () => { cancelled = true; };
-  }, [activeThreadId, activeThreadKey, state.repo, repoScopeKey, api, threadFetchRev]);
+  }, [activeThreadId, activeThreadKey, effectiveThreadRepo, repoScopeKey, api, threadFetchRev]);
 
   const savedThreads = useMemo(
     () => sortPinnedThreads(pinnedIds, mergedThreadsById, pinnedMeta),
@@ -985,13 +1007,13 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       <div className="msgb-stream">
         {visibleThreads.map((thread) => (
           <FeedCard
-            key={thread.id}
+            key={`${threadKeyOf(thread.root.repo || '')}\0${threadKeyOf(thread.id)}`}
             thread={thread}
             agentMap={agentMap}
-            selected={activeThreadId === thread.id}
+            selected={activeThreadId === thread.id && (!activeThreadRepo || threadKeyOf(thread.root.repo || '') === threadKeyOf(activeThreadRepo))}
             pinned={pinnedIds.includes(thread.id)}
             density={density}
-            onOpenThread={(t) => setActiveThreadId(t.id)}
+            onOpenThread={(t) => openThread(t.id, t.root.repo || '')}
             onTogglePin={(t) => togglePin(t.id, pinnedMetaOf(t))}
             onFilterSender={(s) => setSenderFilter((prev) => (prev === s ? '' : s))}
             onSelectRepo={(repo) => {
@@ -1062,7 +1084,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
                       className="msgb-pin-open"
                       data-saved-thread={item.id}
                       aria-current={activeThreadId === item.id ? 'true' : undefined}
-                      onClick={() => setActiveThreadId(item.id)}
+                      onClick={() => openThread(item.id, item.channel)}
                     >
                       <span className="msgb-pin-subject" title={item.subject}>{item.subject}</span>
                       <span className="msgb-pin-meta">
@@ -1323,6 +1345,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         {/* Right Side-by-Side Thread Panel */}
         {activeThreadId && (
           <ThreadPanel
+            key={activeCacheKey}
             thread={activeThread}
             threadId={activeThreadId}
             loading={threadFetchBusy}
@@ -1331,7 +1354,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             pinned={pinnedIds.some((id) => threadKeyOf(id) === activeThreadKey)}
             agentMap={agentMap}
             agents={agents}
-            onClose={() => setActiveThreadId('')}
+            onClose={() => openThread('', '')}
             onTogglePin={() => togglePin(activeThreadId, activeThread ? pinnedMetaOf(activeThread) : undefined)}
             onCopyId={(id) => void copyId(id)}
             onAck={ack}

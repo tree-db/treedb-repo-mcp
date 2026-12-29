@@ -209,8 +209,9 @@ export function groupThreads(messages: BoardMessage[]): BoardThread[] {
   for (const m of messages) {
     if (!m || !m.id) continue;
     const tid = threadIdOf(m);
-    const key = threadKeyOf(tid);
-    const isRoot = threadKeyOf(m.id) === key;
+    const tidKey = threadKeyOf(tid);
+    const key = `${threadKeyOf(m.repo || '')}\0${tidKey}`;
+    const isRoot = threadKeyOf(m.id) === tidKey;
     const bucket = buckets.get(key);
     if (bucket) {
       bucket.list.push(m);
@@ -230,12 +231,13 @@ export function groupThreads(messages: BoardMessage[]): BoardThread[] {
   const threads: BoardThread[] = [];
   for (const [key, bucket] of buckets.entries()) {
     const id = bucket.displayId;
+    const tidKey = key.slice(key.indexOf('\0') + 1);
     const sorted = [...bucket.list].sort((a, b) => {
       const diff = msgTimestampMs(a) - msgTimestampMs(b);
       if (diff !== 0) return diff;
       return String(a.id).localeCompare(String(b.id));
     });
-    const rootIdx = sorted.findIndex((m) => threadKeyOf(m.id) === key);
+    const rootIdx = sorted.findIndex((m) => threadKeyOf(m.id) === tidKey);
     const root = rootIdx >= 0 ? sorted[rootIdx] : sorted[0];
     const replies = sorted.filter((m) => m !== root);
     const participantsSet = new Set<string>();
