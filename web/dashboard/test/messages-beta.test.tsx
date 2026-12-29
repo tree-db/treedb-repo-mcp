@@ -1735,6 +1735,28 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   });
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('');
 
+  // And if the user switches A -> B -> back to A BEFORE the in-flight POST resolves
+  // (reopening Thread A without editing), resolving the POST MUST clear the reopened
+  // panel's local textarea too!
+  let resolveSendReopen!: (v: unknown) => void;
+  api.post.mockImplementationOnce(() => new Promise((res) => { resolveSendReopen = res; }));
+  await setVal('msgBetaReplyBody', 'Sent before A->B->A reopen');
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  $('[data-open-thread="mig-thread-b"]').click();
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Thread B');
+  });
+  $('[data-open-thread="mig-thread-a"]').click();
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Thread A');
+  });
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Sent before A->B->A reopen');
+  resolveSendReopen({ delivery_mode: 'queued' });
+  await vi.waitFor(() => {
+    expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('');
+  });
+
   // And if the user switches back and types a NEWER draft before an in-flight POST resolves,
   // the older POST resolving MUST preserve the newer edit!
   let resolveSendA2!: (v: unknown) => void;
@@ -1755,4 +1777,75 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   await tick();
   await tick();
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Brand new unsent edit');
+
+  // 19. Even if owner-one DISAPPEARS and owner-two claims BOTH owner-one's former canonical
+  // name AND the raw thread alias, once overview has already established owner-one, BOTH
+  // reply drafts (remount/isolate, no migration) AND automatic unscoped locks (invalidate +
+  // fresh discovery) MUST fail closed!
+  const takeoverOverview = {
+    repos_list: [
+      {
+        name: 'org/owner-two',
+        github_repo: 'org/owner-two',
+        aliases: ['org/owner-one', 'shared/alias'],
+        lookup_keys: ['org/owner-two', 'org/owner-one', 'shared/alias'],
+      },
+    ],
+  };
+  api.get.mockReset();
+  api.get
+    .mockResolvedValueOnce({
+      messages: [message('tk-1', { thread_id: 'takeover-draft-th', repo: 'org/owner-one', from_agent_id: 'agent-one', body: 'Owner One Secret', created_at: NOW - 20 })],
+      has_more: false,
+    })
+    .mockResolvedValueOnce({
+      messages: [message('tk-2', { thread_id: 'takeover-draft-th', repo: 'org/owner-two', from_agent_id: 'agent-two', body: 'Owner Two Claimed', created_at: NOW - 5 })],
+      has_more: false,
+    });
+  await show(answer([]), { overview: ownerOneOverview, repo: 'shared/alias', params: { thread_id: 'takeover-draft-th' } });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+  });
+  await setVal('msgBetaReplyBody', 'Confidential owner-one draft');
+  await setVal('msgBetaReplyPriority', 'urgent', 'change');
+
+  // Owner-one disappears; owner-two claims both org/owner-one and shared/alias -> MUST isolate draft!
+  await show(answer([]), { overview: takeoverOverview, repo: 'shared/alias', params: { thread_id: 'takeover-draft-th' } });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Owner Two Claimed');
+  });
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('');
+  expect($<HTMLSelectElement>('#msgBetaReplyPriority').value).toBe('normal');
+
+  // 20. Same takeover scenario on an automatic unscoped lock: lock AND cached discovery
+  // MUST invalidate immediately and trigger fresh fleet-wide discovery!
+  api.get.mockReset();
+  let resolveTakeoverDisc!: (v: unknown) => void;
+  api.get
+    .mockResolvedValueOnce({
+      messages: [message('tkl-1', { thread_id: 'takeover-lock-th', repo: 'shared/alias', from_agent_id: 'agent-one', body: 'Locked under owner-one', created_at: NOW - 20 })],
+      repo_samples: [message('tkl-1', { thread_id: 'takeover-lock-th', repo: 'shared/alias', from_agent_id: 'agent-one', body: 'Locked under owner-one', created_at: NOW - 20 })],
+      repo_discovery_complete: true,
+      has_more: false,
+    })
+    .mockImplementationOnce(() => new Promise((res) => { resolveTakeoverDisc = res; }));
+  await show(answer([]), { overview: ownerOneOverview, repo: '', params: { thread_id: 'takeover-lock-th' } });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+  });
+  await show(answer([]), { overview: takeoverOverview, repo: '', params: { thread_id: 'takeover-lock-th' } });
+  await vi.waitFor(() => {
+    expect(api.get).toHaveBeenCalledTimes(2);
+  });
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
+  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
+  resolveTakeoverDisc({
+    messages: [message('tkl-2', { thread_id: 'takeover-lock-th', repo: 'org/owner-two', from_agent_id: 'agent-two', body: 'Fresh owner-two', created_at: NOW - 1 })],
+    repo_samples: [message('tkl-2', { thread_id: 'takeover-lock-th', repo: 'org/owner-two', from_agent_id: 'agent-two', body: 'Fresh owner-two', created_at: NOW - 1 })],
+    repo_discovery_complete: true,
+    has_more: false,
+  });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Fresh owner-two');
+  });
 });

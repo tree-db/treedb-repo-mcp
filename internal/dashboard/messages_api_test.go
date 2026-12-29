@@ -704,13 +704,20 @@ func TestMessagesAPI_DiscoverReposSingleRequestAndValidation(t *testing.T) {
 		t.Fatalf("expected repo_discovery_complete=false and omitted total, got %+v", capPayload)
 	}
 
-	// 3. Invalid parameter combinations return HTTP 400.
+	// 3. Invalid parameter combinations (including unsupported message filters) return HTTP 400.
 	badURLs := []string{
 		"/api/messages?discover_repos=true",
 		"/api/messages?thread_id=api-disc-th&discover_repos=true&repo=org/alpha",
 		"/api/messages?thread_id=api-disc-th&discover_repos=true&no_repo=true",
 		"/api/messages?thread_id=api-disc-th&discover_repos=true&offset=1",
 		"/api/messages?agent_id=bob&inbox=true&thread_id=api-disc-th&discover_repos=true",
+		"/api/messages?thread_id=api-disc-th&discover_repos=true&agent_id=bob",
+		"/api/messages?thread_id=api-disc-th&discover_repos=true&sender=worker-a",
+		"/api/messages?thread_id=api-disc-th&discover_repos=true&participant=worker-a",
+		"/api/messages?thread_id=api-disc-th&discover_repos=true&broadcast=true",
+		"/api/messages?thread_id=api-disc-th&discover_repos=true&task_ref=pr:1",
+		"/api/messages?thread_id=api-disc-th&discover_repos=true&priority=urgent",
+		"/api/messages?thread_id=api-disc-th&discover_repos=true&q=alpha",
 	}
 	for _, u := range badURLs {
 		rBad := httptest.NewRecorder()

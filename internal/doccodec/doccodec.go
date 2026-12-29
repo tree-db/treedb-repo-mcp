@@ -532,6 +532,8 @@ func SetForEachRawTransformForTest(fn func(id, raw []byte) []byte) {
 	testForEachRawTransform.Store(&fn)
 }
 
+var errStopBoundedScan = errors.New("doccodec: bounded scan cap reached")
+
 // ForEachJSONWithMaterializeError scans all documents in col in primary key
 // order, invoking fn with materialized JSON bytes. When TemplateV1
 // materialization fails for a single document, onMaterializeErr (if non-nil)
@@ -544,22 +546,49 @@ func ForEachJSONWithMaterializeError(
 	onMaterializeErr func(id []byte, err error) error,
 	fn func(id, jsonDoc []byte) error,
 ) error {
+	_, err := ForEachJSONBounded(col, pageSize, 0, onMaterializeErr, fn)
+	return err
+}
+
+// ForEachJSONBounded scans up to maxRows raw documents in col in primary key
+// order (unlimited when maxRows <= 0), charging every raw row — including
+// corrupt and non-matching rows — against maxRows BEFORE TemplateV1
+// materialization. It returns truncated=true when col contains more than
+// maxRows documents. Store scan errors and callback errors from fn propagate.
+func ForEachJSONBounded(
+	col *collections.Collection,
+	pageSize, maxRows int,
+	onMaterializeErr func(id []byte, err error) error,
+	fn func(id, jsonDoc []byte) error,
+) (bool, error) {
 	if col == nil {
-		return nil
+		return false, nil
 	}
 	if pageSize <= 0 {
 		pageSize = 4096
 	}
+	if maxRows > 0 && pageSize > maxRows+1 {
+		pageSize = maxRows + 1
+	}
 	reader, err := NewReader(col)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer reader.Close()
 
-	var afterID []byte
+	var (
+		afterID   []byte
+		seen      int
+		truncated bool
+	)
 	for {
 		var lastID []byte
 		more, err := col.ScanDocumentsAfterFunc(afterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
+			if maxRows > 0 && seen >= maxRows {
+				truncated = true
+				return false, errStopBoundedScan
+			}
+			seen++
 			lastID = append(lastID[:0], rec.ID...)
 			rawDoc := rec.Document
 			if hook := testForEachRawTransform.Load(); hook != nil && *hook != nil {
@@ -580,11 +609,14 @@ func ForEachJSONWithMaterializeError(
 			}
 			return true, nil
 		})
+		if errors.Is(err, errStopBoundedScan) {
+			return true, nil
+		}
 		if err != nil {
-			return err
+			return truncated, err
 		}
 		if !more || len(lastID) == 0 {
-			return nil
+			return truncated, nil
 		}
 		afterID = append(afterID[:0], lastID...)
 	}

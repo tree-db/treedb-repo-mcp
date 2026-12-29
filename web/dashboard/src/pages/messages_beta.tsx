@@ -355,6 +355,7 @@ interface ThreadPanelProps {
   canPin?: boolean;
   canReply?: boolean;
   initialReplyDraft?: { body: string; priority: string; toOverride: string | null };
+  clearedReplyDraft?: { key: string; body: string; seq: number } | null;
   onReplyDraftChange?: (draft: { body: string; priority: string; toOverride: string | null }) => void;
   onReplyDraftClear?: (submittedKey: string, submittedBody: string) => void;
   agentMap: Map<string, BoardAgent>;
@@ -382,6 +383,7 @@ function ThreadPanel({
   canPin = true,
   canReply = true,
   initialReplyDraft,
+  clearedReplyDraft = null,
   onReplyDraftChange,
   onReplyDraftClear,
   agentMap,
@@ -408,6 +410,7 @@ function ThreadPanel({
   const replyBodyRef = useRef(initialReplyDraft?.body ?? '');
   const replyPriorityRef = useRef(initialReplyDraft?.priority ?? 'normal');
   const replyToOverrideRef = useRef<string | null>(initialReplyDraft?.toOverride ?? null);
+  const lastAppliedClearSeqRef = useRef(clearedReplyDraft?.seq ?? 0);
   const replyInputRef = useRef<HTMLTextAreaElement>(null);
 
   const syncReplyDraft = (body: string, priority: string, toOverride: string | null) => {
@@ -418,6 +421,17 @@ function ThreadPanel({
   };
 
   useEffect(() => () => { here.current = false; }, []);
+
+  useEffect(() => {
+    if (!clearedReplyDraft || clearedReplyDraft.seq <= lastAppliedClearSeqRef.current) return;
+    lastAppliedClearSeqRef.current = clearedReplyDraft.seq;
+    if (clearedReplyDraft.key !== draftStorageKey) return;
+    if (replyBodyRef.current === clearedReplyDraft.body) {
+      replyBodyRef.current = '';
+      setReplyBody('');
+      setAutoReplyTo(null);
+    }
+  }, [clearedReplyDraft, draftStorageKey]);
 
   useEffect(() => {
     if (activeThreadIdRef.current === threadId) return;
@@ -743,7 +757,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [inlineQuery, setInlineQuery] = useState('');
   const [activeThreadId, setActiveThreadId] = useState(() => pendingOpenThread ?? '');
   const [activeThreadScope, setActiveThreadScope] = useState<ThreadRepoScope>({ kind: 'unspecified' });
-  const [lockedUnscoped, setLockedUnscoped] = useState<{ threadKey: string; rawRepo: string; canonicalRepoKey: string; overviewKey: string } | null>(null);
+  const [lockedUnscoped, setLockedUnscoped] = useState<{ threadKey: string; rawRepo: string; canonicalRepoKey: string; hadOverview: boolean; overviewKey: string } | null>(null);
   const [resolvingLegacyPinKey, setResolvingLegacyPinKey] = useState('');
   const [density, setDensity] = useState<DensityMode>(() => loadDensity());
   const [pinnedMap, setPinnedMap] = useState<Map<string, PinnedThreadMeta>>(() => loadPinnedMap());
@@ -778,7 +792,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const seededLockedCacheRef = useRef('');
   const discoveryCompletedTokenRef = useRef<Map<string, string>>(new Map());
   const threadReplyDraftsRef = useRef<Map<string, { body: string; priority: string; toOverride: string | null }>>(new Map());
-  const draftOwnerRef = useRef<{ baseKey: string; resolvedKey: string; epoch: number }>({ baseKey: '', resolvedKey: '', epoch: 0 });
+  const [clearedReplyDraft, setClearedReplyDraft] = useState<{ key: string; body: string; seq: number } | null>(null);
+  const clearedReplyDraftSeqRef = useRef(0);
+  const draftOwnerRef = useRef<{ baseKey: string; resolvedKey: string; hadOverview: boolean; epoch: number }>({ baseKey: '', resolvedKey: '', hadOverview: false, epoch: 0 });
 
   useEffect(() => () => { here.current = false; }, []);
 
@@ -872,7 +888,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   // repository owner, invalidate both the lock and its cached discovery result so replies
   // cannot be enabled for the new owner until fresh discovery completes.
   const { activeLock, lockNeedsClear, lockNeedsDiscoveryReset, lockNeedsOverviewRefresh } = useMemo<{
-    activeLock: { threadKey: string; rawRepo: string; canonicalRepoKey: string; overviewKey: string } | null;
+    activeLock: { threadKey: string; rawRepo: string; canonicalRepoKey: string; hadOverview: boolean; overviewKey: string } | null;
     lockNeedsClear: boolean;
     lockNeedsDiscoveryReset: boolean;
     lockNeedsOverviewRefresh: boolean;
@@ -899,18 +915,22 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     const chosenRawRepo = String(revalCandidates[0].root.repo || '').trim();
     const nextCanonicalKey = threadKeyOf(resolveRepo(chosenRawRepo));
     const prevOwnerKey = rawActiveLock.canonicalRepoKey;
+    // Once an overview has established a canonical repository owner (hadOverview === true),
+    // require exact canonical owner identity continuity — do NOT treat a different canonical
+    // owner claiming the former owner's name as an alias as the same repository. Only initial
+    // overview hydration (!hadOverview -> hasOverview) may upgrade an unresolved alias name.
     const ownerMatchesNew = prevOwnerKey === nextCanonicalKey
-      || (prevOwnerKey !== '' && nextCanonicalKey !== '' && threadKeyOf(resolveRepo(prevOwnerKey)) === nextCanonicalKey);
+      || (!rawActiveLock.hadOverview && hasOverview && prevOwnerKey !== '' && nextCanonicalKey !== '' && threadKeyOf(resolveRepo(prevOwnerKey)) === nextCanonicalKey);
     if (!ownerMatchesNew) {
       return { activeLock: null, lockNeedsClear: true, lockNeedsDiscoveryReset: true, lockNeedsOverviewRefresh: false };
     }
     return {
-      activeLock: { ...rawActiveLock, rawRepo: chosenRawRepo, canonicalRepoKey: nextCanonicalKey, overviewKey },
+      activeLock: { ...rawActiveLock, rawRepo: chosenRawRepo, canonicalRepoKey: nextCanonicalKey, hadOverview: hasOverview, overviewKey },
       lockNeedsClear: false,
       lockNeedsDiscoveryReset: false,
       lockNeedsOverviewRefresh: true,
     };
-  }, [rawActiveLock, overviewKey, discoveryCompletedToken, discoveryCacheKey, discoveryToken, discoveryTruncated, fetchedThreadMsgs, resolveRepo, activeThreadKey]);
+  }, [rawActiveLock, hasOverview, overviewKey, discoveryCompletedToken, discoveryCacheKey, discoveryToken, discoveryTruncated, fetchedThreadMsgs, resolveRepo, activeThreadKey]);
 
   useEffect(() => {
     if (lockNeedsDiscoveryReset) {
@@ -1018,7 +1038,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     activeThread: BoardThread | null;
     ambiguousUnscopedThreads: BoardThread[];
     partialUnscopedHistory: boolean;
-    pendingUnscopedLock: { threadKey: string; rawRepo: string; canonicalRepoKey: string; overviewKey: string } | null;
+    pendingUnscopedLock: { threadKey: string; rawRepo: string; canonicalRepoKey: string; hadOverview: boolean; overviewKey: string } | null;
   }>(() => {
     if (!activeThreadKey) {
       return { activeThread: null, ambiguousUnscopedThreads: [], partialUnscopedHistory: false, pendingUnscopedLock: null };
@@ -1101,7 +1121,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           activeThread: chosen,
           ambiguousUnscopedThreads: [],
           partialUnscopedHistory: false,
-          pendingUnscopedLock: { threadKey: activeThreadKey, rawRepo, canonicalRepoKey, overviewKey },
+          pendingUnscopedLock: { threadKey: activeThreadKey, rawRepo, canonicalRepoKey, hadOverview: hasOverview, overviewKey },
         };
       }
       return { activeThread: null, ambiguousUnscopedThreads: [], partialUnscopedHistory: false, pendingUnscopedLock: null };
@@ -1125,7 +1145,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       };
     }
     return { activeThread: null, ambiguousUnscopedThreads: [], partialUnscopedHistory: false, pendingUnscopedLock: null };
-  }, [activeThreadKey, activeCacheKey, discoveryCacheKey, discoveryToken, discoveryCompletedToken, discoveryTruncated, activeLock, lockNeedsDiscoveryReset, effectiveThreadScope, repoScopeKey, allThreads, threadsByRepoAndKey, fetchedThreadMsgs, resolveRepo, overviewKey]);
+  }, [activeThreadKey, activeCacheKey, discoveryCacheKey, discoveryToken, discoveryCompletedToken, discoveryTruncated, activeLock, lockNeedsDiscoveryReset, effectiveThreadScope, repoScopeKey, allThreads, threadsByRepoAndKey, fetchedThreadMsgs, resolveRepo, hasOverview, overviewKey]);
 
   useEffect(() => {
     if (!pendingUnscopedLock) return;
@@ -1195,14 +1215,20 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   if (prevDraftOwner.baseKey !== basePanelDraftKey) {
     prevDraftOwner.baseKey = basePanelDraftKey;
     prevDraftOwner.resolvedKey = currentResolvedDraftOwner;
+    prevDraftOwner.hadOverview = hasOverview;
   } else if (currentResolvedDraftOwner && prevDraftOwner.resolvedKey && prevDraftOwner.resolvedKey !== currentResolvedDraftOwner) {
-    const sameRepoOwner = prevDraftOwner.resolvedKey !== '__empty__'
+    // Only migrate a draft without remounting on initial overview hydration
+    // (!prevDraftOwner.hadOverview -> hasOverview) where an unresolved raw alias
+    // resolves to its canonical repository. After an overview has already established
+    // a canonical owner, any change to a different canonical repository name fails
+    // closed (remounting the panel and isolating drafts even if the new owner claims
+    // the previous owner's canonical name as an alias).
+    const initialAliasHydration = !prevDraftOwner.hadOverview
+      && hasOverview
+      && prevDraftOwner.resolvedKey !== '__empty__'
       && currentResolvedDraftOwner !== '__empty__'
       && threadKeyOf(resolveRepo(prevDraftOwner.resolvedKey)) === currentResolvedDraftOwner;
-    if (sameRepoOwner) {
-      // Verified same-owner alias resolution (e.g. legacy/a -> org/a): migrate the
-      // stored draft to the canonical scope key so switching threads and returning
-      // without editing still restores it, without ever carrying drafts across owners.
+    if (initialAliasHydration) {
       const fromDraftKey = `scope:${prevDraftOwner.resolvedKey}\0${activeThreadKey}`;
       const toDraftKey = `scope:${currentResolvedDraftOwner}\0${activeThreadKey}`;
       const existing = threadReplyDraftsRef.current.get(fromDraftKey);
@@ -1216,8 +1242,12 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       prevDraftOwner.epoch += 1;
     }
     prevDraftOwner.resolvedKey = currentResolvedDraftOwner;
+    prevDraftOwner.hadOverview = hasOverview;
   } else if (currentResolvedDraftOwner && !prevDraftOwner.resolvedKey) {
     prevDraftOwner.resolvedKey = currentResolvedDraftOwner;
+    prevDraftOwner.hadOverview = hasOverview;
+  } else if (hasOverview && !prevDraftOwner.hadOverview) {
+    prevDraftOwner.hadOverview = true;
   }
   const panelDraftKey = `${basePanelDraftKey}\0e${prevDraftOwner.epoch}`;
   const replyDraftStorageKey = resolvedThreadScope.kind === 'empty'
@@ -1237,17 +1267,27 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       }
       return true;
     };
-    if (clearAt(submittedKey)) return;
-    if (submittedKey.startsWith('scope:')) {
+    let matchedKey = '';
+    if (clearAt(submittedKey)) {
+      matchedKey = submittedKey;
+    } else if (submittedKey.startsWith('scope:')) {
       const sep = submittedKey.indexOf('\0');
       if (sep > 6) {
         const rawOwner = submittedKey.slice(6, sep);
         const tid = submittedKey.slice(sep + 1);
         const canonicalOwner = threadKeyOf(resolveRepoRef.current(rawOwner));
         if (canonicalOwner && canonicalOwner !== rawOwner) {
-          clearAt(`scope:${canonicalOwner}\0${tid}`);
+          const canonicalKey = `scope:${canonicalOwner}\0${tid}`;
+          if (clearAt(canonicalKey)) matchedKey = canonicalKey;
         }
       }
+    }
+    // Notify any currently mounted (including reopened) ThreadPanel bound to the
+    // submitted draft key so it clears its local textarea unless the user typed a newer edit.
+    const notifyKey = matchedKey || submittedKey;
+    if (here.current && notifyKey) {
+      clearedReplyDraftSeqRef.current += 1;
+      setClearedReplyDraft({ key: notifyKey, body: submittedBody, seq: clearedReplyDraftSeqRef.current });
     }
   };
 
@@ -2132,6 +2172,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             canPin={canPinActiveThread}
             canReply={canPinActiveThread}
             initialReplyDraft={threadReplyDraftsRef.current.get(replyDraftStorageKey)}
+            clearedReplyDraft={clearedReplyDraft}
             onReplyDraftChange={(draft) => {
               if (draft.body || draft.priority !== 'normal' || draft.toOverride !== null) {
                 threadReplyDraftsRef.current.set(replyDraftStorageKey, draft);

@@ -495,4 +495,29 @@ func TestForEachJSONWithMaterializeError_SkipsCorruptTemplateV1(t *testing.T) {
 	}, func(_, _ []byte) error { return nil }); !errors.Is(err, sentinel) {
 		t.Fatalf("ForEachJSONWithMaterializeError abort err = %v, want %v", err, sentinel)
 	}
+
+	// ForEachJSONBounded charges every raw row (including corrupt doc-2) against maxRows
+	// BEFORE TemplateV1 materialization, returning truncated=true when row 3 exists.
+	var boundedSeen, boundedSkipped []string
+	truncated, err := doccodec.ForEachJSONBounded(col, 64, 2, func(id []byte, _ error) error {
+		boundedSkipped = append(boundedSkipped, string(id))
+		return nil
+	}, func(id, _ []byte) error {
+		boundedSeen = append(boundedSeen, string(id))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ForEachJSONBounded(maxRows=2): %v", err)
+	}
+	if !truncated {
+		t.Fatalf("expected truncated=true for maxRows=2 over 3 docs")
+	}
+	if len(boundedSeen) != 1 || boundedSeen[0] != "doc-1" || len(boundedSkipped) != 1 || boundedSkipped[0] != "doc-2" {
+		t.Fatalf("bounded(maxRows=2) seen=%v skipped=%v, want seen=[doc-1] skipped=[doc-2]", boundedSeen, boundedSkipped)
+	}
+	// Exact capacity (maxRows=3 over 3 docs) finishes with truncated=false.
+	truncated3, err := doccodec.ForEachJSONBounded(col, 64, 3, func(_ []byte, _ error) error { return nil }, func(_, _ []byte) error { return nil })
+	if err != nil || truncated3 {
+		t.Fatalf("ForEachJSONBounded(maxRows=3) truncated=%v err=%v, want false nil", truncated3, err)
+	}
 }

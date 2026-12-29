@@ -3928,14 +3928,165 @@ func TestDiscoverThreadMessages_SinglePassRepoSamplesCapsAndCorruption(t *testin
 	}
 	svc.SetMessageReadErrorHookForTest(nil)
 
-	// 6. Invalid discovery arguments fail closed with ErrInvalidThreadDiscovery.
-	if _, err := svc.DiscoverThreadMessages(ctx, MessageListOptions{}); !errors.Is(err, ErrInvalidThreadDiscovery) {
-		t.Fatalf("missing thread_id err = %v, want ErrInvalidThreadDiscovery", err)
+	// 6. Invalid discovery arguments (including unsupported message filters) fail closed with ErrInvalidThreadDiscovery.
+	badOpts := []MessageListOptions{
+		{},
+		{ThreadID: "disc-shared", Repo: "org/alpha"},
+		{ThreadID: "disc-shared", RepoEmptyOnly: true},
+		{ThreadID: "disc-shared", Offset: 1},
+		{ThreadID: "disc-shared", AgentID: "bob"},
+		{ThreadID: "disc-shared", Sender: "alice"},
+		{ThreadID: "disc-shared", Participant: "alice"},
+		{ThreadID: "disc-shared", BroadcastOnly: true},
+		{ThreadID: "disc-shared", TaskRef: "pr:1"},
+		{ThreadID: "disc-shared", Priority: "urgent"},
+		{ThreadID: "disc-shared", Query: "alpha"},
 	}
-	if _, err := svc.DiscoverThreadMessages(ctx, MessageListOptions{ThreadID: "disc-shared", Repo: "org/alpha"}); !errors.Is(err, ErrInvalidThreadDiscovery) {
-		t.Fatalf("repo+discover err = %v, want ErrInvalidThreadDiscovery", err)
+	for i, bad := range badOpts {
+		if _, err := svc.DiscoverThreadMessages(ctx, bad); !errors.Is(err, ErrInvalidThreadDiscovery) {
+			t.Fatalf("badOpts[%d] (%+v) err = %v, want ErrInvalidThreadDiscovery", i, bad, err)
+		}
 	}
-	if _, err := svc.DiscoverThreadMessages(ctx, MessageListOptions{ThreadID: "disc-shared", Offset: 1}); !errors.Is(err, ErrInvalidThreadDiscovery) {
-		t.Fatalf("offset+discover err = %v, want ErrInvalidThreadDiscovery", err)
+
+	// 7. Read-only / fallback discovery charges EVERY raw row (non-matching AND corrupt)
+	// against maxScanRows BEFORE materialization and marks RepoDiscoveryComplete=false.
+	dir := t.TempDir()
+	roBaseOpts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	roBaseOpts.BackgroundCheckpointInterval = -1
+	roBaseOpts.BackgroundCheckpointIdleDuration = -1
+	roBaseOpts.BackgroundIndexVacuumInterval = -1
+	be, closeBe, err := treedb.OpenBackendWithCachedLeafLog(roBaseOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	mgr := collections.NewCollectionManager(be)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: ColAgentMessages,
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+		},
+	}); err != nil {
+		_ = mgr.Close()
+		_ = closeBe()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	msgCol, err := mgr.OpenCollection(ColAgentMessages)
+	if err != nil {
+		_ = mgr.Close()
+		_ = closeBe()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	baseTS := base.Unix()
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("ro-disc-%02d", i)
+		th := "unrelated-thread"
+		if i == 5 {
+			th = "target-tail-thread"
+		}
+		doc := fmt.Sprintf(
+			`{"id":%q,"thread_id":%q,"from_agent_id":"alice","to_agent_id":"bob","repo":"org/tail","body":"msg","created_at":%d,"expires_at":%d}`,
+			id, th, baseTS+int64(i), baseTS+86400,
+		)
+		if _, err := doccodec.InsertJSON(msgCol, []byte(id), []byte(doc)); err != nil {
+			_ = mgr.Close()
+			_ = closeBe()
+			t.Fatalf("InsertJSON(%s): %v", id, err)
+		}
+	}
+	// Also insert a corrupt JSON legacy row (valid indexed fields, bad non-indexed field type)
+	// so opening writable reconciles indexes cleanly while backfill marks incomplete.
+	if _, err := doccodec.InsertJSON(msgCol, []byte("ro-disc-01-corrupt"), []byte(fmt.Sprintf(`{"id":"ro-disc-01-corrupt","created_at":%d,"ack_count":"not-an-int"}`, baseTS))); err != nil {
+		_ = mgr.Close()
+		_ = closeBe()
+		t.Fatalf("InsertJSON corrupt: %v", err)
+	}
+	if err := mgr.FlushAll(); err != nil {
+		_ = mgr.Close()
+		_ = closeBe()
+		t.Fatalf("FlushAll: %v", err)
+	}
+	if err := be.Checkpoint(); err != nil {
+		_ = mgr.Close()
+		_ = closeBe()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	_ = mgr.Close()
+	if err := closeBe(); err != nil {
+		t.Fatalf("closeBe: %v", err)
+	}
+
+	// 7a. Read-only fallback with maxScanRows=3 must stop after 3 raw rows (BEFORE reaching
+	// ro-disc-05) and NOT materialize rows past the budget.
+	roOpts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	roOpts.ReadOnly = true
+	roOpts.BackgroundCheckpointInterval = -1
+	roOpts.BackgroundCheckpointIdleDuration = -1
+	roOpts.BackgroundIndexVacuumInterval = -1
+	roBe, roClose, err := treedb.OpenBackendWithCachedLeafLog(roOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog ro: %v", err)
+	}
+	roMgr := collections.NewCollectionManager(roBe)
+	roSvc, err := OpenOnManager(roMgr, nil, true)
+	if err != nil {
+		_ = roMgr.Close()
+		_ = roClose()
+		t.Fatalf("OpenOnManager ro: %v", err)
+	}
+	roSvc.SetNowFunc(func() time.Time { return base.Add(time.Minute) })
+	roSvc.SetThreadDiscoveryCapsForTest(3, 64)
+	rawVisited := 0
+	doccodec.SetForEachRawTransformForTest(func(_ []byte, raw []byte) []byte {
+		rawVisited++
+		return raw
+	})
+	roDisc, err := roSvc.DiscoverThreadMessages(ctx, MessageListOptions{
+		ThreadID:       "target-tail-thread",
+		IncludeExpired: true,
+		Limit:          10,
+	})
+	doccodec.SetForEachRawTransformForTest(nil)
+	roSvc.Close()
+	_ = roMgr.Close()
+	_ = roClose()
+	if err != nil {
+		t.Fatalf("read-only bounded DiscoverThreadMessages: %v", err)
+	}
+	if rawVisited != 3 {
+		t.Fatalf("read-only fallback materialized %d raw rows, want exactly 3 (pre-filter budget)", rawVisited)
+	}
+	if roDisc.RepoDiscoveryComplete == nil || *roDisc.RepoDiscoveryComplete || !roDisc.HasMore {
+		t.Fatalf("expected truncated read-only discovery incomplete+has_more, got complete=%v has_more=%v", roDisc.RepoDiscoveryComplete, roDisc.HasMore)
+	}
+
+	// 7b. Writable reopen on the store containing ro-disc-01-corrupt sets
+	// recipientIDKeysBackfillIncomplete=true; even though thread_lower exists after
+	// OpenOnManager, DiscoverThreadMessages MUST NOT trust thread_lower as complete.
+	rwBe, rwClose, err := treedb.OpenBackendWithCachedLeafLog(roBaseOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog rw: %v", err)
+	}
+	defer func() { _ = rwClose() }()
+	rwMgr := collections.NewCollectionManager(rwBe)
+	defer func() { _ = rwMgr.Close() }()
+	rwSvc, err := OpenOnManager(rwMgr, nil, false)
+	if err != nil {
+		t.Fatalf("OpenOnManager rw: %v", err)
+	}
+	defer rwSvc.Close()
+	if !rwSvc.recipientIDKeysBackfillIncomplete.Load() {
+		t.Fatalf("expected recipientIDKeysBackfillIncomplete=true after corrupt legacy row")
+	}
+	rwSvc.SetNowFunc(func() time.Time { return base.Add(time.Minute) })
+	rwDisc, err := rwSvc.DiscoverThreadMessages(ctx, MessageListOptions{
+		ThreadID:       "target-tail-thread",
+		IncludeExpired: true,
+		Limit:          10,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverThreadMessages after incomplete backfill: %v", err)
+	}
+	if rwDisc.RepoDiscoveryComplete == nil || *rwDisc.RepoDiscoveryComplete {
+		t.Fatalf("expected RepoDiscoveryComplete=false after incomplete backfill, got %v", rwDisc.RepoDiscoveryComplete)
 	}
 }

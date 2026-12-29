@@ -1159,19 +1159,38 @@ func forEachDocWithMaterializePolicy(
 	onMaterializeErr func(id []byte, err error) error,
 	fn func(id, doc []byte) error,
 ) error {
-	var err error
+	_, err := forEachDocBoundedWithMaterializePolicy(col, 0, onMaterializeErr, fn)
+	return err
+}
+
+func forEachDocBoundedWithMaterializePolicy(
+	col *collections.Collection,
+	maxRows int,
+	onMaterializeErr func(id []byte, err error) error,
+	fn func(id, doc []byte) error,
+) (bool, error) {
+	var (
+		truncated bool
+		err       error
+	)
 	for attempt := 0; attempt < 16; attempt++ {
 		emitted := false
-		err = doccodec.ForEachJSONWithMaterializeError(col, 4096, onMaterializeErr, func(id, doc []byte) error {
+		truncated, err = doccodec.ForEachJSONBounded(col, 4096, maxRows, func(id []byte, mErr error) error {
+			emitted = true
+			if onMaterializeErr != nil {
+				return onMaterializeErr(id, mErr)
+			}
+			return mErr
+		}, func(id, doc []byte) error {
 			emitted = true
 			return fn(id, doc)
 		})
 		if err == nil || emitted || !isRetriableRootPublishErr(err) {
-			return err
+			return truncated, err
 		}
 		time.Sleep(time.Duration(1<<min(attempt, 6)) * time.Microsecond)
 	}
-	return err
+	return truncated, err
 }
 
 func retryBackoff(attempt int) time.Duration {
@@ -4129,6 +4148,15 @@ func (s *Service) DiscoverThreadMessages(ctx context.Context, opts MessageListOp
 	if strings.TrimSpace(opts.Repo) != "" || opts.RepoEmptyOnly {
 		return MessageListPage{}, fmt.Errorf("%w: repo and no_repo cannot be combined with discovery", ErrInvalidThreadDiscovery)
 	}
+	if strings.TrimSpace(opts.AgentID) != "" ||
+		strings.TrimSpace(opts.Sender) != "" ||
+		strings.TrimSpace(opts.Participant) != "" ||
+		opts.BroadcastOnly ||
+		strings.TrimSpace(opts.TaskRef) != "" ||
+		strings.TrimSpace(opts.Priority) != "" ||
+		strings.TrimSpace(opts.Query) != "" {
+		return MessageListPage{}, fmt.Errorf("%w: message filters (agent_id, sender, participant, broadcast, task_ref, priority, q) are not supported with discover_repos=true", ErrInvalidThreadDiscovery)
+	}
 	limit := opts.Limit
 	if limit <= 0 {
 		limit = 200
@@ -4217,7 +4245,10 @@ func (s *Service) DiscoverThreadMessages(ctx context.Context, opts MessageListOp
 	}
 
 	usedIndexed := false
-	if !s.readOnly && collectionHasIndex(s.msgCol, "thread_lower") {
+	// Only trust thread_lower as authoritative for complete discovery when the store
+	// is writable AND startup normalized-field backfill completed without skipping
+	// unreadable legacy rows.
+	if !s.readOnly && !s.recipientIDKeysBackfillIncomplete.Load() && collectionHasIndex(s.msgCol, "thread_lower") {
 		view, vErr := s.msgCol.OpenCollectionReadViewContext(ctx)
 		if vErr != nil {
 			s.mu.RUnlock()
@@ -4341,7 +4372,9 @@ func (s *Service) DiscoverThreadMessages(ctx context.Context, opts MessageListOp
 			complete = false
 			return nil
 		}
-		scanErr := forEachDocWithMaterializePolicy(s.msgCol, onMatErr, func(_ []byte, doc []byte) error {
+		// Enforce maxScanRows BEFORE materializing/decoding/filtering raw rows so an
+		// absent or rare thread on a read-only/unindexed store cannot scan unboundedly.
+		truncated, scanErr := forEachDocBoundedWithMaterializePolicy(s.msgCol, maxScanRows, onMatErr, func(_ []byte, doc []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -4353,15 +4386,11 @@ func (s *Service) DiscoverThreadMessages(ctx context.Context, opts MessageListOp
 			if !matches(rec) {
 				return nil
 			}
-			if matchedCount >= maxScanRows {
-				complete = false
-				return errStopThreadDiscover
-			}
 			recordMatch(rec)
 			return nil
 		})
-		if errors.Is(scanErr, errStopThreadDiscover) {
-			scanErr = nil
+		if truncated {
+			complete = false
 		}
 		if scanErr != nil {
 			s.mu.RUnlock()
