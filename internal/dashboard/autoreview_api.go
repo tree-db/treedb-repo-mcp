@@ -290,6 +290,11 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			Query:      queryFilter,
 			SinceUnix:  sinceUnix,
 		}
+		if rollupsOnly {
+			summaryFilter.PRNumber = prFilter
+			summaryFilter.HeadSHA = shaFilter
+			summaryFilter.Status = statusFilter
+		}
 		s, err := summarizeAutoReviews(st, summaryFilter)
 		if err != nil {
 			if isInvalidAutoReviewFilterErr(err) {

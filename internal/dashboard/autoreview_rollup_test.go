@@ -318,3 +318,131 @@ func TestDashboardAutoReviewsRollupsOnlySkipsListPage(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardAutoReviewsRollupsOnlyHonorsPRSHAStatusFilters(t *testing.T) {
+	tmp := t.TempDir()
+	cfg, err := config.DefaultConfig(filepath.Join(tmp, "repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+
+	reg := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl"),
+		DisableTracesDB: true,
+		AutoReview: &config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeShadow,
+			Allowlist: []string{"tree-db/*"},
+		},
+	}
+	md, err := daemon.NewMultiWithRegistry("", reg, []config.NamedRepoConfig{{Name: "tree-db/alpha", Config: cfg}}, "", "", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() { _ = md.Close() }()
+
+	st := md.AutoReviewStore()
+	now := time.Now().UTC().Truncate(time.Second)
+	seeds := []struct {
+		pr     int
+		sha    string
+		runner string
+		model  string
+		status string
+	}{
+		{pr: 31, sha: "aaaa3131" + strings.Repeat("0", 32), runner: "pi", model: "gpt-5", status: autoreview.StatusCompleted},
+		{pr: 32, sha: "bbbb3232" + strings.Repeat("0", 32), runner: "codex", model: "o3", status: autoreview.StatusFailed},
+	}
+	for i, sd := range seeds {
+		out, err := st.TryClaim("tree-db/alpha", sd.pr, sd.sha, autoreview.ClaimOptions{
+			Mode:   "shadow",
+			Runner: sd.runner,
+			Model:  sd.model,
+			Now:    now.Add(time.Duration(i+1) * time.Minute),
+		})
+		if err != nil || !out.Claimed {
+			t.Fatalf("seed %d TryClaim: claimed=%v err=%v", i, out.Claimed, err)
+		}
+		if _, err := st.MarkResult(out.Record.ID, autoreview.ResultUpdate{
+			Status: sd.status,
+			Now:    now.Add(time.Duration(i+1)*time.Minute + time.Second),
+		}); err != nil {
+			t.Fatalf("seed %d MarkResult: %v", i, err)
+		}
+	}
+
+	origList := listAutoReviewsPage
+	listCalls := 0
+	listAutoReviewsPage = func(store *autoreview.Store, filter autoreview.ListFilter) ([]autoreview.ReviewRecord, int, error) {
+		listCalls++
+		return origList(store, filter)
+	}
+	t.Cleanup(func() { listAutoReviewsPage = origList })
+
+	h := New(md)
+	type apiResp struct {
+		Items   []autoreview.ReviewRecord `json:"items"`
+		Total   int                       `json:"total"`
+		Offset  int                       `json:"offset"`
+		Limit   int                       `json:"limit"`
+		HasMore bool                      `json:"has_more"`
+		Counts  autoreview.ReviewCounts   `json:"counts"`
+		Rollups autoreview.ReviewSummary  `json:"rollups"`
+	}
+	get := func(path string) apiResp {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s, want 200", path, rec.Code, rec.Body.String())
+		}
+		var resp apiResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		return resp
+	}
+
+	// Matching pr, sha, and status filters in rollups_only mode narrow total/counts/rollups without calling ListPage.
+	if r := get("/api/auto-reviews?rollups_only=true&status=failed"); r.Total != 1 || r.Counts.Total != 1 || r.Counts.Failed != 1 || r.Counts.Completed != 0 || len(r.Rollups.ByRunnerModel) != 1 || r.Rollups.ByRunnerModel[0].Runner != "codex" || len(r.Items) != 0 || r.HasMore {
+		t.Fatalf("rollups_only status=failed unexpected: %+v", r)
+	}
+	if r := get("/api/auto-reviews?rollups_only=true&pr=31"); r.Total != 1 || r.Counts.Total != 1 || r.Counts.Completed != 1 || len(r.Rollups.ByRunnerModel) != 1 || r.Rollups.ByRunnerModel[0].Runner != "pi" {
+		t.Fatalf("rollups_only pr=31 unexpected: %+v", r)
+	}
+	if r := get("/api/auto-reviews?rollups_only=true&sha=aaaa31"); r.Total != 1 || r.Counts.Total != 1 || r.Counts.Completed != 1 || len(r.Rollups.ByRunnerModel) != 1 || r.Rollups.ByRunnerModel[0].Runner != "pi" {
+		t.Fatalf("rollups_only sha=aaaa31 unexpected: %+v", r)
+	}
+
+	// Nonmatching pr, sha, and status filters in rollups_only mode yield total=0 and empty rollups.
+	for _, p := range []string{
+		"/api/auto-reviews?rollups_only=true&status=shadow",
+		"/api/auto-reviews?rollups_only=true&pr=999",
+		"/api/auto-reviews?rollups_only=true&sha=deadbeef",
+		"/api/auto-reviews?rollups_only=true&pr=31&status=failed",
+	} {
+		r := get(p)
+		if r.Total != 0 || r.Counts.Total != 0 || len(r.Rollups.ByRunnerModel) != 0 || len(r.Items) != 0 || r.HasMore {
+			t.Fatalf("GET %s unexpected: %+v", p, r)
+		}
+	}
+	if listCalls != 0 {
+		t.Fatalf("listAutoReviewsPage called %d times across rollups_only requests, want 0", listCalls)
+	}
+
+	// Ordinary (non-rollups_only) list request still keeps counts independent of status while total honors status.
+	normal := get("/api/auto-reviews?status=failed")
+	if listCalls != 1 {
+		t.Fatalf("expected ordinary list request to call listAutoReviewsPage once, got %d", listCalls)
+	}
+	if normal.Total != 1 || len(normal.Items) != 1 || normal.Items[0].PRNumber != 32 {
+		t.Fatalf("ordinary status=failed list unexpected: %+v", normal)
+	}
+	if normal.Counts.Total != 2 || normal.Counts.Completed != 1 || normal.Counts.Failed != 1 {
+		t.Fatalf("ordinary list counts must stay independent of status filter: %+v", normal.Counts)
+	}
+}
