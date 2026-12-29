@@ -366,6 +366,40 @@ describe('shell state, api, formatters, and header model', () => {
     expect(store.getState().view).toBe('agents');
     expect(store.getState().params).toEqual({});
   });
+
+  test('store.patchRoute merges concurrent updates against live state and ignores view mismatch or null', () => {
+    const store = createStore(parseRoute('/dashboard', '?view=reviews&offset=50', ''));
+    const notifications: Record<string, unknown>[] = [];
+    store.subscribe((_st, changed) => notifications.push(changed));
+
+    // Back-to-back patches without an intermediate render read live state and preserve both edits.
+    store.patchRoute('reviews', (cur) => ({
+      repo: cur.repo,
+      search: 'timeout',
+      params: { ...cur.params },
+    }));
+    store.patchRoute('reviews', (cur) => ({
+      repo: cur.repo,
+      search: cur.search,
+      params: { ...cur.params, status: 'failed' },
+    }));
+    expect(store.getState().search).toBe('timeout');
+    expect(store.getState().params).toEqual({ offset: '50', status: 'failed' });
+    expect(notifications).toHaveLength(2);
+
+    // Returning null/void is a no-op without notifications.
+    store.patchRoute('reviews', () => null);
+    store.patchRoute('reviews', () => undefined);
+    expect(notifications).toHaveLength(2);
+
+    // Delayed patch for a view the user has left must not run updater or navigate back.
+    store.navigate('agents');
+    const staleUpdater = vi.fn(() => ({ search: 'stale', params: { status: 'completed' } }));
+    store.patchRoute('reviews', staleUpdater);
+    expect(staleUpdater).not.toHaveBeenCalled();
+    expect(store.getState().view).toBe('agents');
+    expect(store.getState().params).toEqual({});
+  });
 });
 
 describe('AppShell React SPA', () => {
@@ -938,6 +972,67 @@ describe('AppShell React SPA', () => {
     } finally {
       HTMLElement.prototype.scrollIntoView = origScroll;
     }
+  });
+
+  test('AppShell wires ui.patchRoute and ui.setSearch cleanly to live store state', async () => {
+    let capturedFrame: any = null;
+    const onSearchSpy = vi.fn();
+    const fake = makeFakeFetch();
+    globalThis.fetch = fake.mock as unknown as typeof fetch;
+
+    history.replaceState(null, '', '/dashboard?view=reviews');
+    await act(async () => {
+      root = createRoot(container);
+      root.render(
+        <AppShell
+          pageLoaders={{
+            reviews: async () => ({
+              default: {
+                id: 'reviews',
+                title: 'Reviews',
+                mount(frame) { capturedFrame = frame; },
+                async refresh(frame) { capturedFrame = frame; },
+                look(frame) { capturedFrame = frame; },
+                onOverview(frame) { capturedFrame = frame; },
+                onSearch(frame) { capturedFrame = frame; onSearchSpy(frame.state.search); },
+                unmount() {},
+              },
+            }),
+          }}
+        />,
+      );
+    });
+    for (let i = 0; i < 40; i += 1) {
+      if (capturedFrame && document.getElementById('viewRoot')?.getAttribute('aria-busy') === 'false') break;
+      await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+    }
+    expect(capturedFrame).not.toBeNull();
+
+    // Concurrent patchRoute calls through Frame.ui merge against live store state.
+    await act(async () => {
+      capturedFrame.ui.patchRoute('reviews', (cur: any) => ({
+        repo: 'tree-db/treedb',
+        search: cur.search,
+        params: { ...cur.params, status: 'failed' },
+      }));
+      capturedFrame.ui.patchRoute('reviews', (cur: any) => ({
+        repo: cur.repo,
+        search: cur.search,
+        params: { ...cur.params, since: '7d' },
+      }));
+    });
+    expect(location.search).toContain('repo=tree-db%2Ftreedb');
+    expect(location.search).toContain('status=failed');
+    expect(location.search).toContain('since=7d');
+
+    // ui.setSearch updates globalSearch & triggers lightweight onSearch without refetching /api/overview.
+    const ovBefore = fake.getOverviewCalls();
+    await act(async () => {
+      capturedFrame.ui.setSearch('timeout');
+    });
+    expect((document.getElementById('globalSearch') as HTMLInputElement).value).toBe('timeout');
+    expect(onSearchSpy).toHaveBeenLastCalledWith('timeout');
+    expect(fake.getOverviewCalls()).toBe(ovBefore);
   });
 
   test('zero legacy app-alias externals remain in web/dashboard config or source', () => {

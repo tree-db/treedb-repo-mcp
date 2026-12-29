@@ -1394,3 +1394,91 @@ func TestStore_ListPagePaginationAndFilters(t *testing.T) {
 		t.Fatalf("Summarize empty must have non-nil empty ByRunnerModel: %+v", sumEmpty)
 	}
 }
+
+func TestStore_ListPageAndSummarize_EmptyModel(t *testing.T) {
+	t.Parallel()
+
+	st, err := autoreview.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	t0 := time.Date(2026, 12, 29, 1, 0, 0, 0, time.UTC)
+	type seed struct {
+		pr     int
+		sha    string
+		runner string
+		model  string
+		status string
+	}
+	seeds := []seed{
+		{pr: 1, sha: strings.Repeat("1", 40), runner: "pi", model: "", status: autoreview.StatusCompleted},
+		{pr: 2, sha: strings.Repeat("2", 40), runner: "pi", model: "gpt-5", status: autoreview.StatusCompleted},
+		{pr: 3, sha: strings.Repeat("3", 40), runner: "", model: "", status: autoreview.StatusFailed},
+		{pr: 4, sha: strings.Repeat("4", 40), runner: "codex", model: "o3", status: autoreview.StatusShadow},
+	}
+	for i, sd := range seeds {
+		out, err := st.TryClaim("tree-db/alpha", sd.pr, sd.sha, autoreview.ClaimOptions{
+			Mode:   "shadow",
+			Runner: sd.runner,
+			Model:  sd.model,
+			Now:    t0.Add(time.Duration(i+1) * time.Minute),
+		})
+		if err != nil || !out.Claimed {
+			t.Fatalf("seed %d TryClaim: claimed=%v err=%v", i, out.Claimed, err)
+		}
+		if _, err := st.MarkResult(out.Record.ID, autoreview.ResultUpdate{
+			Status: sd.status,
+			Now:    t0.Add(time.Duration(i+1)*time.Minute + time.Second),
+		}); err != nil {
+			t.Fatalf("seed %d MarkResult: %v", i, err)
+		}
+	}
+
+	// EmptyModel=true without runner matches ONLY records with blank model (PR #3 and PR #1).
+	emptyAll, totEmptyAll, err := st.ListPage(autoreview.ListFilter{EmptyModel: true})
+	if err != nil || totEmptyAll != 2 || len(emptyAll) != 2 || emptyAll[0].PRNumber != 3 || emptyAll[1].PRNumber != 1 {
+		t.Fatalf("ListPage(EmptyModel=true) = len=%d total=%d items=%+v err=%v", len(emptyAll), totEmptyAll, emptyAll, err)
+	}
+	sumEmptyAll, err := st.Summarize(autoreview.ListFilter{EmptyModel: true})
+	if err != nil || sumEmptyAll.Counts.Total != 2 || sumEmptyAll.Counts.Completed != 1 || sumEmptyAll.Counts.Failed != 1 {
+		t.Fatalf("Summarize(EmptyModel=true) = %+v err=%v", sumEmptyAll, err)
+	}
+
+	// Runner="pi" + EmptyModel=true matches ONLY (pi, "") (PR #1).
+	piEmpty, totPiEmpty, err := st.ListPage(autoreview.ListFilter{Runner: "pi", EmptyModel: true})
+	if err != nil || totPiEmpty != 1 || len(piEmpty) != 1 || piEmpty[0].PRNumber != 1 {
+		t.Fatalf("ListPage(Runner=pi, EmptyModel=true) = len=%d total=%d items=%+v err=%v", len(piEmpty), totPiEmpty, piEmpty, err)
+	}
+	sumPiEmpty, err := st.Summarize(autoreview.ListFilter{Runner: "pi", EmptyModel: true})
+	if err != nil || sumPiEmpty.Counts.Total != 1 || len(sumPiEmpty.ByRunnerModel) != 1 || sumPiEmpty.ByRunnerModel[0].Model != "" {
+		t.Fatalf("Summarize(Runner=pi, EmptyModel=true) = %+v err=%v", sumPiEmpty, err)
+	}
+
+	// Runner="pi" with EmptyModel=false and Model="" matches ALL models for pi (PR #2 and PR #1).
+	piAll, totPiAll, err := st.ListPage(autoreview.ListFilter{Runner: "pi"})
+	if err != nil || totPiAll != 2 || len(piAll) != 2 || piAll[0].PRNumber != 2 || piAll[1].PRNumber != 1 {
+		t.Fatalf("ListPage(Runner=pi) = len=%d total=%d items=%+v err=%v", len(piAll), totPiAll, piAll, err)
+	}
+	sumPiAll, err := st.Summarize(autoreview.ListFilter{Runner: "pi"})
+	if err != nil || sumPiAll.Counts.Total != 2 || len(sumPiAll.ByRunnerModel) != 2 {
+		t.Fatalf("Summarize(Runner=pi) = %+v err=%v", sumPiAll, err)
+	}
+
+	// Combining non-empty Model with EmptyModel=true returns ErrInvalidFilter on both ListPage and Summarize.
+	if _, _, err := st.ListPage(autoreview.ListFilter{Model: "gpt-5", EmptyModel: true}); !errors.Is(err, autoreview.ErrInvalidFilter) {
+		t.Fatalf("ListPage(Model+EmptyModel) err = %v, want ErrInvalidFilter", err)
+	}
+	if _, err := st.Summarize(autoreview.ListFilter{Model: "gpt-5", EmptyModel: true}); !errors.Is(err, autoreview.ErrInvalidFilter) {
+		t.Fatalf("Summarize(Model+EmptyModel) err = %v, want ErrInvalidFilter", err)
+	}
+
+	// Invalid repo filter also wraps ErrInvalidFilter on both ListPage and Summarize.
+	if _, _, err := st.ListPage(autoreview.ListFilter{Repo: "https://github.com/"}); !errors.Is(err, autoreview.ErrInvalidFilter) {
+		t.Fatalf("ListPage(invalid repo) err = %v, want ErrInvalidFilter", err)
+	}
+	if _, err := st.Summarize(autoreview.ListFilter{Repo: "https://github.com/"}); !errors.Is(err, autoreview.ErrInvalidFilter) {
+		t.Fatalf("Summarize(invalid repo) err = %v, want ErrInvalidFilter", err)
+	}
+}

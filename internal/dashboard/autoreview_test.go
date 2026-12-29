@@ -439,3 +439,148 @@ func TestDashboardAutoReviewsPaginationAndFilters(t *testing.T) {
 		t.Fatalf("closed store status=%d body=%s, want 500", recClosed.Code, recClosed.Body.String())
 	}
 }
+
+func TestDashboardAutoReviewsRollupsOnlyAndEmptyModel(t *testing.T) {
+	tmp := t.TempDir()
+	cfg, err := config.DefaultConfig(filepath.Join(tmp, "repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+
+	reg := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl"),
+		DisableTracesDB: true,
+		AutoReview: &config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeShadow,
+			Allowlist: []string{"tree-db/*"},
+		},
+	}
+	md, err := daemon.NewMultiWithRegistry("", reg, []config.NamedRepoConfig{{Name: "tree-db/alpha", Config: cfg}}, "", "", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() { _ = md.Close() }()
+
+	st := md.AutoReviewStore()
+	now := time.Now().UTC().Truncate(time.Second)
+	seeds := []struct {
+		pr     int
+		sha    string
+		runner string
+		model  string
+		status string
+	}{
+		{pr: 10, sha: strings.Repeat("a", 40), runner: "pi", model: "", status: autoreview.StatusCompleted},
+		{pr: 11, sha: strings.Repeat("b", 40), runner: "pi", model: "gpt-5", status: autoreview.StatusCompleted},
+		{pr: 12, sha: strings.Repeat("c", 40), runner: "", model: "", status: autoreview.StatusFailed},
+		{pr: 13, sha: strings.Repeat("d", 40), runner: "codex", model: "o3", status: autoreview.StatusShadow},
+	}
+	for i, sd := range seeds {
+		out, err := st.TryClaim("tree-db/alpha", sd.pr, sd.sha, autoreview.ClaimOptions{
+			Mode:   "shadow",
+			Runner: sd.runner,
+			Model:  sd.model,
+			Now:    now.Add(time.Duration(i+1) * time.Minute),
+		})
+		if err != nil || !out.Claimed {
+			t.Fatalf("seed %d TryClaim: claimed=%v err=%v", i, out.Claimed, err)
+		}
+		if _, err := st.MarkResult(out.Record.ID, autoreview.ResultUpdate{
+			Status: sd.status,
+			Now:    now.Add(time.Duration(i+1)*time.Minute + time.Second),
+		}); err != nil {
+			t.Fatalf("seed %d MarkResult: %v", i, err)
+		}
+	}
+
+	h := dashboard.New(md)
+	type apiResp struct {
+		Total            int                       `json:"total"`
+		Offset           int                       `json:"offset"`
+		Limit            int                       `json:"limit"`
+		HasMore          bool                      `json:"has_more"`
+		RollupsAvailable bool                      `json:"rollups_available"`
+		Counts           autoreview.ReviewCounts   `json:"counts"`
+		Rollups          autoreview.ReviewSummary  `json:"rollups"`
+		Items            []autoreview.ReviewRecord `json:"items"`
+	}
+	get := func(path string) apiResp {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		var resp apiResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal %s: %v", path, err)
+		}
+		return resp
+	}
+
+	// rollups_only=true / 1 returns summary & total with empty items, limit=0, offset=0, has_more=false.
+	for _, p := range []string{"/api/auto-reviews?rollups_only=true&limit=2&offset=1", "/api/auto-reviews?rollups_only=1"} {
+		r := get(p)
+		if !r.RollupsAvailable || r.Total != 4 || r.Offset != 0 || r.Limit != 0 || r.HasMore || len(r.Items) != 0 || len(r.Rollups.ByRunnerModel) != 4 {
+			t.Fatalf("GET %s unexpected: %+v", p, r)
+		}
+	}
+	// rollups_only=false / 0 behaves as normal list request.
+	if r := get("/api/auto-reviews?rollups_only=false&limit=2"); r.Total != 4 || r.Limit != 2 || !r.HasMore || len(r.Items) != 2 {
+		t.Fatalf("rollups_only=false unexpected: %+v", r)
+	}
+	if r := get("/api/auto-reviews?rollups_only=0&limit=2"); r.Total != 4 || r.Limit != 2 || !r.HasMore || len(r.Items) != 2 {
+		t.Fatalf("rollups_only=0 unexpected: %+v", r)
+	}
+
+	// Blank-model filtering via empty_model=1, empty_model=true, and explicit blank model=.
+	for _, p := range []string{
+		"/api/auto-reviews?empty_model=1",
+		"/api/auto-reviews?empty_model=true",
+		"/api/auto-reviews?model=",
+	} {
+		r := get(p)
+		if r.Total != 2 || len(r.Items) != 2 || r.Items[0].PRNumber != 12 || r.Items[1].PRNumber != 10 || r.Counts.Total != 2 {
+			t.Fatalf("GET %s unexpected: %+v", p, r)
+		}
+	}
+	// Runner + empty_model=1 matches ONLY (pi, ""), whereas runner=pi alone matches all models for pi.
+	if r := get("/api/auto-reviews?runner=pi&empty_model=1"); r.Total != 1 || len(r.Items) != 1 || r.Items[0].PRNumber != 10 || r.Counts.Total != 1 {
+		t.Fatalf("runner=pi&empty_model=1 unexpected: %+v", r)
+	}
+	if r := get("/api/auto-reviews?runner=pi&model="); r.Total != 1 || len(r.Items) != 1 || r.Items[0].PRNumber != 10 {
+		t.Fatalf("runner=pi&model= unexpected: %+v", r)
+	}
+	if r := get("/api/auto-reviews?runner=pi"); r.Total != 2 || len(r.Items) != 2 || r.Items[0].PRNumber != 11 || r.Items[1].PRNumber != 10 || r.Counts.Total != 2 {
+		t.Fatalf("runner=pi unexpected: %+v", r)
+	}
+	// Explicit non-empty model with empty_model=0 is valid.
+	if r := get("/api/auto-reviews?runner=pi&model=gpt-5&empty_model=0"); r.Total != 1 || len(r.Items) != 1 || r.Items[0].PRNumber != 11 {
+		t.Fatalf("runner=pi&model=gpt-5&empty_model=0 unexpected: %+v", r)
+	}
+
+	// Invalid rollups_only, invalid empty_model, and contradictory model+empty_model return 400.
+	for _, badPath := range []string{
+		"/api/auto-reviews?rollups_only=yes",
+		"/api/auto-reviews?rollups_only=2",
+		"/api/auto-reviews?empty_model=yes",
+		"/api/auto-reviews?empty_model=2",
+		"/api/auto-reviews?model=gpt-5&empty_model=1",
+		"/api/auto-reviews?model=gpt-5&empty_model=true",
+		"/api/auto-reviews?rollups_only=true&model=gpt-5&empty_model=1",
+		"/api/auto-reviews?rollups_only=true&pr=0",
+		"/api/auto-reviews?rollups_only=true&since=bogus",
+	} {
+		req := httptest.NewRequest(http.MethodGet, badPath, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s status=%d body=%s, want 400", badPath, rec.Code, rec.Body.String())
+		}
+	}
+}

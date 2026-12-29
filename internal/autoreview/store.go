@@ -46,6 +46,7 @@ var (
 	ErrStoreClosed     = errors.New("autoreview: store is closed")
 	ErrReviewNotFound  = errors.New("autoreview: review record not found")
 	ErrClaimSuperseded = errors.New("autoreview: review claim superseded")
+	ErrInvalidFilter   = errors.New("autoreview: invalid filter")
 )
 
 var claimTokenSeq atomic.Uint64
@@ -187,16 +188,17 @@ type ResultUpdate struct {
 
 // ListFilter filters List/ListPage/Summarize queries using TreeDB secondary indexes where available.
 type ListFilter struct {
-	Repo      string
-	PRNumber  int
-	HeadSHA   string // exact match when len == 40, case-insensitive prefix match when len < 40
-	Status    string
-	Runner    string
-	Model     string
-	Query     string // case-insensitive substring match across repo, PR #, title, head/base SHA, summary, error, runner, model
-	SinceUnix int64
-	Offset    int
-	Limit     int
+	Repo       string
+	PRNumber   int
+	HeadSHA    string // exact match when len == 40, case-insensitive prefix match when len < 40
+	Status     string
+	Runner     string
+	Model      string
+	EmptyModel bool
+	Query      string // case-insensitive substring match across repo, PR #, title, head/base SHA, summary, error, runner, model
+	SinceUnix  int64
+	Offset     int
+	Limit      int
 }
 
 type metaRecord struct {
@@ -1127,6 +1129,7 @@ type compiledListFilter struct {
 	wantSHA    string
 	wantRunner string
 	wantModel  string
+	emptyModel bool
 	wantQuery  string
 	prNumber   int
 	sinceUnix  int64
@@ -1136,14 +1139,19 @@ func compileListFilter(filter ListFilter) (compiledListFilter, error) {
 	wantRepoRaw := strings.TrimSpace(filter.Repo)
 	wantRepo := NormalizeRepoPattern(wantRepoRaw)
 	if wantRepoRaw != "" && wantRepo == "" {
-		return compiledListFilter{}, fmt.Errorf("autoreview: invalid repo filter %q", filter.Repo)
+		return compiledListFilter{}, fmt.Errorf("%w: invalid repo filter %q", ErrInvalidFilter, filter.Repo)
+	}
+	wantModel := strings.ToLower(strings.TrimSpace(filter.Model))
+	if wantModel != "" && filter.EmptyModel {
+		return compiledListFilter{}, fmt.Errorf("%w: invalid model filter: cannot combine model with empty_model", ErrInvalidFilter)
 	}
 	return compiledListFilter{
 		wantRepo:   wantRepo,
 		wantStatus: strings.ToLower(strings.TrimSpace(filter.Status)),
 		wantSHA:    strings.ToLower(strings.TrimSpace(filter.HeadSHA)),
 		wantRunner: strings.ToLower(strings.TrimSpace(filter.Runner)),
-		wantModel:  strings.ToLower(strings.TrimSpace(filter.Model)),
+		wantModel:  wantModel,
+		emptyModel: filter.EmptyModel,
 		wantQuery:  strings.ToLower(strings.TrimSpace(filter.Query)),
 		prNumber:   filter.PRNumber,
 		sinceUnix:  filter.SinceUnix,
@@ -1173,7 +1181,11 @@ func (f compiledListFilter) matches(rec ReviewRecord) bool {
 	if f.wantRunner != "" && strings.ToLower(strings.TrimSpace(rec.Runner)) != f.wantRunner {
 		return false
 	}
-	if f.wantModel != "" && strings.ToLower(strings.TrimSpace(rec.Model)) != f.wantModel {
+	if f.emptyModel {
+		if strings.TrimSpace(rec.Model) != "" {
+			return false
+		}
+	} else if f.wantModel != "" && strings.ToLower(strings.TrimSpace(rec.Model)) != f.wantModel {
 		return false
 	}
 	if f.sinceUnix > 0 && rec.CreatedAt < f.sinceUnix {

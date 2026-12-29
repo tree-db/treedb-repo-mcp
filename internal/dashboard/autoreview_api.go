@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -18,8 +19,41 @@ import (
 
 const maxAutoReviewRunBodyBytes = 64 * 1024
 
+var listAutoReviewsPage = func(st *autoreview.Store, filter autoreview.ListFilter) ([]autoreview.ReviewRecord, int, error) {
+	return st.ListPage(filter)
+}
+
 var summarizeAutoReviews = func(st *autoreview.Store, filter autoreview.ListFilter) (autoreview.ReviewSummary, error) {
 	return st.Summarize(filter)
+}
+
+func parseAutoReviewBoolQuery(q url.Values, key string) (bool, bool) {
+	if !q.Has(key) {
+		return false, true
+	}
+	vals := q[key]
+	if len(vals) != 1 {
+		return false, false
+	}
+	switch strings.ToLower(strings.TrimSpace(vals[0])) {
+	case "false", "0":
+		return false, true
+	case "true", "1":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+func isInvalidAutoReviewFilterErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, autoreview.ErrInvalidFilter) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "invalid repo filter") || strings.Contains(lower, "invalid model filter")
 }
 
 func writeAutoReviewError(w http.ResponseWriter, status int, msg string) {
@@ -112,7 +146,73 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		writeAutoReviewError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeAutoReviewError(w, http.StatusBadRequest, "invalid query string")
+		return
+	}
+	if len(q["model"]) > 1 {
+		writeAutoReviewError(w, http.StatusBadRequest, "invalid model filter: duplicate model parameter")
+		return
+	}
+	repoFilter := strings.TrimSpace(q.Get("repo"))
+	statusFilter := strings.TrimSpace(q.Get("status"))
+	shaFilter := strings.TrimSpace(q.Get("sha"))
+	runnerFilter := strings.TrimSpace(q.Get("runner"))
+	modelFilter := strings.TrimSpace(q.Get("model"))
+	queryFilter := strings.TrimSpace(q.Get("q"))
+
+	rollupsOnly, ok := parseAutoReviewBoolQuery(q, "rollups_only")
+	if !ok {
+		writeAutoReviewError(w, http.StatusBadRequest, "rollups_only must be a boolean (true, false, 1, or 0)")
+		return
+	}
+	emptyModel, ok := parseAutoReviewBoolQuery(q, "empty_model")
+	if !ok {
+		writeAutoReviewError(w, http.StatusBadRequest, "empty_model must be a boolean (true, false, 1, or 0)")
+		return
+	}
+	if q.Has("model") && modelFilter == "" {
+		if q.Has("empty_model") && !emptyModel {
+			writeAutoReviewError(w, http.StatusBadRequest, "invalid model filter: blank model conflicts with empty_model=false")
+			return
+		}
+		emptyModel = true
+	}
+	if modelFilter != "" && emptyModel {
+		writeAutoReviewError(w, http.StatusBadRequest, "invalid model filter: cannot combine model with empty_model")
+		return
+	}
+	if repoFilter != "" && autoreview.NormalizeRepoPattern(repoFilter) == "" {
+		writeAutoReviewError(w, http.StatusBadRequest, "invalid repo filter")
+		return
+	}
+
+	var prFilter int
+	if rawPR := strings.TrimSpace(q.Get("pr")); rawPR != "" {
+		v, err := strconv.Atoi(rawPR)
+		if err != nil || v <= 0 {
+			writeAutoReviewError(w, http.StatusBadRequest, "pr must be a positive integer")
+			return
+		}
+		prFilter = v
+	}
+	var sinceUnix int64
+	if rawSince := strings.TrimSpace(q.Get("since")); rawSince != "" {
+		v, ok := parseSinceParam(rawSince, time.Now().UTC())
+		if !ok {
+			writeAutoReviewError(w, http.StatusBadRequest, "invalid since parameter (want unix seconds or duration like 24h, 7d, 30d)")
+			return
+		}
+		sinceUnix = v
+	}
+
 	if h == nil || h.md == nil {
+		nilLimit := 50
+		if rollupsOnly {
+			nilLimit = 0
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"enabled":              false,
 			"quota_paused":         false,
@@ -132,7 +232,7 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			"items":                []autoreview.ReviewRecord{},
 			"total":                0,
 			"offset":               0,
-			"limit":                50,
+			"limit":                nilLimit,
 			"has_more":             false,
 		})
 		return
@@ -144,44 +244,25 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 	if mgr != nil {
 		quotaSnap = mgr.StatusSnapshot()
 	}
-	q := r.URL.Query()
-	repoFilter := strings.TrimSpace(q.Get("repo"))
-	statusFilter := strings.TrimSpace(q.Get("status"))
-	shaFilter := strings.TrimSpace(q.Get("sha"))
-	runnerFilter := strings.TrimSpace(q.Get("runner"))
-	modelFilter := strings.TrimSpace(q.Get("model"))
-	queryFilter := strings.TrimSpace(q.Get("q"))
-	var prFilter int
-	if rawPR := strings.TrimSpace(q.Get("pr")); rawPR != "" {
-		v, err := strconv.Atoi(rawPR)
-		if err != nil || v <= 0 {
-			writeAutoReviewError(w, http.StatusBadRequest, "pr must be a positive integer")
-			return
-		}
-		prFilter = v
-	}
-	var sinceUnix int64
-	if rawSince := strings.TrimSpace(q.Get("since")); rawSince != "" {
-		v, ok := parseSinceParam(rawSince, time.Now().UTC())
-		if !ok {
-			writeAutoReviewError(w, http.StatusBadRequest, "invalid since parameter (want unix seconds or duration like 24h, 7d, 30d)")
-			return
-		}
-		sinceUnix = v
-	}
+
 	limit := 50
-	if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
-		if v, err := strconv.Atoi(rawLim); err == nil && v > 0 {
-			limit = v
-		}
-	}
-	if limit > 200 {
-		limit = 200
-	}
 	offset := 0
-	if rawOff := strings.TrimSpace(q.Get("offset")); rawOff != "" {
-		if v, err := strconv.Atoi(rawOff); err == nil && v >= 0 {
-			offset = v
+	if rollupsOnly {
+		limit = 0
+		offset = 0
+	} else {
+		if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
+			if v, err := strconv.Atoi(rawLim); err == nil && v > 0 {
+				limit = v
+			}
+		}
+		if limit > 200 {
+			limit = 200
+		}
+		if rawOff := strings.TrimSpace(q.Get("offset")); rawOff != "" {
+			if v, err := strconv.Atoi(rawOff); err == nil && v >= 0 {
+				offset = v
+			}
 		}
 	}
 
@@ -193,41 +274,50 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		ByRunnerModel: []autoreview.RunnerModelRollup{},
 	}
 	if st := h.md.AutoReviewStore(); st != nil {
-		listFilter := autoreview.ListFilter{
-			Repo:      repoFilter,
-			PRNumber:  prFilter,
-			HeadSHA:   shaFilter,
-			Status:    statusFilter,
-			Runner:    runnerFilter,
-			Model:     modelFilter,
-			Query:     queryFilter,
-			SinceUnix: sinceUnix,
-			Offset:    offset,
-			Limit:     limit,
-		}
-		list, tot, err := st.ListPage(listFilter)
-		if err != nil {
-			status := http.StatusInternalServerError
-			if strings.Contains(strings.ToLower(err.Error()), "invalid repo filter") {
-				status = http.StatusBadRequest
+		if !rollupsOnly {
+			listFilter := autoreview.ListFilter{
+				Repo:       repoFilter,
+				PRNumber:   prFilter,
+				HeadSHA:    shaFilter,
+				Status:     statusFilter,
+				Runner:     runnerFilter,
+				Model:      modelFilter,
+				EmptyModel: emptyModel,
+				Query:      queryFilter,
+				SinceUnix:  sinceUnix,
+				Offset:     offset,
+				Limit:      limit,
 			}
-			writeAutoReviewError(w, status, err.Error())
-			return
-		}
-		total = tot
-		if list != nil {
-			items = list
+			list, tot, err := listAutoReviewsPage(st, listFilter)
+			if err != nil {
+				status := http.StatusInternalServerError
+				if isInvalidAutoReviewFilterErr(err) {
+					status = http.StatusBadRequest
+				}
+				writeAutoReviewError(w, status, err.Error())
+				return
+			}
+			total = tot
+			if list != nil {
+				items = list
+			}
 		}
 		summaryFilter := autoreview.ListFilter{
-			Repo:      repoFilter,
-			Runner:    runnerFilter,
-			Model:     modelFilter,
-			Query:     queryFilter,
-			SinceUnix: sinceUnix,
+			Repo:       repoFilter,
+			Runner:     runnerFilter,
+			Model:      modelFilter,
+			EmptyModel: emptyModel,
+			Query:      queryFilter,
+			SinceUnix:  sinceUnix,
+		}
+		if rollupsOnly {
+			summaryFilter.PRNumber = prFilter
+			summaryFilter.HeadSHA = shaFilter
+			summaryFilter.Status = statusFilter
 		}
 		s, err := summarizeAutoReviews(st, summaryFilter)
 		if err != nil {
-			if strings.Contains(strings.ToLower(err.Error()), "invalid repo filter") {
+			if isInvalidAutoReviewFilterErr(err) {
 				writeAutoReviewError(w, http.StatusBadRequest, err.Error())
 				return
 			}
@@ -239,9 +329,12 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			if summary.ByRunnerModel == nil {
 				summary.ByRunnerModel = []autoreview.RunnerModelRollup{}
 			}
+			if rollupsOnly {
+				total = summary.Counts.Total
+			}
 		}
 	}
-	hasMore := offset+len(items) < total
+	hasMore := !rollupsOnly && offset+len(items) < total
 	allowlist := cfg.Allowlist
 	if allowlist == nil {
 		allowlist = []string{}

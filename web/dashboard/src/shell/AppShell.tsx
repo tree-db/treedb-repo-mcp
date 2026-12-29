@@ -260,6 +260,19 @@ export function AppShell({ pageLoaders, onReload }: AppShellProps = {}) {
     scrollToAnchor();
   }, [store, scrollToAnchor]);
 
+  const patchRoute = useCallback((view: string, updater: (current: Frame['state']) => Place | null | void) => {
+    let applied = false;
+    store.patchRoute(view, (current) => {
+      const next = updater(current);
+      if (next) {
+        applied = true;
+        anchorPendingRef.current = true;
+      }
+      return next;
+    });
+    if (applied) scrollToAnchor();
+  }, [store, scrollToAnchor]);
+
   const buildOverviewPath = useCallback((fresh = false) => {
     const st = store.getState();
     const sp = new URLSearchParams();
@@ -281,7 +294,9 @@ export function AppShell({ pageLoaders, onReload }: AppShellProps = {}) {
         emitToast,
         setSearchSummary,
         setSubview: (sub) => store.setSubview(sub),
+        setSearch: (q) => store.setSearch(q),
         navigate,
+        patchRoute,
         setTraceParams: (traceId, patch) => store.setTraceParams(traceId, patch),
         refresh: () => void pollRef.current?.runNow(),
         refreshOverview: () => refreshOverviewRef.current(activeControllerRef.current?.signal),
@@ -289,7 +304,7 @@ export function AppShell({ pageLoaders, onReload }: AppShellProps = {}) {
       renderInShell: renderInShell ?? activePageRef.current?.renderInShell,
       outletHost: resolvedHost,
     };
-  }, [store, emitToast, setSearchSummary, navigate]);
+  }, [store, emitToast, setSearchSummary, navigate, patchRoute]);
 
   const refreshOverviewRef = useRef<(signal?: AbortSignal, fresh?: boolean) => Promise<unknown>>(async () => null);
   refreshOverviewRef.current = async (signal?: AbortSignal, fresh = false) => {

@@ -52,6 +52,7 @@ export interface DashboardStore {
   getState(): DashboardState;
   update(patch: Partial<DashboardState>): DashboardState;
   navigate(view: string, opts?: NavigateOptions): DashboardState;
+  patchRoute(view: string, updater: (current: DashboardRoute) => NavigateOptions | null | void): DashboardState;
   restore(route: DashboardRoute): DashboardState;
   setTraceParams(traceId: string, patch: Record<string, string>): boolean;
   setSubview(subview: string): DashboardState;
@@ -251,6 +252,16 @@ export function createStore(initial: Partial<DashboardState> = {}): DashboardSto
     return update(nextPatch);
   }
 
+  function patchRoute(
+    view: string,
+    updater: (current: DashboardRoute) => NavigateOptions | null | void,
+  ): DashboardState {
+    if (state.view !== view) return getState();
+    const next = updater(getState());
+    if (!next) return getState();
+    return navigate(view, next);
+  }
+
   // Follow the address bar after Back or Forward, with a single notification.
   function restore(route: DashboardRoute): DashboardState {
     const visible = isViewVisibleInMode(route.view, state.mode);
@@ -334,6 +345,7 @@ export function createStore(initial: Partial<DashboardState> = {}): DashboardSto
     getState,
     update,
     navigate,
+    patchRoute,
     restore,
     setTraceParams,
     setSubview,
