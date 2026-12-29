@@ -346,9 +346,11 @@ function FeedCard({
 
 interface ReplyDraftEntry {
   id: number;
+  rev: number;
   body: string;
   priority: string;
   toOverride: string | null;
+  autoTo: string | null;
 }
 
 interface ThreadPanelProps {
@@ -365,9 +367,9 @@ interface ThreadPanelProps {
   canPin?: boolean;
   canReply?: boolean;
   initialReplyDraft?: ReplyDraftEntry;
-  clearedReplyDraft?: { key: string; draftId: number; body: string; seq: number } | null;
-  onReplyDraftChange?: (draft: { body: string; priority: string; toOverride: string | null }) => number;
-  onReplyDraftClear?: (submittedDraftId: number, submittedBody: string) => void;
+  clearedReplyDraft?: { key: string; draftId: number; draftRev: number; body: string; seq: number } | null;
+  onReplyDraftChange?: (draft: { body: string; priority: string; toOverride: string | null; autoTo: string | null }) => { id: number; rev: number };
+  onReplyDraftClear?: (submittedDraftId: number, submittedDraftRev: number, submittedBody: string) => void;
   agentMap: Map<string, BoardAgent>;
   agents: BoardAgent[];
   resolveRepo?: (raw: string) => string;
@@ -411,7 +413,7 @@ function ThreadPanel({
   const { api, ui } = useFrame();
   const [replyBody, setReplyBody] = useState(() => initialReplyDraft?.body ?? '');
   const [replyToOverride, setReplyToOverride] = useState<string | null>(() => initialReplyDraft?.toOverride ?? null);
-  const [autoReplyTo, setAutoReplyTo] = useState<string | null>(null);
+  const [autoReplyTo, setAutoReplyTo] = useState<string | null>(() => initialReplyDraft?.autoTo ?? null);
   const [replyPriority, setReplyPriority] = useState(() => initialReplyDraft?.priority ?? 'normal');
   const [replyStatus, setReplyStatus] = useState<{ text: string; tone: string }>({ text: '', tone: 'neutral' });
   const [sending, setSending] = useState(false);
@@ -419,18 +421,24 @@ function ThreadPanel({
   const here = useRef(true);
   const activeThreadIdRef = useRef(threadId);
   const replyDraftIdRef = useRef<number>(initialReplyDraft?.id ?? 0);
+  const replyDraftRevRef = useRef<number>(initialReplyDraft?.rev ?? 0);
   const replyBodyRef = useRef(initialReplyDraft?.body ?? '');
   const replyPriorityRef = useRef(initialReplyDraft?.priority ?? 'normal');
   const replyToOverrideRef = useRef<string | null>(initialReplyDraft?.toOverride ?? null);
+  const autoReplyToRef = useRef<string | null>(initialReplyDraft?.autoTo ?? null);
   const lastAppliedClearSeqRef = useRef(clearedReplyDraft?.seq ?? 0);
   const replyInputRef = useRef<HTMLTextAreaElement>(null);
 
-  const syncReplyDraft = (body: string, priority: string, toOverride: string | null) => {
+  const syncReplyDraft = (body: string, priority: string, toOverride: string | null, autoTo: string | null) => {
     replyBodyRef.current = body;
     replyPriorityRef.current = priority;
     replyToOverrideRef.current = toOverride;
-    const nextId = onReplyDraftChange?.({ body, priority, toOverride });
-    if (typeof nextId === 'number') replyDraftIdRef.current = nextId;
+    autoReplyToRef.current = autoTo;
+    const next = onReplyDraftChange?.({ body, priority, toOverride, autoTo });
+    if (next) {
+      replyDraftIdRef.current = next.id;
+      replyDraftRevRef.current = next.rev;
+    }
   };
 
   useEffect(() => () => { here.current = false; }, []);
@@ -440,8 +448,10 @@ function ThreadPanel({
     lastAppliedClearSeqRef.current = clearedReplyDraft.seq;
     if (clearedReplyDraft.key !== draftStorageKey) return;
     if (clearedReplyDraft.draftId > 0 && replyDraftIdRef.current > 0 && clearedReplyDraft.draftId !== replyDraftIdRef.current) return;
+    if (clearedReplyDraft.draftRev !== replyDraftRevRef.current) return;
     if (replyBodyRef.current === clearedReplyDraft.body) {
       replyBodyRef.current = '';
+      autoReplyToRef.current = null;
       setReplyBody('');
       setAutoReplyTo(null);
     }
@@ -450,7 +460,7 @@ function ThreadPanel({
   useEffect(() => {
     if (activeThreadIdRef.current === threadId) return;
     activeThreadIdRef.current = threadId;
-    syncReplyDraft('', 'normal', null);
+    syncReplyDraft('', 'normal', null, null);
     setReplyBody('');
     setReplyPriority('normal');
     setReplyStatus({ text: '', tone: 'neutral' });
@@ -467,6 +477,7 @@ function ThreadPanel({
     if (!thread || busy.current) return;
     const submittedThreadId = threadId;
     const submittedDraftId = replyDraftIdRef.current;
+    const submittedDraftRev = replyDraftRevRef.current;
     const submittedBody = replyBody;
     const text = submittedBody.trim();
     if (!text) {
@@ -507,16 +518,18 @@ function ThreadPanel({
         payload.subject = replySubject(thread.root);
       }
       const receipt = formatSendReceipt(await api.post('/api/messages', payload));
-      // Clear the submitted body in the parent draft store by its stable draft ID
+      // Clear the submitted body in the parent draft store by its stable draft ID + revision
       // (never via current alias lookup) even if this ThreadPanel unmounted while
-      // the POST was in flight, preserving any newer edit or independent owner draft.
-      onReplyDraftClear?.(submittedDraftId, submittedBody);
+      // the POST was in flight, preserving any newer edit (including recipient/priority)
+      // or independent owner draft.
+      onReplyDraftClear?.(submittedDraftId, submittedDraftRev, submittedBody);
       if (here.current && activeThreadIdRef.current === submittedThreadId) {
-        if (replyBodyRef.current === submittedBody) {
+        if (replyDraftRevRef.current === submittedDraftRev && replyBodyRef.current === submittedBody) {
           replyBodyRef.current = '';
+          autoReplyToRef.current = null;
           setAutoReplyTo(null);
+          setReplyBody('');
         }
-        setReplyBody((cur) => (cur === submittedBody ? '' : cur));
         setReplyStatus({ text: receipt, tone: 'ok' });
       }
       ui.emitToast(receipt, 'ok');
@@ -710,7 +723,7 @@ function ThreadPanel({
               value={replyTo}
               onChange={(ev) => {
                 const nextTo = ev.target.value;
-                syncReplyDraft(replyBodyRef.current, replyPriorityRef.current, nextTo);
+                syncReplyDraft(replyBodyRef.current, replyPriorityRef.current, nextTo, autoReplyToRef.current);
                 setReplyToOverride(nextTo);
               }}
             />
@@ -720,7 +733,7 @@ function ThreadPanel({
               value={replyPriority}
               onChange={(ev) => {
                 const nextPriority = ev.target.value;
-                syncReplyDraft(replyBodyRef.current, nextPriority, replyToOverrideRef.current);
+                syncReplyDraft(replyBodyRef.current, nextPriority, replyToOverrideRef.current, autoReplyToRef.current);
                 setReplyPriority(nextPriority);
               }}
             >
@@ -742,12 +755,15 @@ function ThreadPanel({
             value={replyBody}
             onChange={(ev) => {
               const next = ev.target.value;
+              let nextAutoTo = autoReplyToRef.current;
               if (!next) {
+                nextAutoTo = null;
                 setAutoReplyTo(null);
-              } else if (!replyBody && replyToOverride === null && autoReplyTo === null && defaultReplyTo) {
+              } else if (!replyBodyRef.current && replyToOverrideRef.current === null && nextAutoTo === null && defaultReplyTo) {
+                nextAutoTo = defaultReplyTo;
                 setAutoReplyTo(defaultReplyTo);
               }
-              syncReplyDraft(next, replyPriorityRef.current, replyToOverrideRef.current);
+              syncReplyDraft(next, replyPriorityRef.current, replyToOverrideRef.current, nextAutoTo);
               setReplyBody(next);
             }}
             onKeyDown={onKeyDown}
@@ -797,7 +813,6 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [threadFetchError, setThreadFetchError] = useState('');
   const openThread = (id: string, scope: ThreadRepoScope = { kind: 'unspecified' }, legacyPinKey = '') => {
     seededLockedCacheRef.current = '';
-    if (!id) threadReplyDraftsRef.current.clear();
     setThreadOpenGen((g) => g + 1);
     setActiveThreadId(id);
     setActiveThreadScope(id ? scope : { kind: 'unspecified' });
@@ -819,7 +834,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const discoveryCompletedTokenRef = useRef<Map<string, string>>(new Map());
   const threadReplyDraftsRef = useRef<Map<string, ReplyDraftEntry>>(new Map());
   const nextReplyDraftIdRef = useRef(1);
-  const [clearedReplyDraft, setClearedReplyDraft] = useState<{ key: string; draftId: number; body: string; seq: number } | null>(null);
+  const nextReplyDraftRevRef = useRef(1);
+  const [clearedReplyDraft, setClearedReplyDraft] = useState<{ key: string; draftId: number; draftRev: number; body: string; seq: number } | null>(null);
   const clearedReplyDraftSeqRef = useRef(0);
   const draftOwnerRef = useRef<{ baseKey: string; resolvedKey: string; hadOverview: boolean; epoch: number }>({ baseKey: '', resolvedKey: '', hadOverview: false, epoch: 0 });
 
@@ -1301,19 +1317,19 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       ? `scope:${threadKeyOf(resolvedThreadScope.repo)}\0${activeThreadKey}`
       : `any:\0${activeThreadKey}`;
 
-  const clearSubmittedReplyDraft = (submittedDraftId: number, submittedBody: string) => {
+  const clearSubmittedReplyDraft = (submittedDraftId: number, submittedDraftRev: number, submittedBody: string) => {
     if (submittedDraftId <= 0) return;
     for (const [key, cur] of threadReplyDraftsRef.current.entries()) {
       if (cur.id !== submittedDraftId) continue;
-      if (cur.body !== submittedBody) return;
+      if (cur.rev !== submittedDraftRev || cur.body !== submittedBody) return;
       if (cur.priority !== 'normal' || cur.toOverride !== null) {
-        threadReplyDraftsRef.current.set(key, { ...cur, body: '' });
+        threadReplyDraftsRef.current.set(key, { ...cur, body: '', autoTo: null });
       } else {
         threadReplyDraftsRef.current.delete(key);
       }
       if (here.current) {
         clearedReplyDraftSeqRef.current += 1;
-        setClearedReplyDraft({ key, draftId: submittedDraftId, body: submittedBody, seq: clearedReplyDraftSeqRef.current });
+        setClearedReplyDraft({ key, draftId: submittedDraftId, draftRev: submittedDraftRev, body: submittedBody, seq: clearedReplyDraftSeqRef.current });
       }
       return;
     }
@@ -1366,9 +1382,10 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         }
         next.set(targetKey, merged);
       };
-      const mergeWithLive = (old: PinnedThreadMeta, live: BoardThread) => {
+      const mergeWithLive = (old: PinnedThreadMeta, live: BoardThread, isExplicitRebind = false) => {
         const meta = pinnedMetaOf(live);
         const liveRepoKey = threadKeyOf(meta.repo || '');
+        const oldRepoKey = threadKeyOf(old.repo || '');
         const hasActualRoot = live.all.some((m) => threadKeyOf(m.id) === threadKeyOf(old.id));
         const mergedMeta: PinnedThreadMeta = {
           ...meta,
@@ -1376,7 +1393,25 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           lastAt: Math.max(old.lastAt, meta.lastAt),
           subject: ((hasActualRoot || old.subject === old.id) && meta.subject) ? meta.subject : (old.subject || meta.subject),
         };
-        if (hasOverview && liveRepoKey && canonicalRepos.has(liveRepoKey)) {
+        if (!hasOverview) {
+          // Overview has not loaded yet: never drop or overwrite an existing
+          // pin's confirmation flag or ownership when refreshing display metadata.
+          if (old.repoConfirmed && typeof old.repo === 'string' && old.repo.trim() !== '') {
+            mergedMeta.repo = old.repo;
+            mergedMeta.channel = old.channel;
+            mergedMeta.repoConfirmed = true;
+          } else {
+            delete mergedMeta.repoConfirmed;
+          }
+          const keepKey = old.repoConfirmed && typeof old.repo === 'string' && old.repo.trim() !== ''
+            ? repoThreadKey(old.id, old.repo, resolveRepo)
+            : pinCanonicalKey(mergedMeta, resolveRepo);
+          mergeIntoNext(keepKey, mergedMeta);
+          return;
+        }
+        const confirmedByOverview = Boolean(liveRepoKey && canonicalRepos.has(liveRepoKey));
+        const preserveSameOwner = !isExplicitRebind && Boolean(old.repoConfirmed && oldRepoKey && oldRepoKey === liveRepoKey);
+        if (confirmedByOverview || preserveSameOwner) {
           mergedMeta.repoConfirmed = true;
         } else {
           delete mergedMeta.repoConfirmed;
@@ -1400,7 +1435,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
               && threadKeyOf(activeThread.id) === tidKey
               && (effectiveThreadScope.kind === 'repo' || effectiveThreadScope.kind === 'empty');
             if (confirmedRebind) {
-              mergeWithLive(old, activeThread);
+              mergeWithLive(old, activeThread, true);
             } else {
               mergeIntoNext(`orphaned:${threadKeyOf(old.repo)}\0${tidKey}`, old);
             }
@@ -2239,14 +2274,15 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             initialReplyDraft={threadReplyDraftsRef.current.get(replyDraftStorageKey)}
             clearedReplyDraft={clearedReplyDraft}
             onReplyDraftChange={(draft) => {
+              const rev = nextReplyDraftRevRef.current++;
               if (draft.body || draft.priority !== 'normal' || draft.toOverride !== null) {
                 const prev = threadReplyDraftsRef.current.get(replyDraftStorageKey);
                 const id = prev ? prev.id : nextReplyDraftIdRef.current++;
-                threadReplyDraftsRef.current.set(replyDraftStorageKey, { id, ...draft });
-                return id;
+                threadReplyDraftsRef.current.set(replyDraftStorageKey, { id, rev, ...draft });
+                return { id, rev };
               }
               threadReplyDraftsRef.current.delete(replyDraftStorageKey);
-              return 0;
+              return { id: 0, rev };
             }}
             onReplyDraftClear={clearSubmittedReplyDraft}
             agentMap={agentMap}

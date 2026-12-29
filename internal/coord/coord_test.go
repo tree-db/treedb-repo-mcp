@@ -4336,4 +4336,207 @@ func TestListMessagesPage_BeforeCreatedAtPrunesNewerRowsBeforeDecode(t *testing.
 	if pgNoRoot.Total != 1 || len(pgNoRoot.Messages) != 1 || pgNoRoot.Messages[0].ID != reply.ID {
 		t.Fatalf("ExcludeRoot page = %+v, want [%s] total=1", pgNoRoot, reply.ID)
 	}
+
+	// 5. Same-second BeforeCreatedAt + BeforeID skips boundary-second rows with ID >= BeforeID BEFORE decode!
+	sameSecTS := base.Add(700 * time.Second)
+	svc.SetNowFunc(func() time.Time { return sameSecTS })
+	var sameSec []MessageRecord
+	for i := 0; i < 4; i++ {
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice", ToAgentID: "bob", Repo: "tree-db/same-sec", Body: fmt.Sprintf("ss-%d", i),
+		})
+		if err != nil {
+			t.Fatalf("SendMessage same-sec %d: %v", i, err)
+		}
+		sameSec = append(sameSec, rec)
+	}
+	sort.Slice(sameSec, func(i, j int) bool { return sameSec[i].ID < sameSec[j].ID })
+	svc.SetNowFunc(func() time.Time { return base.Add(710 * time.Second) })
+	cursor := sameSec[2]
+	svc.testReadMessageErr = func(id []byte) error {
+		if string(id) == cursor.ID || string(id) == sameSec[3].ID {
+			return fmt.Errorf("injected error: boundary-second row %s >= cursor %s must be skipped pre-decode", string(id), cursor.ID)
+		}
+		return nil
+	}
+	pgSSAll, err := svc.ListMessagesPage(ctx, MessageListOptions{
+		IncludeExpired:  true,
+		BeforeCreatedAt: cursor.CreatedAt,
+		BeforeID:        cursor.ID,
+		Limit:           2,
+	})
+	if err != nil {
+		t.Fatalf("unfiltered same-second cursor page failed: %v", err)
+	}
+	if len(pgSSAll.Messages) != 2 || pgSSAll.Messages[0].ID != sameSec[1].ID || pgSSAll.Messages[1].ID != sameSec[0].ID {
+		t.Fatalf("unfiltered same-second page = %+v, want [%s, %s]", pgSSAll, sameSec[1].ID, sameSec[0].ID)
+	}
+	pgSSRepo, err := svc.ListMessagesPage(ctx, MessageListOptions{
+		Repo:            "tree-db/same-sec",
+		IncludeExpired:  true,
+		BeforeCreatedAt: cursor.CreatedAt,
+		BeforeID:        cursor.ID,
+		Limit:           2,
+	})
+	if err != nil {
+		t.Fatalf("selector same-second cursor page failed: %v", err)
+	}
+	if len(pgSSRepo.Messages) != 2 || pgSSRepo.Messages[0].ID != sameSec[1].ID || pgSSRepo.Messages[1].ID != sameSec[0].ID {
+		t.Fatalf("selector same-second page = %+v, want [%s, %s]", pgSSRepo, sameSec[1].ID, sameSec[0].ID)
+	}
+	svc.testReadMessageErr = nil
+}
+
+func TestListMessagesFeed_DenseRecentWindowBoundsDocReads(t *testing.T) {
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+	ctx := context.Background()
+
+	now := time.Date(2026, 12, 29, 20, 0, 0, 0, time.UTC)
+	// Seed 40 messages 30 minutes ago (inside the 1h window, outside the 5s window).
+	for i := 0; i < 40; i++ {
+		svc.SetNowFunc(func() time.Time { return now.Add(-30*time.Minute + time.Duration(i)*time.Second) })
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice", ToAgentID: "bob", Repo: "tree-db/dense", Body: fmt.Sprintf("old-%d", i),
+		}); err != nil {
+			t.Fatalf("SendMessage old %d: %v", i, err)
+		}
+	}
+	// Seed 5 messages in the newest 4 seconds.
+	var newest []string
+	for i := 0; i < 5; i++ {
+		svc.SetNowFunc(func() time.Time { return now.Add(-time.Duration(4-i) * time.Second) })
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice", ToAgentID: "bob", Repo: "tree-db/dense", Body: fmt.Sprintf("new-%d", i),
+		})
+		if err != nil {
+			t.Fatalf("SendMessage new %d: %v", i, err)
+		}
+		newest = append(newest, rec.ID)
+	}
+	svc.SetNowFunc(func() time.Time { return now })
+
+	reads := 0
+	svc.testReadMessageErr = func([]byte) error {
+		reads++
+		return nil
+	}
+	defer func() { svc.testReadMessageErr = nil }()
+
+	pg, err := svc.ListMessagesFeed(ctx, MessageListOptions{Limit: 3})
+	if err != nil {
+		t.Fatalf("ListMessagesFeed(Limit=3): %v", err)
+	}
+	if !pg.HasMore || len(pg.Messages) != 3 || pg.Messages[0].ID != newest[4] {
+		t.Fatalf("unexpected dense feed page: %+v", pg)
+	}
+	if reads > 6 {
+		t.Fatalf("dense recent feed read %d documents, want <= 6 (must stop in narrow probe without decoding 30m-old rows)", reads)
+	}
+}
+
+func TestListMessagesPage_LegacyOverflowFallbackRetainsBoundsPreDecode(t *testing.T) {
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+	ctx := context.Background()
+
+	base := time.Date(2026, 12, 29, 21, 0, 0, 0, time.UTC)
+	for i := 0; i < 8; i++ {
+		id := fmt.Sprintf("leg-ov-%02d", i)
+		ts := base.Add(time.Duration(i*10) * time.Second).Unix()
+		rec := MessageRecord{
+			ID: id, FromAgentID: "alice", FromLower: "alice", ToAgentID: "bob", ToLower: "bob",
+			Repo: "tree-db/legov", RepoLower: "tree-db/legov", Body: id, Priority: "normal",
+			CreatedAt: ts, ExpiresAt: ts + 86400,
+		}
+		raw, err := jsoncodec.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", id, err)
+		}
+		if _, err := doccodec.InsertJSON(svc.msgCol, []byte(id), raw); err != nil {
+			t.Fatalf("InsertJSON %s: %v", id, err)
+		}
+	}
+	// Extra newer rows at t=100..t=120 beyond the cursor cutoff.
+	cutoff := base.Add(55 * time.Second).Unix()
+	svc.SetNowFunc(func() time.Time { return base.Add(200 * time.Second) })
+	svc.testMaxIndexedCandidates = 2
+	svc.testMaxTimeOrderSelectorIDs = 2
+	svc.testReadMessageErr = func(id []byte) error {
+		switch string(id) {
+		case "leg-ov-06", "leg-ov-07":
+			return fmt.Errorf("injected error: newer legacy row %s must be pruned pre-decode in legacy-overflow fallback", string(id))
+		}
+		return nil
+	}
+	defer func() {
+		svc.testMaxIndexedCandidates = 0
+		svc.testMaxTimeOrderSelectorIDs = 0
+		svc.testReadMessageErr = nil
+	}()
+
+	pg, err := svc.ListMessagesPage(ctx, MessageListOptions{
+		Repo:            "tree-db/legov",
+		IncludeExpired:  true,
+		BeforeCreatedAt: cutoff,
+		Limit:           2,
+	})
+	if err != nil {
+		t.Fatalf("legacy-overflow cursor page failed: %v", err)
+	}
+	if pg.Total != 6 || !pg.HasMore || len(pg.Messages) != 2 ||
+		pg.Messages[0].ID != "leg-ov-05" || pg.Messages[1].ID != "leg-ov-04" {
+		t.Fatalf("legacy-overflow cursor page = %+v, want [leg-ov-05 leg-ov-04] total=6", pg)
+	}
+}
+
+func TestListMessagesPage_NarrowBoundedWindowSkipsHistoricalPostingCursors(t *testing.T) {
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+	ctx := context.Background()
+
+	base := time.Date(2026, 12, 29, 22, 0, 0, 0, time.UTC)
+	for i := 0; i < 10; i++ {
+		svc.SetNowFunc(func() time.Time { return base.Add(time.Duration(i*7200) * time.Second) })
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice", ToAgentID: "bob", Repo: "tree-db/narrow", Body: fmt.Sprintf("hist-%d", i),
+		}); err != nil {
+			t.Fatalf("SendMessage hist %d: %v", i, err)
+		}
+	}
+	// Target row inside a narrow 60s window well after the historical rows.
+	winStart := base.Add(24 * time.Hour)
+	svc.SetNowFunc(func() time.Time { return winStart.Add(30 * time.Second) })
+	target, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice", ToAgentID: "bob", Repo: "tree-db/narrow", Body: "target",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage target: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return winStart.Add(2 * time.Minute) })
+
+	createdAtLookups := 0
+	svc.testOnIndexPostingVisit = func(idx string) {
+		if idx == "created_at" {
+			createdAtLookups++
+		}
+	}
+	defer func() { svc.testOnIndexPostingVisit = nil }()
+
+	pg, err := svc.ListMessagesPage(ctx, MessageListOptions{
+		Repo:            "tree-db/narrow",
+		SinceUnix:       winStart.Unix(),
+		BeforeCreatedAt: winStart.Add(60 * time.Second).Unix(),
+		IncludeExpired:  true,
+		Limit:           5,
+	})
+	if err != nil {
+		t.Fatalf("narrow bounded window page failed: %v", err)
+	}
+	if createdAtLookups != 0 {
+		t.Fatalf("narrow bounded window opened %d created_at per-second equality lookups, want 0", createdAtLookups)
+	}
+	if pg.Total != 1 || len(pg.Messages) != 1 || pg.Messages[0].ID != target.ID {
+		t.Fatalf("narrow bounded window page = %+v, want [%s] total=1", pg, target.ID)
+	}
 }

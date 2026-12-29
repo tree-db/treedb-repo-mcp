@@ -2105,3 +2105,100 @@ test('handles incomplete discovery, alias cache invalidation, and confirmed pin 
   });
   expect(api.get).toHaveBeenCalledTimes(2);
 });
+
+test('preserves pin confirmation pre-overview, isolates drafts on close, restores autoTo, and respects draft rev on send', async () => {
+  // 28. Already-confirmed saved pin refreshed by a live thread before overview loads
+  // keeps repoConfirmed:true and resists later alias takeover.
+  at({ overview: undefined, repo: '', params: {} });
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([
+    { id: 'pre-load-conf', subject: 'Old Subject', repo: 'org/orig', repoConfirmed: true, channel: 'org/orig', replyCount: 1, lastAt: NOW - 30 },
+  ]));
+  page.mount(t.frame);
+  await show(
+    answer([
+      message('pre-load-conf', { thread_id: 'pre-load-conf', repo: 'org/orig', from_agent_id: 'agent-a', subject: 'Updated Live Subject', body: 'root', created_at: NOW - 30 }),
+      message('pre-load-r1', { thread_id: 'pre-load-conf', repo: 'org/orig', from_agent_id: 'agent-b', body: 'reply', created_at: NOW - 5 }),
+    ]),
+    { overview: undefined, repo: '', params: {} },
+  );
+  const storedBeforeOverview = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(storedBeforeOverview).toHaveLength(1);
+  expect(storedBeforeOverview[0]).toMatchObject({ id: 'pre-load-conf', repo: 'org/orig', repoConfirmed: true, subject: 'Updated Live Subject', replyCount: 1 });
+  await show(answer([]), {
+    overview: { repos_list: [{ name: 'org/impostor', github_repo: 'org/impostor', aliases: ['org/orig'], lookup_keys: ['org/impostor', 'org/orig'] }] },
+    repo: '',
+    params: {},
+  });
+  const storedAfterTakeover = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(storedAfterTakeover).toHaveLength(1);
+  expect(storedAfterTakeover[0]).toMatchObject({ id: 'pre-load-conf', repo: 'org/orig', repoConfirmed: true });
+
+  // 29 & 30. Closing thread B preserves unsent draft in thread A, and switching A -> B -> A
+  // restores the frozen auto-selected recipient even if a newer participant replies in A.
+  api.get.mockReset();
+  api.get.mockImplementation(async (url: string) => {
+    if (url.includes('thread_id=draft-a')) {
+      return {
+        messages: [
+          message('draft-a', { thread_id: 'draft-a', repo: 'org/a', from_agent_id: 'agent-first', body: 'A root', created_at: NOW - 20 }),
+        ],
+        has_more: false,
+      };
+    }
+    return {
+      messages: [
+        message('draft-b', { thread_id: 'draft-b', repo: 'org/a', from_agent_id: 'agent-b', body: 'B root', created_at: NOW - 10 }),
+      ],
+      has_more: false,
+    };
+  });
+  await show(
+    answer([
+      message('draft-a', { thread_id: 'draft-a', repo: 'org/a', from_agent_id: 'agent-first', body: 'A root', created_at: NOW - 20 }),
+      message('draft-b', { thread_id: 'draft-b', repo: 'org/a', from_agent_id: 'agent-b', body: 'B root', created_at: NOW - 10 }),
+    ]),
+    { overview: { repos_list: [{ name: 'org/a', github_repo: 'org/a', lookup_keys: ['org/a'] }] }, repo: 'org/a', params: { thread_id: 'draft-a' } },
+  );
+  await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
+  await setVal('msgBetaReplyBody', 'Draft meant for agent-first');
+  expect($<HTMLInputElement>('#msgBetaReplyTo').value).toBe('agent-first');
+
+  // Switch to thread B and close the panel.
+  await show(answer([]), { repo: 'org/a', params: { thread_id: 'draft-b' } });
+  await vi.waitFor(() => expect($('#msgBetaThread').textContent).toContain('B root'));
+  $('[data-close-thread]').click();
+  await tick();
+
+  // Newer reply in A from agent-late arrives while user is away; reopen A!
+  api.get.mockImplementation(async () => ({
+    messages: [
+      message('draft-a', { thread_id: 'draft-a', repo: 'org/a', from_agent_id: 'agent-first', body: 'A root', created_at: NOW - 20 }),
+      message('draft-a-late', { thread_id: 'draft-a', repo: 'org/a', from_agent_id: 'agent-late', body: 'Late reply', created_at: NOW - 1 }),
+    ],
+    has_more: false,
+  }));
+  await show(
+    answer([
+      message('draft-a', { thread_id: 'draft-a', repo: 'org/a', from_agent_id: 'agent-first', body: 'A root', created_at: NOW - 20 }),
+      message('draft-a-late', { thread_id: 'draft-a', repo: 'org/a', from_agent_id: 'agent-late', body: 'Late reply', created_at: NOW - 1 }),
+    ]),
+    { repo: 'org/a', params: { thread_id: 'draft-a' } },
+  );
+  await vi.waitFor(() => expect($('#msgBetaThread').textContent).toContain('Late reply'));
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft meant for agent-first');
+  expect($<HTMLInputElement>('#msgBetaReplyTo').value).toBe('agent-first');
+
+  // 31. Changing only priority while POST is in flight keeps the draft intact when POST succeeds.
+  let resolveSend!: (v: unknown) => void;
+  api.post.mockReset();
+  api.post.mockImplementationOnce(() => new Promise((res) => { resolveSend = res; }));
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  await setVal('msgBetaReplyPriority', 'urgent', 'change');
+  resolveSend({ delivery_mode: 'queued' });
+  await tick();
+  await tick();
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft meant for agent-first');
+  expect($<HTMLSelectElement>('#msgBetaReplyPriority').value).toBe('urgent');
+});
