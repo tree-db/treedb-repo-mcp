@@ -1246,4 +1246,47 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   );
   expect($('[data-ambiguous-repos]')).toBeTruthy();
   expect($('#msgBetaThreadReplyForm')).toBeNull();
+
+  // 9. Revisiting a previously opened unscoped deep link within the same mounted page MUST
+  // revalidate fleet-wide discovery instead of reusing stale cached `any:` history (catching
+  // both new replies and newly colliding repositories).
+  api.get.mockClear();
+  api.get.mockResolvedValueOnce({
+    messages: [message('revisit-th', { from_agent_id: 'agent-empty', body: 'Initial unique msg', created_at: NOW - 20 })],
+    has_more: false,
+  });
+  await show(answer([
+    message('revisit-th', { from_agent_id: 'agent-empty', body: 'Initial unique msg', created_at: NOW - 20 }),
+  ]), { overview: undefined, repo: '', params: { thread_id: 'revisit-th' } });
+  await tick();
+  expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+
+  // Navigate away from the thread, then revisit the same unscoped deep link while a 2nd repo now shares the ID.
+  await show(answer([
+    message('revisit-th', { from_agent_id: 'agent-empty', body: 'Initial unique msg', created_at: NOW - 20 }),
+  ]), { overview: undefined, repo: '', params: {} });
+  expect($('#msgBetaThread')).toBeNull();
+  api.get.mockClear();
+  let resolveRevisit!: (v: unknown) => void;
+  api.get.mockImplementationOnce(() => new Promise((res) => { resolveRevisit = res; }));
+  await show(answer([
+    message('revisit-th', { from_agent_id: 'agent-empty', body: 'Initial unique msg', created_at: NOW - 20 }),
+  ]), { overview: undefined, repo: '', params: { thread_id: 'revisit-th' } });
+  // Must stay in read-only preview until fresh discovery completes (no premature lock/cancel).
+  expect($('[data-scope-pending]')).toBeTruthy();
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
+  expect(api.get).toHaveBeenCalledTimes(1);
+  expect(api.get).toHaveBeenCalledWith(
+    '/api/messages?thread_id=revisit-th&include_expired=true&preserve_root=true&limit=200',
+  );
+  resolveRevisit({
+    messages: [
+      message('revisit-th', { from_agent_id: 'agent-empty', body: 'Initial unique msg', created_at: NOW - 20 }),
+      message('revisit-other', { thread_id: 'revisit-th', repo: 'org/new', from_agent_id: 'agent-new', body: 'New colliding repo', created_at: NOW - 1 }),
+    ],
+    has_more: false,
+  });
+  await tick();
+  expect($('[data-ambiguous-repos]')).toBeTruthy();
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
 });

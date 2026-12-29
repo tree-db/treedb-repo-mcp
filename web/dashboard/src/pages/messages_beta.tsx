@@ -704,11 +704,14 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [pinnedMap, setPinnedMap] = useState<Map<string, PinnedThreadMeta>>(() => loadPinnedMap());
   const [fetchedThreadMsgs, setFetchedThreadMsgs] = useState<Map<string, BoardMessage[]>>(() => new Map());
   const [threadTruncatedById, setThreadTruncatedById] = useState<Map<string, boolean>>(() => new Map());
+  const [discoveryCompletedToken, setDiscoveryCompletedToken] = useState<Map<string, string>>(() => new Map());
+  const [threadOpenGen, setThreadOpenGen] = useState(0);
   const [threadFetchRev, setThreadFetchRev] = useState(0);
   const [threadFetchBusy, setThreadFetchBusy] = useState(false);
   const [threadFetchError, setThreadFetchError] = useState('');
   const openThread = (id: string, scope: ThreadRepoScope = { kind: 'unspecified' }) => {
     seededLockedCacheRef.current = '';
+    setThreadOpenGen((g) => g + 1);
     setActiveThreadId(id);
     setActiveThreadScope(id ? scope : { kind: 'unspecified' });
     setLockedUnscoped(null);
@@ -731,6 +734,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     const nextRepo = state.repo || '';
     if (prevRepoRef.current === nextRepo) return;
     prevRepoRef.current = nextRepo;
+    seededLockedCacheRef.current = '';
+    setDiscoveryCompletedToken((prev) => (prev.size ? new Map() : prev));
     setLockedUnscoped(null);
     setActiveChannel((cur) => (isSpecialChannel(cur) ? cur : (nextRepo ? repoChannelId(nextRepo) : '#all')));
   }, [state.repo]);
@@ -738,6 +743,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   // Follow deep-link params when refreshed, distinguishing "no change" (null) from explicit clear ('').
   useEffect(() => {
     if (pendingOpenThread !== null) {
+      seededLockedCacheRef.current = '';
+      setThreadOpenGen((g) => g + 1);
       setActiveThreadId(pendingOpenThread);
       setActiveThreadScope({ kind: 'unspecified' });
       setLockedUnscoped(null);
@@ -885,6 +892,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   //   or missing `has_more` with 200 rows), require explicit repository selection first.
   const activeCacheTruncated = Boolean(threadTruncatedById.get(activeCacheKey));
   const discoveryTruncated = Boolean(threadTruncatedById.get(discoveryCacheKey));
+  const discoveryToken = `${threadOpenGen}\0${threadFetchRev}`;
 
   const { activeThread, ambiguousUnscopedThreads, partialUnscopedHistory, pendingUnscopedLock } = useMemo<{
     activeThread: BoardThread | null;
@@ -928,7 +936,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     const feedMatches = effectiveThreadScope.kind === 'unspecified'
       ? allThreads.filter((t) => threadKeyOf(t.id) === activeThreadKey)
       : [];
-    const hasDiscovery = fetchedThreadMsgs.has(discoveryCacheKey);
+    const hasDiscovery = discoveryCompletedToken.get(discoveryCacheKey) === discoveryToken;
     if (hasDiscovery) {
       const discoveryMsgs = fetchedThreadMsgs.get(discoveryCacheKey) || [];
       const mergedById = new Map<string, BoardMessage>();
@@ -981,7 +989,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       };
     }
     return { activeThread: null, ambiguousUnscopedThreads: [], partialUnscopedHistory: false, pendingUnscopedLock: null };
-  }, [activeThreadKey, activeCacheKey, discoveryCacheKey, discoveryTruncated, activeLock, effectiveThreadScope, repoScopeKey, allThreads, threadsByRepoAndKey, fetchedThreadMsgs, resolveRepo]);
+  }, [activeThreadKey, activeCacheKey, discoveryCacheKey, discoveryToken, discoveryCompletedToken, discoveryTruncated, activeLock, effectiveThreadScope, repoScopeKey, allThreads, threadsByRepoAndKey, fetchedThreadMsgs, resolveRepo]);
 
   useEffect(() => {
     if (!pendingUnscopedLock) return;
@@ -991,8 +999,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       : `empty:\0${pendingUnscopedLock.threadKey}`;
     const discKey = `any:\0${pendingUnscopedLock.threadKey}`;
     const discMsgs = fetchedThreadMsgs.get(discKey);
-    if (discMsgs) {
-      seededLockedCacheRef.current = `${nextCacheKey}\0${threadFetchRev}`;
+    if (discMsgs && discoveryCompletedToken.get(discKey) === discoveryToken) {
+      seededLockedCacheRef.current = `${nextCacheKey}\0${discoveryToken}`;
       setFetchedThreadMsgs((prev) => {
         if (prev.get(nextCacheKey) === discMsgs) return prev;
         const next = new Map(prev);
@@ -1010,7 +1018,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         ? prev
         : pendingUnscopedLock
     ));
-  }, [pendingUnscopedLock, resolveRepo, fetchedThreadMsgs, threadFetchRev]);
+  }, [pendingUnscopedLock, resolveRepo, fetchedThreadMsgs, discoveryCompletedToken, discoveryToken]);
 
   // Separate ThreadPanel's draft identity from activeCacheKey so overview alias resolution
   // (e.g. legacy/a -> org/a) and locking onto a discovered repo do not remount the panel
@@ -1203,7 +1211,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       return;
     }
     const cacheKey = activeCacheKey;
-    if (seededLockedCacheRef.current === `${cacheKey}\0${threadFetchRev}`) {
+    const currentToken = `${threadOpenGen}\0${threadFetchRev}`;
+    if (seededLockedCacheRef.current === `${cacheKey}\0${currentToken}`) {
       setThreadFetchBusy(false);
       setThreadFetchError('');
       return;
@@ -1217,6 +1226,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       : fetchThreadScope.kind === 'empty'
         ? '&no_repo=true'
         : '';
+    const isCurrentDiscovery = fetchThreadScope.kind === 'unspecified' || fetchThreadScope.kind === 'ambiguous';
     Promise.resolve(api.get(`/api/messages?thread_id=${encoded}${scopeParam}&include_expired=true&preserve_root=true&limit=200`))
       .then((res) => {
         if (cancelled || !here.current) return;
@@ -1233,6 +1243,13 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           next.set(cacheKey, clean);
           return next;
         });
+        if (isCurrentDiscovery) {
+          setDiscoveryCompletedToken((prev) => {
+            const next = new Map(prev);
+            next.set(cacheKey, currentToken);
+            return next;
+          });
+        }
       })
       .catch((err) => {
         if (cancelled || !here.current) return;
@@ -1242,7 +1259,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         if (!cancelled && here.current) setThreadFetchBusy(false);
       });
     return () => { cancelled = true; };
-  }, [activeThreadId, activeThreadKey, fetchThreadScope, activeCacheKey, api, threadFetchRev]);
+  }, [activeThreadId, activeThreadKey, fetchThreadScope, activeCacheKey, api, threadOpenGen, threadFetchRev]);
 
   const canonicalPinnedKeys = useMemo(() => {
     const keys = new Set<string>();
