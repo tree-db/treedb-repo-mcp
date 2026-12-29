@@ -913,26 +913,33 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 		t.Fatalf("deepen mutated HEAD: before=%s after=%s", beforeHead, afterHead)
 	}
 
-	// Also verify ensureBaseCommitAvailableWithRef falls back to refs/heads/release/1.0
-	// when direct SHA fetch is rejected and the pinned base commit is absent locally.
+	// Also verify ensureBaseCommitAvailableWithRef falls back to bounded
+	// refs/heads/release/1.0 fetch (--depth=50 / --deepen=...) when direct SHA
+	// fetch is rejected and the pinned base commit is absent locally.
 	freshDir := filepath.Join(tmp, "managed-fresh-base")
 	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", originURL, freshDir)
-	var baseSHARejected, baseNamedFetched atomic.Bool
+	var baseSHARejected, baseNamedBoundedFetched atomic.Bool
 	runGitFetchFn = func(fctx context.Context, dir string, args ...string) ([]byte, error) {
 		if len(args) >= 4 && args[0] == "fetch" && args[3] == targetTip {
 			baseSHARejected.Store(true)
 			return nil, errors.New("git fetch: server does not allow request for unadvertised object")
 		}
-		if len(args) >= 4 && args[0] == "fetch" && args[3] == "refs/heads/release/1.0" {
-			baseNamedFetched.Store(true)
+		if len(args) >= 5 && args[0] == "fetch" && strings.HasPrefix(args[2], "--depth=") && args[4] == "refs/heads/release/1.0" {
+			baseNamedBoundedFetched.Store(true)
 		}
 		return origFetchFn(fctx, dir, args...)
 	}
 	if err := ensureBaseCommitAvailableWithRef(ctx, freshDir, targetTip, "release/1.0"); err != nil {
 		t.Fatalf("ensureBaseCommitAvailableWithRef(release/1.0) failed: %v", err)
 	}
-	if !baseSHARejected.Load() || !baseNamedFetched.Load() {
-		t.Fatalf("expected base SHA rejection (%v) and named branch fetch (%v)", baseSHARejected.Load(), baseNamedFetched.Load())
+	if !baseSHARejected.Load() || !baseNamedBoundedFetched.Load() {
+		t.Fatalf("expected base SHA rejection (%v) and bounded named branch fetch (%v)", baseSHARejected.Load(), baseNamedBoundedFetched.Load())
+	}
+
+	// Verify ErrShallowHistoryUncertain is terminal (not retried as infra error)
+	// once returned to worker after recovery fails or on unmanaged checkouts.
+	if IsRetryableInfraError(fmt.Errorf("review_context failed closed: %w", search.ErrShallowHistoryUncertain)) {
+		t.Fatalf("ErrShallowHistoryUncertain must not be classified as retryable infra error")
 	}
 
 	// Verify timeout returned by runGitFetchFn aborts deepen immediately as a

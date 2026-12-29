@@ -118,11 +118,18 @@ func ensureBaseCommitAvailableWithRef(ctx context.Context, repoDir, baseNorm, ba
 			// that branch into FETCH_HEAD and verify the original pinned baseNorm.
 			if fetchErr != nil && !IsRetryableInfraError(fetchErr) {
 				if targetRef, ok := normalizeGitBranchRef(baseRef); ok {
-					_, refErr := runGitFetchFn(ctx, repoDir, "fetch", "--no-tags", "origin", targetRef)
-					if _, vErr2 := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr2 == nil {
-						return nil
-					} else if refErr != nil && IsRetryableInfraError(refErr) {
-						return fmt.Errorf("autoreview: base commit %s not available locally: %w (branch fetch failed: %w)", baseNorm, vErr2, refErr)
+					// Bound target-branch fallback history strictly so a shallow managed
+					// mirror never pulls unbounded history when a direct SHA want is rejected.
+					for _, depthFlag := range []string{"--depth=50", "--deepen=200", "--deepen=1000"} {
+						if cErr := ctx.Err(); cErr != nil {
+							return cErr
+						}
+						_, refErr := runGitFetchFn(ctx, repoDir, "fetch", "--no-tags", depthFlag, "origin", targetRef)
+						if _, vErr2 := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr2 == nil {
+							return nil
+						} else if refErr != nil && IsRetryableInfraError(refErr) {
+							return fmt.Errorf("autoreview: base commit %s not available locally: %w (branch fetch failed: %w)", baseNorm, vErr2, refErr)
+						}
 					}
 				}
 			}

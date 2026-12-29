@@ -2518,7 +2518,7 @@ func IsRetryableInfraError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, search.ErrConclusiveMergeBase) {
+	if errors.Is(err, search.ErrConclusiveMergeBase) || errors.Is(err, search.ErrShallowHistoryUncertain) {
 		return false
 	}
 	if errors.Is(err, ErrRetryableRunner) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, exec.ErrNotFound) {
