@@ -77,12 +77,28 @@ export interface QueueSnapshotResponse {
   wait_p50_ms?: number;
   wait_p95_ms?: number;
   wait_sample_count?: number;
+  completed_per_hour?: number;
+  worker_utilization?: number;
   running?: RunningItem[];
   queued?: QueueItem[];
   parked?: QueueItem[];
   indeterminate?: QueueItem[];
   counts?: QueueCounts;
 }
+
+export interface CheckHeadResponse {
+  repo: string;
+  pr: number;
+  pr_state: 'open' | 'closed' | 'merged' | string;
+  head_sha: string;
+  latest_reviewed_sha?: string;
+  latest_review_status?: string;
+  queued_position: number;
+  running: boolean;
+  up_to_date: boolean;
+}
+
+export const LONG_WAIT_THRESHOLD_MS = 15 * 60 * 1000;
 
 export const REVIEW_COUNTERS: readonly [string, string, string][] = [
   ['Total', 'total', 'neutral'],
@@ -564,6 +580,70 @@ export function formatQueueMatchSummary(item: QueueItem): string {
     waiting,
   ].filter(Boolean);
   return `${item.repo}#${item.pr_number}${sha} is queued${pos}${details.length > 0 ? ` (${details.join(', ')})` : ''}`;
+}
+
+export function buildCheckHeadPath(repo: string, pr: number): string {
+  const sp = new URLSearchParams({ repo: repo.trim(), pr: String(Math.floor(pr)) });
+  return `/api/auto-reviews/check-head?${sp}`;
+}
+
+export function describeCheckHead(res: CheckHeadResponse): {
+  tone: 'ok' | 'info' | 'warn';
+  text: string;
+  needsReview: boolean;
+} {
+  const headShort = (res.head_sha || '').slice(0, 8) || 'unknown';
+  const prevShort = (res.latest_reviewed_sha || '').slice(0, 8);
+  if (res.up_to_date) {
+    return { tone: 'ok', text: 'Up to date (head reviewed)', needsReview: false };
+  }
+  if (res.running) {
+    return { tone: 'info', text: `Running for HEAD ${headShort}`, needsReview: false };
+  }
+  if (res.queued_position > 0) {
+    return { tone: 'info', text: `Queued at #${res.queued_position} for HEAD ${headShort}`, needsReview: false };
+  }
+  const state = String(res.pr_state || '').trim().toLowerCase();
+  if (state === 'merged' || state === 'closed') {
+    return { tone: 'info', text: `PR is ${state} (HEAD ${headShort})`, needsReview: false };
+  }
+  const prevPart = prevShort ? ` (last reviewed ${prevShort})` : '';
+  return {
+    tone: 'warn',
+    text: `Newer unreviewed commit ${headShort}${prevPart}`,
+    needsReview: true,
+  };
+}
+
+export function formatHealthWait(ms?: number, sampleCount?: number): string {
+  if (typeof sampleCount !== 'number' || !Number.isFinite(sampleCount) || sampleCount <= 0) return '—';
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '—';
+  if (ms === 0) return '0s';
+  return formatCompactDuration(ms);
+}
+
+export function findLongWaitQueueItems(queued?: QueueItem[]): QueueItem[] {
+  if (!Array.isArray(queued)) return [];
+  return queued.filter((item) => {
+    if (isDeferredQueueItem(item)) return false;
+    const pri = String(item.priority || '').trim().toLowerCase();
+    if (pri !== 'high' && pri !== 'normal') return false;
+    return typeof item.wait_ms === 'number' && Number.isFinite(item.wait_ms) && item.wait_ms >= LONG_WAIT_THRESHOLD_MS;
+  });
+}
+
+export function isLowPendingCapReached(snapshot?: QueueSnapshotResponse | null): boolean {
+  const cap = snapshot?.low_pending_cap ?? 0;
+  const qLow = snapshot?.counts?.queued_low ?? 0;
+  return typeof cap === 'number' && Number.isFinite(cap) && cap > 0 && qLow >= cap;
+}
+
+export function isMoveTopConflict(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const status = (err as { status?: unknown }).status;
+  if (typeof status === 'number') return status === 409;
+  const msg = String((err as { message?: unknown }).message || '').toLowerCase();
+  return /\b409\b/.test(msg) || msg.includes('already running');
 }
 
 export function reviewPagination(

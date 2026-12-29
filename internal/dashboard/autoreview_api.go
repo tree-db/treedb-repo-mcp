@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -712,7 +713,7 @@ func (h *Handler) requireAutoReviewQueueAdminPost(w http.ResponseWriter, r *http
 		return nil, false
 	}
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-	if !strings.HasPrefix(ct, "application/json") {
+	if mediaType, _, err := mime.ParseMediaType(ct); err != nil || mediaType != "application/json" {
 		writeAutoReviewError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 		return nil, false
 	}
@@ -788,6 +789,52 @@ func decodeAutoReviewQueueEmptyObject(body []byte) error {
 	})
 }
 
+type autoReviewQueueResponse struct {
+	autoreview.QueueSnapshotResult
+	CompletedPerHour  int     `json:"completed_per_hour"`
+	WorkerUtilization float64 `json:"worker_utilization"`
+}
+
+func (h *Handler) computeAutoReviewCompletedPerHour(now time.Time) int {
+	if h == nil || h.md == nil {
+		return 0
+	}
+	st := h.md.AutoReviewStore()
+	if st == nil {
+		return 0
+	}
+	cutoff := now.Add(-time.Hour).Unix()
+	// ListFilter.SinceUnix filters created_at, not completed_at, so fetch a
+	// bounded recent window with buffer and filter in-memory.
+	sinceBuf := now.Add(-25 * time.Hour).Unix()
+	if sinceBuf < 0 {
+		sinceBuf = 0
+	}
+	recs, _, err := listAutoReviewsPage(st, autoreview.ListFilter{
+		SinceUnix: sinceBuf,
+		Limit:     1000,
+	})
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, rec := range recs {
+		switch strings.ToLower(strings.TrimSpace(rec.Status)) {
+		case autoreview.StatusCompleted, autoreview.StatusShadow, autoreview.StatusDryRun:
+		default:
+			continue
+		}
+		ts := rec.CompletedAt
+		if ts <= 0 {
+			ts = rec.UpdatedAt
+		}
+		if ts >= cutoff {
+			count++
+		}
+	}
+	return count
+}
+
 func (h *Handler) handleAutoReviewsQueue(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeAutoReviewError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -798,13 +845,139 @@ func (h *Handler) handleAutoReviewsQueue(w http.ResponseWriter, r *http.Request)
 		md = h.md
 	}
 	snap := md.AutoReviewQueueSnapshot()
+	completedPerHour := h.computeAutoReviewCompletedPerHour(time.Now().UTC())
 	if snap.Running == nil {
 		snap.Running = []autoreview.RunningEntrySnapshot{}
 	}
 	if snap.Queued == nil {
 		snap.Queued = []autoreview.QueueEntrySnapshot{}
 	}
-	writeJSON(w, http.StatusOK, snap)
+	var util float64
+	if snap.MaxConcurrency > 0 {
+		util = float64(snap.RunningCount) / float64(snap.MaxConcurrency)
+	}
+	writeJSON(w, http.StatusOK, autoReviewQueueResponse{
+		QueueSnapshotResult: snap,
+		CompletedPerHour:    completedPerHour,
+		WorkerUtilization:   util,
+	})
+}
+
+func isAutoReviewHeadUpToDateStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case autoreview.StatusCompleted, autoreview.StatusShadow, autoreview.StatusDryRun, autoreview.StatusSkippedAlreadyPosted:
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *Handler) handleAutoReviewsCheckHead(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeAutoReviewError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeAutoReviewError(w, http.StatusBadRequest, "invalid query string")
+		return
+	}
+	if len(q["repo"]) > 1 || len(q["pr"]) > 1 {
+		writeAutoReviewError(w, http.StatusBadRequest, "duplicate repo or pr parameter")
+		return
+	}
+	rawRepo := strings.TrimSpace(q.Get("repo"))
+	normRepo := autoreview.NormalizeRepoPattern(rawRepo)
+	if !daemon.IsValidGitHubRepoSlug(normRepo) {
+		writeAutoReviewError(w, http.StatusBadRequest, "repo must be a valid two-segment owner/repo slug")
+		return
+	}
+	prNum, err := strconv.Atoi(strings.TrimSpace(q.Get("pr")))
+	if err != nil || prNum <= 0 {
+		writeAutoReviewError(w, http.StatusBadRequest, "pr must be a positive integer")
+		return
+	}
+	if h == nil || h.md == nil {
+		writeAutoReviewError(w, http.StatusServiceUnavailable, daemon.ErrAutoReviewUnavailable.Error())
+		return
+	}
+	mgr := h.md.AutoReviewManager()
+	if mgr == nil {
+		writeAutoReviewError(w, http.StatusServiceUnavailable, daemon.ErrAutoReviewUnavailable.Error())
+		return
+	}
+	head, status, err := h.md.CheckAutoReviewPRHead(r.Context(), normRepo, prNum)
+	if err != nil {
+		switch {
+		case errors.Is(err, daemon.ErrAutoReviewUnavailable):
+			writeAutoReviewError(w, http.StatusServiceUnavailable, err.Error())
+		case errors.Is(err, daemon.ErrAutoReviewPRNotFound) || status == http.StatusNotFound:
+			writeAutoReviewError(w, http.StatusNotFound, err.Error())
+		case status == http.StatusBadRequest:
+			writeAutoReviewError(w, http.StatusBadRequest, err.Error())
+		case status == http.StatusForbidden:
+			writeAutoReviewError(w, http.StatusForbidden, err.Error())
+		case status == http.StatusBadGateway:
+			writeAutoReviewError(w, http.StatusBadGateway, err.Error())
+		case status <= 0 || status >= 500 || status == http.StatusServiceUnavailable:
+			writeAutoReviewError(w, http.StatusServiceUnavailable, err.Error())
+		default:
+			writeAutoReviewError(w, status, err.Error())
+		}
+		return
+	}
+
+	var (
+		latestReviewedSHA  string
+		latestReviewStatus string
+		upToDate           bool
+		queuedPosition     int
+		running            bool
+	)
+	if st := h.md.AutoReviewStore(); st != nil {
+		if recs, _, lErr := listAutoReviewsPage(st, autoreview.ListFilter{
+			Repo:     normRepo,
+			PRNumber: prNum,
+		}); lErr == nil && len(recs) > 0 {
+			latestReviewedSHA = recs[0].HeadSHA
+			latestReviewStatus = recs[0].Status
+			for _, rec := range recs {
+				if strings.EqualFold(rec.HeadSHA, head.HeadSHA) && isAutoReviewHeadUpToDateStatus(rec.Status) {
+					upToDate = true
+					break
+				}
+			}
+		}
+	}
+	snap := mgr.QueueSnapshot()
+	for _, entry := range snap.Running {
+		if strings.EqualFold(entry.Repo, normRepo) && entry.PRNumber == prNum && strings.EqualFold(entry.HeadSHA, head.HeadSHA) {
+			running = true
+			break
+		}
+	}
+	for _, entry := range snap.Queued {
+		reason := strings.ToLower(strings.TrimSpace(entry.WaitReason))
+		if reason == "retry_backoff" || reason == "retry_timer_capacity" || entry.Position <= 0 {
+			continue
+		}
+		if strings.EqualFold(entry.Repo, normRepo) && entry.PRNumber == prNum && strings.EqualFold(entry.HeadSHA, head.HeadSHA) {
+			queuedPosition = entry.Position
+			break
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"repo":                 head.Repo,
+		"pr":                   head.PR,
+		"pr_state":             head.PRState,
+		"head_sha":             head.HeadSHA,
+		"latest_reviewed_sha":  latestReviewedSHA,
+		"latest_review_status": latestReviewStatus,
+		"queued_position":      queuedPosition,
+		"running":              running,
+		"up_to_date":           upToDate,
+	})
 }
 
 func (h *Handler) handleAutoReviewsQueueMoveTop(w http.ResponseWriter, r *http.Request) {

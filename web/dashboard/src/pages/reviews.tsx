@@ -5,11 +5,14 @@ import { ADMIN_DISABLED_TIP, adminAllowed, formatApiErr, githubSlug, isStandalon
 import {
   type AutoReviewsResponse,
   buildAutoReviewsPath,
+  buildCheckHeadPath,
+  type CheckHeadResponse,
   DEFAULT_REVIEW_LIMIT,
   describeAutoReviewRunResult,
   extractQueueCounts,
   formatQueueMatchSummary,
   isDeferredQueueItem,
+  isMoveTopConflict,
   normalizeReviewLimit,
   normalizeReviewOffset,
   normalizeReviewSince,
@@ -32,7 +35,15 @@ import { definePage, type Frame, type Loading, type PageProps, useFrame } from '
 import { EmptyState, TextFilter } from '../shared/parts';
 import { Body, type Part, readPart } from '../shared/tabs';
 import { Feedback, type Said, SlideForm } from './repos/forms';
-import { ReviewPager, ReviewRollups, ReviewSetup, ReviewsTable } from './reviews/components';
+import {
+  CheckHeadControl,
+  type CheckHeadEntry,
+  checkHeadKey,
+  ReviewPager,
+  ReviewRollups,
+  ReviewSetup,
+  ReviewsTable,
+} from './reviews/components';
 import { ActiveQueuePanel } from './reviews/queue';
 
 interface FilterValues {
@@ -257,11 +268,14 @@ function ReviewsContent({
   const [queueError, setQueueError] = useState('');
   const [queueBusyId, setQueueBusyId] = useState('');
   const [autoRefreshOverride, setAutoRefreshOverride] = useState<boolean | null>(null);
+  const [checkHeadByKey, setCheckHeadByKey] = useState<Record<string, CheckHeadEntry>>({});
   const queueBusyRef = useRef('');
   const queueReqSeq = useRef(0);
   const queueInFlightRef = useRef(false);
   const queueAbortRef = useRef<AbortController | null>(null);
   const lastPRQueueFetchRef = useRef('');
+  const checkHeadAbortRef = useRef<Map<string, AbortController>>(new Map());
+  const checkHeadSeqRef = useRef<Map<string, number>>(new Map());
   const target = useRef<HTMLInputElement>(null);
   const number = useRef<HTMLInputElement>(null);
   const defaultSlug = slugOf(frame, filters.repo);
@@ -303,6 +317,8 @@ function ReviewsContent({
 
   useEffect(() => () => {
     queueAbortRef.current?.abort();
+    for (const ctrl of checkHeadAbortRef.current.values()) ctrl.abort();
+    checkHeadAbortRef.current.clear();
   }, []);
 
   const queueMutate = useCallback(async (
@@ -371,6 +387,89 @@ function ReviewsContent({
   const resumeQueue = useCallback(() => {
     void queueMutate('__resume__', '/api/auto-reviews/queue/resume', {}, 'Queue resumed.');
   }, [queueMutate]);
+
+  const checkHead = useCallback(async (repo: string, pr: number) => {
+    const key = checkHeadKey(repo, pr);
+    checkHeadAbortRef.current.get(key)?.abort();
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (ctrl) checkHeadAbortRef.current.set(key, ctrl);
+    const seq = (checkHeadSeqRef.current.get(key) || 0) + 1;
+    checkHeadSeqRef.current.set(key, seq);
+    setCheckHeadByKey((prev) => ({
+      ...prev,
+      [key]: { ...prev[key], loading: true, error: '' },
+    }));
+    try {
+      const path = buildCheckHeadPath(repo, pr);
+      const res = ctrl
+        ? await frame.api.get(path, { signal: ctrl.signal })
+        : await frame.api.get(path);
+      if (!here.current || checkHeadSeqRef.current.get(key) !== seq) return;
+      setCheckHeadByKey((prev) => ({
+        ...prev,
+        [key]: { loading: false, error: '', result: res as CheckHeadResponse },
+      }));
+    } catch (err) {
+      if (!here.current || checkHeadSeqRef.current.get(key) !== seq) return;
+      if (ctrl?.signal.aborted) return;
+      setCheckHeadByKey((prev) => ({
+        ...prev,
+        [key]: { loading: false, error: formatApiErr(err as Error) },
+      }));
+    } finally {
+      if (ctrl && checkHeadAbortRef.current.get(key) === ctrl) {
+        checkHeadAbortRef.current.delete(key);
+      }
+    }
+  }, [frame.api, here]);
+
+  const queueHead = useCallback(async (repo: string, pr: number, moveTopAfter: boolean) => {
+    const key = checkHeadKey(repo, pr);
+    if (!admin || queueBusyRef.current) return;
+    queueBusyRef.current = key;
+    setQueueBusyId(key);
+    try {
+      const answer = await frame.api.post('/api/auto-reviews/run', { repo, pr });
+      if (!here.current) return;
+      const statusLow = String(answer?.status || '').trim().toLowerCase();
+      const queueId = String(answer?.id || answer?.queue_id || '').trim();
+      if (moveTopAfter && queueId && (statusLow === 'queued' || statusLow === 'already_queued') && !isDeferredQueueItem(answer)) {
+        try {
+          await frame.api.post('/api/auto-reviews/queue/move-top', { id: queueId });
+          if (!here.current) return;
+          const msg = `Queued ${repo}#${pr} and moved to top of queue.`;
+          setSaid({ tone: 'ok', text: msg });
+          ui.emitToast(msg, 'ok');
+        } catch (moveErr) {
+          if (!here.current) return;
+          if (isMoveTopConflict(moveErr)) {
+            const msg = 'Queued and already started running';
+            setSaid({ tone: 'ok', text: msg });
+            ui.emitToast(msg, 'ok');
+          } else {
+            const reason = formatApiErr(moveErr as Error);
+            setSaid({ tone: 'danger', text: reason });
+            ui.emitToast(reason, 'danger');
+          }
+        }
+      } else {
+        const out = describeAutoReviewRunResult(answer, repo, pr, '', false);
+        setSaid({ tone: out.tone, text: out.text });
+        ui.emitToast(out.text, out.tone);
+      }
+      await Promise.all([fetchQueue(), again(), checkHead(repo, pr)]);
+    } catch (err) {
+      if (!here.current) return;
+      const reason = formatApiErr(err as Error);
+      setSaid({ tone: 'danger', text: reason });
+      ui.emitToast(reason, 'danger');
+    } finally {
+      if (here.current) {
+        queueBusyRef.current = '';
+        setQueueBusyId('');
+      }
+    }
+  }, [admin, again, checkHead, fetchQueue, frame.api, here, ui]);
 
   const toggleQueuePanel = useCallback(() => {
     setQueueOpen((prev) => {
@@ -448,6 +547,18 @@ function ReviewsContent({
         && ((hasLiveQueued && !liveSnapshotTruncated) || hasServerQueueMatches))),
   );
   const prSearchKey = prQuery && !prRepoConflict ? `${prScopeRepo}#${prQuery.pr}` : '';
+  const unambiguousItemRepo = (() => {
+    if (!prQuery || prRepoConflict) return '';
+    const repos = new Set(
+      items
+        .filter((r) => r.pr_number === prQuery.pr && r.repo)
+        .map((r) => String(r.repo).trim()),
+    );
+    return repos.size === 1 ? [...repos][0] : '';
+  })();
+  const searchCheckRepo = prQuery && !prRepoConflict
+    ? (prQuery.repo || defaultSlug || queueMatches[0]?.repo || runningPRMatch?.repo || unambiguousItemRepo || '')
+    : '';
 
   useEffect(() => {
     if (!prSearchKey) {
@@ -739,6 +850,18 @@ function ReviewsContent({
         runningPRMatch ? (
           <div className="repos-hint-banner reviews-queue-match-banner" role="status" data-queue-search-banner="running">
             <span>{`${runningPRMatch.repo}#${runningPRMatch.pr_number}${runningPRMatch.head_sha ? `@${runningPRMatch.head_sha.slice(0, 8)}` : ''} is currently running.`}</span>
+            {searchCheckRepo && (
+              <CheckHeadControl
+                entry={checkHeadByKey[checkHeadKey(searchCheckRepo, prQuery!.pr)]}
+                repo={searchCheckRepo}
+                pr={prQuery!.pr}
+                admin={admin}
+                busy={Boolean(queueBusyId)}
+                onCheck={(r, p) => void checkHead(r, p)}
+                onQueueHead={(r, p) => void queueHead(r, p, false)}
+                onQueueHeadMoveTop={(r, p) => void queueHead(r, p, true)}
+              />
+            )}
           </div>
         ) : queueMatches.length > 0 ? (
           <div className="repos-hint-banner reviews-queue-match-banner" role="status" data-queue-search-banner="matched">
@@ -762,10 +885,34 @@ function ReviewsContent({
                 </div>
               );
             })}
+            {searchCheckRepo && (
+              <CheckHeadControl
+                entry={checkHeadByKey[checkHeadKey(searchCheckRepo, prQuery!.pr)]}
+                repo={searchCheckRepo}
+                pr={prQuery!.pr}
+                admin={admin}
+                busy={Boolean(queueBusyId)}
+                onCheck={(r, p) => void checkHead(r, p)}
+                onQueueHead={(r, p) => void queueHead(r, p, false)}
+                onQueueHeadMoveTop={(r, p) => void queueHead(r, p, true)}
+              />
+            )}
           </div>
         ) : canShowNotQueuedBanner ? (
           <div className="repos-hint-banner reviews-queue-match-banner is-empty" role="status" data-queue-search-banner="none">
             <span>Not currently queued or running.</span>
+            {searchCheckRepo && (
+              <CheckHeadControl
+                entry={checkHeadByKey[checkHeadKey(searchCheckRepo, prQuery!.pr)]}
+                repo={searchCheckRepo}
+                pr={prQuery!.pr}
+                admin={admin}
+                busy={Boolean(queueBusyId)}
+                onCheck={(r, p) => void checkHead(r, p)}
+                onQueueHead={(r, p) => void queueHead(r, p, false)}
+                onQueueHeadMoveTop={(r, p) => void queueHead(r, p, true)}
+              />
+            )}
           </div>
         ) : null
       )}
@@ -805,6 +952,11 @@ function ReviewsContent({
                   onRetry={retryReview}
                   retryingId={retryingId}
                   retryBusy={retryInFlight || Boolean(retryingId) || stale}
+                  checkHeadByKey={checkHeadByKey}
+                  checkHeadBusyKey={queueBusyId}
+                  onCheckHead={(r, p) => void checkHead(r, p)}
+                  onQueueHead={(r, p) => void queueHead(r, p, false)}
+                  onQueueHeadMoveTop={(r, p) => void queueHead(r, p, true)}
                 />
               )}
               <ReviewPager

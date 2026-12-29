@@ -860,6 +860,9 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 	case "/api/auto-reviews/queue":
 		h.handleAutoReviewsQueue(w, r)
 
+	case "/api/auto-reviews/check-head":
+		h.handleAutoReviewsCheckHead(w, r)
+
 	case "/api/auto-reviews/queue/move-top":
 		h.handleAutoReviewsQueueMoveTop(w, r)
 

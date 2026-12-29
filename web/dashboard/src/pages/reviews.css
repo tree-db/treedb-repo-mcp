@@ -174,6 +174,62 @@
   gap: 8px;
 }
 
+.reviews-queue-health {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 20px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.reviews-health-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.reviews-health-label {
+  font: 600 0.75rem/1.2 var(--font-code);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.reviews-health-val {
+  font-size: 0.85rem;
+  color: var(--text);
+}
+
+.reviews-health-sub {
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.reviews-health-sub.is-warn {
+  color: var(--warn-text);
+}
+
+.reviews-queue-warning-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-color: var(--warn);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.reviews-check-head {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 .reviews-feedback-row {
   display: flex;
   flex-wrap: wrap;
