@@ -1,0 +1,321 @@
+package dashboard
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+)
+
+type testMessagesListResponse struct {
+	Messages []coord.MessageRecord `json:"messages"`
+	Summary  messageSummary        `json:"summary"`
+	Total    int                   `json:"total"`
+	Offset   int                   `json:"offset"`
+	Limit    int                   `json:"limit"`
+	HasMore  bool                  `json:"has_more"`
+}
+
+func TestMessagesAPI_NilCoordServiceReturnsZeroPagination(t *testing.T) {
+	h := NewStandalone(nil, nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?limit=50&offset=5", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/messages (nil coord) status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode raw response: %v", err)
+	}
+	msgs, ok := raw["messages"].([]any)
+	if !ok || len(msgs) != 0 {
+		t.Fatalf("expected empty JSON array messages, got %#v", raw["messages"])
+	}
+	for _, k := range []string{"total", "offset", "limit"} {
+		if raw[k] != float64(0) {
+			t.Fatalf("%s=%v, want 0", k, raw[k])
+		}
+	}
+	if raw["has_more"] != false {
+		t.Fatalf("has_more=%v, want false", raw["has_more"])
+	}
+}
+
+func TestMessagesAPI_PaginationFiltersAndClamping(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	svc := h.coordService()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Old message 45 days ago (> 30d MaxMessageTTLSec).
+	svc.SetNowFunc(func() time.Time { return now.Add(-45 * 24 * time.Hour) })
+	oldMsg, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "alice",
+		ToAgentID:   "bob",
+		Repo:        "tree-db/alpha",
+		Subject:     "ArchivedNote",
+		Body:        "Deep archive needle-45d",
+		TTLSec:      7 * 86400,
+	})
+	if err != nil {
+		t.Fatalf("SendMessage oldMsg: %v", err)
+	}
+
+	// Recent messages.
+	svc.SetNowFunc(func() time.Time { return now.Add(-3 * time.Minute) })
+	m1, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "Alice",
+		ToAgentID:   "Bob",
+		Repo:        "tree-db/alpha",
+		Priority:    "high",
+		Subject:     "SubjOne",
+		Body:        "BodyTwo details",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage m1: %v", err)
+	}
+
+	svc.SetNowFunc(func() time.Time { return now.Add(-2 * time.Minute) })
+	m2, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "Bob",
+		ToAgentID:   "Carol",
+		Repo:        "tree-db/alpha",
+		Priority:    "normal",
+		Subject:     "Relay",
+		Body:        "Bob to Carol",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage m2: %v", err)
+	}
+
+	svc.SetNowFunc(func() time.Time { return now.Add(-1 * time.Minute) })
+	m3, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "Carol",
+		ToAgentID:   "*",
+		Repo:        "tree-db/beta",
+		Priority:    "urgent",
+		Subject:     "Fleet broadcast",
+		Body:        "All hands",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage m3: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return now })
+
+	get := func(path string) (testMessagesListResponse, map[string]any) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		var resp testMessagesListResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+			t.Fatalf("decode raw %s: %v", path, err)
+		}
+		return resp, raw
+	}
+
+	// Default limit=100, offset=0, active messages only (3).
+	p0, _ := get("/api/messages")
+	if p0.Total != 3 || p0.Offset != 0 || p0.Limit != 100 || p0.HasMore || len(p0.Messages) != 3 {
+		t.Fatalf("default /api/messages = %+v", p0)
+	}
+	if p0.Messages[0].ID != m3.ID || p0.Messages[1].ID != m2.ID || p0.Messages[2].ID != m1.ID {
+		t.Fatalf("unexpected order: %s, %s, %s", p0.Messages[0].ID, p0.Messages[1].ID, p0.Messages[2].ID)
+	}
+
+	// Limit clamping: >200 clamps to 200; <=0 or malformed defaults to 100.
+	pClampHigh, _ := get("/api/messages?limit=999")
+	if pClampHigh.Limit != 200 {
+		t.Fatalf("limit=999 returned limit=%d, want 200", pClampHigh.Limit)
+	}
+	pClamp250, _ := get("/api/messages?limit=250")
+	if pClamp250.Limit != 200 {
+		t.Fatalf("limit=250 returned limit=%d, want 200", pClamp250.Limit)
+	}
+	for _, bad := range []string{"0", "-5", "abc"} {
+		pBad, _ := get("/api/messages?limit=" + bad)
+		if pBad.Limit != 100 {
+			t.Fatalf("limit=%s returned limit=%d, want 100", bad, pBad.Limit)
+		}
+	}
+
+	// Offset clamping & pagination past total never emits JSON null for messages.
+	pNegOff, _ := get("/api/messages?offset=-7&limit=2")
+	if pNegOff.Offset != 0 || pNegOff.Limit != 2 || pNegOff.Total != 3 || !pNegOff.HasMore || len(pNegOff.Messages) != 2 {
+		t.Fatalf("offset=-7&limit=2 = %+v", pNegOff)
+	}
+	pPage2, _ := get("/api/messages?offset=2&limit=2")
+	if pPage2.Offset != 2 || pPage2.Limit != 2 || pPage2.Total != 3 || pPage2.HasMore || len(pPage2.Messages) != 1 || pPage2.Messages[0].ID != m1.ID {
+		t.Fatalf("offset=2&limit=2 = %+v", pPage2)
+	}
+	pPast, rawPast := get("/api/messages?offset=99&limit=2")
+	if pPast.Total != 3 || pPast.Offset != 99 || pPast.Limit != 2 || pPast.HasMore || len(pPast.Messages) != 0 {
+		t.Fatalf("offset=99 = %+v", pPast)
+	}
+	if arr, ok := rawPast["messages"].([]any); !ok || len(arr) != 0 {
+		t.Fatalf("offset>=total must encode messages as JSON [], got %#v", rawPast["messages"])
+	}
+
+	// Sender filter.
+	pSender, _ := get("/api/messages?sender=%20alice%20")
+	if pSender.Total != 1 || len(pSender.Messages) != 1 || pSender.Messages[0].ID != m1.ID {
+		t.Fatalf("sender=alice got %+v, want [%s]", pSender, m1.ID)
+	}
+
+	// Participant filter excludes unrelated broadcasts (m3).
+	pPart, _ := get("/api/messages?participant=%20BOB%20")
+	if pPart.Total != 2 || len(pPart.Messages) != 2 || pPart.Messages[0].ID != m2.ID || pPart.Messages[1].ID != m1.ID {
+		t.Fatalf("participant=BOB got %+v, want [%s, %s]", pPart, m2.ID, m1.ID)
+	}
+
+	// Broadcast filter accepts trimmed case-insensitive "true" or "1".
+	for _, val := range []string{"true", "TRUE", "1", "%201%20"} {
+		pBcast, _ := get("/api/messages?broadcast=" + val)
+		if pBcast.Total != 1 || len(pBcast.Messages) != 1 || pBcast.Messages[0].ID != m3.ID {
+			t.Fatalf("broadcast=%s got %+v, want [%s]", val, pBcast, m3.ID)
+		}
+	}
+	for _, val := range []string{"false", "0", "yes"} {
+		pNoBcast, _ := get("/api/messages?broadcast=" + val)
+		if pNoBcast.Total != 3 {
+			t.Fatalf("broadcast=%s expected unfiltered total=3, got %d", val, pNoBcast.Total)
+		}
+	}
+
+	// Full-history search beyond 30d when include_expired=true.
+	pOld, _ := get("/api/messages?include_expired=true&q=needle-45d")
+	if pOld.Total != 1 || len(pOld.Messages) != 1 || pOld.Messages[0].ID != oldMsg.ID {
+		t.Fatalf("include_expired=true&q=needle-45d got %+v, want [%s]", pOld, oldMsg.ID)
+	}
+	// window=all with include_expired=true returns all 4 messages (including 45d-old);
+	// window=24h with include_expired=true stays bounded to the 3 recent messages.
+	pAllWin, _ := get("/api/messages?include_expired=true&window=all")
+	if pAllWin.Total != 4 || len(pAllWin.Messages) != 4 {
+		t.Fatalf("include_expired=true&window=all got total=%d len=%d, want 4", pAllWin.Total, len(pAllWin.Messages))
+	}
+	p24hWin, _ := get("/api/messages?include_expired=true&window=24h")
+	if p24hWin.Total != 3 || len(p24hWin.Messages) != 3 {
+		t.Fatalf("include_expired=true&window=24h got total=%d len=%d, want 3", p24hWin.Total, len(p24hWin.Messages))
+	}
+
+	// Per-field query rejects cross-field concatenation.
+	pCross, _ := get("/api/messages?q=SubjOne+BodyTwo")
+	if pCross.Total != 0 || len(pCross.Messages) != 0 {
+		t.Fatalf("expected cross-field q not to match, got %+v", pCross)
+	}
+}
+
+func TestMessagesAPI_PreserveRootOptInAndInboxBranchUntouched(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	svc := h.coordService()
+
+	root, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "worker-x",
+		Subject:     "Root subject",
+		Body:        "Original root",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage root: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		if _, err := svc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "worker-x",
+			ToAgentID:   "owner",
+			ThreadID:    root.ID,
+			Body:        fmt.Sprintf("reply %d", i),
+		}); err != nil {
+			t.Fatalf("SendMessage reply %d: %v", i, err)
+		}
+	}
+
+	hasRoot := func(msgs []coord.MessageRecord) bool {
+		for _, m := range msgs {
+			if m.ID == root.ID {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Without preserve_root -> strict newest-first, root displaced past limit=3.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET default thread status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var noPres testMessagesListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &noPres); err != nil {
+		t.Fatalf("decode default thread: %v", err)
+	}
+	if noPres.Total != 7 || len(noPres.Messages) != 3 || !noPres.HasMore || hasRoot(noPres.Messages) {
+		t.Fatalf("default thread should displace root: %+v", noPres)
+	}
+
+	// With preserve_root=true (and =1) at offset=0 -> root is preserved.
+	for _, flag := range []string{"true", "1", "%20TRUE%20"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3&preserve_root="+flag, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET preserve_root=%s status=%d", flag, rec.Code)
+		}
+		var pres testMessagesListResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &pres); err != nil {
+			t.Fatalf("decode preserve_root=%s: %v", flag, err)
+		}
+		if pres.Total != 7 || len(pres.Messages) != 3 || !pres.HasMore || !hasRoot(pres.Messages) {
+			t.Fatalf("preserve_root=%s should keep root: %+v", flag, pres)
+		}
+	}
+
+	// With preserve_root=true and offset>0 -> root is NOT swapped in.
+	recOff := httptest.NewRecorder()
+	h.ServeHTTP(recOff, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3&offset=1&preserve_root=true", nil))
+	if recOff.Code != http.StatusOK {
+		t.Fatalf("GET offset>0 status=%d", recOff.Code)
+	}
+	var offResp testMessagesListResponse
+	if err := json.Unmarshal(recOff.Body.Bytes(), &offResp); err != nil {
+		t.Fatalf("decode offset>0: %v", err)
+	}
+	if offResp.Total != 7 || offResp.Offset != 1 || len(offResp.Messages) != 3 || !offResp.HasMore || hasRoot(offResp.Messages) {
+		t.Fatalf("preserve_root=true with offset=1 must not swap root: %+v", offResp)
+	}
+
+	// inbox=true branch remains untouched (supports limit<=500 and returns agent_id/unread_count/messages/summary).
+	recInbox := httptest.NewRecorder()
+	h.ServeHTTP(recInbox, httptest.NewRequest(http.MethodGet, "/api/messages?agent_id=worker-x&inbox=true&limit=500", nil))
+	if recInbox.Code != http.StatusOK {
+		t.Fatalf("GET inbox=true status=%d body=%s", recInbox.Code, recInbox.Body.String())
+	}
+	var rawInbox map[string]any
+	if err := json.Unmarshal(recInbox.Body.Bytes(), &rawInbox); err != nil {
+		t.Fatalf("decode inbox=true: %v", err)
+	}
+	if rawInbox["agent_id"] != "worker-x" || rawInbox["unread_count"] != float64(1) {
+		t.Fatalf("unexpected inbox response: %#v", rawInbox)
+	}
+	if _, hasTotal := rawInbox["total"]; hasTotal {
+		t.Fatalf("expected inbox=true response contract untouched (no total field), got %#v", rawInbox)
+	}
+	if !strings.Contains(recInbox.Body.String(), root.ID) {
+		t.Fatalf("expected inbox=true to include root message %s, body=%s", root.ID, recInbox.Body.String())
+	}
+}

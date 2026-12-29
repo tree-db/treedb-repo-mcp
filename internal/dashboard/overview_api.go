@@ -150,10 +150,37 @@ func (h *Handler) overviewCacheLen() int {
 }
 
 type overviewRepoItem struct {
-	Name       string `json:"name"`
-	GitHubRepo string `json:"github_repo,omitempty"`
-	Health     string `json:"health"`
-	LagCommits int    `json:"lag_commits"`
+	Name       string   `json:"name"`
+	GitHubRepo string   `json:"github_repo,omitempty"`
+	Aliases    []string `json:"aliases,omitempty"`
+	Health     string   `json:"health"`
+	LagCommits int      `json:"lag_commits"`
+}
+
+func overviewAliasesForRepo(raw []string, name, githubRepo string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	nameLow := strings.ToLower(strings.TrimSpace(name))
+	ghLow := strings.ToLower(strings.TrimSpace(githubRepo))
+	seen := make(map[string]struct{}, len(raw))
+	var out []string
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		low := strings.ToLower(trimmed)
+		if low == nameLow || (ghLow != "" && low == ghLow) {
+			continue
+		}
+		if _, dup := seen[low]; dup {
+			continue
+		}
+		seen[low] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 type overviewAgentsSummary struct {
@@ -406,6 +433,7 @@ func (h *Handler) buildOverview(
 			reposList = append(reposList, overviewRepoItem{
 				Name:       s.Name,
 				GitHubRepo: s.GitHubRepo,
+				Aliases:    overviewAliasesForRepo(h.md.RepoAliasesFor(s.Name), s.Name, s.GitHubRepo),
 				Health:     s.Health,
 				LagCommits: s.LagCommits,
 			})

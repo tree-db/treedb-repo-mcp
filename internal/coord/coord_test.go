@@ -2,6 +2,7 @@ package coord
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"treedb.dev/collections"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 func openTestCoord(t *testing.T) (*Service, func()) {
@@ -666,5 +668,281 @@ func TestMessageCursorAtBoundary(t *testing.T) {
 	var nilSvc *Service
 	if got := nilSvc.MessageCursor(); !strings.HasPrefix(got, "msg_") || strings.Contains(got, "-") {
 		t.Fatalf("nil Service.MessageCursor() = %q", got)
+	}
+}
+
+func TestListMessagesPage_NilAndClosedReturnZeroPage(t *testing.T) {
+	ctx := context.Background()
+	var nilSvc *Service
+	if got := nilSvc.ListMessagesPage(ctx, MessageListOptions{Limit: 10, Offset: 2}); got.Messages != nil || got.Total != 0 || got.Offset != 0 || got.Limit != 0 || got.HasMore {
+		t.Fatalf("nil ListMessagesPage = %+v, want zero page", got)
+	}
+
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+	svc.Close()
+	if got := svc.ListMessagesPage(ctx, MessageListOptions{Limit: 10, Offset: 2}); got.Messages != nil || got.Total != 0 || got.Offset != 0 || got.Limit != 0 || got.HasMore {
+		t.Fatalf("closed ListMessagesPage = %+v, want zero page", got)
+	}
+}
+
+func TestListMessagesPage_FiltersAndPagination(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	cur := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	svc.SetNowFunc(func() time.Time { return cur })
+
+	// 1. Direct message from Alice -> Bob.
+	cur = cur.Add(time.Second)
+	mAliceBob, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "Alice",
+		ToAgentID:   "Bob",
+		Repo:        "tree-db/alpha",
+		TaskRef:     "issue#101",
+		ThreadID:    "thread-ab",
+		Priority:    "high",
+		Subject:     "AlphaSubject",
+		Body:        "BetaBody details",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage mAliceBob: %v", err)
+	}
+
+	// 2. Direct message from Bob -> Carol.
+	cur = cur.Add(time.Second)
+	mBobCarol, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "Bob",
+		ToAgentID:   "Carol",
+		Repo:        "tree-db/alpha",
+		Priority:    "normal",
+		Subject:     "Handoff",
+		Body:        "Passing to Carol",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage mBobCarol: %v", err)
+	}
+
+	// 3. Broadcast from Carol -> *.
+	cur = cur.Add(time.Second)
+	mCarolBcast, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "Carol",
+		ToAgentID:   "*",
+		Repo:        "tree-db/beta",
+		Priority:    "urgent",
+		Subject:     "Release freeze",
+		Body:        "Hold deploys",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage mCarolBcast: %v", err)
+	}
+
+	// 4. Legacy broadcast stored with ToAgentID="*" and Broadcast=false (to_lower="*").
+	cur = cur.Add(time.Second)
+	legacyRec := MessageRecord{
+		ID:           newID("msg", cur),
+		FromAgentID:  "Alice",
+		FromLower:    "alice",
+		ToAgentID:    "*",
+		ToLower:      "*",
+		Broadcast:    false,
+		Repo:         "tree-db/alpha",
+		RepoLower:    "tree-db/alpha",
+		Priority:     "normal",
+		Subject:      "Legacy star broadcast",
+		Body:         "Stored without broadcast=true",
+		CreatedAt:    cur.Unix(),
+		CreatedAtISO: cur.Format(time.RFC3339),
+		ExpiresAt:    cur.Add(7 * 24 * time.Hour).Unix(),
+		ExpiresAtISO: cur.Add(7 * 24 * time.Hour).Format(time.RFC3339),
+	}
+	rawLegacy, err := jsoncodec.Marshal(legacyRec)
+	if err != nil {
+		t.Fatalf("marshal legacyRec: %v", err)
+	}
+	if _, err := svc.insertDoc(svc.msgCol, []byte(legacyRec.ID), rawLegacy); err != nil {
+		t.Fatalf("insert legacyRec: %v", err)
+	}
+
+	// Sender filter (case-insensitive exact from_agent_id).
+	bySender := svc.ListMessagesPage(ctx, MessageListOptions{Sender: "aLiCe", Limit: 20})
+	if bySender.Total != 2 || len(bySender.Messages) != 2 {
+		t.Fatalf("Sender=aLiCe got total=%d len=%d", bySender.Total, len(bySender.Messages))
+	}
+	if bySender.Messages[0].ID != legacyRec.ID || bySender.Messages[1].ID != mAliceBob.ID {
+		t.Fatalf("Sender=aLiCe unexpected order: %+v", []string{bySender.Messages[0].ID, bySender.Messages[1].ID})
+	}
+
+	// Participant filter (from == p || to == p): excludes unrelated broadcasts (mCarolBcast, legacyRec).
+	byParticipant := svc.ListMessagesPage(ctx, MessageListOptions{Participant: "bOb", Limit: 20})
+	if byParticipant.Total != 2 || len(byParticipant.Messages) != 2 {
+		t.Fatalf("Participant=bOb got total=%d len=%d msgs=%+v", byParticipant.Total, len(byParticipant.Messages), byParticipant.Messages)
+	}
+	if byParticipant.Messages[0].ID != mBobCarol.ID || byParticipant.Messages[1].ID != mAliceBob.ID {
+		t.Fatalf("Participant=bOb unexpected IDs: %s, %s", byParticipant.Messages[0].ID, byParticipant.Messages[1].ID)
+	}
+
+	// BroadcastOnly matches both Broadcast=true and legacy ToAgentID="*".
+	bcasts := svc.ListMessagesPage(ctx, MessageListOptions{BroadcastOnly: true, Limit: 20})
+	if bcasts.Total != 2 || len(bcasts.Messages) != 2 {
+		t.Fatalf("BroadcastOnly got total=%d len=%d", bcasts.Total, len(bcasts.Messages))
+	}
+	if bcasts.Messages[0].ID != legacyRec.ID || bcasts.Messages[1].ID != mCarolBcast.ID {
+		t.Fatalf("BroadcastOnly unexpected IDs: %s, %s", bcasts.Messages[0].ID, bcasts.Messages[1].ID)
+	}
+
+	// Logical AND combinations:
+	// Sender + Participant -> only Alice->Bob.
+	andSP := svc.ListMessagesPage(ctx, MessageListOptions{Sender: "alice", Participant: "bob", Limit: 20})
+	if andSP.Total != 1 || len(andSP.Messages) != 1 || andSP.Messages[0].ID != mAliceBob.ID {
+		t.Fatalf("Sender+Participant got %+v, want [%s]", andSP, mAliceBob.ID)
+	}
+	// Sender + BroadcastOnly -> only Alice's legacy broadcast.
+	andSB := svc.ListMessagesPage(ctx, MessageListOptions{Sender: "alice", BroadcastOnly: true, Limit: 20})
+	if andSB.Total != 1 || len(andSB.Messages) != 1 || andSB.Messages[0].ID != legacyRec.ID {
+		t.Fatalf("Sender+BroadcastOnly got %+v, want [%s]", andSB, legacyRec.ID)
+	}
+	// Participant + BroadcastOnly -> Carol's broadcast (Carol is sender).
+	andPB := svc.ListMessagesPage(ctx, MessageListOptions{Participant: "carol", BroadcastOnly: true, Limit: 20})
+	if andPB.Total != 1 || len(andPB.Messages) != 1 || andPB.Messages[0].ID != mCarolBcast.ID {
+		t.Fatalf("Participant+BroadcastOnly got %+v, want [%s]", andPB, mCarolBcast.ID)
+	}
+	// BroadcastOnly + Repo -> only tree-db/beta broadcast.
+	andBR := svc.ListMessagesPage(ctx, MessageListOptions{BroadcastOnly: true, Repo: "tree-db/beta", Limit: 20})
+	if andBR.Total != 1 || len(andBR.Messages) != 1 || andBR.Messages[0].ID != mCarolBcast.ID {
+		t.Fatalf("BroadcastOnly+Repo got %+v, want [%s]", andBR, mCarolBcast.ID)
+	}
+
+	// Per-field Query matching across all 9 fields + no cross-field false positives.
+	for _, tc := range []struct {
+		name   string
+		query  string
+		wantID string
+	}{
+		{"id", mAliceBob.ID[len(mAliceBob.ID)-8:], mAliceBob.ID},
+		{"from_agent_id", "carol", mCarolBcast.ID},
+		{"to_agent_id", "bob", mAliceBob.ID},
+		{"subject", "alphasubject", mAliceBob.ID},
+		{"body", "betabody", mAliceBob.ID},
+		{"repo", "tree-db/beta", mCarolBcast.ID},
+		{"task_ref", "issue#101", mAliceBob.ID},
+		{"thread_id", "thread-ab", mAliceBob.ID},
+		{"priority", "urgent", mCarolBcast.ID},
+	} {
+		res := svc.ListMessagesPage(ctx, MessageListOptions{Query: tc.query, Limit: 20})
+		found := false
+		for _, m := range res.Messages {
+			if m.ID == tc.wantID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("Query(%s=%q) did not match %s; got %+v", tc.name, tc.query, tc.wantID, res.Messages)
+		}
+	}
+	// Cross-field concatenation ("AlphaSubject BetaBody") MUST NOT match.
+	cross := svc.ListMessagesPage(ctx, MessageListOptions{Query: "AlphaSubject BetaBody", Limit: 20})
+	if cross.Total != 0 || len(cross.Messages) != 0 {
+		t.Fatalf("expected cross-field query not to match, got %+v", cross)
+	}
+
+	// Pagination, offset clamping, and limit clamping.
+	pNeg := svc.ListMessagesPage(ctx, MessageListOptions{Offset: -5, Limit: 2})
+	if pNeg.Offset != 0 || pNeg.Limit != 2 || pNeg.Total != 4 || !pNeg.HasMore || len(pNeg.Messages) != 2 {
+		t.Fatalf("negative offset page = %+v", pNeg)
+	}
+	p2 := svc.ListMessagesPage(ctx, MessageListOptions{Offset: 2, Limit: 2})
+	if p2.Offset != 2 || p2.Limit != 2 || p2.Total != 4 || p2.HasMore || len(p2.Messages) != 2 {
+		t.Fatalf("second page = %+v", p2)
+	}
+	if pNeg.Messages[0].ID == p2.Messages[0].ID || pNeg.Messages[1].ID == p2.Messages[0].ID {
+		t.Fatalf("overlapping pages: p1=%v p2=%v", pNeg.Messages, p2.Messages)
+	}
+	pPast := svc.ListMessagesPage(ctx, MessageListOptions{Offset: 10, Limit: 2})
+	if pPast.Messages != nil || pPast.Total != 4 || pPast.Offset != 10 || pPast.Limit != 2 || pPast.HasMore {
+		t.Fatalf("past-end page = %+v", pPast)
+	}
+	pClamp := svc.ListMessagesPage(ctx, MessageListOptions{Limit: 999})
+	if pClamp.Limit != 200 || pClamp.Total != 4 || len(pClamp.Messages) != 4 || pClamp.HasMore {
+		t.Fatalf("limit>200 clamp page = %+v", pClamp)
+	}
+	pDef := svc.ListMessagesPage(ctx, MessageListOptions{Limit: 0})
+	if pDef.Limit != 50 {
+		t.Fatalf("limit<=0 default = %d, want 50", pDef.Limit)
+	}
+}
+
+func TestListMessagesPage_IncludeExpiredBeyondMaxMessageTTL(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+
+	// Send an old message 45 days ago (> 30d MaxMessageTTLSec).
+	oldTime := now.Add(-45 * 24 * time.Hour)
+	svc.SetNowFunc(func() time.Time { return oldTime })
+	oldMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "historian",
+		ToAgentID:   "worker-1",
+		Subject:     "Ancient incident",
+		Body:        "Needle from forty-five days ago: ancient-needle-45d",
+		TTLSec:      7 * 86400,
+	})
+	if err != nil {
+		t.Fatalf("SendMessage oldMsg: %v", err)
+	}
+
+	// Send a recent active message at now - 1h so the 30d created_at index is non-empty!
+	recentTime := now.Add(-time.Hour)
+	svc.SetNowFunc(func() time.Time { return recentTime })
+	recentMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "worker-1",
+		Subject:     "Recent update",
+		Body:        "Fresh active message",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage recentMsg: %v", err)
+	}
+
+	svc.SetNowFunc(func() time.Time { return now })
+
+	// IncludeExpired=false keeps the 30d optimization and omits the expired 45d-old message.
+	active := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: false, Limit: 50})
+	if active.Total != 1 || len(active.Messages) != 1 || active.Messages[0].ID != recentMsg.ID {
+		t.Fatalf("IncludeExpired=false got %+v, want only [%s]", active, recentMsg.ID)
+	}
+
+	// IncludeExpired=true with SinceUnix==0 scans all docs and returns both recent and 45d-old messages.
+	all := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Limit: 50})
+	if all.Total != 2 || len(all.Messages) != 2 {
+		t.Fatalf("IncludeExpired=true got total=%d len=%d, want 2", all.Total, len(all.Messages))
+	}
+	if all.Messages[0].ID != recentMsg.ID || all.Messages[1].ID != oldMsg.ID {
+		t.Fatalf("IncludeExpired=true order = [%s, %s], want [%s, %s]",
+			all.Messages[0].ID, all.Messages[1].ID, recentMsg.ID, oldMsg.ID)
+	}
+
+	// Text search with IncludeExpired=true finds the 45d-old message even when recent messages exist.
+	searched := svc.ListMessagesPage(ctx, MessageListOptions{
+		IncludeExpired: true,
+		Query:          "ancient-needle-45d",
+		Limit:          50,
+	})
+	if searched.Total != 1 || len(searched.Messages) != 1 || searched.Messages[0].ID != oldMsg.ID {
+		t.Fatalf("IncludeExpired=true Query got %+v, want [%s]", searched, oldMsg.ID)
+	}
+
+	// IncludeExpired=true with SinceUnix still bounds to the requested window.
+	bounded := svc.ListMessagesPage(ctx, MessageListOptions{
+		IncludeExpired: true,
+		SinceUnix:      now.Add(-24 * time.Hour).Unix(),
+		Limit:          50,
+	})
+	if bounded.Total != 1 || len(bounded.Messages) != 1 || bounded.Messages[0].ID != recentMsg.ID {
+		t.Fatalf("IncludeExpired=true with SinceUnix got %+v, want [%s] (old=%s)", bounded, recentMsg.ID, fmt.Sprintf("%+v", oldMsg))
 	}
 }

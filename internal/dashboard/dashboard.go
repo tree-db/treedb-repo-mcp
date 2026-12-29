@@ -2938,23 +2938,26 @@ func (h *Handler) handleReleaseLease(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func parseTruthyQueryParam(raw string) bool {
+	v := strings.TrimSpace(raw)
+	return strings.EqualFold(v, "true") || v == "1"
+}
+
 func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	coordSvc := h.coordService()
 	if coordSvc == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"messages": []any{},
 			"summary":  messageSummary{},
+			"total":    0,
+			"offset":   0,
+			"limit":    0,
+			"has_more": false,
 		})
 		return
 	}
 	now := time.Now().UTC()
 	q := r.URL.Query()
-	limit := 100
-	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 500 {
-			limit = n
-		}
-	}
 	includeExpired := strings.EqualFold(q.Get("include_expired"), "true")
 	sinceUnix := parseSinceMinutesParam(q.Get("since_minutes"), now)
 	if sinceUnix == 0 && strings.TrimSpace(q.Get("window")) != "" {
@@ -2964,6 +2967,12 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	agentID := strings.TrimSpace(q.Get("agent_id"))
 	if agentID != "" && strings.EqualFold(q.Get("inbox"), "true") {
+		limit := 100
+		if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 500 {
+				limit = n
+			}
+		}
 		var unreadOnly *bool
 		if raw := strings.TrimSpace(q.Get("unread_only")); raw != "" {
 			v := strings.EqualFold(raw, "true")
@@ -2997,8 +3006,26 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msgs := coordSvc.ListMessages(r.Context(), coord.MessageListOptions{
+	limit := 100
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			if n > 200 {
+				n = 200
+			}
+			limit = n
+		}
+	}
+	offset := 0
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			offset = n
+		}
+	}
+	page := coordSvc.ListMessagesPage(r.Context(), coord.MessageListOptions{
 		AgentID:        agentID,
+		Sender:         strings.TrimSpace(q.Get("sender")),
+		Participant:    strings.TrimSpace(q.Get("participant")),
+		BroadcastOnly:  parseTruthyQueryParam(q.Get("broadcast")),
 		Repo:           q.Get("repo"),
 		TaskRef:        q.Get("task_ref"),
 		ThreadID:       q.Get("thread_id"),
@@ -3006,14 +3033,21 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		Query:          q.Get("q"),
 		SinceUnix:      sinceUnix,
 		IncludeExpired: includeExpired,
+		PreserveRoot:   parseTruthyQueryParam(q.Get("preserve_root")),
+		Offset:         offset,
 		Limit:          limit,
 	})
+	msgs := page.Messages
 	if msgs == nil {
 		msgs = []coord.MessageRecord{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"messages": msgs,
 		"summary":  summarizeMessages(msgs),
+		"total":    page.Total,
+		"offset":   page.Offset,
+		"limit":    page.Limit,
+		"has_more": page.HasMore,
 	})
 }
 

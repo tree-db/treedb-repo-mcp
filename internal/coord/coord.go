@@ -122,9 +122,12 @@ type InboxResponse struct {
 	Messages    []MessageRecord `json:"messages"`
 }
 
-// MessageListOptions filters ListMessages (owner dashboard / fleet inspection).
+// MessageListOptions filters ListMessages and ListMessagesPage (owner dashboard / fleet inspection).
 type MessageListOptions struct {
 	AgentID              string
+	Sender               string
+	Participant          string
+	BroadcastOnly        bool
 	Repo                 string
 	TaskRef              string
 	ThreadID             string
@@ -133,7 +136,18 @@ type MessageListOptions struct {
 	SinceUnix            int64
 	IncludeExpired       bool
 	ExcludeSessionPinned bool
+	PreserveRoot         bool
+	Offset               int
 	Limit                int
+}
+
+// MessageListPage is a paginated slice of messages returned by ListMessagesPage.
+type MessageListPage struct {
+	Messages []MessageRecord `json:"messages"`
+	Total    int             `json:"total"`
+	Offset   int             `json:"offset"`
+	Limit    int             `json:"limit"`
+	HasMore  bool            `json:"has_more"`
 }
 
 // AckInput marks one or more messages read by AgentID.
@@ -1803,10 +1817,28 @@ func (s *Service) countUnreadForCallerSessionLocked(agentID, effectiveSessionID,
 	return count
 }
 
+func messageMatchesQuery(rec MessageRecord, queryLower string) bool {
+	return strings.Contains(strings.ToLower(rec.ID), queryLower) ||
+		strings.Contains(strings.ToLower(rec.FromAgentID), queryLower) ||
+		strings.Contains(strings.ToLower(rec.ToAgentID), queryLower) ||
+		strings.Contains(strings.ToLower(rec.Subject), queryLower) ||
+		strings.Contains(strings.ToLower(rec.Body), queryLower) ||
+		strings.Contains(strings.ToLower(rec.Repo), queryLower) ||
+		strings.Contains(strings.ToLower(rec.TaskRef), queryLower) ||
+		strings.Contains(strings.ToLower(rec.ThreadID), queryLower) ||
+		strings.Contains(strings.ToLower(rec.Priority), queryLower)
+}
+
 // ListMessages returns recent messages across all agents for dashboard / owner inspection.
-func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []MessageRecord {
+func (s *Service) ListMessages(ctx context.Context, opts MessageListOptions) []MessageRecord {
+	return s.ListMessagesPage(ctx, opts).Messages
+}
+
+// ListMessagesPage returns a paginated slice of messages across all agents for
+// dashboard / owner inspection, ordered newest-first (CreatedAt DESC, ID DESC).
+func (s *Service) ListMessagesPage(_ context.Context, opts MessageListOptions) MessageListPage {
 	if s == nil {
-		return nil
+		return MessageListPage{}
 	}
 	limit := opts.Limit
 	if limit <= 0 {
@@ -1815,7 +1847,13 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 	if limit > 200 {
 		limit = 200
 	}
+	offset := opts.Offset
+	if offset < 0 {
+		offset = 0
+	}
 	agentLower := strings.ToLower(strings.TrimSpace(opts.AgentID))
+	senderLower := strings.ToLower(strings.TrimSpace(opts.Sender))
+	participantLower := strings.ToLower(strings.TrimSpace(opts.Participant))
 	repoKeys := s.repoMatchKeys(opts.Repo)
 	taskLower := strings.ToLower(strings.TrimSpace(opts.TaskRef))
 	threadLower := strings.ToLower(strings.TrimSpace(opts.ThreadID))
@@ -1825,7 +1863,7 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 	s.mu.RLock()
 	if s.closed || s.msgCol == nil {
 		s.mu.RUnlock()
-		return nil
+		return MessageListPage{}
 	}
 	nowUnix := s.now().Unix()
 
@@ -1862,9 +1900,32 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 			toIDs, err1 := s.msgCol.FindByIndexValue("to_lower", agentLower)
 			fromIDs, err2 := s.msgCol.FindByIndexValue("from_lower", agentLower)
 			bcastIDs, err3 := s.msgCol.FindByIndexValue("broadcast", true)
-			if err1 == nil && err2 == nil && err3 == nil {
-				idSets = append(idSets, unionIDSets(toIDs, fromIDs, bcastIDs))
+			starIDs, err4 := s.msgCol.FindByIndexValue("to_lower", "*")
+			if err1 == nil && err2 == nil && err3 == nil && err4 == nil {
+				idSets = append(idSets, unionIDSets(toIDs, fromIDs, bcastIDs, starIDs))
 				usedIdx = append(usedIdx, "to_lower", "from_lower", "broadcast")
+			}
+		}
+		if senderLower != "" {
+			if ids, err := s.msgCol.FindByIndexValue("from_lower", senderLower); err == nil {
+				idSets = append(idSets, ids)
+				usedIdx = append(usedIdx, "from_lower")
+			}
+		}
+		if participantLower != "" {
+			fromIDs, err1 := s.msgCol.FindByIndexValue("from_lower", participantLower)
+			toIDs, err2 := s.msgCol.FindByIndexValue("to_lower", participantLower)
+			if err1 == nil && err2 == nil {
+				idSets = append(idSets, unionIDSets(fromIDs, toIDs))
+				usedIdx = append(usedIdx, "from_lower", "to_lower")
+			}
+		}
+		if opts.BroadcastOnly {
+			bcastIDs, err1 := s.msgCol.FindByIndexValue("broadcast", true)
+			starIDs, err2 := s.msgCol.FindByIndexValue("to_lower", "*")
+			if err1 == nil && err2 == nil {
+				idSets = append(idSets, unionIDSets(bcastIDs, starIDs))
+				usedIdx = append(usedIdx, "broadcast", "to_lower")
 			}
 		}
 	}
@@ -1882,12 +1943,12 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 	if len(idSets) > 0 {
 		s.stats.recordIndexed(ColAgentMessages, usedIdx...)
 		candidates, _ = s.loadMessagesByIDsLocked(intersectIDSets(idSets))
-	} else {
-		// Unfiltered list: bound by recent 30d created_at range first via TreeDB index.
+	} else if !opts.IncludeExpired {
+		// Unfiltered active list: bound by recent 30d created_at range via TreeDB index.
 		if ids, _, err := s.msgCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
 			Lower: collections.IndexRangeBound{Value: nowUnix - MaxMessageTTLSec, Inclusive: true},
 			Upper: collections.IndexRangeBound{Unbounded: true},
-		}); err == nil && (len(ids) > 0 || !opts.IncludeExpired) {
+		}); err == nil {
 			s.stats.recordIndexed(ColAgentMessages, "created_at")
 			candidates, _ = s.loadMessagesByIDsLocked(ids)
 		} else {
@@ -1900,6 +1961,17 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 				return nil
 			})
 		}
+	} else {
+		// IncludeExpired with no narrowing index (SinceUnix == 0 or created_at unavailable):
+		// scan all docs so messages older than MaxMessageTTLSec remain searchable.
+		s.stats.recordFullScan()
+		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
+			var rec MessageRecord
+			if DecodeMessageRecord(doc, &rec) == nil {
+				candidates = append(candidates, rec)
+			}
+			return nil
+		})
 	}
 	s.mu.RUnlock()
 
@@ -1915,9 +1987,20 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 			continue
 		}
 		if agentLower != "" &&
-			strings.ToLower(rec.FromAgentID) != agentLower &&
-			strings.ToLower(rec.ToAgentID) != agentLower &&
-			!rec.Broadcast {
+			strings.ToLower(strings.TrimSpace(rec.FromAgentID)) != agentLower &&
+			strings.ToLower(strings.TrimSpace(rec.ToAgentID)) != agentLower &&
+			!rec.Broadcast && strings.TrimSpace(rec.ToAgentID) != "*" {
+			continue
+		}
+		if senderLower != "" && strings.ToLower(strings.TrimSpace(rec.FromAgentID)) != senderLower {
+			continue
+		}
+		if participantLower != "" &&
+			strings.ToLower(strings.TrimSpace(rec.FromAgentID)) != participantLower &&
+			strings.ToLower(strings.TrimSpace(rec.ToAgentID)) != participantLower {
+			continue
+		}
+		if opts.BroadcastOnly && !rec.Broadcast && strings.TrimSpace(rec.ToAgentID) != "*" {
 			continue
 		}
 		if len(repoKeys) > 0 && !s.repoMatchesKeys(rec.Repo, repoKeys) {
@@ -1938,11 +2021,8 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 		if prioLower != "" && strings.ToLower(rec.Priority) != prioLower {
 			continue
 		}
-		if queryLower != "" {
-			hay := strings.ToLower(rec.Subject + " " + rec.Body + " " + rec.FromAgentID + " " + rec.ToAgentID + " " + rec.TaskRef + " " + rec.ThreadID)
-			if !strings.Contains(hay, queryLower) {
-				continue
-			}
+		if queryLower != "" && !messageMatchesQuery(rec, queryLower) {
+			continue
 		}
 		out = append(out, rec)
 	}
@@ -1952,19 +2032,45 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 		}
 		return out[i].ID > out[j].ID
 	})
-	if len(out) > limit {
-		if threadLower != "" && limit > 0 {
-			for i := limit; i < len(out); i++ {
-				if strings.ToLower(strings.TrimSpace(out[i].ID)) == threadLower {
-					// Preserve the thread root inside capped thread-filtered responses.
-					out[limit-1] = out[i]
-					break
-				}
+	total := len(out)
+	if opts.PreserveRoot && threadLower != "" && offset == 0 && limit > 0 && len(out) > limit {
+		for i := limit; i < len(out); i++ {
+			if strings.ToLower(strings.TrimSpace(out[i].ID)) == threadLower {
+				// Preserve the thread root inside capped thread-filtered responses.
+				out[limit-1] = out[i]
+				break
 			}
 		}
-		out = out[:limit]
+		page := out[:limit]
+		return MessageListPage{
+			Messages: page,
+			Total:    total,
+			Offset:   0,
+			Limit:    limit,
+			HasMore:  limit < total,
+		}
 	}
-	return out
+	if offset >= total {
+		return MessageListPage{
+			Messages: nil,
+			Total:    total,
+			Offset:   offset,
+			Limit:    limit,
+			HasMore:  false,
+		}
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	page := out[offset:end]
+	return MessageListPage{
+		Messages: page,
+		Total:    total,
+		Offset:   offset,
+		Limit:    limit,
+		HasMore:  offset+len(page) < total,
+	}
 }
 
 // AckMessages marks messages as acknowledged/read by in.AgentID (and its canonical session if bound).

@@ -1089,3 +1089,123 @@ func TestHandleTurns_RepoFallbackDeterministic(t *testing.T) {
 		}
 	})
 }
+
+func TestOverviewAPI_RepoAliasesUnambiguous(t *testing.T) {
+	tmp := t.TempDir()
+	noGH := true
+	noWatch := true
+
+	makeRepo := func(dirName string) string {
+		dir := filepath.Join(tmp, dirName)
+		initOverviewTestGitRepo(t, dir)
+		return dir
+	}
+
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo:    "tree-db/alpha",
+		ControlDBDir:   filepath.Join(tmp, "control-db"),
+		AllowRepoAdmin: true,
+		RepoIdleTTL:    "14d",
+		Defaults:       config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{
+			{
+				Name:       "tree-db/alpha",
+				GitHubRepo: "Tree-DB/Alpha-GH",
+				Aliases:    []string{"snissn/alpha-legacy", "shared-alias", "global", "tree-db/alpha", "tree-db/alpha-gh"},
+				Path:       makeRepo("alpha"),
+				DataDir:    filepath.Join(tmp, "data", "alpha"),
+				Pinned:     true,
+			},
+			{
+				Name:    "org-a/shared",
+				Aliases: []string{"shared-alias", "unique-a"},
+				Path:    makeRepo("shared-a"),
+				DataDir: filepath.Join(tmp, "data", "shared-a"),
+				Pinned:  true,
+			},
+			{
+				Name:    "org-b/shared",
+				Aliases: []string{"unique-b"},
+				Path:    makeRepo("shared-b"),
+				DataDir: filepath.Join(tmp, "data", "shared-b"),
+				Pinned:  true,
+			},
+			{
+				Name:    "team/global",
+				Path:    makeRepo("team-global"),
+				DataDir: filepath.Join(tmp, "data", "team-global"),
+				Pinned:  true,
+			},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = md.Close() }()
+
+	h := New(md)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/overview?fresh=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/overview status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var raw struct {
+		ReposList []map[string]any `json:"repos_list"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode raw /api/overview: %v", err)
+	}
+	rawByName := make(map[string]map[string]any, len(raw.ReposList))
+	for _, item := range raw.ReposList {
+		if name, ok := item["name"].(string); ok {
+			rawByName[name] = item
+		}
+	}
+
+	var parsed overviewResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode overviewResponse: %v", err)
+	}
+	byName := make(map[string]overviewRepoItem, len(parsed.ReposList))
+	for _, item := range parsed.ReposList {
+		byName[item.Name] = item
+	}
+
+	// tree-db/alpha: keeps unambiguous short suffixes and configured aliases,
+	// omits exact case-insensitive duplicates of Name / GitHubRepo, "global", and colliding "shared-alias".
+	alpha := byName["tree-db/alpha"]
+	wantAlpha := []string{"alpha", "snissn/alpha-legacy", "alpha-legacy", "alpha-gh"}
+	if strings.Join(alpha.Aliases, ",") != strings.Join(wantAlpha, ",") {
+		t.Fatalf("tree-db/alpha aliases = %q, want %q", alpha.Aliases, wantAlpha)
+	}
+
+	// org-a/shared and org-b/shared: colliding suffix "shared" and colliding alias "shared-alias" excluded;
+	// each keeps only its unambiguous alias.
+	sharedA := byName["org-a/shared"]
+	if strings.Join(sharedA.Aliases, ",") != "unique-a" {
+		t.Fatalf("org-a/shared aliases = %q, want [unique-a]", sharedA.Aliases)
+	}
+	sharedB := byName["org-b/shared"]
+	if strings.Join(sharedB.Aliases, ",") != "unique-b" {
+		t.Fatalf("org-b/shared aliases = %q, want [unique-b]", sharedB.Aliases)
+	}
+
+	// team/global: "global" suffix is excluded, leaving no distinct aliases -> omitted from JSON.
+	teamGlobal := byName["team/global"]
+	if len(teamGlobal.Aliases) != 0 {
+		t.Fatalf("team/global aliases = %q, want empty", teamGlobal.Aliases)
+	}
+	if _, hasAliasesKey := rawByName["team/global"]["aliases"]; hasAliasesKey {
+		t.Fatalf("expected team/global to omit aliases key via omitempty, got %#v", rawByName["team/global"])
+	}
+}
