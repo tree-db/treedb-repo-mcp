@@ -1991,6 +1991,9 @@ func gitRunStdoutScrubbedLimitWithEnv(ctx context.Context, repoDir string, stdin
 		return nil, fmt.Errorf("unified patch exceeds %d MiB safety limit", maxBytes>>20)
 	}
 	if err != nil {
+		if runCtx.Err() != nil && !stdout.exceeded {
+			return nil, fmt.Errorf("%w: %w", runCtx.Err(), err)
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
 			return nil, fmt.Errorf("%w: %s", err, msg)
@@ -2034,6 +2037,18 @@ func gitResolveCommitSHAScrubbed(ctx context.Context, repoDir, ref string) (stri
 		return "", fmt.Errorf("resolve git ref %q: empty commit SHA", ref)
 	}
 	return sha, nil
+}
+
+func isGitMergeBaseNoCommonAncestorErr(err error) bool {
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		return false
+	}
+	// git merge-base exits 1 with empty stderr solely when no common ancestor exists.
+	return err.Error() == exitErr.Error()
 }
 
 func isValidCommitSHAHex(s string) bool {
@@ -2390,25 +2405,41 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 		}
 
 		if mbErr != nil {
-			if isShallow {
+			if isGitMergeBaseNoCommonAncestorErr(mbErr) {
+				if isShallow {
+					return "", false, fmt.Errorf(
+						"review_context failed closed: review requires one merge base between %s and %s (%w; deepen checkout or supply explicit base_ref)",
+						shortReviewSHA(indexedSHA), shortReviewSHA(headSHA), ErrShallowHistoryUncertain,
+					)
+				}
 				return "", false, fmt.Errorf(
-					"review_context failed closed: review requires one merge base between %s and %s (%w; deepen checkout or supply explicit base_ref)",
-					shortReviewSHA(indexedSHA), shortReviewSHA(headSHA), ErrShallowHistoryUncertain,
+					"review_context failed closed: review requires one merge base between %s and %s",
+					shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
 				)
 			}
 			return "", false, fmt.Errorf(
-				"review_context failed closed: review requires one merge base between %s and %s",
-				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+				"review_context failed closed: merge-base between %s and %s failed: %w",
+				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA), mbErr,
 			)
 		}
 
 		var bases []string
+		allValid := true
 		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 			if sha := strings.TrimSpace(line); sha != "" {
+				if !isValidCommitSHAHex(sha) {
+					allValid = false
+				}
 				bases = append(bases, sha)
 			}
 		}
-		if len(bases) != 1 || !isValidCommitSHAHex(bases[0]) {
+		if len(bases) > 1 && allValid && isShallow {
+			return "", false, fmt.Errorf(
+				"review_context failed closed: review requires one merge base between %s and %s (%w; deepen checkout or supply explicit base_ref)",
+				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA), ErrShallowHistoryUncertain,
+			)
+		}
+		if len(bases) != 1 || !allValid {
 			return "", false, fmt.Errorf(
 				"review_context failed closed: review requires one merge base between %s and %s",
 				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),

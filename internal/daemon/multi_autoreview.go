@@ -565,6 +565,7 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 					Repo:      slug,
 					PRNumber:  item.Number,
 					BaseSHA:   strings.TrimSpace(item.BaseSHA),
+					BaseRef:   strings.TrimSpace(item.BaseRefName),
 					HeadSHA:   strings.TrimSpace(item.HeadSHA),
 					PRTitle:   item.Title,
 					PRAuthor:  item.Author,
@@ -1172,6 +1173,9 @@ func (m *MultiDaemon) hydrateGitHubPR(ctx context.Context, normRepo string, prNu
 			if dt == jsonparser.Object {
 				if sha, err := jsonparser.GetString(val, "sha"); err == nil {
 					cand.BaseSHA = strings.TrimSpace(sha)
+				}
+				if ref, err := jsonparser.GetString(val, "ref"); err == nil {
+					cand.BaseRef = strings.TrimSpace(ref)
 				}
 			}
 		case "user":

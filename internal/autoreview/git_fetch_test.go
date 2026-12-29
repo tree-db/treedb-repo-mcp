@@ -659,7 +659,7 @@ func TestDeepenManagedMirrorForMergeBase_BudgetExhaustedAndRetryableInfraError(t
 	managedMirrorDeepenSteps = []int{1}
 	t.Cleanup(func() { managedMirrorDeepenSteps = origSteps })
 
-	if mb, err := deepenManagedMirrorForMergeBase(ctx, shallowBudgetDir, 505, targetTip, prHead); !errors.Is(err, search.ErrShallowHistoryUncertain) {
+	if mb, err := deepenManagedMirrorForMergeBase(ctx, shallowBudgetDir, 505, "main", targetTip, prHead); !errors.Is(err, search.ErrShallowHistoryUncertain) {
 		t.Fatalf("expected ErrShallowHistoryUncertain when budget exhausted, got mb=%q err=%v", mb, err)
 	}
 
@@ -677,7 +677,7 @@ func TestDeepenManagedMirrorForMergeBase_BudgetExhaustedAndRetryableInfraError(t
 	}
 	runGitTest(t, shallowInfraDir, "remote", "set-url", "origin", srv503.URL+"/repo.git")
 
-	_, infraErr := deepenManagedMirrorForMergeBase(ctx, shallowInfraDir, 505, targetTip, prHead)
+	_, infraErr := deepenManagedMirrorForMergeBase(ctx, shallowInfraDir, 505, "main", targetTip, prHead)
 	if infraErr == nil {
 		t.Fatalf("expected error from HTTP 503 remote during deepen")
 	}
@@ -686,5 +686,254 @@ func TestDeepenManagedMirrorForMergeBase_BudgetExhaustedAndRetryableInfraError(t
 	}
 	if !IsRetryableInfraError(infraErr) {
 		t.Fatalf("expected IsRetryableInfraError(err)=true, got false for: %v", infraErr)
+	}
+}
+
+func TestDeepenManagedMirrorForMergeBase_ResolvesShallowApparentMultipleBases(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	originDir := filepath.Join(tmp, "origin.git")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(originDir, 0o755); err != nil {
+		t.Fatalf("mkdir origin: %v", err)
+	}
+	runGitTest(t, originDir, "init", "--bare")
+	runGitTest(t, tmp, "clone", originDir, workDir)
+	runGitTest(t, workDir, "config", "user.email", "test@example.com")
+	runGitTest(t, workDir, "config", "user.name", "Test User")
+	runGitTest(t, workDir, "checkout", "-b", "main")
+
+	// Build DAG:
+	//   X -> Y1 -> Y (Y descends from X)
+	//   X -> A -> T (T merges Y into A, so parents are A, Y)
+	//   X -> B -> H (H merges Y into B, so parents are B, Y)
+	// Full history unique merge-base(T, H) = Y.
+	// When shallow cuts Y's parent chain (shallow at Y), git merge-base --all T H
+	// reports TWO apparent bases {X, Y}; deepening restores Y -> Y1 -> X and
+	// resolves the unique merge base Y.
+	writeTestFile(t, filepath.Join(workDir, "x.txt"), "x\n")
+	runGitTest(t, workDir, "add", "x.txt")
+	runGitTest(t, workDir, "commit", "-m", "X")
+	shaX := runGitTest(t, workDir, "rev-parse", "HEAD")
+
+	runGitTest(t, workDir, "checkout", "-b", "y-chain", shaX)
+	writeTestFile(t, filepath.Join(workDir, "y1.txt"), "y1\n")
+	runGitTest(t, workDir, "add", "y1.txt")
+	runGitTest(t, workDir, "commit", "-m", "Y1")
+	writeTestFile(t, filepath.Join(workDir, "y.txt"), "y\n")
+	runGitTest(t, workDir, "add", "y.txt")
+	runGitTest(t, workDir, "commit", "-m", "Y")
+	shaY := runGitTest(t, workDir, "rev-parse", "HEAD")
+
+	runGitTest(t, workDir, "checkout", "main")
+	writeTestFile(t, filepath.Join(workDir, "a.txt"), "a\n")
+	runGitTest(t, workDir, "add", "a.txt")
+	runGitTest(t, workDir, "commit", "-m", "A")
+	runGitTest(t, workDir, "merge", "--no-ff", shaY, "-m", "T merge Y")
+	shaT := runGitTest(t, workDir, "rev-parse", "HEAD")
+	runGitTest(t, workDir, "push", "origin", "main")
+
+	runGitTest(t, workDir, "checkout", "-b", "pr-601", shaX)
+	writeTestFile(t, filepath.Join(workDir, "b.txt"), "b\n")
+	runGitTest(t, workDir, "add", "b.txt")
+	runGitTest(t, workDir, "commit", "-m", "B")
+	runGitTest(t, workDir, "merge", "--no-ff", shaY, "-m", "H merge Y")
+	shaH := runGitTest(t, workDir, "rev-parse", "HEAD")
+	runGitTest(t, workDir, "push", "origin", "HEAD:refs/pull/601/head")
+
+	originURL := "file://" + originDir
+	shallowDir := filepath.Join(tmp, "shallow-multi")
+	runGitTest(t, tmp, "clone", "--depth=3", "--branch", "main", originURL, shallowDir)
+	if err := FetchPRHead(ctx, shallowDir, 601, shaT, shaH); err != nil {
+		t.Fatalf("FetchPRHead: %v", err)
+	}
+	// Pin shallow boundary at Y (simulating shallow clone cutting Y's parent chain)
+	// so git merge-base --all reports both X and Y.
+	writeTestFile(t, filepath.Join(shallowDir, ".git", "shallow"), shaY+"\n")
+
+	mbRaw := runGitTest(t, shallowDir, "merge-base", "--all", shaT, shaH)
+	if gotBases := strings.Fields(mbRaw); len(gotBases) != 2 {
+		t.Fatalf("expected 2 apparent bases before deepening, got %v", gotBases)
+	}
+	if _, err := search.ResolveUniqueMergeBase(ctx, shallowDir, shaT, shaH); !errors.Is(err, search.ErrShallowHistoryUncertain) {
+		t.Fatalf("expected ErrShallowHistoryUncertain for apparent multiple bases in shallow repo, got: %v", err)
+	}
+
+	resolved, err := deepenManagedMirrorForMergeBase(ctx, shallowDir, 601, "main", shaT, shaH)
+	if err != nil {
+		t.Fatalf("deepenManagedMirrorForMergeBase failed: %v", err)
+	}
+	if resolved != shaY {
+		t.Fatalf("resolved merge base = %s, want %s", resolved, shaY)
+	}
+}
+
+func TestResolveUniqueMergeBase_PreservesGitCommandErrorAndDeadline(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	originDir := filepath.Join(tmp, "origin.git")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(originDir, 0o755); err != nil {
+		t.Fatalf("mkdir origin: %v", err)
+	}
+	runGitTest(t, originDir, "init", "--bare")
+	runGitTest(t, tmp, "clone", originDir, workDir)
+	runGitTest(t, workDir, "config", "user.email", "test@example.com")
+	runGitTest(t, workDir, "config", "user.name", "Test User")
+	runGitTest(t, workDir, "checkout", "-b", "main")
+	writeTestFile(t, filepath.Join(workDir, "f.txt"), "1\n")
+	runGitTest(t, workDir, "add", "f.txt")
+	runGitTest(t, workDir, "commit", "-m", "c1")
+	writeTestFile(t, filepath.Join(workDir, "f.txt"), "2\n")
+	runGitTest(t, workDir, "add", "f.txt")
+	runGitTest(t, workDir, "commit", "-m", "c2")
+	headSHA := runGitTest(t, workDir, "rev-parse", "HEAD")
+	runGitTest(t, workDir, "push", "origin", "main")
+
+	shallowDir := filepath.Join(tmp, "shallow-err")
+	runGitTest(t, tmp, "clone", "--depth=1", "--branch", "main", "file://"+originDir, shallowDir)
+
+	// Missing object causes fatal git merge-base error (exit 128), NOT shallow uncertainty.
+	missingSHA := strings.Repeat("a", 40)
+	_, fatalErr := search.ResolveUniqueMergeBase(ctx, shallowDir, missingSHA, headSHA)
+	if fatalErr == nil {
+		t.Fatalf("expected error for missing commit SHA")
+	}
+	if errors.Is(fatalErr, search.ErrShallowHistoryUncertain) {
+		t.Fatalf("fatal git merge-base error was misclassified as ErrShallowHistoryUncertain: %v", fatalErr)
+	}
+
+	// Expired deadline must propagate context.DeadlineExceeded (retryable infra error).
+	expiredCtx, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancel()
+	_, dlErr := search.ResolveUniqueMergeBase(expiredCtx, shallowDir, headSHA, headSHA)
+	if !errors.Is(dlErr, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got: %v", dlErr)
+	}
+	if errors.Is(dlErr, search.ErrShallowHistoryUncertain) {
+		t.Fatalf("deadline error was misclassified as ErrShallowHistoryUncertain: %v", dlErr)
+	}
+	if !IsRetryableInfraError(dlErr) {
+		t.Fatalf("expected deadline error to be retryable infra error: %v", dlErr)
+	}
+}
+
+func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	originDir := filepath.Join(tmp, "origin.git")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(originDir, 0o755); err != nil {
+		t.Fatalf("mkdir origin: %v", err)
+	}
+	runGitTest(t, originDir, "init", "--bare")
+	// Forbid arbitrary SHA wants so deepening MUST use the explicit baseRef fallback.
+	runGitTest(t, originDir, "config", "uploadpack.allowAnySHA1InWant", "false")
+	runGitTest(t, originDir, "config", "uploadpack.allowTipSHA1InWant", "false")
+	runGitTest(t, originDir, "config", "uploadpack.allowReachableSHA1InWant", "false")
+
+	runGitTest(t, tmp, "clone", originDir, workDir)
+	runGitTest(t, workDir, "config", "user.email", "test@example.com")
+	runGitTest(t, workDir, "config", "user.name", "Test User")
+	runGitTest(t, workDir, "checkout", "-b", "main")
+	writeTestFile(t, filepath.Join(workDir, "main.txt"), "root\n")
+	runGitTest(t, workDir, "add", "main.txt")
+	runGitTest(t, workDir, "commit", "-m", "root")
+	runGitTest(t, workDir, "push", "origin", "main")
+
+	// Create non-default target branch release/1.0 with fork point m0 + 5 target commits.
+	runGitTest(t, workDir, "checkout", "-b", "release/1.0")
+	writeTestFile(t, filepath.Join(workDir, "rel.txt"), "m0\n")
+	runGitTest(t, workDir, "add", "rel.txt")
+	runGitTest(t, workDir, "commit", "-m", "release m0")
+	m0 := runGitTest(t, workDir, "rev-parse", "HEAD")
+
+	for i := 1; i <= 5; i++ {
+		writeTestFile(t, filepath.Join(workDir, "rel.txt"), fmt.Sprintf("rel-%d\n", i))
+		runGitTest(t, workDir, "add", "rel.txt")
+		runGitTest(t, workDir, "commit", "-m", fmt.Sprintf("release-%d", i))
+	}
+	targetTip := runGitTest(t, workDir, "rev-parse", "HEAD")
+	runGitTest(t, workDir, "push", "origin", "release/1.0")
+
+	// PR branch forked from m0 targeting release/1.0.
+	runGitTest(t, workDir, "checkout", "-b", "pr-606", m0)
+	writeTestFile(t, filepath.Join(workDir, "pr.txt"), "pr\n")
+	runGitTest(t, workDir, "add", "pr.txt")
+	runGitTest(t, workDir, "commit", "-m", "pr-606")
+	prHead := runGitTest(t, workDir, "rev-parse", "HEAD")
+	runGitTest(t, workDir, "push", "origin", "HEAD:refs/pull/606/head")
+
+	// Managed mirror cloned with --depth=1 on default branch main only (does not
+	// track release/1.0 in origin's default fetch refspec).
+	originURL := "file://" + originDir
+	shallowDir := filepath.Join(tmp, "managed-nondefault")
+	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", originURL, shallowDir)
+	beforeHead := runGitTest(t, shallowDir, "rev-parse", "HEAD")
+
+	// Seed the target tip shallowly (depth=1) and fetch the PR head, mimicking a
+	// shallow mirror that has both tips but lacks ancestry on release/1.0.
+	runGitTest(t, shallowDir, "fetch", "--no-tags", "--depth=1", "origin", "refs/heads/release/1.0")
+	runGitTest(t, shallowDir, "fetch", "--no-tags", "--depth=1", "origin", "+refs/pull/606/head:refs/treedb-pr/606")
+
+	if _, err := search.ResolveUniqueMergeBase(ctx, shallowDir, targetTip, prHead); !errors.Is(err, search.ErrShallowHistoryUncertain) {
+		t.Fatalf("expected ErrShallowHistoryUncertain before deepening release/1.0, got: %v", err)
+	}
+
+	resolved, err := deepenManagedMirrorForMergeBase(ctx, shallowDir, 606, "release/1.0", targetTip, prHead)
+	if err != nil {
+		t.Fatalf("deepenManagedMirrorForMergeBase(release/1.0) failed: %v", err)
+	}
+	if resolved != m0 {
+		t.Fatalf("resolved merge base = %s, want %s", resolved, m0)
+	}
+	if afterHead := runGitTest(t, shallowDir, "rev-parse", "HEAD"); afterHead != beforeHead {
+		t.Fatalf("deepen mutated HEAD: before=%s after=%s", beforeHead, afterHead)
+	}
+
+	// Verify normalizeGitBranchRef rejects invalid path components and refspec/flag injection.
+	for _, bad := range []string{"", "@", "-flag", ".hidden", "release/.1", "foo.lock/bar", "a:b", "a..b", "a//b", "a/b/", "a."} {
+		if got, ok := normalizeGitBranchRef(bad); ok {
+			t.Fatalf("normalizeGitBranchRef(%q) = (%q, true), want false", bad, got)
+		}
+	}
+	if got, ok := normalizeGitBranchRef("refs/heads/release/1.0"); !ok || got != "refs/heads/release/1.0" {
+		t.Fatalf("normalizeGitBranchRef(refs/heads/release/1.0) = (%q, %v), want (refs/heads/release/1.0, true)", got, ok)
+	}
+
+	// Verify BaseRef is persisted in ReviewRecord across store reload and retry claims.
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	out1, err := st.TryClaim("tree-db/demo", 606, prHead, ClaimOptions{
+		BaseSHA: targetTip,
+		BaseRef: "release/1.0",
+		Mode:    config.AutoReviewModeShadow,
+	})
+	if err != nil || !out1.Claimed || out1.Record.BaseRef != "release/1.0" {
+		t.Fatalf("initial TryClaim BaseRef=%q claimed=%v err=%v", out1.Record.BaseRef, out1.Claimed, err)
+	}
+	if _, err := st.MarkResult(out1.Record.ID, ResultUpdate{
+		ExpectedClaimToken: out1.Record.ClaimToken,
+		Status:             StatusFailed,
+		Error:              "transient",
+		RetryCount:         1,
+		RetryAfter:         time.Now().UTC().Add(-time.Second).Unix(),
+	}); err != nil {
+		t.Fatalf("MarkResult: %v", err)
+	}
+	gotRec, ok, err := st.Get(out1.Record.ID)
+	if err != nil || !ok || gotRec.BaseRef != "release/1.0" {
+		t.Fatalf("Get persisted BaseRef=%q ok=%v err=%v", gotRec.BaseRef, ok, err)
+	}
+	out2, err := st.TryClaim("tree-db/demo", 606, prHead, ClaimOptions{
+		BaseSHA:          targetTip,
+		AllowRetryFailed: true,
+		Mode:             config.AutoReviewModeShadow,
+	})
+	if err != nil || !out2.Claimed || out2.Record.BaseRef != "release/1.0" {
+		t.Fatalf("retry TryClaim dropped BaseRef=%q claimed=%v err=%v", out2.Record.BaseRef, out2.Claimed, err)
 	}
 }

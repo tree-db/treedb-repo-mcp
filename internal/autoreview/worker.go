@@ -28,6 +28,7 @@ type PRCandidate struct {
 	Repo             string
 	PRNumber         int
 	BaseSHA          string
+	BaseRef          string
 	HeadSHA          string
 	PRTitle          string
 	PRBody           string
@@ -1857,6 +1858,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	unlockClaim := m.lockRecord(recKey)
 	outcome, err := m.store.TryClaim(normRepo, cand.PRNumber, headNorm, ClaimOptions{
 		BaseSHA:          baseNorm,
+		BaseRef:          cand.BaseRef,
 		PRTitle:          cand.PRTitle,
 		PRAuthor:         cand.PRAuthor,
 		PRURL:            cand.PRURL,
@@ -2123,7 +2125,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	// re-verify before failing closed; never deepen user-managed checkouts.
 	reviewBase, err := search.ResolveUniqueMergeBase(ctx, repoDir, baseNorm, headNorm)
 	if err != nil && errors.Is(err, search.ErrShallowHistoryUncertain) && m.isManagedMirror != nil && m.isManagedMirror(normRepo, repoDir) {
-		reviewBase, err = deepenManagedMirrorForMergeBase(ctx, repoDir, cand.PRNumber, baseNorm, headNorm)
+		reviewBase, err = deepenManagedMirrorForMergeBase(ctx, repoDir, cand.PRNumber, cand.BaseRef, baseNorm, headNorm)
 	}
 	if err != nil {
 		return handleStepErr(err, ReviewOutput{}, nil, "")
@@ -2976,6 +2978,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 				Repo:     normRepo,
 				PRNumber: rec.PRNumber,
 				BaseSHA:  rec.BaseSHA,
+				BaseRef:  rec.BaseRef,
 				HeadSHA:  rec.HeadSHA,
 				PRTitle:  rec.PRTitle,
 				PRAuthor: rec.PRAuthor,

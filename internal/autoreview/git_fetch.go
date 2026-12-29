@@ -399,17 +399,40 @@ func resolveGitShallowFilePath(ctx context.Context, repoDir string) string {
 	return p
 }
 
+func normalizeGitBranchRef(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "refs/heads/")
+	if s == "" || s == "@" || strings.HasPrefix(s, "-") || strings.HasPrefix(s, "/") || strings.HasSuffix(s, "/") || strings.HasSuffix(s, ".") || strings.HasSuffix(s, ".lock") {
+		return "", false
+	}
+	if strings.Contains(s, "..") || strings.Contains(s, "@{") || strings.Contains(s, "//") {
+		return "", false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || strings.ContainsRune("~^:?*[\\", r) {
+			return "", false
+		}
+	}
+	for _, part := range strings.Split(s, "/") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return "", false
+		}
+	}
+	return "refs/heads/" + s, true
+}
+
 // deepenManagedMirrorForMergeBase progressively deepens a daemon-managed shallow
 // mirror within a bounded commit budget when ResolveUniqueMergeBase reports
 // search.ErrShallowHistoryUncertain, then re-runs strict unique merge-base
-// verification. It never mutates HEAD, the working tree, or refs/treedb-pr/<N>,
-// and stays fail-closed if history remains ambiguous or shallow after the budget
-// is exhausted.
-func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumber int, baseNorm, headNorm string) (string, error) {
+// verification on the original pinned SHAs. It never mutates HEAD, the working
+// tree, or refs/treedb-pr/<N>, and stays fail-closed if history remains
+// ambiguous or shallow after the budget is exhausted.
+func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumber int, baseRef, baseNorm, headNorm string) (string, error) {
 	cleanDir, baseNorm, headNorm, err := validateFetchPRHeadArgs(repoDir, prNumber, baseNorm, headNorm)
 	if err != nil {
 		return "", err
 	}
+	targetBranchRef, hasTargetBranchRef := normalizeGitBranchRef(baseRef)
 	shallowPath := resolveGitShallowFilePath(ctx, cleanDir)
 	var lastErr error
 	for _, step := range managedMirrorDeepenSteps {
@@ -439,10 +462,16 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 			if IsRetryableInfraError(fErr) {
 				return "", fmt.Errorf("autoreview: deepen managed mirror %s: %w", cleanDir, fErr)
 			}
-			// Fall back to deepening via origin default refspecs + remote PR ref
-			// (without writing any local PR ref) when the remote forbids direct SHA wants.
+			// Fall back to deepening via the PR's explicit target branch (or origin
+			// default refspec when target branch is unknown) + remote PR ref
+			// (without writing any local branch or PR ref) when the remote forbids
+			// direct SHA wants.
 			prRef := fmt.Sprintf("refs/pull/%d/head", prNumber)
-			if _, dErr := runGitCommand(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin"); dErr != nil {
+			targetArgs := []string{"fetch", "--no-tags", deepenFlag, "origin"}
+			if hasTargetBranchRef {
+				targetArgs = append(targetArgs, targetBranchRef)
+			}
+			if _, dErr := runGitCommand(ctx, cleanDir, targetArgs...); dErr != nil {
 				if cErr := ctx.Err(); cErr != nil {
 					return "", cErr
 				}
