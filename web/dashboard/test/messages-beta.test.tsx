@@ -375,18 +375,17 @@ test('handles inherited Object property thread IDs and keeps reply recipient sta
 });
 
 test('preserves repo and task_ref on synthetic pr-gate thread replies and clears deep links when removed', async () => {
-  api.get.mockResolvedValue({ messages: [] });
-  await show(answer([
-    message('notif-1', {
-      thread_id: 'pr-gate:tree-db/repo#77',
-      from_agent_id: 'treedb-pr-gate',
-      to_agent_id: 'owner',
-      repo: 'tree-db/repo',
-      task_ref: 'pr:tree-db/repo#77',
-      subject: 'PR gate update',
-      created_at: NOW - 30,
-    }),
-  ]), { params: { thread_id: 'pr-gate:tree-db/repo#77', to: 'treedb-pr-gate' } });
+  const prGateNotif = message('notif-1', {
+    thread_id: 'pr-gate:tree-db/repo#77',
+    from_agent_id: 'treedb-pr-gate',
+    to_agent_id: 'owner',
+    repo: 'tree-db/repo',
+    task_ref: 'pr:tree-db/repo#77',
+    subject: 'PR gate update',
+    created_at: NOW - 30,
+  });
+  api.get.mockResolvedValue({ messages: [prGateNotif], has_more: false });
+  await show(answer([prGateNotif]), { params: { thread_id: 'pr-gate:tree-db/repo#77', to: 'treedb-pr-gate' } });
 
   expect($('#msgBetaThread')).toBeTruthy();
   await setVal('msgBetaReplyBody', 'Acknowledged');
@@ -1582,4 +1581,71 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   });
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('');
   expect($<HTMLSelectElement>('#msgBetaReplyPriority').value).toBe('normal');
+
+  // 14. Empty first continuation page (page 0 has_more: true, page 1 returns messages: [])
+  // STILL spanned two non-atomic snapshots and MUST require explicit repository confirmation.
+  api.get.mockReset();
+  api.get
+    .mockResolvedValueOnce({
+      messages: [message('ec-1', { thread_id: 'empty-cont-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Page 0 row', created_at: NOW - 10 })],
+      has_more: true,
+    })
+    .mockResolvedValueOnce({
+      messages: [],
+      has_more: false,
+    });
+  await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'empty-cont-th' } });
+  await vi.waitFor(() => {
+    expect($('[data-ambiguous-repos]')).toBeTruthy();
+  });
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
+  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
+
+  // 15. Stale feed-only match when fleet-wide discovery returns 0 rows MUST NOT auto-lock
+  // or enable replies/pinning without explicit repository confirmation.
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({ messages: [], has_more: false });
+  await show(answer([
+    message('stale-feed-1', { thread_id: 'stale-feed-th', repo: 'org/stale', from_agent_id: 'agent-s', body: 'Stale cached feed row', created_at: NOW - 30 }),
+  ]), { overview: undefined, repo: '', params: { thread_id: 'stale-feed-th' } });
+  await vi.waitFor(() => {
+    expect($('[data-ambiguous-repos]')).toBeTruthy();
+  });
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
+  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
+
+  // 16. Automatic unscoped lock established via an alias MUST invalidate BOTH the lock AND
+  // cached discovery when that alias moves from owner-one to owner-two (preventing replies
+  // to owner-two using stale discovery cached under owner-one).
+  api.get.mockReset();
+  let resolveFreshDisc!: (v: unknown) => void;
+  api.get
+    .mockResolvedValueOnce({
+      messages: [message('am-1', { thread_id: 'alias-move-lock', repo: 'shared/alias', from_agent_id: 'agent-one', body: 'Under owner one', created_at: NOW - 20 })],
+      has_more: false,
+    })
+    .mockImplementationOnce(() => new Promise((res) => { resolveFreshDisc = res; }));
+  await show(answer([]), { overview: ownerOneOverview, repo: '', params: { thread_id: 'alias-move-lock' } });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+  });
+  // Alias moves to owner-two -> lock & cached discovery MUST invalidate immediately and trigger fresh discovery!
+  await show(answer([]), { overview: ownerTwoOverview, repo: '', params: { thread_id: 'alias-move-lock' } });
+  await vi.waitFor(() => {
+    expect(api.get).toHaveBeenCalledTimes(2);
+  });
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
+  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
+  resolveFreshDisc({
+    messages: [
+      message('am-1', { thread_id: 'alias-move-lock', repo: 'org/owner-one', from_agent_id: 'agent-one', body: 'Under owner one', created_at: NOW - 20 }),
+      message('am-2', { thread_id: 'alias-move-lock', repo: 'shared/alias', from_agent_id: 'agent-two', body: 'Under owner two', created_at: NOW - 5 }),
+    ],
+    has_more: false,
+  });
+  await vi.waitFor(() => {
+    expect($('[data-ambiguous-repos]')).toBeTruthy();
+  });
+  expect($('[data-choose-repo="org/owner-one"]')).toBeTruthy();
+  expect($('[data-choose-repo="org/owner-two"]')).toBeTruthy();
 });

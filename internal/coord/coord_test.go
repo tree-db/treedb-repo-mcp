@@ -3421,3 +3421,139 @@ func TestListMessages_BestEffortPostingErrorFallsBackToFullScan(t *testing.T) {
 		t.Fatalf("strict ListMessagesPage err = %v, want %v", err, simErr)
 	}
 }
+
+func TestSelectPageFromIDStream_DeepNonMonotonicRejectsExcessiveRescanBudget(t *testing.T) {
+	ctx := context.Background()
+	docs := make(map[string]MessageRecord, 30)
+	order := make([]string, 0, 30)
+	for i := 0; i < 30; i++ {
+		id := fmt.Sprintf("nm-budget-%02d", i)
+		docs[id] = MessageRecord{
+			ID:        id,
+			CreatedAt: int64(2000 - i), // reverse order -> non-monotonic
+		}
+		order = append(order, id)
+	}
+	passes := 0
+	stream := func(emit func(id string) error) (bool, bool, error) {
+		passes++
+		for _, id := range order {
+			if err := emit(id); err != nil {
+				return true, true, err
+			}
+		}
+		return true, true, nil
+	}
+	readAndMatch := func(id []byte) (MessageRecord, bool, error) {
+		rec, ok := docs[string(id)]
+		return rec, ok, nil
+	}
+
+	// offset=20, limit=2, windowCap=4 -> neededHeapPasses=6 > maxNonMonotonicHeapPasses(4)
+	// with tryTimeOrdered declining (nil) MUST fail fast with ErrDeepOffsetBudgetExceeded
+	// after Pass 1 instead of running 6 full-stream rescans.
+	_, handled, err := selectPageFromIDStream(
+		ctx, 20, 2, "", 4, nil, nil, stream, nil, readAndMatch,
+	)
+	if !handled || !errors.Is(err, ErrDeepOffsetBudgetExceeded) {
+		t.Fatalf("expected ErrDeepOffsetBudgetExceeded, got handled=%v err=%v", handled, err)
+	}
+	if passes != 1 {
+		t.Fatalf("expected 1 stream pass before budget rejection, got %d", passes)
+	}
+}
+
+func TestListMessagesPage_ReadOnlyNormalizedIndexesMissingFieldsKeepsSenderParticipantVisible(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	// Create ColAgentMessages with ALL 4 normalized index definitions present, plus created_at.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: ColAgentMessages,
+		Indexes: []collections.IndexDefinition{
+			{Name: "repo_lower", Field: "repo_lower", ValueType: collections.IndexValueString},
+			{Name: "to_lower", Field: "to_lower", ValueType: collections.IndexValueString},
+			{Name: "from_lower", Field: "from_lower", ValueType: collections.IndexValueString},
+			{Name: "thread_lower", Field: "thread_lower", ValueType: collections.IndexValueString},
+			{Name: "created_at", Field: "created_at", ValueType: collections.IndexValueInt64},
+		},
+	}); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(ColAgentMessages)
+	if err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC).Unix()
+	// Legacy row has raw from_agent_id/to_agent_id WITHOUT backfilled from_lower/to_lower.
+	rawDoc := fmt.Sprintf(
+		`{"id":"legacy-unbackfilled-1","from_agent_id":"Alice","to_agent_id":"Bob","repo":"tree-db/ro","subject":"hi","body":"legacy","created_at":%d,"expires_at":%d}`,
+		now, now+86400,
+	)
+	if _, err := doccodec.InsertJSON(col, []byte("legacy-unbackfilled-1"), []byte(rawDoc)); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("InsertJSON: %v", err)
+	}
+	if err := mgr.FlushAll(); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("FlushAll: %v", err)
+	}
+	if err := backend.Checkpoint(); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	_ = mgr.Close()
+	if err := closeFn(); err != nil {
+		t.Fatalf("closeFn: %v", err)
+	}
+
+	roOpts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	roOpts.ReadOnly = true
+	roOpts.BackgroundCheckpointInterval = -1
+	roOpts.BackgroundCheckpointIdleDuration = -1
+	roOpts.BackgroundIndexVacuumInterval = -1
+	roBackend, roCloseFn, err := treedb.OpenBackendWithCachedLeafLog(roOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog readOnly: %v", err)
+	}
+	defer func() { _ = roCloseFn() }()
+	roMgr := collections.NewCollectionManager(roBackend)
+	defer func() { _ = roMgr.Close() }()
+	roSvc, err := OpenOnManager(roMgr, nil, true)
+	if err != nil {
+		t.Fatalf("OpenOnManager readOnly: %v", err)
+	}
+	defer roSvc.Close()
+	roSvc.SetNowFunc(func() time.Time { return time.Unix(now+60, 0).UTC() })
+
+	pgSender := mustListMessagesPage(t, roSvc, context.Background(), MessageListOptions{
+		Sender:         "alice",
+		IncludeExpired: true,
+		Limit:          10,
+	})
+	if pgSender.Total != 1 || len(pgSender.Messages) != 1 || pgSender.Messages[0].ID != "legacy-unbackfilled-1" {
+		t.Fatalf("read-only Sender query = %+v, want [legacy-unbackfilled-1] total=1", pgSender)
+	}
+	pgParticipant := mustListMessagesPage(t, roSvc, context.Background(), MessageListOptions{
+		Participant:    "bob",
+		IncludeExpired: true,
+		Limit:          10,
+	})
+	if pgParticipant.Total != 1 || len(pgParticipant.Messages) != 1 || pgParticipant.Messages[0].ID != "legacy-unbackfilled-1" {
+		t.Fatalf("read-only Participant query = %+v, want [legacy-unbackfilled-1] total=1", pgParticipant)
+	}
+}

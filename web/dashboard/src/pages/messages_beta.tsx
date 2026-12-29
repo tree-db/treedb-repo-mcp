@@ -721,7 +721,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [inlineQuery, setInlineQuery] = useState('');
   const [activeThreadId, setActiveThreadId] = useState(() => pendingOpenThread ?? '');
   const [activeThreadScope, setActiveThreadScope] = useState<ThreadRepoScope>({ kind: 'unspecified' });
-  const [lockedUnscoped, setLockedUnscoped] = useState<{ threadKey: string; rawRepo: string; overviewKey: string } | null>(null);
+  const [lockedUnscoped, setLockedUnscoped] = useState<{ threadKey: string; rawRepo: string; canonicalRepoKey: string; overviewKey: string } | null>(null);
   const [resolvingLegacyPinKey, setResolvingLegacyPinKey] = useState('');
   const [density, setDensity] = useState<DensityMode>(() => loadDensity());
   const [pinnedMap, setPinnedMap] = useState<Map<string, PinnedThreadMeta>>(() => loadPinnedMap());
@@ -843,50 +843,77 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const discoveryToken = `${threadOpenGen}\0${threadFetchRev}`;
 
   // When the effective overview alias map changes while an automatic unscoped lock is
-  // active, immediately revalidate against retained raw-repo discovery samples so
-  // replies are never authorized if an alias change introduced multi-repo ambiguity.
-  const { activeLock, lockNeedsClear, lockNeedsOverviewRefresh } = useMemo<{
-    activeLock: { threadKey: string; rawRepo: string; overviewKey: string } | null;
+  // active, immediately revalidate both the retained raw-repo discovery samples AND the
+  // canonical repository owner established by discovery. If an alias moves to a different
+  // repository owner, invalidate both the lock and its cached discovery result so replies
+  // cannot be enabled for the new owner until fresh discovery completes.
+  const { activeLock, lockNeedsClear, lockNeedsDiscoveryReset, lockNeedsOverviewRefresh } = useMemo<{
+    activeLock: { threadKey: string; rawRepo: string; canonicalRepoKey: string; overviewKey: string } | null;
     lockNeedsClear: boolean;
+    lockNeedsDiscoveryReset: boolean;
     lockNeedsOverviewRefresh: boolean;
   }>(() => {
     if (!rawActiveLock) {
-      return { activeLock: null, lockNeedsClear: false, lockNeedsOverviewRefresh: false };
+      return { activeLock: null, lockNeedsClear: false, lockNeedsDiscoveryReset: false, lockNeedsOverviewRefresh: false };
     }
     if (rawActiveLock.overviewKey === overviewKey) {
-      return { activeLock: rawActiveLock, lockNeedsClear: false, lockNeedsOverviewRefresh: false };
+      return { activeLock: rawActiveLock, lockNeedsClear: false, lockNeedsDiscoveryReset: false, lockNeedsOverviewRefresh: false };
     }
     const hasDisc = discoveryCompletedToken.get(discoveryCacheKey) === discoveryToken;
     if (!hasDisc || discoveryTruncated) {
-      return { activeLock: null, lockNeedsClear: true, lockNeedsOverviewRefresh: false };
+      return { activeLock: null, lockNeedsClear: true, lockNeedsDiscoveryReset: false, lockNeedsOverviewRefresh: false };
     }
     const discMsgs = fetchedThreadMsgs.get(discoveryCacheKey) || [];
     const revalCandidates = groupThreads(discMsgs, resolveRepo)
       .filter((t) => threadKeyOf(t.id) === activeThreadKey);
     if (revalCandidates.length !== 1) {
-      return { activeLock: null, lockNeedsClear: true, lockNeedsOverviewRefresh: false };
+      // Retained raw discovery samples already split into multiple repositories (or zero):
+      // drop the automatic lock immediately while preserving the completed discovery
+      // snapshot so the repository picker renders all retained candidates right away.
+      return { activeLock: null, lockNeedsClear: true, lockNeedsDiscoveryReset: false, lockNeedsOverviewRefresh: false };
     }
     const chosenRawRepo = String(revalCandidates[0].root.repo || '').trim();
-    const sameResolvedRepo = threadKeyOf(resolveRepo(chosenRawRepo)) === threadKeyOf(resolveRepo(rawActiveLock.rawRepo));
-    if (!sameResolvedRepo) {
-      return { activeLock: null, lockNeedsClear: true, lockNeedsOverviewRefresh: false };
+    const nextCanonicalKey = threadKeyOf(resolveRepo(chosenRawRepo));
+    const prevOwnerKey = rawActiveLock.canonicalRepoKey;
+    const ownerMatchesNew = prevOwnerKey === nextCanonicalKey
+      || (prevOwnerKey !== '' && nextCanonicalKey !== '' && threadKeyOf(resolveRepo(prevOwnerKey)) === nextCanonicalKey);
+    if (!ownerMatchesNew) {
+      return { activeLock: null, lockNeedsClear: true, lockNeedsDiscoveryReset: true, lockNeedsOverviewRefresh: false };
     }
     return {
-      activeLock: { ...rawActiveLock, overviewKey },
+      activeLock: { ...rawActiveLock, rawRepo: chosenRawRepo, canonicalRepoKey: nextCanonicalKey, overviewKey },
       lockNeedsClear: false,
+      lockNeedsDiscoveryReset: false,
       lockNeedsOverviewRefresh: true,
     };
   }, [rawActiveLock, overviewKey, discoveryCompletedToken, discoveryCacheKey, discoveryToken, discoveryTruncated, fetchedThreadMsgs, resolveRepo, activeThreadKey]);
 
   useEffect(() => {
-    if (lockNeedsClear) {
+    if (lockNeedsDiscoveryReset) {
+      seededLockedCacheRef.current = '';
+      discoveryCompletedTokenRef.current.delete(discoveryCacheKey);
+      setDiscoveryCompletedToken((prev) => {
+        if (!prev.has(discoveryCacheKey)) return prev;
+        const next = new Map(prev);
+        next.delete(discoveryCacheKey);
+        return next;
+      });
+      setFetchedThreadMsgs((prev) => {
+        if (!prev.has(discoveryCacheKey)) return prev;
+        const next = new Map(prev);
+        next.delete(discoveryCacheKey);
+        return next;
+      });
+      setLockedUnscoped(null);
+      setThreadFetchRev((n) => n + 1);
+    } else if (lockNeedsClear) {
       seededLockedCacheRef.current = '';
       setLockedUnscoped(null);
     } else if (lockNeedsOverviewRefresh && activeLock) {
       seededLockedCacheRef.current = '';
       setLockedUnscoped(activeLock);
     }
-  }, [lockNeedsClear, lockNeedsOverviewRefresh, activeLock]);
+  }, [lockNeedsDiscoveryReset, lockNeedsClear, lockNeedsOverviewRefresh, activeLock, discoveryCacheKey]);
 
   // Once an unscoped/ambiguous thread locks onto a repository (including empty repo ''),
   // subsequent history requests and their cache key use that locked repository scope so
@@ -967,7 +994,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     activeThread: BoardThread | null;
     ambiguousUnscopedThreads: BoardThread[];
     partialUnscopedHistory: boolean;
-    pendingUnscopedLock: { threadKey: string; rawRepo: string; overviewKey: string } | null;
+    pendingUnscopedLock: { threadKey: string; rawRepo: string; canonicalRepoKey: string; overviewKey: string } | null;
   }>(() => {
     if (!activeThreadKey) {
       return { activeThread: null, ambiguousUnscopedThreads: [], partialUnscopedHistory: false, pendingUnscopedLock: null };
@@ -1005,12 +1032,16 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     const feedMatches = effectiveThreadScope.kind === 'unspecified'
       ? allThreads.filter((t) => threadKeyOf(t.id) === activeThreadKey)
       : [];
-    const hasDiscovery = discoveryCompletedToken.get(discoveryCacheKey) === discoveryToken;
+    const hasDiscovery = !lockNeedsDiscoveryReset && discoveryCompletedToken.get(discoveryCacheKey) === discoveryToken;
     if (hasDiscovery) {
       const discoveryMsgs = fetchedThreadMsgs.get(discoveryCacheKey) || [];
+      const discoveryRepoKeys = new Set<string>();
       const mergedById = new Map<string, BoardMessage>();
       for (const m of discoveryMsgs) {
-        if (m && m.id) mergedById.set(m.id, m);
+        if (m && m.id) {
+          mergedById.set(m.id, m);
+          discoveryRepoKeys.add(threadKeyOf(resolveRepo(m.repo || '')));
+        }
       }
       for (const t of feedMatches) {
         for (const m of t.all) {
@@ -1030,11 +1061,23 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       if (candidates.length === 1) {
         const chosen = candidates[0];
         const rawRepo = String(chosen.root.repo || '').trim();
+        const canonicalRepoKey = threadKeyOf(resolveRepo(rawRepo));
+        // Require the completed discovery response itself to confirm at least one row
+        // for the sole repository before auto-locking; stale feed-only matches stay
+        // unconfirmed and require explicit repository selection.
+        if (!discoveryRepoKeys.has(canonicalRepoKey)) {
+          return {
+            activeThread: null,
+            ambiguousUnscopedThreads: candidates,
+            partialUnscopedHistory: true,
+            pendingUnscopedLock: null,
+          };
+        }
         return {
           activeThread: chosen,
           ambiguousUnscopedThreads: [],
           partialUnscopedHistory: false,
-          pendingUnscopedLock: { threadKey: activeThreadKey, rawRepo, overviewKey },
+          pendingUnscopedLock: { threadKey: activeThreadKey, rawRepo, canonicalRepoKey, overviewKey },
         };
       }
       return { activeThread: null, ambiguousUnscopedThreads: [], partialUnscopedHistory: false, pendingUnscopedLock: null };
@@ -1058,7 +1101,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       };
     }
     return { activeThread: null, ambiguousUnscopedThreads: [], partialUnscopedHistory: false, pendingUnscopedLock: null };
-  }, [activeThreadKey, activeCacheKey, discoveryCacheKey, discoveryToken, discoveryCompletedToken, discoveryTruncated, activeLock, effectiveThreadScope, repoScopeKey, allThreads, threadsByRepoAndKey, fetchedThreadMsgs, resolveRepo, overviewKey]);
+  }, [activeThreadKey, activeCacheKey, discoveryCacheKey, discoveryToken, discoveryCompletedToken, discoveryTruncated, activeLock, lockNeedsDiscoveryReset, effectiveThreadScope, repoScopeKey, allThreads, threadsByRepoAndKey, fetchedThreadMsgs, resolveRepo, overviewKey]);
 
   useEffect(() => {
     if (!pendingUnscopedLock) return;
@@ -1322,6 +1365,11 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       setThreadFetchError('');
       return;
     }
+    if (lockNeedsDiscoveryReset) {
+      setThreadFetchBusy(true);
+      setThreadFetchError('');
+      return;
+    }
     const cacheKey = activeCacheKey;
     const currentToken = `${threadOpenGen}\0${threadFetchRev}`;
     const isCurrentDiscovery = fetchScopeKind === 'unspecified' || fetchScopeKind === 'ambiguous';
@@ -1376,7 +1424,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       let hasMore = Boolean(res0?.has_more);
       let nextOffset = clean0.length;
       let pagesFetched = 1;
+      let continuationRequested = false;
       while (hasMore && pagesFetched < MAX_DISCOVERY_PAGES && !cancelled && here.current) {
+        continuationRequested = true;
         const resN = await api.get(
           `/api/messages?thread_id=${encoded}&include_expired=true&preserve_root=true&limit=200&offset=${nextOffset}`,
         );
@@ -1401,9 +1451,10 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       if (cancelled || !here.current) return;
       const combined = extraSamples.length ? [...clean0, ...extraSamples] : clean0;
       // Each paginated offset request opens a fresh server read view, so a reply in a
-      // second repository can land in an already-read prefix between requests. Require
-      // explicit repository confirmation whenever discovery spans multiple offset requests.
-      const discoveryStillTruncated = pagesFetched > 1 || hasMore || (typeof res0?.has_more !== 'boolean' && clean0.length >= 200);
+      // second repository can land in an already-read prefix between requests — even if
+      // the continuation returns zero rows. Require explicit repository confirmation
+      // whenever any continuation request was issued.
+      const discoveryStillTruncated = continuationRequested || hasMore || (typeof res0?.has_more !== 'boolean' && clean0.length >= 200);
       setDiscoveryPage0Truncated((prev) => {
         const next = new Map(prev);
         next.set(cacheKey, page0HasMore);
@@ -1435,7 +1486,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         if (!cancelled && here.current) setThreadFetchBusy(false);
       });
     return () => { cancelled = true; };
-  }, [activeThreadId, activeThreadKey, fetchScopeKind, fetchScopeRepo, activeCacheKey, api, threadOpenGen, threadFetchRev]);
+  }, [activeThreadId, activeThreadKey, lockNeedsDiscoveryReset, fetchScopeKind, fetchScopeRepo, activeCacheKey, api, threadOpenGen, threadFetchRev]);
 
   const canonicalPinnedKeys = useMemo(() => {
     const keys = new Set<string>();

@@ -1851,6 +1851,12 @@ func messageMatchesQuery(rec MessageRecord, queryLower string) bool {
 
 const defaultMaxDirectIndexedCandidates = 512
 const defaultMaxTimeOrderSelectorIDs = 4096
+const maxNonMonotonicHeapPasses = 4
+
+// ErrDeepOffsetBudgetExceeded is returned when a non-monotonic filtered query
+// exceeds both the time-ordered selector/window cap and the bounded rescan pass
+// budget, preventing unbounded lock-holding rescans for arbitrary user offsets.
+var ErrDeepOffsetBudgetExceeded = errors.New("coord: requested offset exceeds bounded non-monotonic rescan budget; narrow filters or use a smaller offset")
 
 var (
 	errAllCandidatesMatched    = errors.New("coord: all candidates matched")
@@ -2720,6 +2726,9 @@ func selectPageFromIDStream(
 		if tPage, ok, tErr := tryTimeOrdered(nonRootTotal, hasRoot); ok {
 			return tPage, true, tErr
 		}
+	}
+	if neededHeapPasses > maxNonMonotonicHeapPasses {
+		return MessageListPage{}, true, ErrDeepOffsetBudgetExceeded
 	}
 
 	// Rare non-monotonic deep-offset fallback: bounded-memory upper-bound min-heap passes.
@@ -3880,18 +3889,11 @@ func (s *Service) listMessagesPageWithOptions(ctx context.Context, opts MessageL
 	}
 
 	// Build candidate secondary-index selectors in selectivity order (most selective first).
-	// Each selector is evaluated lazily on the pinned CollectionReadView with a strict
-	// candidate cap; broad selectors fall back to bounded O(limit) created_at streaming.
-	// On read-only stores, only trust normalized secondary indexes when the full
-	// normalized index set is present so partially migrated legacy records stay visible.
+	// Read-only opens skip startup backfill and cannot verify whether legacy documents
+	// already carry normalized fields (repo_lower, from_lower, to_lower, thread_lower,
+	// repo_empty), so only trust normalized secondary indexes on writable stores.
 	var selectors []messageIndexSelector
-	canUseNormalized := !s.readOnly || (collectionHasIndex(s.msgCol, "repo_lower") &&
-		collectionHasIndex(s.msgCol, "to_lower") &&
-		collectionHasIndex(s.msgCol, "from_lower") &&
-		collectionHasIndex(s.msgCol, "thread_lower"))
-	// Read-only opens skip startup backfill and cannot verify whether legacy
-	// repositoryless documents already carry the backfilled repo_empty field, so
-	// only trust the repo_empty index on writable stores after backfill finishes.
+	canUseNormalized := !s.readOnly
 	canUseRepoEmptyIdx := !s.readOnly &&
 		canUseNormalized &&
 		collectionHasIndex(s.msgCol, "repo_empty") &&
@@ -3987,7 +3989,7 @@ func (s *Service) listMessagesPageWithOptions(ctx context.Context, opts MessageL
 				s.mu.RUnlock()
 				return page, nil
 			}
-			if strictRecordDecode || ctx.Err() != nil {
+			if strictRecordDecode || ctx.Err() != nil || errors.Is(err, ErrDeepOffsetBudgetExceeded) {
 				s.mu.RUnlock()
 				return MessageListPage{}, err
 			}

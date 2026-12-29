@@ -3075,6 +3075,8 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		switch {
+		case errors.Is(err, coord.ErrDeepOffsetBudgetExceeded):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		case errors.Is(err, context.DeadlineExceeded):
 			writeJSON(w, http.StatusGatewayTimeout, map[string]string{"error": err.Error()})
 		case errors.Is(err, context.Canceled):
