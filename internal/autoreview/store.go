@@ -270,9 +270,10 @@ type Store struct {
 
 	closeMu            sync.RWMutex // RLock for active ops/flushes; Lock ONLY for Close()
 	flushMu            sync.Mutex   // serializes durable flushes OUTSIDE mu, mgrMu & writeFence
-	mu                 sync.RWMutex // guards per-handle closed/metaSynced/queueSeqReconciled/nowFn state
+	mu                 sync.RWMutex // guards per-handle closed/metaSynced/queueMetaSynced/queueSeqReconciled/nowFn state
 	closed             bool
 	metaSynced         bool
+	queueMetaSynced    bool
 	queueSeqReconciled bool
 	nowFn              func() time.Time
 }

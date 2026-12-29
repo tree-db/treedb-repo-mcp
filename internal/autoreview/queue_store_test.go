@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -788,5 +789,55 @@ func TestQueueStore_ConcurrentOperationsMultiHandleRace(t *testing.T) {
 	}
 	if len(enqSeen) != workers*opsPerWorker {
 		t.Fatalf("unique enqueue_seq count = %d, want %d", len(enqSeen), workers*opsPerWorker)
+	}
+}
+
+func TestQueueStore_SetQueuePausedRetriesFlushAfterFailure(t *testing.T) {
+	t.Parallel()
+	cs, err := telemetry.OpenControlStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer cs.Close()
+
+	var failFlush atomic.Bool
+	var flushCalls atomic.Int32
+	failFlush.Store(true)
+	boom := errors.New("injected flush failure")
+	st, err := autoreview.OpenOnManager(cs.CollectionManager(), func() error {
+		flushCalls.Add(1)
+		if failFlush.Load() {
+			return boom
+		}
+		return cs.SyncDurable()
+	}, cs.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.SetQueuePaused(true); !errors.Is(err, boom) {
+		t.Fatalf("first SetQueuePaused(true) err = %v, want injected flush failure", err)
+	}
+	// Retry with same value while flush is still failing must NOT skip flush.
+	if err := st.SetQueuePaused(true); !errors.Is(err, boom) {
+		t.Fatalf("second SetQueuePaused(true) err = %v, want injected flush failure", err)
+	}
+	if got := flushCalls.Load(); got != 2 {
+		t.Fatalf("flushCalls while failing = %d, want 2", got)
+	}
+	// Once flush succeeds, retry establishes durability and subsequent no-op skips flush.
+	failFlush.Store(false)
+	if err := st.SetQueuePaused(true); err != nil {
+		t.Fatalf("third SetQueuePaused(true) err = %v, want nil", err)
+	}
+	if got := flushCalls.Load(); got != 3 {
+		t.Fatalf("flushCalls after recovery = %d, want 3", got)
+	}
+	if err := st.SetQueuePaused(true); err != nil {
+		t.Fatalf("fourth SetQueuePaused(true) err = %v, want nil", err)
+	}
+	if got := flushCalls.Load(); got != 3 {
+		t.Fatalf("flushCalls on synced no-op = %d, want 3", got)
 	}
 }

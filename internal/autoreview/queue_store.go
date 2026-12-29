@@ -5,10 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/buger/jsonparser"
-	"treedb.dev/collections"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
@@ -170,21 +168,6 @@ func validateAndNormalizeQueueItem(item QueueItem, nowUnix int64) (QueueItem, er
 	return item, nil
 }
 
-func deleteDocumentResultWithRetry(col *collections.Collection, id []byte) (bool, error) {
-	var (
-		deleted bool
-		err     error
-	)
-	for attempt := 0; attempt < 16; attempt++ {
-		deleted, err = col.DeleteDocument(id)
-		if err == nil || !isRetriableRootPublishErr(err) {
-			return deleted, err
-		}
-		time.Sleep(retryWriteBackoff(attempt))
-	}
-	return false, err
-}
-
 func (s *Store) readQueueMetaLocked() (QueueMeta, bool, error) {
 	raw, err := doccodec.GetJSON(s.metaCol, []byte(autoReviewQueueMetaDocID))
 	if err != nil {
@@ -210,6 +193,7 @@ func (s *Store) writeQueueMetaLocked(meta QueueMeta) error {
 	if err := upsertJSONWithRetry(s.metaCol, []byte(autoReviewQueueMetaDocID), payload); err != nil {
 		return fmt.Errorf("autoreview: persist queue meta: %w", err)
 	}
+	s.queueMetaSynced = false
 	return nil
 }
 
@@ -386,11 +370,19 @@ func (s *Store) DeleteQueueItem(id string) (bool, error) {
 			err = ErrStoreClosed
 			return
 		}
-		deleted, err = deleteDocumentResultWithRetry(s.queueCol, []byte(id))
-		if err != nil {
-			err = fmt.Errorf("autoreview: delete queue item %q: %w", id, err)
+		existing, gErr := doccodec.GetJSON(s.queueCol, []byte(id))
+		if gErr != nil {
+			err = fmt.Errorf("autoreview: read queue item %q before delete: %w", id, gErr)
 			return
 		}
+		if len(existing) == 0 {
+			return
+		}
+		if dErr := deleteDocumentWithRetry(s.queueCol, []byte(id)); dErr != nil {
+			err = fmt.Errorf("autoreview: delete queue item %q: %w", id, dErr)
+			return
+		}
+		deleted = true
 	}()
 	if err != nil {
 		return false, err
@@ -732,6 +724,7 @@ func (s *Store) SetQueuePaused(paused bool) error {
 			return
 		}
 		if found && meta.Paused == paused {
+			needFlush = !s.queueMetaSynced
 			return
 		}
 		meta.Paused = paused
@@ -749,6 +742,9 @@ func (s *Store) SetQueuePaused(paused bool) error {
 		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
 			return fmt.Errorf("autoreview: flush queue paused: %w", fErr)
 		}
+		s.mu.Lock()
+		s.queueMetaSynced = true
+		s.mu.Unlock()
 	}
 	return nil
 }
