@@ -2056,7 +2056,12 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		return abortForQuota()
 	}
 
-	if err := fetchPRHeadWithRetry(ctx, repoDir, cand.PRNumber, baseNorm, headNorm, fetchPRHeadRetryDelays, true); err != nil {
+	isManaged := m.isManagedMirror != nil && m.isManagedMirror(normRepo, repoDir)
+	fetchBaseRef := ""
+	if isManaged {
+		fetchBaseRef = cand.BaseRef
+	}
+	if err := fetchPRHeadWithRetryAndBaseRef(ctx, repoDir, cand.PRNumber, fetchBaseRef, baseNorm, headNorm, fetchPRHeadRetryDelays, true); err != nil {
 		if cErr := ctx.Err(); cErr != nil {
 			stopHeartbeat()
 			rec, rErr := releaseCanceledClaim(cErr)

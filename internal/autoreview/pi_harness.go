@@ -21,6 +21,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
@@ -2515,6 +2516,9 @@ func isRetryableMCPToolInfraError(resText string) bool {
 // MCP, network, timeout, or missing-binary failure eligible for bounded retry.
 func IsRetryableInfraError(err error) bool {
 	if err == nil {
+		return false
+	}
+	if errors.Is(err, search.ErrConclusiveMergeBase) {
 		return false
 	}
 	if errors.Is(err, ErrRetryableRunner) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, exec.ErrNotFound) {

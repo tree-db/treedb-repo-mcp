@@ -60,6 +60,10 @@ var (
 	// managedMirrorDeepenSteps bounds how far daemon-managed shallow mirrors
 	// are deepened when ResolveUniqueMergeBase hits a shallow boundary.
 	managedMirrorDeepenSteps = []int{200, 1000}
+
+	// runGitFetchFn is used by base-commit and shallow-mirror fetch helpers
+	// so tests can inject deterministic SHA-want rejections or timeouts.
+	runGitFetchFn = runGitCommand
 )
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
@@ -98,10 +102,30 @@ func isCommitStrictAncestor(ctx context.Context, repoDir, ancestor, descendant s
 }
 
 func ensureBaseCommitAvailable(ctx context.Context, repoDir, baseNorm string) error {
+	return ensureBaseCommitAvailableWithRef(ctx, repoDir, baseNorm, "")
+}
+
+func ensureBaseCommitAvailableWithRef(ctx context.Context, repoDir, baseNorm, baseRef string) error {
 	if _, err := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); err != nil {
 		// Best-effort direct fetch of baseSHA (validated 40-char hex).
-		_, fetchErr := runGitCommand(ctx, repoDir, "fetch", "--no-tags", "origin", baseNorm)
+		_, fetchErr := runGitFetchFn(ctx, repoDir, "fetch", "--no-tags", "origin", baseNorm)
 		if _, vErr := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr != nil {
+			if cErr := ctx.Err(); cErr != nil {
+				return cErr
+			}
+			// If direct SHA fetch was rejected (not a transient infra/timeout failure)
+			// and a validated target branch ref was provided (managed mirrors), fetch
+			// that branch into FETCH_HEAD and verify the original pinned baseNorm.
+			if fetchErr != nil && !IsRetryableInfraError(fetchErr) {
+				if targetRef, ok := normalizeGitBranchRef(baseRef); ok {
+					_, refErr := runGitFetchFn(ctx, repoDir, "fetch", "--no-tags", "origin", targetRef)
+					if _, vErr2 := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr2 == nil {
+						return nil
+					} else if refErr != nil && IsRetryableInfraError(refErr) {
+						return fmt.Errorf("autoreview: base commit %s not available locally: %w (branch fetch failed: %w)", baseNorm, vErr2, refErr)
+					}
+				}
+			}
 			if fetchErr != nil {
 				return fmt.Errorf("autoreview: base commit %s not available locally: %w (fetch failed: %w)", baseNorm, vErr, fetchErr)
 			}
@@ -222,6 +246,12 @@ func runGitCommand(ctx context.Context, repoDir string, args ...string) ([]byte,
 
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
+		if runCtx.Err() != nil {
+			if msg != "" {
+				return nil, fmt.Errorf("git %s: %w: %w: %s", strings.Join(args, " "), runCtx.Err(), err, msg)
+			}
+			return nil, fmt.Errorf("git %s: %w: %w", strings.Join(args, " "), runCtx.Err(), err)
+		}
 		if msg != "" {
 			return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, msg)
 		}
@@ -259,7 +289,7 @@ func validateFetchPRHeadArgs(repoDir string, prNumber int, baseSHA, headSHA stri
 	return repoDir, baseNorm, headNorm, nil
 }
 
-func fetchPRHeadOnce(ctx context.Context, repoDir string, prNumber int, baseNorm, headNorm string) (string, error) {
+func fetchPRHeadOnce(ctx context.Context, repoDir string, prNumber int, baseRef, baseNorm, headNorm string) (string, error) {
 	localRef := fmt.Sprintf("refs/treedb-pr/%d", prNumber)
 	refspec := fmt.Sprintf("+refs/pull/%d/head:%s", prNumber, localRef)
 
@@ -280,7 +310,7 @@ func fetchPRHeadOnce(ctx context.Context, repoDir string, prNumber int, baseNorm
 		return resolved, fmt.Errorf("autoreview: verify head commit %s: %w", headNorm, err)
 	}
 
-	if err := ensureBaseCommitAvailable(ctx, repoDir, baseNorm); err != nil {
+	if err := ensureBaseCommitAvailableWithRef(ctx, repoDir, baseNorm, baseRef); err != nil {
 		return resolved, err
 	}
 	return resolved, nil
@@ -294,6 +324,10 @@ func fetchPRHeadOnce(ctx context.Context, repoDir string, prNumber int, baseNorm
 // If headSHA is already a strict ancestor of the fetched PR ref, it returns
 // immediately with ErrHeadSHAMismatch wrapping errHeadSHASuperseded.
 func fetchPRHeadWithRetry(ctx context.Context, repoDir string, prNumber int, baseSHA, headSHA string, delays []time.Duration, allowDirectFallback bool) error {
+	return fetchPRHeadWithRetryAndBaseRef(ctx, repoDir, prNumber, "", baseSHA, headSHA, delays, allowDirectFallback)
+}
+
+func fetchPRHeadWithRetryAndBaseRef(ctx context.Context, repoDir string, prNumber int, baseRef, baseSHA, headSHA string, delays []time.Duration, allowDirectFallback bool) error {
 	cleanDir, baseNorm, headNorm, err := validateFetchPRHeadArgs(repoDir, prNumber, baseSHA, headSHA)
 	if err != nil {
 		return err
@@ -305,7 +339,7 @@ func fetchPRHeadWithRetry(ctx context.Context, repoDir string, prNumber int, bas
 		lastResolved string
 	)
 	for attempt := 0; attempt <= len(delays); attempt++ {
-		resolved, fErr := fetchPRHeadOnce(ctx, cleanDir, prNumber, baseNorm, headNorm)
+		resolved, fErr := fetchPRHeadOnce(ctx, cleanDir, prNumber, baseRef, baseNorm, headNorm)
 		if fErr == nil {
 			return nil
 		}
@@ -358,7 +392,7 @@ func fetchPRHeadWithRetry(ctx context.Context, repoDir string, prNumber int, bas
 				}
 				current := strings.ToLower(strings.TrimSpace(string(resolvedBytes)))
 				if current == headNorm {
-					return ensureBaseCommitAvailable(ctx, cleanDir, baseNorm)
+					return ensureBaseCommitAvailableWithRef(ctx, cleanDir, baseNorm, baseRef)
 				}
 				if isCommitStrictAncestor(ctx, cleanDir, headNorm, current) {
 					if cErr := ctx.Err(); cErr != nil {
@@ -371,7 +405,7 @@ func fetchPRHeadWithRetry(ctx context.Context, repoDir string, prNumber int, bas
 				}
 				return fmt.Errorf("%w: %s resolved to %s, expected %s", ErrHeadSHAMismatch, localRef, current, headNorm)
 			}
-			return ensureBaseCommitAvailable(ctx, cleanDir, baseNorm)
+			return ensureBaseCommitAvailableWithRef(ctx, cleanDir, baseNorm, baseRef)
 		}
 		if cErr := ctx.Err(); cErr != nil {
 			return cErr
@@ -455,7 +489,7 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 
 		deepenFlag := fmt.Sprintf("--deepen=%d", step)
 		var retryableFetchErr error
-		if _, fErr := runGitCommand(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", baseNorm, headNorm); fErr != nil {
+		if _, fErr := runGitFetchFn(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", baseNorm, headNorm); fErr != nil {
 			if cErr := ctx.Err(); cErr != nil {
 				return "", cErr
 			}
@@ -471,7 +505,7 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 			if hasTargetBranchRef {
 				targetArgs = append(targetArgs, targetBranchRef)
 			}
-			if _, dErr := runGitCommand(ctx, cleanDir, targetArgs...); dErr != nil {
+			if _, dErr := runGitFetchFn(ctx, cleanDir, targetArgs...); dErr != nil {
 				if cErr := ctx.Err(); cErr != nil {
 					return "", cErr
 				}
@@ -480,7 +514,7 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 				}
 			}
 			if retryableFetchErr == nil {
-				if _, pErr := runGitCommand(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", prRef); pErr != nil {
+				if _, pErr := runGitFetchFn(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", prRef); pErr != nil {
 					if cErr := ctx.Err(); cErr != nil {
 						return "", cErr
 					}

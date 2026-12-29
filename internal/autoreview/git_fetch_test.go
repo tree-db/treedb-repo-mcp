@@ -880,15 +880,108 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 		t.Fatalf("expected ErrShallowHistoryUncertain before deepening release/1.0, got: %v", err)
 	}
 
+	// Inject a deterministic non-retryable rejection on the direct SHA deepen
+	// command so the test proves the named-ref fallback fetches refs/heads/release/1.0.
+	origFetchFn := runGitFetchFn
+	var (
+		shaDeepenRejected atomic.Bool
+		fetchedNamedRef   atomic.Bool
+	)
+	runGitFetchFn = func(fctx context.Context, dir string, args ...string) ([]byte, error) {
+		if len(args) >= 6 && args[0] == "fetch" && args[4] == targetTip && args[5] == prHead {
+			shaDeepenRejected.Store(true)
+			return nil, errors.New("git fetch: server does not allow request for unadvertised object")
+		}
+		if len(args) >= 5 && args[0] == "fetch" && args[4] == "refs/heads/release/1.0" {
+			fetchedNamedRef.Store(true)
+		}
+		return origFetchFn(fctx, dir, args...)
+	}
+	t.Cleanup(func() { runGitFetchFn = origFetchFn })
+
 	resolved, err := deepenManagedMirrorForMergeBase(ctx, shallowDir, 606, "release/1.0", targetTip, prHead)
 	if err != nil {
 		t.Fatalf("deepenManagedMirrorForMergeBase(release/1.0) failed: %v", err)
+	}
+	if !shaDeepenRejected.Load() || !fetchedNamedRef.Load() {
+		t.Fatalf("expected SHA deepen rejection (%v) and named-ref fallback fetch (%v)", shaDeepenRejected.Load(), fetchedNamedRef.Load())
 	}
 	if resolved != m0 {
 		t.Fatalf("resolved merge base = %s, want %s", resolved, m0)
 	}
 	if afterHead := runGitTest(t, shallowDir, "rev-parse", "HEAD"); afterHead != beforeHead {
 		t.Fatalf("deepen mutated HEAD: before=%s after=%s", beforeHead, afterHead)
+	}
+
+	// Also verify ensureBaseCommitAvailableWithRef falls back to refs/heads/release/1.0
+	// when direct SHA fetch is rejected and the pinned base commit is absent locally.
+	freshDir := filepath.Join(tmp, "managed-fresh-base")
+	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", originURL, freshDir)
+	var baseSHARejected, baseNamedFetched atomic.Bool
+	runGitFetchFn = func(fctx context.Context, dir string, args ...string) ([]byte, error) {
+		if len(args) >= 4 && args[0] == "fetch" && args[3] == targetTip {
+			baseSHARejected.Store(true)
+			return nil, errors.New("git fetch: server does not allow request for unadvertised object")
+		}
+		if len(args) >= 4 && args[0] == "fetch" && args[3] == "refs/heads/release/1.0" {
+			baseNamedFetched.Store(true)
+		}
+		return origFetchFn(fctx, dir, args...)
+	}
+	if err := ensureBaseCommitAvailableWithRef(ctx, freshDir, targetTip, "release/1.0"); err != nil {
+		t.Fatalf("ensureBaseCommitAvailableWithRef(release/1.0) failed: %v", err)
+	}
+	if !baseSHARejected.Load() || !baseNamedFetched.Load() {
+		t.Fatalf("expected base SHA rejection (%v) and named branch fetch (%v)", baseSHARejected.Load(), baseNamedFetched.Load())
+	}
+
+	// Verify timeout returned by runGitFetchFn aborts deepen immediately as a
+	// retryable infra error without running named-ref fallback fetches.
+	var fallbackCalledOnTimeout atomic.Bool
+	runGitFetchFn = func(fctx context.Context, dir string, args ...string) ([]byte, error) {
+		if len(args) >= 6 && args[0] == "fetch" && args[4] == targetTip && args[5] == prHead {
+			return nil, fmt.Errorf("git fetch: %w: signal: killed", context.DeadlineExceeded)
+		}
+		fallbackCalledOnTimeout.Store(true)
+		return origFetchFn(fctx, dir, args...)
+	}
+	timeoutShallowDir := filepath.Join(tmp, "managed-timeout")
+	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", originURL, timeoutShallowDir)
+	_, timeoutErr := deepenManagedMirrorForMergeBase(ctx, timeoutShallowDir, 606, "release/1.0", targetTip, prHead)
+	if !errors.Is(timeoutErr, context.DeadlineExceeded) || !IsRetryableInfraError(timeoutErr) {
+		t.Fatalf("expected retryable context.DeadlineExceeded on deepen timeout, got: %v", timeoutErr)
+	}
+	if fallbackCalledOnTimeout.Load() {
+		t.Fatalf("deepen ran named-ref fallback after fetch timeout")
+	}
+	runGitFetchFn = origFetchFn
+
+	// Verify conclusive complete-history merge-base failure (unrelated histories)
+	// wraps search.ErrConclusiveMergeBase and is NOT classified as retryable.
+	orphanDir := filepath.Join(tmp, "orphan-conclusive")
+	if err := os.MkdirAll(orphanDir, 0o755); err != nil {
+		t.Fatalf("mkdir orphan: %v", err)
+	}
+	runGitTest(t, orphanDir, "init")
+	runGitTest(t, orphanDir, "config", "user.email", "test@example.com")
+	runGitTest(t, orphanDir, "config", "user.name", "Test User")
+	runGitTest(t, orphanDir, "checkout", "-b", "main")
+	writeTestFile(t, filepath.Join(orphanDir, "a.txt"), "a\n")
+	runGitTest(t, orphanDir, "add", "a.txt")
+	runGitTest(t, orphanDir, "commit", "-m", "a")
+	shaA := runGitTest(t, orphanDir, "rev-parse", "HEAD")
+	runGitTest(t, orphanDir, "checkout", "--orphan", "other")
+	runGitTest(t, orphanDir, "rm", "-rf", ".")
+	writeTestFile(t, filepath.Join(orphanDir, "b.txt"), "b\n")
+	runGitTest(t, orphanDir, "add", "b.txt")
+	runGitTest(t, orphanDir, "commit", "-m", "b")
+	shaB := runGitTest(t, orphanDir, "rev-parse", "HEAD")
+	_, conclusiveErr := search.ResolveUniqueMergeBase(ctx, orphanDir, shaA, shaB)
+	if !errors.Is(conclusiveErr, search.ErrConclusiveMergeBase) {
+		t.Fatalf("expected search.ErrConclusiveMergeBase on unrelated complete histories, got: %v", conclusiveErr)
+	}
+	if IsRetryableInfraError(conclusiveErr) {
+		t.Fatalf("conclusive merge-base error must not be classified as retryable: %v", conclusiveErr)
 	}
 
 	// Verify normalizeGitBranchRef rejects invalid path components and refspec/flag injection.

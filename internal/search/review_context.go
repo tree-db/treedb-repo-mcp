@@ -2308,6 +2308,12 @@ func preparePinnedGitBoundaryEnv(snap gitHistoryBoundarySnapshot) (extraEnv []st
 // and retrying verification, while user-managed checkouts remain fail-closed.
 var ErrShallowHistoryUncertain = errors.New("shallow history makes merge base uncertain")
 
+// ErrConclusiveMergeBase is wrapped by ResolveUniqueMergeBase when complete
+// (non-shallow) history conclusively fails unique merge-base verification
+// (active commit grafts, zero common ancestors, or multiple merge bases).
+// Callers must treat it as terminal rather than scheduling infrastructure retries.
+var ErrConclusiveMergeBase = errors.New("conclusive merge-base failure")
+
 // ResolveUniqueMergeBase resolves the unique merge base between baseSHA and
 // headSHA while failing closed on active commit grafts, reachable shallow
 // boundaries, ambiguous criss-cross merge bases, or concurrent metadata churn.
@@ -2353,8 +2359,8 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 				return "", true, nil
 			}
 			return "", false, fmt.Errorf(
-				"review_context failed closed: commit grafts in info/grafts make implicit merge base between %s and %s uncertain; remove grafts or supply explicit base_ref",
-				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+				"review_context failed closed (%w): commit grafts in info/grafts make implicit merge base between %s and %s uncertain; remove grafts or supply explicit base_ref",
+				ErrConclusiveMergeBase, shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
 			)
 		}
 		if snapBefore.shallow.invalidSHA {
@@ -2413,8 +2419,8 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 					)
 				}
 				return "", false, fmt.Errorf(
-					"review_context failed closed: review requires one merge base between %s and %s",
-					shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+					"review_context failed closed (%w): review requires one merge base between %s and %s",
+					ErrConclusiveMergeBase, shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
 				)
 			}
 			return "", false, fmt.Errorf(
@@ -2441,8 +2447,8 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 		}
 		if len(bases) != 1 || !allValid {
 			return "", false, fmt.Errorf(
-				"review_context failed closed: review requires one merge base between %s and %s",
-				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+				"review_context failed closed (%w): review requires one merge base between %s and %s",
+				ErrConclusiveMergeBase, shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
 			)
 		}
 		mergeBase = strings.ToLower(bases[0])
