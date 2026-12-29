@@ -11,7 +11,7 @@ import { tick } from './tools';
 const PAGES = [
   { page: compute, state: {}, filter: '.lease-filter-input' },
   { page: knowledge, state: {}, filter: '[data-kb-filter=kind]' },
-  { page: messages, state: {}, filter: '#msgFilterAgent' },
+  { page: messages, state: {}, filter: '#msgPriorityFilter' },
   { page: repos, state: { subview: 'reviews' }, filter: '#autoReviewStatusFilter' },
   { page: telemetry, state: { subview: 'calls' }, filter: '[type=submit]' },
 ];

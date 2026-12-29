@@ -214,6 +214,8 @@ func TestRetiredLegacyDashboardRoutesReturn404(t *testing.T) {
 		"/dashboard/next/",
 		"/dashboard/app/built/index.html",
 		"/dashboard/app/built/index.js",
+		"/dashboard/dist/messages_beta.js",
+		"/dashboard/dist/messages_beta.css",
 	}
 	for _, p := range retired {
 		rec := httptest.NewRecorder()
@@ -332,6 +334,8 @@ func TestUnifiedAppShellRoutesAndGuards(t *testing.T) {
 		"/dashboard/dist/.gitkeep",
 		"/dashboard/dist/../site/brand.html",
 		"/dashboard/dist/does-not-exist.js",
+		"/dashboard/dist/messages_beta.js",
+		"/dashboard/dist/messages_beta.css",
 		"/dashboard/app/../site/brand.html",
 		"/dashboard/app/does-not-exist.js",
 		"/dashboard/app/built/index.html",

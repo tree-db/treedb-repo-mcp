@@ -1,4 +1,4 @@
-export const VALID_VIEWS = ['home', 'agents', 'runs', 'compute', 'messages', 'messages_beta', 'knowledge', 'repos', 'reviews', 'telemetry', 'issues', 'settings'] as const;
+export const VALID_VIEWS = ['home', 'agents', 'runs', 'compute', 'messages', 'knowledge', 'repos', 'reviews', 'telemetry', 'issues', 'settings'] as const;
 export type ViewId = (typeof VALID_VIEWS)[number];
 export type NavId = ViewId | 'traces';
 
@@ -13,12 +13,16 @@ const VIEW_HEADINGS: Record<string, string> = {
   settings: 'Settings',
   compute: 'Compute & Leases',
   messages: 'Messages',
-  messages_beta: 'Messages Beta',
   knowledge: 'Knowledge',
   repos: 'Repos',
   reviews: 'Reviews',
   telemetry: 'Telemetry',
 };
+
+export function normalizeView(raw: string): string {
+  const clean = String(raw || '').trim().toLowerCase();
+  return clean === 'messages_beta' ? 'messages' : clean;
+}
 
 export interface DashboardRoute {
   view: string;
@@ -108,7 +112,7 @@ export function parseRoute(pathname = '/dashboard', search = '', hash = ''): Das
     ? LEGACY_HASH_TO_VIEW[cleanHash]
     : null;
 
-  let view = (sp.get('view') || '').trim().toLowerCase();
+  let view = normalizeView(sp.get('view') || '');
   let subview = (sp.get('subview') || '').trim().toLowerCase();
   let anchor = '';
 
@@ -199,8 +203,9 @@ function differsOnlyBySpan(current: DashboardRoute, next: DashboardRoute): boole
 
 export function createStore(initial: Partial<DashboardState> = {}): DashboardStore {
   const listeners = new Set<StoreListener>();
+  const initialView = initial.view !== undefined ? normalizeView(initial.view) : 'agents';
+  const validInitialView = (VALID_VIEWS as readonly string[]).includes(initialView) ? initialView : 'agents';
   const state: DashboardState = {
-    view: 'agents',
     subview: '',
     repo: '',
     window: '24h',
@@ -212,6 +217,7 @@ export function createStore(initial: Partial<DashboardState> = {}): DashboardSto
     autoRefresh: true,
     overview: null,
     ...initial,
+    view: validInitialView,
   };
 
   function notify(changed: Record<string, unknown>) {
@@ -237,7 +243,8 @@ export function createStore(initial: Partial<DashboardState> = {}): DashboardSto
   }
 
   function navigate(view: string, opts: NavigateOptions = {}): DashboardState {
-    const requested = (VALID_VIEWS as readonly string[]).includes(view) ? view : 'agents';
+    const normalized = normalizeView(view);
+    const requested = (VALID_VIEWS as readonly string[]).includes(normalized) ? normalized : 'agents';
     const targetView = isViewVisibleInMode(requested, state.mode) ? requested : 'agents';
     const sameView = targetView === state.view;
     const nextPatch: Partial<DashboardState> = {
@@ -256,16 +263,20 @@ export function createStore(initial: Partial<DashboardState> = {}): DashboardSto
     view: string,
     updater: (current: DashboardRoute) => NavigateOptions | null | void,
   ): DashboardState {
-    if (state.view !== view) return getState();
+    const normalized = normalizeView(view);
+    if (state.view !== normalized) return getState();
     const next = updater(getState());
     if (!next) return getState();
-    return navigate(view, next);
+    return navigate(normalized, next);
   }
 
   // Follow the address bar after Back or Forward, with a single notification.
   function restore(route: DashboardRoute): DashboardState {
-    const visible = isViewVisibleInMode(route.view, state.mode);
-    const next: DashboardRoute = visible ? { ...route } : { ...route, view: 'agents', subview: '', anchor: '', params: {} };
+    const normalizedView = normalizeView(route.view);
+    const visible = isViewVisibleInMode(normalizedView, state.mode);
+    const next: DashboardRoute = visible
+      ? { ...route, view: normalizedView }
+      : { ...route, view: 'agents', subview: '', anchor: '', params: {} };
     if (next.params.trace_id && differsOnlyBySpan(state, next)) {
       state.params = { ...next.params };
       notify({ spanParam: true });

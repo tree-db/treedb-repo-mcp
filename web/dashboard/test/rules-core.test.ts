@@ -440,38 +440,32 @@ describe('knowledge-rules, message-rules, and repos-rules', () => {
     assert.deepEqual(asked(buildActivityLogURL({ type: 'embed' }, { mode: 'memory-serve' })), ['/api/activity-log', { limit: '200' }], 'nothing is embedded there');
   });
 
-  test('the request for messages follows the filters, and leaves out the window for all', () => {
+  test('the request for messages follows scope and expiry, keeping priority/search client-side and omitting window for all', () => {
     const p1 = buildMessagesPath({
       state: { repo: 'tree-db/treedb', window: '24h', search: 'urgent fix' },
     }, {
       priority: 'urgent',
-      agent: 'codex-185',
-      threadId: 'thr-9',
       includeExpired: true,
     });
     const u1 = new URL(p1, 'http://localhost');
     assert.equal(u1.pathname, '/api/messages');
-    assert.equal(u1.searchParams.get('limit'), '100');
+    assert.equal(u1.searchParams.get('limit'), '200');
     assert.equal(u1.searchParams.get('include_total'), 'false');
     assert.equal(u1.searchParams.get('repo'), 'tree-db/treedb');
     assert.equal(u1.searchParams.get('window'), '24h');
-    assert.equal(u1.searchParams.get('priority'), 'urgent');
-    assert.equal(u1.searchParams.get('agent_id'), 'codex-185');
-    assert.equal(u1.searchParams.get('thread_id'), 'thr-9');
-    assert.equal(u1.searchParams.get('preserve_root'), 'true');
-    assert.equal(u1.searchParams.get('q'), 'urgent fix');
     assert.equal(u1.searchParams.get('include_expired'), 'true');
+    assert.equal(u1.searchParams.has('priority'), false);
+    assert.equal(u1.searchParams.has('q'), false);
 
     const p2 = buildMessagesPath({
       state: { repo: '', window: 'all', search: '' },
     }, {
       priority: 'all',
-      agent: '',
-      threadId: '',
       includeExpired: false,
     });
     const u2 = new URL(p2, 'http://localhost');
-    assert.equal(u2.searchParams.get('limit'), '100');
+    assert.equal(u2.searchParams.get('limit'), '200');
+    assert.equal(u2.searchParams.has('repo'), false);
     assert.equal(u2.searchParams.has('window'), false);
     assert.equal(u2.searchParams.has('priority'), false);
     assert.equal(u2.searchParams.has('thread_id'), false);
