@@ -28,10 +28,12 @@ import (
 )
 
 const (
-	ColAutoReviews    = "auto_reviews"
-	ColAutoReviewMeta = "auto_review_meta"
+	ColAutoReviews     = "auto_reviews"
+	ColAutoReviewMeta  = "auto_review_meta"
+	ColAutoReviewQueue = "auto_review_queue"
 
-	autoReviewMetaDocID = "auto_review_meta"
+	autoReviewMetaDocID      = "auto_review_meta"
+	autoReviewQueueMetaDocID = "auto_review_queue_meta"
 
 	StatusRunning              = "running"
 	StatusCompleted            = "completed"
@@ -264,13 +266,15 @@ type Store struct {
 
 	reviewsCol *collections.Collection
 	metaCol    *collections.Collection
+	queueCol   *collections.Collection
 
-	closeMu    sync.RWMutex // RLock for active ops/flushes; Lock ONLY for Close()
-	flushMu    sync.Mutex   // serializes durable flushes OUTSIDE mu, mgrMu & writeFence
-	mu         sync.RWMutex // guards per-handle closed/metaSynced/nowFn state
-	closed     bool
-	metaSynced bool
-	nowFn      func() time.Time
+	closeMu            sync.RWMutex // RLock for active ops/flushes; Lock ONLY for Close()
+	flushMu            sync.Mutex   // serializes durable flushes OUTSIDE mu, mgrMu & writeFence
+	mu                 sync.RWMutex // guards per-handle closed/metaSynced/queueSeqReconciled/nowFn state
+	closed             bool
+	metaSynced         bool
+	queueSeqReconciled bool
+	nowFn              func() time.Time
 }
 
 // ReviewRecordID builds the deterministic primary key for one (repo, PR, head SHA)
@@ -391,6 +395,19 @@ func (s *Store) ensureCollections() error {
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
 		},
+		{
+			Name: ColAutoReviewQueue,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
+			},
+			Indexes: []collections.IndexDefinition{
+				{Name: "repo", Field: "repo", ValueType: collections.IndexValueString},
+				{Name: "priority", Field: "priority", ValueType: collections.IndexValueString},
+				{Name: "enqueued_at", Field: "enqueued_at", ValueType: collections.IndexValueInt64},
+			},
+		},
 	}
 
 	unlockFence := s.lockWriteFence()
@@ -415,6 +432,7 @@ func (s *Store) ensureCollections() error {
 	}
 	s.reviewsCol = opened[ColAutoReviews]
 	s.metaCol = opened[ColAutoReviewMeta]
+	s.queueCol = opened[ColAutoReviewQueue]
 	return nil
 }
 
