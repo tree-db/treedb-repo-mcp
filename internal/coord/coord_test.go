@@ -1185,20 +1185,27 @@ func TestListMessagesPage_SkipsMalformedRecordsAtBothEnds(t *testing.T) {
 	}
 	svc.SetNowFunc(func() time.Time { return now })
 
-	// Walk IncludeExpired=true with Limit=1 across offsets:
-	// offset=0 -> [m2] (total=2, hasMore=true), offset=1 -> [m1] (total=2, hasMore=false),
-	// offset=2 -> nil (total=2, hasMore=false). No duplicates, no stuck hasMore!
-	p0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{IncludeExpired: true, Offset: 0, Limit: 1})
-	if p0.Total != 2 || len(p0.Messages) != 1 || p0.Messages[0].ID != m2.ID || !p0.HasMore {
-		t.Fatalf("offset=0 = %+v, want [%s] total=2 hasMore=true", p0, m2.ID)
+	// Best-effort ListMessages skips malformed records at both ends cleanly.
+	best := svc.ListMessages(ctx, MessageListOptions{IncludeExpired: true, Limit: 10})
+	if len(best) != 2 || best[0].ID != m2.ID || best[1].ID != m1.ID {
+		t.Fatalf("best-effort ListMessages = %+v, want [%s %s]", best, m2.ID, m1.ID)
 	}
-	p1 := mustListMessagesPage(t, svc, ctx, MessageListOptions{IncludeExpired: true, Offset: 1, Limit: 1})
-	if p1.Total != 2 || len(p1.Messages) != 1 || p1.Messages[0].ID != m1.ID || p1.HasMore {
-		t.Fatalf("offset=1 = %+v, want [%s] total=2 hasMore=false", p1, m1.ID)
+	bestP0, err := svc.listMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Offset: 0, Limit: 1}, false)
+	if err != nil || bestP0.Total != 2 || len(bestP0.Messages) != 1 || bestP0.Messages[0].ID != m2.ID || !bestP0.HasMore {
+		t.Fatalf("best-effort offset=0 = %+v err=%v, want [%s] total=2 hasMore=true", bestP0, err, m2.ID)
 	}
-	p2 := mustListMessagesPage(t, svc, ctx, MessageListOptions{IncludeExpired: true, Offset: 2, Limit: 1})
-	if p2.Total != 2 || len(p2.Messages) != 0 || p2.HasMore {
-		t.Fatalf("offset=2 = %+v, want empty total=2 hasMore=false", p2)
+	bestP1, err := svc.listMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Offset: 1, Limit: 1}, false)
+	if err != nil || bestP1.Total != 2 || len(bestP1.Messages) != 1 || bestP1.Messages[0].ID != m1.ID || bestP1.HasMore {
+		t.Fatalf("best-effort offset=1 = %+v err=%v, want [%s] total=2 hasMore=false", bestP1, err, m1.ID)
+	}
+	bestP2, err := svc.listMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Offset: 2, Limit: 1}, false)
+	if err != nil || bestP2.Total != 2 || len(bestP2.Messages) != 0 || bestP2.HasMore {
+		t.Fatalf("best-effort offset=2 = %+v err=%v, want empty total=2 hasMore=false", bestP2, err)
+	}
+
+	// Strict ListMessagesPage propagates decode errors with the offending document ID.
+	if _, err := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Offset: 0, Limit: 10}); err == nil || !strings.Contains(err.Error(), "msg_bad_") {
+		t.Fatalf("strict ListMessagesPage expected decode error with doc ID, got %v", err)
 	}
 }
 
@@ -2236,5 +2243,102 @@ func TestListMessagesPage_ReadOnlyPartiallyMigratedStoreKeepsLegacyRepoVisible(t
 	})
 	if pg.Total != 1 || len(pg.Messages) != 1 || pg.Messages[0].ID != "legacy-1" {
 		t.Fatalf("read-only partially migrated repo query = %+v, want [legacy-1]", pg)
+	}
+}
+
+func TestListMessagesPage_BroadRepoBoundedWindowSeedsFromCreatedAtFirst(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+
+	// Seed 20 old messages in tree-db/alpha before SinceUnix, plus 3 recent in-window
+	// messages in tree-db/alpha and 1 corrupt recent message in unrelated tree-db/beta.
+	var oldAlphaIDs []string
+	for i := 0; i < 20; i++ {
+		ts := base.Add(time.Duration(i) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts })
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice",
+			ToAgentID:   "bob",
+			Repo:        "tree-db/alpha",
+			Subject:     fmt.Sprintf("old-%d", i),
+			Body:        "old-body",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage old %d: %v", i, err)
+		}
+		oldAlphaIDs = append(oldAlphaIDs, rec.ID)
+	}
+	var recent []MessageRecord
+	for i := 0; i < 3; i++ {
+		ts := base.Add(time.Duration(100+i) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts })
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice",
+			ToAgentID:   "bob",
+			Repo:        "tree-db/alpha",
+			Subject:     fmt.Sprintf("recent-%d", i),
+			Body:        "recent-body",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage recent %d: %v", i, err)
+		}
+		recent = append(recent, rec)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(105 * time.Second) })
+	corruptBeta, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice",
+		ToAgentID:   "bob",
+		Repo:        "tree-db/beta",
+		Subject:     "corrupt-beta",
+		Body:        "beta-body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage corruptBeta: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(120 * time.Second) })
+
+	oldSet := make(map[string]struct{}, len(oldAlphaIDs))
+	for _, id := range oldAlphaIDs {
+		oldSet[id] = struct{}{}
+	}
+	svc.testReadMessageErr = func(id []byte) error {
+		if string(id) == corruptBeta.ID {
+			return errors.New("corrupt beta row must not be read")
+		}
+		if _, isOld := oldSet[string(id)]; isOld {
+			return errors.New("out-of-window alpha row must not be read")
+		}
+		return nil
+	}
+	svc.testMaxIndexedCandidates = 2
+	defer func() {
+		svc.testReadMessageErr = nil
+		svc.testMaxIndexedCandidates = 0
+	}()
+
+	since := base.Add(100 * time.Second).Unix()
+	p0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Repo:           "tree-db/alpha",
+		SinceUnix:      since,
+		IncludeExpired: true,
+		Offset:         0,
+		Limit:          2,
+	})
+	if p0.Total != 3 || !p0.HasMore || len(p0.Messages) != 2 ||
+		p0.Messages[0].ID != recent[2].ID || p0.Messages[1].ID != recent[1].ID {
+		t.Fatalf("bounded broad repo offset=0 = %+v, want [%s %s] total=3", p0, recent[2].ID, recent[1].ID)
+	}
+	p1 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Repo:           "tree-db/alpha",
+		SinceUnix:      since,
+		IncludeExpired: true,
+		Offset:         2,
+		Limit:          2,
+	})
+	if p1.Total != 3 || p1.HasMore || len(p1.Messages) != 1 || p1.Messages[0].ID != recent[0].ID {
+		t.Fatalf("bounded broad repo offset=2 = %+v, want [%s] total=3", p1, recent[0].ID)
 	}
 }

@@ -1078,10 +1078,74 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($('#msgBetaThread').textContent).toContain('Empty repo msg');
   expect($('#msgBetaThread').textContent).not.toContain('Newer named repo msg');
   api.post.mockResolvedValueOnce({ delivery_mode: 'queued' });
-  api.batch.mockResolvedValueOnce(answer([]));
+  api.get.mockResolvedValueOnce({
+    messages: [
+      message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
+      message('named-rep', { thread_id: 'shared-th', repo: 'org/other', from_agent_id: 'agent-other', body: 'Newer named repo msg', created_at: NOW - 2 }),
+    ],
+  });
+  api.batch.mockResolvedValueOnce(answer([
+    message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
+  ]));
   $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
   await tick();
   const lastPost = api.post.mock.calls.at(-1)?.[1] as Record<string, unknown>;
   expect(lastPost.body).toBe('Reply meant for empty repo');
   expect(lastPost.repo).toBeUndefined();
+
+  // 5. Subsequent feed refresh removing the repositoryless thread and introducing another repo's
+  // thread with the same ID must NOT switch the open conversation or redirect an active draft.
+  await setVal('msgBetaReplyBody', 'Draft locked across feed refresh');
+  await show(answer([
+    message('named-only', { thread_id: 'shared-th', repo: 'org/other', from_agent_id: 'agent-other', body: 'Replacement named repo msg', created_at: NOW - 1 }),
+  ]), { overview: undefined, repo: '', params: { thread_id: 'shared-th' } });
+  expect($('#msgBetaThread').textContent).toContain('Empty repo msg');
+  expect($('#msgBetaThread').textContent).not.toContain('Replacement named repo msg');
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft locked across feed refresh');
+
+  // 6. Unscoped deep link with no feed match and a partial history page (has_more: true)
+  // containing only one repo must still require explicit repo choice before enabling replies/pin.
+  api.get.mockResolvedValueOnce({
+    messages: [message('part-1', { thread_id: 'partial-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Page 1 only', created_at: NOW - 5 })],
+    has_more: true,
+    total: 250,
+  });
+  await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'partial-th' } });
+  expect($('[data-ambiguous-repos]')).toBeTruthy();
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
+  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
+  api.get.mockResolvedValueOnce({
+    messages: [message('part-1', { thread_id: 'partial-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Page 1 only', created_at: NOW - 5 })],
+    has_more: false,
+    total: 1,
+  });
+  $('[data-choose-repo="org/a"]').click();
+  await tick();
+  expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(false);
+
+  // 7. Ambiguous legacy '#all' pin stays unresolved even when BOTH a repositoryless thread
+  // and a literal '#all' repo thread with the same ID are visible in the feed.
+  const literalOverview = {
+    repos_list: [{
+      name: '#all',
+      github_repo: 'org/literal-all',
+      aliases: [],
+      lookup_keys: ['#all', 'org/literal-all'],
+    }],
+  };
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([
+    { id: 'both-id', subject: 'Ambiguous legacy #all', channel: '#all', replyCount: 3, lastAt: NOW - 10 },
+  ]));
+  page.mount(t.frame);
+  await show(answer([
+    message('both-empty', { thread_id: 'both-id', subject: 'Empty repo thread', created_at: NOW - 20 }),
+    message('both-lit', { thread_id: 'both-id', repo: '#all', subject: 'Literal #all thread', created_at: NOW - 5 }),
+  ]), { overview: literalOverview, repo: '', params: {} });
+  const afterBoth = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(afterBoth).toHaveLength(1);
+  expect(afterBoth[0].repo).toBeUndefined();
+  expect(afterBoth[0].channel).toBe('#all');
 });

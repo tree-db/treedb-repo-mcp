@@ -2067,6 +2067,52 @@ func filterIDSetByCreatedAt(
 	return keep, true, nil
 }
 
+func collectCreatedAtWindowIDs(
+	ctx context.Context,
+	view *collections.CollectionReadView,
+	lower collections.IndexRangeBound,
+	onRangeScan func(),
+) ([]string, map[string]string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, false, err
+	}
+	if onRangeScan != nil {
+		onRangeScan()
+	}
+	scanOpts := collections.IndexRangeOptions{
+		Lower:     lower,
+		Upper:     collections.IndexRangeBound{Unbounded: true},
+		BorrowIDs: true,
+	}
+	var ordered []string
+	set := make(map[string]string, 64)
+	_, err := view.VisitIndexRangeIDs("created_at", scanOpts, func(id []byte) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if len(id) == 0 {
+			return true, nil
+		}
+		if _, dup := set[string(id)]; dup {
+			return true, nil
+		}
+		k := string(id)
+		set[k] = k
+		ordered = append(ordered, k)
+		return true, nil
+	})
+	if err != nil {
+		if errors.Is(err, collections.ErrIndexNotFound) {
+			return nil, nil, false, nil
+		}
+		return nil, nil, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, false, err
+	}
+	return ordered, set, true, nil
+}
+
 func collectSelectorIDSet(
 	ctx context.Context,
 	view *collections.CollectionReadView,
@@ -2559,7 +2605,13 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 			jsonDoc = out
 		}
 		var rec MessageRecord
-		if DecodeMessageRecord(jsonDoc, &rec) != nil || !matches(rec) {
+		if dErr := DecodeMessageRecord(jsonDoc, &rec); dErr != nil {
+			if strictErrors {
+				return zero, false, fmt.Errorf("coord: decode message %q: %w", string(id), dErr)
+			}
+			return zero, false, nil
+		}
+		if !matches(rec) {
 			return zero, false, nil
 		}
 		return rec, true, nil
@@ -2645,16 +2697,18 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 		return page, usedIndexes, true, pErr
 	}
 
-	// 1b. Oversized-selector pre-filtering and thread-scoped streaming fallback.
+	// 1b. Oversized-selector pre-filtering and bounded-window / thread-scoped fallbacks.
 	// - For a sole oversized thread selector with no bounded time window, stream
 	//   thread_lower directly without scanning unrelated archive traffic.
-	// - Otherwise, when selectors exist, intersect all applicable selectors via
-	//   index-only scans on the pinned view BEFORE reading any documents so
-	//   unreadable rows outside the requested repository/thread/sender never fail
-	//   the page. If an oversized thread query has no bounded time window, stream
-	//   the pre-intersected thread IDs directly; when a time window IS active,
-	//   stream created_at >= lower filtered by the allowlist so out-of-window rows
-	//   are also excluded before readAndMatch.
+	// - For a broad non-thread selector with a bounded created_at time window, seed
+	//   from the bounded created_at window FIRST and intersect each selector against
+	//   that in-window ID set so narrow recent-window queries on busy repos never
+	//   retain the repo's full historical archive.
+	// - For an oversized thread selector (with or without a time bound), keep cost
+	//   scoped to the thread via thread_lower + secondary selector intersection +
+	//   candidate-local created_at lookups (no fleet-wide created_at range scan).
+	// - Otherwise (unbounded broad selectors), intersect selectors via index-only
+	//   scans before streaming created_at so unrelated rows are never read.
 	hasThreadFirst := len(selectors) > 0 && len(selectors[0].indexes) == 1 && selectors[0].indexes[0] == "thread_lower"
 	var (
 		allowed     map[string]string
@@ -2665,6 +2719,161 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 			page, ok, tErr := streamThreadSelectorOnReadView(ctx, view, selectors[0], offset, limit, preserveRootID, readAndMatch)
 			if ok {
 				return page, selectors[0].indexes, true, tErr
+			}
+		}
+
+		// Bounded time window + broad non-thread selector(s): seed from created_at >= lower
+		// BEFORE intersecting selectors so out-of-window archive IDs are never retained.
+		if !hasThreadFirst && hasCreatedAtIdx && !lower.Unbounded {
+			windowIDs, windowSet, ok, wErr := collectCreatedAtWindowIDs(ctx, view, lower, s.testOnCreatedAtRangeScan)
+			if wErr != nil {
+				if strictErrors || ctx.Err() != nil {
+					return MessageListPage{}, []string{"created_at"}, true, wErr
+				}
+			} else if ok {
+				usedIndexes = append(usedIndexes, "created_at")
+				if len(windowSet) == 0 {
+					return MessageListPage{Total: 0, Offset: offset, Limit: limit}, usedIndexes, true, nil
+				}
+				for _, sel := range selectors {
+					filtered, fOK, fErr := filterIDSetBySelector(ctx, view, windowSet, sel)
+					if fErr != nil {
+						if strictErrors || ctx.Err() != nil {
+							return MessageListPage{}, append(usedIndexes, sel.indexes...), true, fErr
+						}
+						continue
+					}
+					if !fOK {
+						continue
+					}
+					windowSet = filtered
+					usedIndexes = append(usedIndexes, sel.indexes...)
+					if len(windowSet) == 0 {
+						return MessageListPage{Total: 0, Offset: offset, Limit: limit}, usedIndexes, true, nil
+					}
+				}
+				// windowIDs is already in ascending (CreatedAt ASC, ID ASC) order.
+				var ring []MessageRecord
+				if offset == 0 && limit > 0 {
+					ring = make([]MessageRecord, limit)
+				}
+				var (
+					idBuf        []byte
+					rootRec      MessageRecord
+					hasRoot      bool
+					nonRootTotal int
+					matchedIDs   []string
+				)
+				for _, id := range windowIDs {
+					if err := ctx.Err(); err != nil {
+						return MessageListPage{}, usedIndexes, true, err
+					}
+					if _, keep := windowSet[id]; !keep {
+						continue
+					}
+					idBuf = append(idBuf[:0], id...)
+					rec, matched, rErr := readAndMatch(idBuf)
+					if rErr != nil {
+						return MessageListPage{}, usedIndexes, true, rErr
+					}
+					if !matched {
+						continue
+					}
+					if preserveRootID != "" && strings.ToLower(strings.TrimSpace(rec.ID)) == preserveRootID {
+						if hasRoot {
+							if offset == 0 {
+								if len(ring) > 0 {
+									ring[nonRootTotal%len(ring)] = rootRec
+								}
+							} else {
+								matchedIDs = append(matchedIDs, rootRec.ID)
+							}
+							nonRootTotal++
+						}
+						rootRec = rec
+						hasRoot = true
+						continue
+					}
+					if offset == 0 {
+						if len(ring) > 0 {
+							ring[nonRootTotal%len(ring)] = rec
+						}
+					} else {
+						matchedIDs = append(matchedIDs, id)
+					}
+					nonRootTotal++
+				}
+				if err := ctx.Err(); err != nil {
+					return MessageListPage{}, usedIndexes, true, err
+				}
+				total := nonRootTotal
+				if hasRoot {
+					total++
+				}
+				if total == 0 || offset >= total {
+					return MessageListPage{Total: total, Offset: offset, Limit: limit}, usedIndexes, true, nil
+				}
+				if offset == 0 {
+					if limit <= 0 {
+						return MessageListPage{Total: total, Offset: 0, Limit: limit, HasMore: total > 0}, usedIndexes, true, nil
+					}
+					page := make([]MessageRecord, 0, min(total, limit))
+					rem := limit
+					if hasRoot {
+						page = append(page, rootRec)
+						rem--
+					}
+					n := min(nonRootTotal, rem)
+					for i := 0; i < n; i++ {
+						page = append(page, ring[(nonRootTotal-1-i)%len(ring)])
+					}
+					if err := ctx.Err(); err != nil {
+						return MessageListPage{}, usedIndexes, true, err
+					}
+					return MessageListPage{
+						Messages: page,
+						Total:    total,
+						Offset:   0,
+						Limit:    limit,
+						HasMore:  len(page) < total,
+					}, usedIndexes, true, nil
+				}
+				if s.testAfterCreatedAtCountHook != nil {
+					s.testAfterCreatedAtCountHook()
+				}
+				if err := ctx.Err(); err != nil {
+					return MessageListPage{}, usedIndexes, true, err
+				}
+				nonRootOffset := offset
+				if hasRoot {
+					nonRootOffset = offset - 1
+				}
+				wantEnd := len(matchedIDs) - nonRootOffset
+				wantStart := max(0, wantEnd-limit)
+				page := make([]MessageRecord, 0, wantEnd-wantStart)
+				for i := wantEnd - 1; i >= wantStart; i-- {
+					if err := ctx.Err(); err != nil {
+						return MessageListPage{}, usedIndexes, true, err
+					}
+					idBuf = append(idBuf[:0], matchedIDs[i]...)
+					rec, matched, rErr := readAndMatch(idBuf)
+					if rErr != nil {
+						return MessageListPage{}, usedIndexes, true, rErr
+					}
+					if matched {
+						page = append(page, rec)
+					}
+				}
+				if err := ctx.Err(); err != nil {
+					return MessageListPage{}, usedIndexes, true, err
+				}
+				return MessageListPage{
+					Messages: page,
+					Total:    total,
+					Offset:   offset,
+					Limit:    limit,
+					HasMore:  offset+len(page) < total,
+				}, usedIndexes, true, nil
 			}
 		}
 
@@ -2905,7 +3114,8 @@ func (s *Service) ListMessages(ctx context.Context, opts MessageListOptions) []M
 // When PreserveRoot is true with a non-empty ThreadID, any matching root message
 // (ID == ThreadID) is promoted to index 0 before pagination so page 0 retains
 // the root without dropping or duplicating messages across subsequent pages.
-// Context cancellation and storage read errors are propagated strictly.
+// Context cancellation, storage read, template materialization, and document
+// decode errors are propagated strictly.
 func (s *Service) ListMessagesPage(ctx context.Context, opts MessageListOptions) (MessageListPage, error) {
 	return s.listMessagesPage(ctx, opts, true)
 }
@@ -3130,12 +3340,18 @@ func (s *Service) listMessagesPage(ctx context.Context, opts MessageListOptions,
 
 	var out []MessageRecord
 	s.stats.recordFullScan()
-	scanErr := forEachDoc(s.msgCol, func(_, doc []byte) error {
+	scanErr := forEachDoc(s.msgCol, func(id, doc []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		var rec MessageRecord
-		if DecodeMessageRecord(doc, &rec) == nil && matches(rec) {
+		if dErr := DecodeMessageRecord(doc, &rec); dErr != nil {
+			if strictErrors {
+				return fmt.Errorf("coord: decode message %q: %w", string(id), dErr)
+			}
+			return nil
+		}
+		if matches(rec) {
 			out = append(out, rec)
 		}
 		return nil

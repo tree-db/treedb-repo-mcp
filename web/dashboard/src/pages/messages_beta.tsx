@@ -344,6 +344,7 @@ function FeedCard({
 interface ThreadPanelProps {
   thread: BoardThread | null;
   ambiguousThreads?: BoardThread[];
+  partialUnscopedHistory?: boolean;
   threadId: string;
   loading: boolean;
   error: string;
@@ -365,6 +366,7 @@ interface ThreadPanelProps {
 function ThreadPanel({
   thread,
   ambiguousThreads = [],
+  partialUnscopedHistory = false,
   threadId,
   loading,
   error,
@@ -526,9 +528,13 @@ function ThreadPanel({
       <div className="msgb-thread-timeline">
         {loading && !thread && <Skeleton rows={3} />}
         {error && !thread && <ErrorState message={error} retry={onRetry} />}
-        {!loading && !error && !thread && ambiguousThreads.length > 1 && (
+        {!loading && !error && !thread && (ambiguousThreads.length > 1 || (ambiguousThreads.length === 1 && partialUnscopedHistory)) && (
           <div className="msgb-notice" data-ambiguous-repos="" role="status">
-            <p>{`Multiple repositories match thread ${threadId}. Choose a repository to view and reply:`}</p>
+            <p>
+              {ambiguousThreads.length > 1
+                ? `Multiple repositories match thread ${threadId}. Choose a repository to view and reply:`
+                : `History for thread ${threadId} is truncated across more than 200 messages; confirm a repository scope before replying:`}
+            </p>
             <div className="msgb-actions-row">
               {ambiguousThreads.map((cand) => {
                 const label = cand.repo || 'No repository (fleet)';
@@ -548,7 +554,7 @@ function ThreadPanel({
             </div>
           </div>
         )}
-        {!loading && !error && !thread && ambiguousThreads.length <= 1 && (
+        {!loading && !error && !thread && ambiguousThreads.length === 0 && (
           <EmptyState title="Thread not found in this repository scope">
             No matching messages were returned for this thread ID. It may have expired, been deleted, or belong to another repository.
           </EmptyState>
@@ -683,6 +689,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [inlineQuery, setInlineQuery] = useState('');
   const [activeThreadId, setActiveThreadId] = useState(() => pendingOpenThread ?? '');
   const [activeThreadScope, setActiveThreadScope] = useState<ThreadRepoScope>({ kind: 'unspecified' });
+  const [lockedUnscoped, setLockedUnscoped] = useState<{ threadKey: string; rawRepo: string } | null>(null);
   const [density, setDensity] = useState<DensityMode>(() => loadDensity());
   const [pinnedMap, setPinnedMap] = useState<Map<string, PinnedThreadMeta>>(() => loadPinnedMap());
   const [fetchedThreadMsgs, setFetchedThreadMsgs] = useState<Map<string, BoardMessage[]>>(() => new Map());
@@ -693,6 +700,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const openThread = (id: string, scope: ThreadRepoScope = { kind: 'unspecified' }) => {
     setActiveThreadId(id);
     setActiveThreadScope(id ? scope : { kind: 'unspecified' });
+    setLockedUnscoped(null);
   };
   const [draftsByKey, setDraftsByKey] = useState<Record<string, DraftState>>({});
   const [composerExpanded, setComposerExpanded] = useState(false);
@@ -711,6 +719,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     const nextRepo = state.repo || '';
     if (prevRepoRef.current === nextRepo) return;
     prevRepoRef.current = nextRepo;
+    setLockedUnscoped(null);
     setActiveChannel((cur) => (isSpecialChannel(cur) ? cur : (nextRepo ? repoChannelId(nextRepo) : '#all')));
   }, [state.repo]);
 
@@ -719,6 +728,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     if (pendingOpenThread !== null) {
       setActiveThreadId(pendingOpenThread);
       setActiveThreadScope({ kind: 'unspecified' });
+      setLockedUnscoped(null);
       pendingOpenThread = null;
     }
     if (pendingDmAgent !== null) {
@@ -825,21 +835,33 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
 
   // Resolve active thread strictly within its exact repository scope.
   // For unscoped deep links:
-  // - If a feed thread is already selected, lock merged history to that thread's exact
-  //   canonical repository so incoming messages from another repo cannot hijack an active draft.
-  // - If no feed thread exists and history returns multiple repositories, expose all
-  //   candidates for explicit user selection before enabling replies or pinning.
-  const { activeThread, ambiguousUnscopedThreads } = useMemo<{
+  // - Once resolved to a single repository (including empty repo ''), persist that selection
+  //   in `lockedUnscoped` so subsequent feed refreshes never switch the open conversation or
+  //   redirect an in-progress reply draft to a different repository.
+  // - If multiple repositories match OR history is truncated (has_more / >= 200) with no
+  //   feed match, require explicit repository selection before enabling replies or pinning.
+  const activeLock = effectiveThreadScope.kind === 'unspecified' && lockedUnscoped?.threadKey === activeThreadKey
+    ? lockedUnscoped
+    : null;
+  const activeCacheTruncated = Boolean(threadTruncatedById.get(activeCacheKey));
+
+  const { activeThread, ambiguousUnscopedThreads, partialUnscopedHistory, pendingUnscopedLock } = useMemo<{
     activeThread: BoardThread | null;
     ambiguousUnscopedThreads: BoardThread[];
+    partialUnscopedHistory: boolean;
+    pendingUnscopedLock: { threadKey: string; rawRepo: string } | null;
   }>(() => {
-    if (!activeThreadKey) return { activeThread: null, ambiguousUnscopedThreads: [] };
+    if (!activeThreadKey) {
+      return { activeThread: null, ambiguousUnscopedThreads: [], partialUnscopedHistory: false, pendingUnscopedLock: null };
+    }
     const fetched = fetchedThreadMsgs.get(activeCacheKey);
     if (effectiveThreadScope.kind === 'repo') {
       const fromFeed = threadsByRepoAndKey.get(`${repoScopeKey}\0${activeThreadKey}`);
       return {
         activeThread: mergeThreadMessages(fromFeed, fetched, activeThreadKey, repoScopeKey),
         ambiguousUnscopedThreads: [],
+        partialUnscopedHistory: false,
+        pendingUnscopedLock: null,
       };
     }
     if (effectiveThreadScope.kind === 'empty') {
@@ -847,36 +869,86 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       return {
         activeThread: mergeThreadMessages(fromFeed, fetched, activeThreadKey, ''),
         ambiguousUnscopedThreads: [],
+        partialUnscopedHistory: false,
+        pendingUnscopedLock: null,
       };
     }
-    const fromFeed = threadsByRepoAndKey.get(`\0${activeThreadKey}`) || feedThreadsById.get(activeThreadKey);
-    if (fromFeed) {
-      const lockedRepoKey = threadKeyOf(resolveRepo(fromFeed.root.repo || ''));
+    if (activeLock) {
+      const lockedRepoKey = threadKeyOf(resolveRepo(activeLock.rawRepo));
+      const fromFeed = threadsByRepoAndKey.get(`${lockedRepoKey}\0${activeThreadKey}`);
       return {
         activeThread: mergeThreadMessages(fromFeed, fetched, activeThreadKey, lockedRepoKey),
         ambiguousUnscopedThreads: [],
+        partialUnscopedHistory: false,
+        pendingUnscopedLock: null,
+      };
+    }
+    const feedMatches = allThreads.filter((t) => threadKeyOf(t.id) === activeThreadKey);
+    if (feedMatches.length > 1) {
+      return {
+        activeThread: null,
+        ambiguousUnscopedThreads: feedMatches,
+        partialUnscopedHistory: false,
+        pendingUnscopedLock: null,
+      };
+    }
+    if (feedMatches.length === 1) {
+      const fromFeed = feedMatches[0];
+      const rawRepo = String(fromFeed.root.repo || '').trim();
+      const lockedRepoKey = threadKeyOf(resolveRepo(rawRepo));
+      return {
+        activeThread: mergeThreadMessages(fromFeed, fetched, activeThreadKey, lockedRepoKey),
+        ambiguousUnscopedThreads: [],
+        partialUnscopedHistory: false,
+        pendingUnscopedLock: { threadKey: activeThreadKey, rawRepo },
       };
     }
     if (fetched && fetched.length) {
       const candidates = groupThreads(fetched, resolveRepo).filter((t) => threadKeyOf(t.id) === activeThreadKey);
-      if (candidates.length > 1) {
-        return { activeThread: null, ambiguousUnscopedThreads: candidates };
+      if (candidates.length > 1 || (candidates.length === 1 && activeCacheTruncated)) {
+        return {
+          activeThread: null,
+          ambiguousUnscopedThreads: candidates,
+          partialUnscopedHistory: activeCacheTruncated,
+          pendingUnscopedLock: null,
+        };
       }
-      return { activeThread: candidates[0] || null, ambiguousUnscopedThreads: [] };
+      if (candidates.length === 1) {
+        const chosen = candidates[0];
+        const rawRepo = String(chosen.root.repo || '').trim();
+        return {
+          activeThread: chosen,
+          ambiguousUnscopedThreads: [],
+          partialUnscopedHistory: false,
+          pendingUnscopedLock: { threadKey: activeThreadKey, rawRepo },
+        };
+      }
     }
-    return { activeThread: null, ambiguousUnscopedThreads: [] };
-  }, [activeThreadKey, activeCacheKey, effectiveThreadScope, repoScopeKey, threadsByRepoAndKey, feedThreadsById, fetchedThreadMsgs, resolveRepo]);
+    return { activeThread: null, ambiguousUnscopedThreads: [], partialUnscopedHistory: false, pendingUnscopedLock: null };
+  }, [activeThreadKey, activeCacheKey, activeCacheTruncated, activeLock, effectiveThreadScope, repoScopeKey, allThreads, threadsByRepoAndKey, fetchedThreadMsgs, resolveRepo]);
+
+  useEffect(() => {
+    if (!pendingUnscopedLock) return;
+    setLockedUnscoped((prev) => (
+      prev && prev.threadKey === pendingUnscopedLock.threadKey
+        ? prev
+        : pendingUnscopedLock
+    ));
+  }, [pendingUnscopedLock]);
 
   // Separate ThreadPanel's draft identity from activeCacheKey so overview alias resolution
   // (e.g. legacy/a -> org/a) does not remount the panel and discard local reply drafts,
   // while switching to a different repository or thread still isolates drafts cleanly.
+  const lockedDraftRawRepo = activeLock ? activeLock.rawRepo : pendingUnscopedLock?.rawRepo;
   const panelDraftKey = effectiveThreadScope.kind === 'empty'
     ? `empty:\0${activeThreadKey}`
     : activeThreadScope.kind === 'repo'
       ? `raw:${threadKeyOf(activeThreadScope.repo)}\0${activeThreadKey}`
       : state.repo
         ? `state:${threadKeyOf(state.repo)}\0${activeThreadKey}`
-        : `any:\0${activeThreadKey}`;
+        : lockedDraftRawRepo !== undefined
+          ? `locked:${threadKeyOf(lockedDraftRawRepo)}\0${activeThreadKey}`
+          : `any:\0${activeThreadKey}`;
   const canPinActiveThread = Boolean(activeThread || effectiveThreadScope.kind !== 'unspecified');
 
   const isAmbiguousLegacyPin = (pinKey: string, item: PinnedThreadMeta): boolean => {
@@ -954,12 +1026,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         }
 
         if (isAmbiguousLegacyPin(pinKey, old)) {
-          const literalLive = threadsByRepoAndKey.get(`${threadKeyOf(rawChan)}\0${tidKey}`);
-          if (literalLive) {
-            mergeWithLive(old, literalLive);
-          } else {
-            mergeIntoNext(pinKey, old);
-          }
+          // Keep ambiguous legacy '#all'/'#broadcasts' pins unresolved until explicitly
+          // chosen so a literal '#all' repo thread never silently steals a repositoryless pin.
+          mergeIntoNext(pinKey, old);
           continue;
         }
 
@@ -1059,7 +1128,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         const clean = list.filter((m) => m && m.id);
         setThreadTruncatedById((prev) => {
           const next = new Map(prev);
-          next.set(cacheKey, clean.length >= 200);
+          next.set(cacheKey, Boolean(res?.has_more) || clean.length >= 200);
           return next;
         });
         setFetchedThreadMsgs((prev) => {
@@ -1667,6 +1736,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             key={panelDraftKey}
             thread={activeThread}
             ambiguousThreads={ambiguousUnscopedThreads}
+            partialUnscopedHistory={partialUnscopedHistory}
             threadId={activeThreadId}
             loading={threadFetchBusy}
             error={threadFetchError}
