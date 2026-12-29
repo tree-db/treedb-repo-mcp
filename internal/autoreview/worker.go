@@ -484,8 +484,8 @@ func (m *Manager) WakeQuotaWaiters() {
 	if m == nil {
 		return
 	}
-	now := m.now()
 	m.mu.Lock()
+	now := m.now()
 	if !m.quotaTripped || (!m.quotaProbeInFlight && !now.Before(m.quotaCooldownUntil)) {
 		m.notifyQuotaWaitersLocked()
 	}
@@ -549,9 +549,9 @@ func (m *Manager) StatusSnapshot() ManagerStatusSnapshot {
 	if m == nil {
 		return ManagerStatusSnapshot{}
 	}
-	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := m.now()
 	queuedHigh := len(m.pendingHigh)
 	queuedNormal := len(m.pendingNormal)
 	queuedLow := len(m.pendingLow)
@@ -753,9 +753,9 @@ func (m *Manager) ensureQuotaTimerLocked(now time.Time) {
 	m.wg.Add(1)
 	m.quotaTimer = time.AfterFunc(delay, func() {
 		defer m.wg.Done()
-		nowFire := m.now()
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		nowFire := m.now()
 		if m.quotaTimerSeq == seq {
 			m.quotaTimer = nil
 		}
@@ -779,8 +779,8 @@ func (m *Manager) tripQuotaCircuitBreaker(quotaErr error) time.Time {
 }
 
 func (m *Manager) tripQuotaCircuitBreakerForPermit(quotaErr error, inFlight *inFlightWorkerPermit) time.Time {
-	now := m.now()
 	m.mu.Lock()
+	now := m.now()
 	cooldown := m.effectiveQuotaCooldownLocked()
 	until := now.Add(cooldown)
 	if m.quotaTripped && m.quotaCooldownUntil.After(until) {
@@ -834,9 +834,9 @@ func (m *Manager) clearQuotaCircuitBreakerIfEpoch(probeEpoch uint64) {
 }
 
 func (m *Manager) acquireOrVerifyQuotaPermit(fromWorker, isProbe bool, probeEpoch uint64) (allowed, acquiredDirect bool, epoch uint64) {
-	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := m.now()
 	if !m.quotaTripped {
 		return true, false, m.quotaEpoch
 	}
@@ -1076,13 +1076,12 @@ func (m *Manager) nextWorkerPermit(ctx context.Context) (workerPermit, bool) {
 		if ctx.Err() != nil {
 			return workerPermit{}, false
 		}
-		now := m.now()
-
 		m.mu.Lock()
 		if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 			m.mu.Unlock()
 			return workerPermit{}, false
 		}
+		now := m.now()
 		notifyCh := m.quotaNotifyChanLocked()
 
 		if m.quotaTripped {

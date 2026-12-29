@@ -6557,3 +6557,173 @@ func TestManager_RepoPriorityTiers(t *testing.T) {
 		}
 	})
 }
+
+func TestManager_QuotaWakeupReadsClockUnderLock(t *testing.T) {
+	t.Parallel()
+	t0 := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+
+	newIsolatedManager := func(t *testing.T, clock *m8ManualClock, nowFn func() time.Time) *Manager {
+		t.Helper()
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:           true,
+				Mode:              config.AutoReviewModeShadow,
+				Allowlist:         []string{"tree-db/*"},
+				HighPriorityRepos: []string{"tree-db/treedb"},
+				MaxConcurrency:    1,
+			},
+			NowFn: nowFn,
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return "", errors.New("unused in isolated clock-lock test")
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		return mgr
+	}
+
+	t.Run("direct_callers_hold_lock", func(t *testing.T) {
+		t.Parallel()
+		clock := m8NewManualClock(t0)
+
+		var (
+			mgr     *Manager
+			armed   atomic.Bool
+			samples []bool
+		)
+		mgr = newIsolatedManager(t, clock, func() time.Time {
+			if armed.Load() {
+				locked := !mgr.mu.TryLock()
+				if !locked {
+					mgr.mu.Unlock()
+				}
+				samples = append(samples, locked)
+			}
+			return clock.Now()
+		})
+
+		assertCallerHoldsLock := func(name string, fn func()) {
+			t.Helper()
+			samples = samples[:0]
+			armed.Store(true)
+			fn()
+			armed.Store(false)
+			if len(samples) != 1 || !samples[0] {
+				t.Fatalf("%s: expected 1 clock read with mgr.mu held, got %v", name, samples)
+			}
+		}
+
+		assertCallerHoldsLock("tripQuotaCircuitBreakerForPermit", func() {
+			mgr.tripQuotaCircuitBreakerForPermit(errors.New("quota exhausted"), nil)
+		})
+		assertCallerHoldsLock("StatusSnapshot", func() {
+			snap := mgr.StatusSnapshot()
+			if !snap.QuotaPaused {
+				t.Fatalf("StatusSnapshot.QuotaPaused = false, want true")
+			}
+		})
+		assertCallerHoldsLock("WakeQuotaWaiters", func() {
+			mgr.WakeQuotaWaiters()
+		})
+		assertCallerHoldsLock("acquireOrVerifyQuotaPermit", func() {
+			allowed, _, _ := mgr.acquireOrVerifyQuotaPermit(false, false, 0)
+			if allowed {
+				t.Fatalf("acquireOrVerifyQuotaPermit allowed during active cooldown")
+			}
+		})
+	})
+
+	t.Run("nextWorkerPermit_holds_lock_and_never_loses_wakeup", func(t *testing.T) {
+		t.Parallel()
+		fx := m8NewMultiPRGitFixture(t, 9882)
+		clock := m8NewManualClock(t0)
+
+		var (
+			mgr          *Manager
+			armed        atomic.Bool
+			clockSampled = make(chan bool, 1)
+			releaseNow   = make(chan struct{})
+		)
+		mgr = newIsolatedManager(t, clock, func() time.Time {
+			if armed.CompareAndSwap(true, false) {
+				locked := !mgr.mu.TryLock()
+				if !locked {
+					mgr.mu.Unlock()
+					captured := clock.Now()
+					clockSampled <- false
+					select {
+					case <-releaseNow:
+					case <-time.After(2 * time.Second):
+					}
+					return captured
+				}
+				clockSampled <- true
+			}
+			return clock.Now()
+		})
+
+		// Prepare paused state and pending work with no background workers running,
+		// so TryLock inside NowFn strictly reflects whether nextWorkerPermit itself holds mgr.mu.
+		mgr.tripQuotaCircuitBreakerForPermit(errors.New("quota exhausted"), nil)
+		wakeCand := fx.Cands[0]
+		wakeCand.Repo = "tree-db/treedb"
+		if res, _ := mgr.TrySubmit(wakeCand); res != SubmitQueued {
+			t.Fatalf("submit wakeCand = %q, want queued", res)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		type permitResult struct {
+			permit workerPermit
+			ok     bool
+		}
+		permitDone := make(chan permitResult, 1)
+		armed.Store(true)
+		go func() {
+			permit, ok := mgr.nextWorkerPermit(ctx)
+			permitDone <- permitResult{permit: permit, ok: ok}
+		}()
+
+		var heldLock bool
+		select {
+		case heldLock = <-clockSampled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for nextWorkerPermit to sample clock")
+		}
+
+		if !heldLock {
+			clock.Advance(DefaultProviderQuotaCooldown)
+			mgr.WakeQuotaWaiters()
+			close(releaseNow)
+			t.Errorf("nextWorkerPermit sampled m.now() outside mgr.mu (TOCTOU)")
+		} else {
+			clock.Advance(DefaultProviderQuotaCooldown)
+			mgr.WakeQuotaWaiters()
+		}
+
+		select {
+		case res := <-permitDone:
+			if !res.ok {
+				t.Fatal("nextWorkerPermit returned ok=false, want probe permit")
+			}
+			defer mgr.releaseWorkerPermit(res.permit, false, false)
+			if !res.permit.isProbe || res.permit.cand.PRNumber != 9882 {
+				t.Fatalf("nextWorkerPermit got (isProbe=%v, pr=%d), want (true, 9882)",
+					res.permit.isProbe, res.permit.cand.PRNumber)
+			}
+		case <-time.After(2 * time.Second):
+			cancel()
+			<-permitDone
+			t.Fatal("timed out waiting for nextWorkerPermit after cooldown wakeup")
+		}
+	})
+}
