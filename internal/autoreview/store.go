@@ -268,17 +268,13 @@ type Store struct {
 	metaCol    *collections.Collection
 	queueCol   *collections.Collection
 
-	closeMu               sync.RWMutex // RLock for active ops/flushes; Lock ONLY for Close()
-	flushMu               sync.Mutex   // serializes durable flushes OUTSIDE mu, mgrMu & writeFence
-	mu                    sync.RWMutex // guards per-handle closed/metaSynced/queueMeta*/queueDelete*/queueSeqReconciled/nowFn state
-	closed                bool
-	metaSynced            bool
-	queueMetaGen          uint64
-	queueMetaFlushedGen   uint64
-	queueDeleteGen        uint64
-	queueDeleteFlushedGen uint64
-	queueSeqReconciled    bool
-	nowFn                 func() time.Time
+	closeMu            sync.RWMutex // RLock for active ops/flushes; Lock ONLY for Close()
+	flushMu            sync.Mutex   // serializes durable flushes OUTSIDE mu, mgrMu & writeFence
+	mu                 sync.RWMutex // guards per-handle closed/metaSynced/queueSeqReconciled/nowFn state
+	closed             bool
+	metaSynced         bool
+	queueSeqReconciled bool
+	nowFn              func() time.Time
 }
 
 // ReviewRecordID builds the deterministic primary key for one (repo, PR, head SHA)

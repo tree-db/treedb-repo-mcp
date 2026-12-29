@@ -3,6 +3,7 @@ package autoreview_test
 import (
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"sync"
@@ -826,7 +827,8 @@ func TestQueueStore_SetQueuePausedRetriesFlushAfterFailure(t *testing.T) {
 	if got := flushCalls.Load(); got != 2 {
 		t.Fatalf("flushCalls while failing = %d, want 2", got)
 	}
-	// Once flush succeeds, retry establishes durability and subsequent no-op skips flush.
+	// Once flush succeeds, retry establishes durability across both the same
+	// handle and any concurrent or reattached handle.
 	failFlush.Store(false)
 	if err := st.SetQueuePaused(true); err != nil {
 		t.Fatalf("third SetQueuePaused(true) err = %v, want nil", err)
@@ -834,11 +836,41 @@ func TestQueueStore_SetQueuePausedRetriesFlushAfterFailure(t *testing.T) {
 	if got := flushCalls.Load(); got != 3 {
 		t.Fatalf("flushCalls after recovery = %d, want 3", got)
 	}
-	if err := st.SetQueuePaused(true); err != nil {
-		t.Fatalf("fourth SetQueuePaused(true) err = %v, want nil", err)
+	// Concurrent second handle also retries flush when paused already matches.
+	st2, err := autoreview.OpenOnManager(cs.CollectionManager(), func() error {
+		flushCalls.Add(1)
+		if failFlush.Load() {
+			return boom
+		}
+		return cs.SyncDurable()
+	}, cs.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager st2: %v", err)
 	}
-	if got := flushCalls.Load(); got != 3 {
-		t.Fatalf("flushCalls on synced no-op = %d, want 3", got)
+	failFlush.Store(true)
+	if err := st2.SetQueuePaused(true); !errors.Is(err, boom) {
+		_ = st2.Close()
+		t.Fatalf("st2 SetQueuePaused(true) err = %v, want injected flush failure", err)
+	}
+	_ = st2.Close()
+	// Fresh reattached handle after st2 closes must still flush on matching value.
+	st3, err := autoreview.OpenOnManager(cs.CollectionManager(), func() error {
+		flushCalls.Add(1)
+		if failFlush.Load() {
+			return boom
+		}
+		return cs.SyncDurable()
+	}, cs.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager st3: %v", err)
+	}
+	defer st3.Close()
+	failFlush.Store(false)
+	if err := st3.SetQueuePaused(true); err != nil {
+		t.Fatalf("st3 SetQueuePaused(true) err = %v, want nil", err)
+	}
+	if got := flushCalls.Load(); got != 5 {
+		t.Fatalf("flushCalls after cross-handle/reattach recovery = %d, want 5", got)
 	}
 }
 
@@ -853,13 +885,14 @@ func TestQueueStore_DeleteQueueItemRetriesFlushAfterFailure(t *testing.T) {
 	var failFlush atomic.Bool
 	var flushCalls atomic.Int32
 	boom := errors.New("injected delete flush failure")
-	st, err := autoreview.OpenOnManager(cs.CollectionManager(), func() error {
+	syncFn := func() error {
 		flushCalls.Add(1)
 		if failFlush.Load() {
 			return boom
 		}
 		return cs.SyncDurable()
-	}, cs.WriteMutex())
+	}
+	st, err := autoreview.OpenOnManager(cs.CollectionManager(), syncFn, cs.WriteMutex())
 	if err != nil {
 		t.Fatalf("OpenOnManager: %v", err)
 	}
@@ -879,24 +912,118 @@ func TestQueueStore_DeleteQueueItemRetriesFlushAfterFailure(t *testing.T) {
 	if _, err := st.DeleteQueueItem(item.ID); !errors.Is(err, boom) {
 		t.Fatalf("second DeleteQueueItem err = %v, want injected flush failure", err)
 	}
-	if got := flushCalls.Load() - baseCalls; got != 2 {
-		t.Fatalf("flushCalls while failing = %d, want 2", got)
+	// Second concurrent handle must also retry flush on absent item.
+	st2, err := autoreview.OpenOnManager(cs.CollectionManager(), syncFn, cs.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager st2: %v", err)
+	}
+	if _, err := st2.DeleteQueueItem(item.ID); !errors.Is(err, boom) {
+		_ = st2.Close()
+		t.Fatalf("st2 DeleteQueueItem err = %v, want injected flush failure", err)
+	}
+	_ = st2.Close()
+	if got := flushCalls.Load() - baseCalls; got != 3 {
+		t.Fatalf("flushCalls while failing = %d, want 3", got)
 	}
 	failFlush.Store(false)
 	deleted, err := st.DeleteQueueItem(item.ID)
 	if err != nil {
-		t.Fatalf("third DeleteQueueItem err = %v, want nil", err)
-	}
-	if deleted {
-		t.Fatalf("third DeleteQueueItem deleted = true, want false (already absent in memtable)")
-	}
-	if got := flushCalls.Load() - baseCalls; got != 3 {
-		t.Fatalf("flushCalls after recovery = %d, want 3", got)
-	}
-	if _, err := st.DeleteQueueItem(item.ID); err != nil {
 		t.Fatalf("fourth DeleteQueueItem err = %v, want nil", err)
 	}
-	if got := flushCalls.Load() - baseCalls; got != 3 {
-		t.Fatalf("flushCalls on synced absent delete = %d, want 3", got)
+	if deleted {
+		t.Fatalf("fourth DeleteQueueItem deleted = true, want false (already absent in memtable)")
+	}
+	if got := flushCalls.Load() - baseCalls; got != 4 {
+		t.Fatalf("flushCalls after recovery = %d, want 4", got)
+	}
+}
+
+func TestQueueStore_PreservesUnreconciledSeqMaximaAndRejectsExhaustion(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cs, err := telemetry.OpenControlStore(dir)
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	st, err := autoreview.OpenOnManager(cs.CollectionManager(), cs.SyncDurable, cs.WriteMutex())
+	if err != nil {
+		_ = cs.Close()
+		t.Fatalf("OpenOnManager: %v", err)
+	}
+
+	// Seed item with high sequences, then overwrite queue meta with lagging sequences.
+	item := makeTestQueueItem("tree-db/treedb", 1079, testSHA('e'), autoreview.ReviewPriorityNormal, 50)
+	item.PinnedTop = true
+	item.PinSeq = 25
+	if _, err := st.UpsertQueueItem(item); err != nil {
+		t.Fatalf("UpsertQueueItem seed: %v", err)
+	}
+	metaCol, err := cs.CollectionManager().OpenCollection(autoreview.ColAutoReviewMeta)
+	if err != nil {
+		t.Fatalf("OpenCollection meta: %v", err)
+	}
+	lagRaw, err := jsoncodec.Marshal(autoreview.QueueMeta{
+		ID:         "auto_review_queue_meta",
+		EnqueueSeq: 10,
+		PinSeq:     3,
+	})
+	if err != nil {
+		t.Fatalf("Marshal lag meta: %v", err)
+	}
+	if _, err := doccodec.UpsertJSON(metaCol, []byte("auto_review_queue_meta"), lagRaw); err != nil {
+		t.Fatalf("UpsertJSON lag meta: %v", err)
+	}
+	if err := cs.SyncDurable(); err != nil {
+		t.Fatalf("SyncDurable: %v", err)
+	}
+	_ = st.Close()
+	_ = cs.Close()
+
+	// Reopen with lagging meta and replace item with lower seqs BEFORE allocating.
+	cs2, err := telemetry.OpenControlStore(dir)
+	if err != nil {
+		t.Fatalf("OpenControlStore 2: %v", err)
+	}
+	defer cs2.Close()
+	st2, err := autoreview.OpenOnManager(cs2.CollectionManager(), cs2.SyncDurable, cs2.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager 2: %v", err)
+	}
+	defer st2.Close()
+
+	repl := item
+	repl.EnqueueSeq = 20
+	repl.PinSeq = 5
+	if _, err := st2.UpsertQueueItem(repl); err != nil {
+		t.Fatalf("UpsertQueueItem replace: %v", err)
+	}
+	// Delete sole item before allocating; maxima (50, 25) must still survive.
+	if deleted, err := st2.DeleteQueueItem(repl.ID); err != nil || !deleted {
+		t.Fatalf("DeleteQueueItem = (%v, %v), want (true, nil)", deleted, err)
+	}
+	enq, err := st2.NextEnqueueSeq()
+	if err != nil || enq != 51 {
+		t.Fatalf("NextEnqueueSeq = (%d, %v), want (51, nil)", enq, err)
+	}
+	pin, err := st2.NextPinSeq()
+	if err != nil || pin != 26 {
+		t.Fatalf("NextPinSeq = (%d, %v), want (26, nil)", pin, err)
+	}
+
+	// Exhaustion checks at math.MaxUint64 across NextEnqueueSeq, NextPinSeq, and PromoteQueueItemTop.
+	maxItem := makeTestQueueItem("tree-db/treedb", 1079, testSHA('f'), autoreview.ReviewPriorityNormal, math.MaxUint64)
+	maxItem.PinnedTop = true
+	maxItem.PinSeq = math.MaxUint64
+	if _, err := st2.UpsertQueueItem(maxItem); err != nil {
+		t.Fatalf("UpsertQueueItem max: %v", err)
+	}
+	if _, err := st2.NextEnqueueSeq(); !errors.Is(err, autoreview.ErrQueueSeqExhausted) {
+		t.Fatalf("NextEnqueueSeq at MaxUint64 err = %v, want ErrQueueSeqExhausted", err)
+	}
+	if _, err := st2.NextPinSeq(); !errors.Is(err, autoreview.ErrQueueSeqExhausted) {
+		t.Fatalf("NextPinSeq at MaxUint64 err = %v, want ErrQueueSeqExhausted", err)
+	}
+	if _, err := st2.PromoteQueueItemTop(maxItem.ID); !errors.Is(err, autoreview.ErrQueueSeqExhausted) {
+		t.Fatalf("PromoteQueueItemTop at MaxUint64 err = %v, want ErrQueueSeqExhausted", err)
 	}
 }

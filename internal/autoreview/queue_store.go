@@ -3,6 +3,7 @@ package autoreview
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
@@ -15,6 +16,17 @@ import (
 // ErrQueueItemNotFound is returned when a queue control mutation targets an
 // item ID that does not exist in auto_review_queue.
 var ErrQueueItemNotFound = errors.New("autoreview: queue item not found")
+
+// ErrQueueSeqExhausted is returned when a queue sequence counter reaches
+// math.MaxUint64 and cannot be incremented without wrapping.
+var ErrQueueSeqExhausted = errors.New("autoreview: queue sequence exhausted")
+
+func checkedNextSeq(cur uint64, name string) (uint64, error) {
+	if cur == math.MaxUint64 {
+		return 0, fmt.Errorf("%w (%s)", ErrQueueSeqExhausted, name)
+	}
+	return cur + 1, nil
+}
 
 // QueueItem persists one queued PR auto-review candidate natively inside
 // TreeDB's auto_review_queue collection. PRBody is intentionally omitted so
@@ -193,7 +205,34 @@ func (s *Store) writeQueueMetaLocked(meta QueueMeta) error {
 	if err := upsertJSONWithRetry(s.metaCol, []byte(autoReviewQueueMetaDocID), payload); err != nil {
 		return fmt.Errorf("autoreview: persist queue meta: %w", err)
 	}
-	s.queueMetaGen++
+	return nil
+}
+
+func (s *Store) bumpQueueMetaSeqsLocked(enqSeq, pinSeq uint64, nowUnix int64) error {
+	if enqSeq == 0 && pinSeq == 0 {
+		return nil
+	}
+	meta, _, err := s.readQueueMetaLocked()
+	if err != nil {
+		return err
+	}
+	bump := false
+	if enqSeq > meta.EnqueueSeq {
+		meta.EnqueueSeq = enqSeq
+		bump = true
+	}
+	if pinSeq > meta.PinSeq {
+		meta.PinSeq = pinSeq
+		bump = true
+	}
+	if !bump {
+		return nil
+	}
+	meta.UpdatedAt = nowUnix
+	if wErr := s.writeQueueMetaLocked(meta); wErr != nil {
+		s.queueSeqReconciled = false
+		return wErr
+	}
 	return nil
 }
 
@@ -270,29 +309,28 @@ func (s *Store) UpsertQueueItem(item QueueItem) (QueueItem, error) {
 			err = ErrStoreClosed
 			return
 		}
-		if norm.EnqueueSeq > 0 || norm.PinSeq > 0 {
-			meta, _, mErr := s.readQueueMetaLocked()
-			if mErr != nil {
-				err = mErr
+		maxEnq, maxPin := norm.EnqueueSeq, norm.PinSeq
+		existingRaw, gErr := doccodec.GetJSON(s.queueCol, []byte(norm.ID))
+		if gErr != nil {
+			err = fmt.Errorf("autoreview: read existing queue item %q: %w", norm.ID, gErr)
+			return
+		}
+		if len(existingRaw) > 0 {
+			var prev QueueItem
+			if dErr := decodeQueueItemJSON(existingRaw, &prev); dErr != nil {
+				err = fmt.Errorf("autoreview: decode existing queue item %q: %w", norm.ID, dErr)
 				return
 			}
-			bumpMeta := false
-			if norm.EnqueueSeq > meta.EnqueueSeq {
-				meta.EnqueueSeq = norm.EnqueueSeq
-				bumpMeta = true
+			if prev.EnqueueSeq > maxEnq {
+				maxEnq = prev.EnqueueSeq
 			}
-			if norm.PinSeq > meta.PinSeq {
-				meta.PinSeq = norm.PinSeq
-				bumpMeta = true
+			if prev.PinSeq > maxPin {
+				maxPin = prev.PinSeq
 			}
-			if bumpMeta {
-				meta.UpdatedAt = nowUnix
-				if wErr := s.writeQueueMetaLocked(meta); wErr != nil {
-					s.queueSeqReconciled = false
-					err = wErr
-					return
-				}
-			}
+		}
+		if bErr := s.bumpQueueMetaSeqsLocked(maxEnq, maxPin, nowUnix); bErr != nil {
+			err = bErr
+			return
 		}
 		if uErr := upsertJSONWithRetry(s.queueCol, []byte(norm.ID), payload); uErr != nil {
 			err = fmt.Errorf("autoreview: persist queue item %q: %w", norm.ID, uErr)
@@ -360,11 +398,10 @@ func (s *Store) DeleteQueueItem(id string) (bool, error) {
 	defer s.closeMu.RUnlock()
 
 	var (
-		deleted   bool
-		needFlush bool
-		flushGen  uint64
-		err       error
+		deleted bool
+		err     error
 	)
+	nowUnix := s.now().Unix()
 	func() {
 		unlock := s.lockWriteHoldingClose()
 		defer unlock()
@@ -378,33 +415,32 @@ func (s *Store) DeleteQueueItem(id string) (bool, error) {
 			return
 		}
 		if len(existing) == 0 {
-			if s.queueDeleteGen > s.queueDeleteFlushedGen {
-				needFlush = true
-				flushGen = s.queueDeleteGen
-			}
+			return
+		}
+		var prev QueueItem
+		if dErr := decodeQueueItemJSON(existing, &prev); dErr != nil {
+			err = fmt.Errorf("autoreview: decode queue item %q before delete: %w", id, dErr)
+			return
+		}
+		if bErr := s.bumpQueueMetaSeqsLocked(prev.EnqueueSeq, prev.PinSeq, nowUnix); bErr != nil {
+			err = bErr
 			return
 		}
 		if dErr := deleteDocumentWithRetry(s.queueCol, []byte(id)); dErr != nil {
 			err = fmt.Errorf("autoreview: delete queue item %q: %w", id, dErr)
 			return
 		}
-		s.queueDeleteGen++
-		flushGen = s.queueDeleteGen
 		deleted = true
-		needFlush = true
 	}()
 	if err != nil {
 		return false, err
 	}
-	if needFlush {
-		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
-			return false, fmt.Errorf("autoreview: flush delete queue item %q: %w", id, fErr)
-		}
-		s.mu.Lock()
-		if flushGen > s.queueDeleteFlushedGen {
-			s.queueDeleteFlushedGen = flushGen
-		}
-		s.mu.Unlock()
+	// Always establish durability even when already absent in memory so retries
+	// across the same, concurrent, or reattached Store handles cannot report
+	// durable absence after a failed prior flush.
+	if fErr := s.flushHoldingCloseRLock(); fErr != nil {
+		s.resetQueueSeqReconciled()
+		return false, fmt.Errorf("autoreview: flush delete queue item %q: %w", id, fErr)
 	}
 	return deleted, nil
 }
@@ -487,7 +523,12 @@ func (s *Store) PromoteQueueItemTop(id string) (QueueItem, error) {
 			err = mErr
 			return
 		}
-		meta.PinSeq++
+		nextPin, sErr := checkedNextSeq(meta.PinSeq, "pin_seq")
+		if sErr != nil {
+			err = sErr
+			return
+		}
+		meta.PinSeq = nextPin
 		meta.UpdatedAt = nowUnix
 		if wErr := s.writeQueueMetaLocked(meta); wErr != nil {
 			s.queueSeqReconciled = false
@@ -687,11 +728,21 @@ func (s *Store) nextQueueSeq(isEnqueue bool) (uint64, error) {
 			return
 		}
 		if isEnqueue {
-			meta.EnqueueSeq++
-			next = meta.EnqueueSeq
+			nextSeq, sErr := checkedNextSeq(meta.EnqueueSeq, "enqueue_seq")
+			if sErr != nil {
+				err = sErr
+				return
+			}
+			meta.EnqueueSeq = nextSeq
+			next = nextSeq
 		} else {
-			meta.PinSeq++
-			next = meta.PinSeq
+			nextSeq, sErr := checkedNextSeq(meta.PinSeq, "pin_seq")
+			if sErr != nil {
+				err = sErr
+				return
+			}
+			meta.PinSeq = nextSeq
+			next = nextSeq
 		}
 		meta.UpdatedAt = nowUnix
 		if wErr := s.writeQueueMetaLocked(meta); wErr != nil {
@@ -721,11 +772,7 @@ func (s *Store) SetQueuePaused(paused bool) error {
 	s.closeMu.RLock()
 	defer s.closeMu.RUnlock()
 
-	var (
-		needFlush bool
-		flushGen  uint64
-		err       error
-	)
+	var err error
 	func() {
 		unlock := s.lockWriteHoldingClose()
 		defer unlock()
@@ -739,10 +786,6 @@ func (s *Store) SetQueuePaused(paused bool) error {
 			return
 		}
 		if found && meta.Paused == paused {
-			if s.queueMetaGen > s.queueMetaFlushedGen {
-				needFlush = true
-				flushGen = s.queueMetaGen
-			}
 			return
 		}
 		meta.Paused = paused
@@ -751,21 +794,15 @@ func (s *Store) SetQueuePaused(paused bool) error {
 			err = wErr
 			return
 		}
-		flushGen = s.queueMetaGen
-		needFlush = true
 	}()
 	if err != nil {
 		return err
 	}
-	if needFlush {
-		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
-			return fmt.Errorf("autoreview: flush queue paused: %w", fErr)
-		}
-		s.mu.Lock()
-		if flushGen > s.queueMetaFlushedGen {
-			s.queueMetaFlushedGen = flushGen
-		}
-		s.mu.Unlock()
+	// Always establish durability even when paused already matches in memory so
+	// retries across concurrent or reattached Store handles cannot skip a failed
+	// prior flush.
+	if fErr := s.flushHoldingCloseRLock(); fErr != nil {
+		return fmt.Errorf("autoreview: flush queue paused: %w", fErr)
 	}
 	return nil
 }
