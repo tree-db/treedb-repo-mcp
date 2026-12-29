@@ -1282,11 +1282,12 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
     message('both-shell', { thread_id: 'both-id', repo: 'org/shell', subject: 'Shell repo thread', created_at: NOW - 1 }),
   ]), { overview: literalOverview, repo: 'org/shell', params: {} });
   $('[data-saved-thread="both-id"]').click();
-  await tick();
-  expect(api.get).toHaveBeenCalledWith(
-    '/api/messages?thread_id=both-id&discover_repos=true&include_total=false&include_expired=true&preserve_root=true&limit=200',
-  );
-  expect($('[data-ambiguous-repos]')).toBeTruthy();
+  await vi.waitFor(() => {
+    expect(api.get).toHaveBeenCalledWith(
+      '/api/messages?thread_id=both-id&discover_repos=true&include_total=false&include_expired=true&preserve_root=true&limit=200',
+    );
+    expect($('[data-ambiguous-repos]')).toBeTruthy();
+  });
   expect($('#msgBetaThreadReplyForm')).toBeNull();
 
   // 8. Legacy ID-only string pin stays unresolved when the fleet feed contains the same thread ID
