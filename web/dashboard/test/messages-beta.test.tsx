@@ -977,3 +977,111 @@ test('gives literal #all repository distinct channel ID, filtering, composer tar
   expect(persisted.some((p: any) => p.subject === 'Legacy ambiguous pin' && p.repo === undefined)).toBe(true);
   expect(persisted.some((p: any) => p.subject === 'Explicit empty-repo pin' && p.repo === '')).toBe(true);
 });
+
+test('preserves unresolved legacy ID-only pins across saves, disables pinning while unscoped thread is unresolved, and keeps reply drafts bound cleanly', async () => {
+  // 1. Saving an unrelated pin preserves an unresolved string-only legacy pin as a string across reload.
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(['unresolved-legacy-id']));
+  page.mount(t.frame);
+  await show(answer([
+    message('other-1', { repo: 'org/a', subject: 'Other thread', created_at: NOW - 10 }),
+  ]), { repo: '', params: {} });
+
+  $('[data-pin-thread="other-1"]').click();
+  await tick();
+  const afterSave = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(afterSave).toContain('unresolved-legacy-id');
+
+  // Reloading migrates the preserved string-only pin when its thread later appears in a named repo.
+  page.unmount();
+  page.mount(t.frame);
+  await show(answer([
+    message('unresolved-legacy-id', { repo: 'org/b', subject: 'Later loaded thread', created_at: NOW - 5 }),
+  ]), { repo: '', params: {} });
+  const migrated = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(migrated.some((p: any) => p && p.id === 'unresolved-legacy-id' && p.repo === 'org/b')).toBe(true);
+
+  // 2. While an unscoped deep link is loading without a feed row, Pin is disabled so it cannot persist repo: ''.
+  localStorage.clear();
+  page.unmount();
+  page.mount(t.frame);
+  let resolveLoading!: (v: unknown) => void;
+  api.get.mockImplementationOnce(() => new Promise((res) => { resolveLoading = res; }));
+  await show(answer([]), { repo: '', params: { thread_id: 'pending-deep' } });
+  const pinBtn = $<HTMLButtonElement>('[data-thread-pin]');
+  expect(pinBtn.disabled).toBe(true);
+  pinBtn.click();
+  await tick();
+  expect(localStorage.getItem(PINNED_STORAGE_KEY)).toBeNull();
+
+  // If unscoped history returns multiple distinct repositories, require user disambiguation before replies/pinning.
+  resolveLoading({
+    messages: [
+      message('m-a', { thread_id: 'pending-deep', repo: 'org/a', from_agent_id: 'agent-a', body: 'Repo A', created_at: NOW - 10 }),
+      message('m-b', { thread_id: 'pending-deep', repo: 'org/b', from_agent_id: 'agent-b', body: 'Repo B', created_at: NOW - 5 }),
+    ],
+  });
+  await tick();
+  expect($('[data-ambiguous-repos]')).toBeTruthy();
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
+  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
+
+  // Choosing org/a scopes the thread and enables reply/pin.
+  api.get.mockResolvedValueOnce({
+    messages: [message('m-a', { thread_id: 'pending-deep', repo: 'org/a', from_agent_id: 'agent-a', body: 'Repo A', created_at: NOW - 10 })],
+  });
+  $('[data-choose-repo="org/a"]').click();
+  await tick();
+  expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(false);
+
+  // 3. Overview resolving an alias preserves an in-progress reply draft in ThreadPanel.
+  const aliasOverview = {
+    repos_list: [{
+      name: 'org/canonical',
+      github_repo: 'org/canonical',
+      aliases: ['legacy/alias'],
+      lookup_keys: ['org/canonical', 'legacy/alias'],
+    }],
+  };
+  api.get.mockResolvedValue({
+    messages: [message('alias-th', { repo: 'legacy/alias', from_agent_id: 'agent-a', body: 'Hello', created_at: NOW - 15 })],
+  });
+  await show(answer([
+    message('alias-th', { repo: 'legacy/alias', from_agent_id: 'agent-a', body: 'Hello', created_at: NOW - 15 }),
+  ]), { overview: undefined, repo: 'legacy/alias', params: { thread_id: 'alias-th' } });
+  await setVal('msgBetaReplyBody', 'In-progress draft before overview');
+  await setVal('msgBetaReplyPriority', 'urgent', 'change');
+
+  // Overview arrives mapping legacy/alias -> org/canonical: draft & priority MUST survive.
+  await show(answer([
+    message('alias-th', { repo: 'legacy/alias', from_agent_id: 'agent-a', body: 'Hello', created_at: NOW - 15 }),
+  ]), { overview: aliasOverview, repo: 'legacy/alias', params: { thread_id: 'alias-th' } });
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('In-progress draft before overview');
+  expect($<HTMLSelectElement>('#msgBetaReplyPriority').value).toBe('urgent');
+
+  // 4. Unscoped deep link with an existing repositoryless feed row stays locked to repositoryless
+  // even when fetched history also contains newer same-ID messages from a named repository.
+  let resolveMixed!: (v: unknown) => void;
+  api.get.mockImplementationOnce(() => new Promise((res) => { resolveMixed = res; }));
+  await show(answer([
+    message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
+  ]), { overview: undefined, repo: '', params: { thread_id: 'shared-th' } });
+  await setVal('msgBetaReplyBody', 'Reply meant for empty repo');
+  resolveMixed({
+    messages: [
+      message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
+      message('named-rep', { thread_id: 'shared-th', repo: 'org/other', from_agent_id: 'agent-other', body: 'Newer named repo msg', created_at: NOW - 2 }),
+    ],
+  });
+  await tick();
+  expect($('#msgBetaThread').textContent).toContain('Empty repo msg');
+  expect($('#msgBetaThread').textContent).not.toContain('Newer named repo msg');
+  api.post.mockResolvedValueOnce({ delivery_mode: 'queued' });
+  api.batch.mockResolvedValueOnce(answer([]));
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  const lastPost = api.post.mock.calls.at(-1)?.[1] as Record<string, unknown>;
+  expect(lastPost.body).toBe('Reply meant for empty repo');
+  expect(lastPost.repo).toBeUndefined();
+});

@@ -776,7 +776,17 @@ export function loadPinnedMap(): Map<string, PinnedThreadMeta> {
 
 export function savePinnedMap(map: Map<string, PinnedThreadMeta>): void {
   try {
-    localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([...map.values()]));
+    // Preserve unresolved legacy string-only pins as strings so saving unrelated pins
+    // does not turn them into channel objects that lose cross-repo ID-only lookup on reload.
+    const out: Array<string | PinnedThreadMeta> = [];
+    for (const [key, item] of map.entries()) {
+      if (key.startsWith('legacy_id:\0')) {
+        out.push(item.id);
+      } else {
+        out.push(item);
+      }
+    }
+    localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(out));
   } catch {
     // Ignore storage errors (private mode / quota).
   }

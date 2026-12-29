@@ -343,14 +343,17 @@ function FeedCard({
 
 interface ThreadPanelProps {
   thread: BoardThread | null;
+  ambiguousThreads?: BoardThread[];
   threadId: string;
   loading: boolean;
   error: string;
   truncated: boolean;
   pinned: boolean;
+  canPin?: boolean;
   agentMap: Map<string, BoardAgent>;
   agents: BoardAgent[];
   resolveRepo?: (raw: string) => string;
+  onSelectThreadScope?: (scope: ThreadRepoScope) => void;
   onClose: () => void;
   onTogglePin: () => void;
   onCopyId: (id: string) => void;
@@ -361,14 +364,17 @@ interface ThreadPanelProps {
 
 function ThreadPanel({
   thread,
+  ambiguousThreads = [],
   threadId,
   loading,
   error,
   truncated,
   pinned,
+  canPin = true,
   agentMap,
   agents,
   resolveRepo = (r) => r.trim().toLowerCase(),
+  onSelectThreadScope,
   onClose,
   onTogglePin,
   onCopyId,
@@ -491,6 +497,7 @@ function ThreadPanel({
               className="btn btn-sm btn-ghost"
               data-thread-pin=""
               aria-pressed={pinned}
+              disabled={!canPin}
               onClick={onTogglePin}
             >
               {pinned ? 'Unpin' : 'Pin'}
@@ -519,7 +526,29 @@ function ThreadPanel({
       <div className="msgb-thread-timeline">
         {loading && !thread && <Skeleton rows={3} />}
         {error && !thread && <ErrorState message={error} retry={onRetry} />}
-        {!loading && !error && !thread && (
+        {!loading && !error && !thread && ambiguousThreads.length > 1 && (
+          <div className="msgb-notice" data-ambiguous-repos="" role="status">
+            <p>{`Multiple repositories match thread ${threadId}. Choose a repository to view and reply:`}</p>
+            <div className="msgb-actions-row">
+              {ambiguousThreads.map((cand) => {
+                const label = cand.repo || 'No repository (fleet)';
+                const scope: ThreadRepoScope = cand.repo ? { kind: 'repo', repo: cand.repo } : { kind: 'empty' };
+                return (
+                  <button
+                    key={`${threadKeyOf(cand.repo)}\0${threadKeyOf(cand.id)}`}
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    data-choose-repo={cand.repo || '__empty__'}
+                    onClick={() => onSelectThreadScope?.(scope)}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+        {!loading && !error && !thread && ambiguousThreads.length <= 1 && (
           <EmptyState title="Thread not found in this repository scope">
             No matching messages were returned for this thread ID. It may have expired, been deleted, or belong to another repository.
           </EmptyState>
@@ -742,8 +771,15 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       : `any:\0${activeThreadKey}`;
   const stateRepoKey = threadKeyOf(resolveRepo(state.repo || ''));
 
-  const mergeThreadMessages = (fromFeed: BoardThread | undefined, extra: BoardMessage[] | undefined, key: string, emptyOnly = false): BoardThread | null => {
-    const filterMsg = (m: BoardMessage) => !emptyOnly || String(m.repo || '').trim() === '';
+  const mergeThreadMessages = (
+    fromFeed: BoardThread | undefined,
+    extra: BoardMessage[] | undefined,
+    key: string,
+    filterRepoKey?: string,
+  ): BoardThread | null => {
+    const filterMsg = (m: BoardMessage) => (
+      filterRepoKey === undefined || threadKeyOf(resolveRepo(m.repo || '')) === filterRepoKey
+    );
     const extraClean = (extra || []).filter(filterMsg);
     const feedClean = fromFeed ? fromFeed.all.filter(filterMsg) : [];
     if (feedClean.length && extraClean.length) {
@@ -787,21 +823,61 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     return map;
   }, [allThreads, state.repo, stateRepoKey, resolveRepo]);
 
-  // Resolve active thread strictly within its exact repository scope (repo, explicitly empty, or unspecified).
-  const activeThread = useMemo<BoardThread | null>(() => {
-    if (!activeThreadKey) return null;
+  // Resolve active thread strictly within its exact repository scope.
+  // For unscoped deep links:
+  // - If a feed thread is already selected, lock merged history to that thread's exact
+  //   canonical repository so incoming messages from another repo cannot hijack an active draft.
+  // - If no feed thread exists and history returns multiple repositories, expose all
+  //   candidates for explicit user selection before enabling replies or pinning.
+  const { activeThread, ambiguousUnscopedThreads } = useMemo<{
+    activeThread: BoardThread | null;
+    ambiguousUnscopedThreads: BoardThread[];
+  }>(() => {
+    if (!activeThreadKey) return { activeThread: null, ambiguousUnscopedThreads: [] };
     const fetched = fetchedThreadMsgs.get(activeCacheKey);
     if (effectiveThreadScope.kind === 'repo') {
       const fromFeed = threadsByRepoAndKey.get(`${repoScopeKey}\0${activeThreadKey}`);
-      return mergeThreadMessages(fromFeed, fetched, activeThreadKey, false);
+      return {
+        activeThread: mergeThreadMessages(fromFeed, fetched, activeThreadKey, repoScopeKey),
+        ambiguousUnscopedThreads: [],
+      };
     }
     if (effectiveThreadScope.kind === 'empty') {
       const fromFeed = threadsByRepoAndKey.get(`\0${activeThreadKey}`);
-      return mergeThreadMessages(fromFeed, fetched, activeThreadKey, true);
+      return {
+        activeThread: mergeThreadMessages(fromFeed, fetched, activeThreadKey, ''),
+        ambiguousUnscopedThreads: [],
+      };
     }
     const fromFeed = threadsByRepoAndKey.get(`\0${activeThreadKey}`) || feedThreadsById.get(activeThreadKey);
-    return mergeThreadMessages(fromFeed, fetched, activeThreadKey, false);
+    if (fromFeed) {
+      const lockedRepoKey = threadKeyOf(resolveRepo(fromFeed.root.repo || ''));
+      return {
+        activeThread: mergeThreadMessages(fromFeed, fetched, activeThreadKey, lockedRepoKey),
+        ambiguousUnscopedThreads: [],
+      };
+    }
+    if (fetched && fetched.length) {
+      const candidates = groupThreads(fetched, resolveRepo).filter((t) => threadKeyOf(t.id) === activeThreadKey);
+      if (candidates.length > 1) {
+        return { activeThread: null, ambiguousUnscopedThreads: candidates };
+      }
+      return { activeThread: candidates[0] || null, ambiguousUnscopedThreads: [] };
+    }
+    return { activeThread: null, ambiguousUnscopedThreads: [] };
   }, [activeThreadKey, activeCacheKey, effectiveThreadScope, repoScopeKey, threadsByRepoAndKey, feedThreadsById, fetchedThreadMsgs, resolveRepo]);
+
+  // Separate ThreadPanel's draft identity from activeCacheKey so overview alias resolution
+  // (e.g. legacy/a -> org/a) does not remount the panel and discard local reply drafts,
+  // while switching to a different repository or thread still isolates drafts cleanly.
+  const panelDraftKey = effectiveThreadScope.kind === 'empty'
+    ? `empty:\0${activeThreadKey}`
+    : activeThreadScope.kind === 'repo'
+      ? `raw:${threadKeyOf(activeThreadScope.repo)}\0${activeThreadKey}`
+      : state.repo
+        ? `state:${threadKeyOf(state.repo)}\0${activeThreadKey}`
+        : `any:\0${activeThreadKey}`;
+  const canPinActiveThread = Boolean(activeThread || effectiveThreadScope.kind !== 'unspecified');
 
   const isAmbiguousLegacyPin = (pinKey: string, item: PinnedThreadMeta): boolean => {
     if (pinKey.startsWith('legacy_id:\0') || typeof item.repo === 'string') return false;
@@ -1041,6 +1117,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   };
 
   const togglePin = (threadId: string, meta?: PinnedThreadMeta) => {
+    if (!meta && effectiveThreadScope.kind === 'unspecified') return;
     const resolvedRepo = meta
       ? repoOfPin(meta, resolveRepo)
       : (effectiveThreadScope.kind === 'repo' ? effectiveThreadScope.repo : '');
@@ -1587,16 +1664,19 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         {/* Right Side-by-Side Thread Panel */}
         {activeThreadId && (
           <ThreadPanel
-            key={activeCacheKey}
+            key={panelDraftKey}
             thread={activeThread}
+            ambiguousThreads={ambiguousUnscopedThreads}
             threadId={activeThreadId}
             loading={threadFetchBusy}
             error={threadFetchError}
             truncated={Boolean(threadTruncatedById.get(activeCacheKey))}
-            pinned={canonicalPinnedKeys.has(repoThreadKey(activeThreadId, effectiveThreadScope.kind === 'empty' ? '' : (activeThread ? (activeThread.root.repo || '') : effectiveThreadRepo), resolveRepo))}
+            pinned={canPinActiveThread && canonicalPinnedKeys.has(repoThreadKey(activeThreadId, effectiveThreadScope.kind === 'empty' ? '' : (activeThread ? (activeThread.root.repo || '') : effectiveThreadRepo), resolveRepo))}
+            canPin={canPinActiveThread}
             agentMap={agentMap}
             agents={agents}
             resolveRepo={resolveRepo}
+            onSelectThreadScope={(scope) => openThread(activeThreadId, scope)}
             onClose={() => openThread('', { kind: 'unspecified' })}
             onTogglePin={() => togglePin(activeThreadId, activeThread ? pinnedMetaOf(activeThread) : undefined)}
             onCopyId={(id) => void copyId(id)}

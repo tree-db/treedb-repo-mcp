@@ -82,6 +82,8 @@ func DecodeMessageRecord(data []byte, rec *MessageRecord) error {
 			rec.Repo, err = jsoncodec.String(val, dt, &scratch)
 		case "repo_lower":
 			rec.RepoLower, err = jsoncodec.String(val, dt, &scratch)
+		case "repo_empty":
+			rec.RepoEmpty, err = jsoncodec.Bool(val, dt)
 		case "task_ref":
 			rec.TaskRef, err = jsoncodec.String(val, dt, &scratch)
 		case "thread_id":

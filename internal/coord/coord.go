@@ -80,6 +80,7 @@ type MessageRecord struct {
 	OriginalRunes      int              `json:"original_runes,omitempty"`
 	Repo               string           `json:"repo,omitempty"`
 	RepoLower          string           `json:"repo_lower,omitempty"`
+	RepoEmpty          bool             `json:"repo_empty,omitempty"`
 	TaskRef            string           `json:"task_ref,omitempty"`
 	ThreadID           string           `json:"thread_id,omitempty"`
 	ThreadLower        string           `json:"thread_lower,omitempty"`
@@ -693,6 +694,7 @@ func (s *Service) ensureCollections() error {
 				{Name: "recipient_id_keys", Field: "recipient_id_keys", ValueType: collections.IndexValueString, MultiKey: true},
 				{Name: "repo", Field: "repo", ValueType: collections.IndexValueString},
 				{Name: "repo_lower", Field: "repo_lower", ValueType: collections.IndexValueString},
+				{Name: "repo_empty", Field: "repo_empty", ValueType: collections.IndexValueBool},
 				{Name: "priority", Field: "priority", ValueType: collections.IndexValueString},
 				{Name: "thread_id", Field: "thread_id", ValueType: collections.IndexValueString},
 				{Name: "thread_lower", Field: "thread_lower", ValueType: collections.IndexValueString},
@@ -3014,68 +3016,85 @@ func (s *Service) listMessagesPage(ctx context.Context, opts MessageListOptions,
 	// Build candidate secondary-index selectors in selectivity order (most selective first).
 	// Each selector is evaluated lazily on the pinned CollectionReadView with a strict
 	// candidate cap; broad selectors fall back to bounded O(limit) created_at streaming.
+	// On read-only stores, only trust normalized secondary indexes when the full
+	// normalized index set is present so partially migrated legacy records stay visible.
 	var selectors []messageIndexSelector
-	if threadLower != "" && collectionHasIndex(s.msgCol, "thread_lower") {
-		seedIDs := [][]byte{[]byte(threadLower)}
-		if raw := strings.TrimSpace(opts.ThreadID); raw != "" && raw != threadLower {
-			seedIDs = append(seedIDs, []byte(raw))
+	canUseNormalized := !s.readOnly || (collectionHasIndex(s.msgCol, "repo_lower") &&
+		collectionHasIndex(s.msgCol, "to_lower") &&
+		collectionHasIndex(s.msgCol, "from_lower") &&
+		collectionHasIndex(s.msgCol, "thread_lower"))
+	canUseRepoEmptyIdx := canUseNormalized &&
+		collectionHasIndex(s.msgCol, "repo_empty") &&
+		!s.recipientIDKeysBackfillIncomplete.Load()
+	if canUseNormalized {
+		if threadLower != "" && collectionHasIndex(s.msgCol, "thread_lower") {
+			seedIDs := [][]byte{[]byte(threadLower)}
+			if raw := strings.TrimSpace(opts.ThreadID); raw != "" && raw != threadLower {
+				seedIDs = append(seedIDs, []byte(raw))
+			}
+			selectors = append(selectors, messageIndexSelector{
+				indexes: []string{"thread_lower"},
+				seedIDs: seedIDs,
+				lookups: []messageIndexLookup{{index: "thread_lower", value: threadLower}},
+			})
 		}
-		selectors = append(selectors, messageIndexSelector{
-			indexes: []string{"thread_lower"},
-			seedIDs: seedIDs,
-			lookups: []messageIndexLookup{{index: "thread_lower", value: threadLower}},
-		})
-	}
-	if senderLower != "" && collectionHasIndex(s.msgCol, "from_lower") {
-		selectors = append(selectors, messageIndexSelector{
-			indexes: []string{"from_lower"},
-			lookups: []messageIndexLookup{{index: "from_lower", value: senderLower}},
-		})
-	}
-	if participantLower != "" && collectionHasIndex(s.msgCol, "from_lower") && collectionHasIndex(s.msgCol, "to_lower") {
-		selectors = append(selectors, messageIndexSelector{
-			indexes: []string{"from_lower", "to_lower"},
-			lookups: []messageIndexLookup{
-				{index: "from_lower", value: participantLower},
-				{index: "to_lower", value: participantLower},
-			},
-		})
-	}
-	if prioLower != "" && collectionHasIndex(s.msgCol, "priority") {
-		selectors = append(selectors, messageIndexSelector{
-			indexes: []string{"priority"},
-			lookups: []messageIndexLookup{{index: "priority", value: prioLower}},
-		})
-	}
-	if len(repoKeys) > 0 && collectionHasIndex(s.msgCol, "repo_lower") {
-		lookups := make([]messageIndexLookup, 0, len(repoKeys))
-		for _, k := range repoKeys {
-			lookups = append(lookups, messageIndexLookup{index: "repo_lower", value: k})
+		if senderLower != "" && collectionHasIndex(s.msgCol, "from_lower") {
+			selectors = append(selectors, messageIndexSelector{
+				indexes: []string{"from_lower"},
+				lookups: []messageIndexLookup{{index: "from_lower", value: senderLower}},
+			})
 		}
-		selectors = append(selectors, messageIndexSelector{
-			indexes: []string{"repo_lower"},
-			lookups: lookups,
-		})
-	}
-	if opts.BroadcastOnly && collectionHasIndex(s.msgCol, "broadcast") && collectionHasIndex(s.msgCol, "to_lower") {
-		selectors = append(selectors, messageIndexSelector{
-			indexes: []string{"broadcast", "to_lower"},
-			lookups: []messageIndexLookup{
-				{index: "broadcast", value: true},
-				{index: "to_lower", value: "*"},
-			},
-		})
-	}
-	if agentLower != "" && collectionHasIndex(s.msgCol, "to_lower") && collectionHasIndex(s.msgCol, "from_lower") && collectionHasIndex(s.msgCol, "broadcast") {
-		selectors = append(selectors, messageIndexSelector{
-			indexes: []string{"to_lower", "from_lower", "broadcast"},
-			lookups: []messageIndexLookup{
-				{index: "to_lower", value: agentLower},
-				{index: "from_lower", value: agentLower},
-				{index: "broadcast", value: true},
-				{index: "to_lower", value: "*"},
-			},
-		})
+		if participantLower != "" && collectionHasIndex(s.msgCol, "from_lower") && collectionHasIndex(s.msgCol, "to_lower") {
+			selectors = append(selectors, messageIndexSelector{
+				indexes: []string{"from_lower", "to_lower"},
+				lookups: []messageIndexLookup{
+					{index: "from_lower", value: participantLower},
+					{index: "to_lower", value: participantLower},
+				},
+			})
+		}
+		if prioLower != "" && collectionHasIndex(s.msgCol, "priority") {
+			selectors = append(selectors, messageIndexSelector{
+				indexes: []string{"priority"},
+				lookups: []messageIndexLookup{{index: "priority", value: prioLower}},
+			})
+		}
+		if len(repoKeys) > 0 && collectionHasIndex(s.msgCol, "repo_lower") {
+			lookups := make([]messageIndexLookup, 0, len(repoKeys))
+			for _, k := range repoKeys {
+				lookups = append(lookups, messageIndexLookup{index: "repo_lower", value: k})
+			}
+			selectors = append(selectors, messageIndexSelector{
+				indexes: []string{"repo_lower"},
+				lookups: lookups,
+			})
+		}
+		if opts.RepoEmptyOnly && canUseRepoEmptyIdx {
+			selectors = append(selectors, messageIndexSelector{
+				indexes: []string{"repo_empty"},
+				lookups: []messageIndexLookup{{index: "repo_empty", value: true}},
+			})
+		}
+		if opts.BroadcastOnly && collectionHasIndex(s.msgCol, "broadcast") && collectionHasIndex(s.msgCol, "to_lower") {
+			selectors = append(selectors, messageIndexSelector{
+				indexes: []string{"broadcast", "to_lower"},
+				lookups: []messageIndexLookup{
+					{index: "broadcast", value: true},
+					{index: "to_lower", value: "*"},
+				},
+			})
+		}
+		if agentLower != "" && collectionHasIndex(s.msgCol, "to_lower") && collectionHasIndex(s.msgCol, "from_lower") && collectionHasIndex(s.msgCol, "broadcast") {
+			selectors = append(selectors, messageIndexSelector{
+				indexes: []string{"to_lower", "from_lower", "broadcast"},
+				lookups: []messageIndexLookup{
+					{index: "to_lower", value: agentLower},
+					{index: "from_lower", value: agentLower},
+					{index: "broadcast", value: true},
+					{index: "to_lower", value: "*"},
+				},
+			})
+		}
 	}
 
 	hasCreatedAtIdx := collectionHasIndex(s.msgCol, "created_at")

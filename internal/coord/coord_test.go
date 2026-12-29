@@ -2099,22 +2099,37 @@ func TestListMessagesPage_RepoEmptyOnlyAppliedBeforePagination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SendMessage e2: %v", err)
 	}
-	// Newer repo-scoped replies with the same thread ID must not crowd out repositoryless rows.
+	// Newer repo-scoped replies with the same thread ID must not crowd out repositoryless rows,
+	// and corrupt named-repository rows must be excluded via the repo_empty index BEFORE row read.
+	var repoMsgIDs []string
 	for i := 0; i < 5; i++ {
 		ts := base.Add(time.Duration(10+i) * time.Second)
 		svc.SetNowFunc(func() time.Time { return ts })
-		if _, err := svc.SendMessage(ctx, SendMessageInput{
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
 			FromAgentID: "worker",
 			ToAgentID:   "owner",
 			Repo:        "tree-db/alpha",
 			ThreadID:    "release",
 			Subject:     fmt.Sprintf("Repo reply %d", i),
 			Body:        "repo body",
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("SendMessage repo %d: %v", i, err)
 		}
+		repoMsgIDs = append(repoMsgIDs, rec.ID)
 	}
 	svc.SetNowFunc(func() time.Time { return base.Add(30 * time.Second) })
+
+	corruptErr := errors.New("corrupt named-repo row")
+	svc.testReadMessageErr = func(id []byte) error {
+		for _, rid := range repoMsgIDs {
+			if string(id) == rid {
+				return corruptErr
+			}
+		}
+		return nil
+	}
+	defer func() { svc.testReadMessageErr = nil }()
 
 	pg := mustListMessagesPage(t, svc, ctx, MessageListOptions{
 		ThreadID:       "release",
@@ -2137,5 +2152,89 @@ func TestListMessagesPage_RepoEmptyOnlyAppliedBeforePagination(t *testing.T) {
 	})
 	if pgConflict.Total != 0 || len(pgConflict.Messages) != 0 {
 		t.Fatalf("conflicting Repo+RepoEmptyOnly = %+v, want empty", pgConflict)
+	}
+}
+
+func TestListMessagesPage_ReadOnlyPartiallyMigratedStoreKeepsLegacyRepoVisible(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	// Simulate a partially migrated collection: repo_lower and created_at exist,
+	// thread_lower is absent, and an older legacy row has "repo" without "repo_lower".
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: ColAgentMessages,
+		Indexes: []collections.IndexDefinition{
+			{Name: "repo_lower", Field: "repo_lower", ValueType: collections.IndexValueString},
+			{Name: "created_at", Field: "created_at", ValueType: collections.IndexValueInt64},
+		},
+	}); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(ColAgentMessages)
+	if err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("mgr.OpenCollection: %v", err)
+	}
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC).Unix()
+	legacyDoc := fmt.Sprintf(
+		`{"id":"legacy-1","from_agent_id":"alice","to_agent_id":"bob","repo":"tree-db/alpha","subject":"Legacy","body":"Visible","priority":"normal","created_at":%d,"expires_at":%d}`,
+		now, now+86400,
+	)
+	if _, err := col.Insert([]byte("legacy-1"), []byte(legacyDoc)); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("col.Insert: %v", err)
+	}
+	if err := mgr.FlushAll(); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("FlushAll: %v", err)
+	}
+	if err := backend.Checkpoint(); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	_ = mgr.Close()
+	if err := closeFn(); err != nil {
+		t.Fatalf("closeFn: %v", err)
+	}
+
+	roOpts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	roOpts.ReadOnly = true
+	roOpts.BackgroundCheckpointInterval = -1
+	roOpts.BackgroundCheckpointIdleDuration = -1
+	roOpts.BackgroundIndexVacuumInterval = -1
+	roBackend, roCloseFn, err := treedb.OpenBackendWithCachedLeafLog(roOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog readOnly: %v", err)
+	}
+	defer func() { _ = roCloseFn() }()
+	roMgr := collections.NewCollectionManager(roBackend)
+	defer func() { _ = roMgr.Close() }()
+	roSvc, err := OpenOnManager(roMgr, nil, true)
+	if err != nil {
+		t.Fatalf("OpenOnManager readOnly: %v", err)
+	}
+	defer roSvc.Close()
+	roSvc.SetNowFunc(func() time.Time { return time.Unix(now+60, 0).UTC() })
+
+	pg := mustListMessagesPage(t, roSvc, context.Background(), MessageListOptions{
+		Repo:           "tree-db/alpha",
+		IncludeExpired: true,
+		Limit:          10,
+	})
+	if pg.Total != 1 || len(pg.Messages) != 1 || pg.Messages[0].ID != "legacy-1" {
+		t.Fatalf("read-only partially migrated repo query = %+v, want [legacy-1]", pg)
 	}
 }

@@ -291,6 +291,11 @@ func populateMessageLowerFields(rec *MessageRecord) bool {
 		rec.RepoLower = rl
 		changed = true
 	}
+	repoEmpty := rl == ""
+	if rec.RepoEmpty != repoEmpty {
+		rec.RepoEmpty = repoEmpty
+		changed = true
+	}
 	if rec.ThreadLower != thl {
 		rec.ThreadLower = thl
 		changed = true
