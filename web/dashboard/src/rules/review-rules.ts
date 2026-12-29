@@ -115,6 +115,7 @@ export interface ReviewFilter {
   since?: string;
   runner?: string;
   model?: string;
+  emptyModel?: boolean;
   offset?: number;
   limit?: number;
 }
@@ -202,42 +203,65 @@ export function buildAutoReviewsPath(filter: Partial<ReviewFilter>): string {
   const since = filter.since?.trim().toLowerCase();
   if (since && since !== 'all') query.set('since', since);
   if (filter.runner?.trim()) query.set('runner', filter.runner.trim());
-  if (filter.model?.trim()) query.set('model', filter.model.trim());
+  const model = filter.model?.trim();
+  if (model) query.set('model', model);
+  else if (filter.emptyModel) query.set('empty_model', '1');
   return `/api/auto-reviews?${query}`;
 }
 
-export function reviewRunnerModelKey(runner?: string, model?: string): string {
+export function reviewRunnerModelKey(runner?: string, model?: string, emptyModel = false): string {
   const r = String(runner || '').trim();
   const m = String(model || '').trim();
-  if (!r && !m) return '';
-  return `${r}::${m}`;
+  if (m) return `${r}::${m}`;
+  if (emptyModel) return `${r}::`;
+  if (r) return r;
+  return '';
 }
 
-export function parseRunnerModelKey(key: string): { runner: string; model: string } {
+export function parseRunnerModelKey(key: string): { runner: string; model: string; emptyModel: boolean } {
   const raw = String(key || '').trim();
-  if (!raw) return { runner: '', model: '' };
+  if (!raw) return { runner: '', model: '', emptyModel: false };
   const idx = raw.indexOf('::');
-  if (idx < 0) return { runner: raw, model: '' };
-  return { runner: raw.slice(0, idx), model: raw.slice(idx + 2) };
+  if (idx < 0) return { runner: raw, model: '', emptyModel: false };
+  const runner = raw.slice(0, idx).trim();
+  const model = raw.slice(idx + 2).trim();
+  return { runner, model, emptyModel: !model };
+}
+
+export interface RunnerModelOption {
+  value: string;
+  runner: string;
+  model: string;
+  emptyModel: boolean;
+  label: string;
 }
 
 export function reviewRunnerModelOptions(
   rollups: ReviewRollup[] | undefined,
-  current?: { runner?: string; model?: string },
-): { value: string; runner: string; model: string; label: string }[] {
+  current?: { runner?: string; model?: string; emptyModel?: boolean },
+): RunnerModelOption[] {
   const seen = new Set<string>();
-  const out: { value: string; runner: string; model: string; label: string }[] = [];
-  const add = (runner?: string, model?: string) => {
+  const out: RunnerModelOption[] = [];
+  const add = (runner?: string, model?: string, emptyModel = false) => {
     const r = String(runner || '').trim();
     const m = String(model || '').trim();
-    const value = reviewRunnerModelKey(r, m);
+    const isEmptyModel = !m && emptyModel;
+    const value = reviewRunnerModelKey(r, m, isEmptyModel);
     if (!value || seen.has(value)) return;
     seen.add(value);
-    const label = [r || '—', m].filter(Boolean).join(' / ');
-    out.push({ value, runner: r, model: m, label });
+    let label: string;
+    if (m) label = `${r || '—'} / ${m}`;
+    else if (isEmptyModel) label = `${r || '—'} / (no model)`;
+    else label = `${r} (all models)`;
+    out.push({ value, runner: r, model: m, emptyModel: isEmptyModel, label });
   };
-  for (const g of rollups || []) add(g.runner, g.model);
-  if (current?.runner || current?.model) add(current.runner, current.model);
+  for (const g of rollups || []) {
+    const hasModel = Boolean(String(g.model || '').trim());
+    add(g.runner, g.model, !hasModel);
+  }
+  if (current?.runner?.trim() || current?.model?.trim() || current?.emptyModel) {
+    add(current.runner, current.model, Boolean(current.emptyModel));
+  }
   return out;
 }
 

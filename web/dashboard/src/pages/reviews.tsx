@@ -33,6 +33,7 @@ interface FilterValues {
   since: string;
   runner: string;
   model: string;
+  emptyModel: boolean;
   offset: number;
   limit: number;
 }
@@ -44,15 +45,19 @@ function slugOf({ state }: Frame, name = state.repo): string {
   return githubSlug(name === asked_repo ? active_repo : name, [repos_list]);
 }
 
-function readFilters(frame: Frame): FilterValues {
-  const params = frame.state.params || {};
+function readFilters(state: Frame['state']): FilterValues {
+  const params = state.params || {};
+  const model = String(params.model || '').trim();
+  const rawEmpty = String(params.empty_model || '').trim().toLowerCase();
+  const emptyModel = !model && (rawEmpty === '1' || rawEmpty === 'true');
   return {
-    repo: frame.state.repo || '',
-    q: frame.state.search || '',
+    repo: state.repo || '',
+    q: state.search || '',
     status: String(params.status || '').trim(),
     since: normalizeReviewSince(params.since),
     runner: String(params.runner || '').trim(),
-    model: String(params.model || '').trim(),
+    model,
+    emptyModel,
     offset: normalizeReviewOffset(params.offset),
     limit: normalizeReviewLimit(params.limit),
   };
@@ -64,13 +69,14 @@ function buildFilterParams(next: FilterValues): Record<string, string> {
   if (next.since && next.since !== 'all') params.since = next.since;
   if (next.runner) params.runner = next.runner;
   if (next.model) params.model = next.model;
+  else if (next.emptyModel) params.empty_model = '1';
   if (next.offset > 0) params.offset = String(next.offset);
   if (next.limit !== DEFAULT_REVIEW_LIMIT) params.limit = String(next.limit);
   return params;
 }
 
 function pathOf(frame: Frame): string {
-  const f = readFilters(frame);
+  const f = readFilters(frame.state);
   return buildAutoReviewsPath({
     ...f,
     repo: slugOf(frame, f.repo),
@@ -90,7 +96,7 @@ function facetKeyOf(repoSlug: string, q: string, since: string): string {
 }
 
 function facetPathOf(repoSlug: string, q: string, since: string): string {
-  const sp = new URLSearchParams({ limit: '1' });
+  const sp = new URLSearchParams({ rollups_only: 'true' });
   if (repoSlug) sp.set('repo', repoSlug);
   if (q.trim()) sp.set('q', q.trim());
   if (since && since !== 'all') sp.set('since', since);
@@ -99,7 +105,7 @@ function facetPathOf(repoSlug: string, q: string, since: string): string {
 
 async function load(frame: Frame, loading: Loading<ReviewsPart>): Promise<ReviewsPart> {
   if (isStandalone(frame)) return { path: '', data: {}, error: '' };
-  const f = readFilters(frame);
+  const f = readFilters(frame.state);
   const repoSlug = slugOf(frame, f.repo);
   const path = buildAutoReviewsPath({ ...f, repo: repoSlug });
   const facetKey = facetKeyOf(repoSlug, f.q, f.since);
@@ -113,7 +119,7 @@ async function load(frame: Frame, loading: Loading<ReviewsPart>): Promise<Review
   );
   // Seed runner/model options from the main response when no runner/model filter is active;
   // otherwise reuse same-scope options for a bounded TTL and refresh off the critical path.
-  if (!f.runner && !f.model) {
+  if (!f.runner && !f.model && !f.emptyModel) {
     const part = await fetchMain();
     const fresh = part.error || part.data?.rollups_available === false
       ? undefined
@@ -240,9 +246,10 @@ function ReviewsContent({
   const runnerOptions = reviewRunnerModelOptions(runnerOptionSource, {
     runner: filters.runner,
     model: filters.model,
+    emptyModel: filters.emptyModel,
   });
-  const selectedRunnerModel = reviewRunnerModelKey(filters.runner, filters.model);
-  const hasActiveFilter = Boolean(filters.repo || filters.status || filters.q || filters.runner || filters.model || filters.since !== 'all');
+  const selectedRunnerModel = reviewRunnerModelKey(filters.runner, filters.model, filters.emptyModel);
+  const hasActiveFilter = Boolean(filters.repo || filters.status || filters.q || filters.runner || filters.model || filters.emptyModel || filters.since !== 'all');
 
   useLayoutEffect(() => {
     if (pager) ui.setSearchSummary(items.length, pager.total, 'reviews');
@@ -373,8 +380,8 @@ function ReviewsContent({
           aria-label="Filter reviews by runner and model"
           value={selectedRunnerModel}
           onChange={(ev) => {
-            const { runner, model } = parseRunnerModelKey(ev.target.value);
-            onUpdate({ runner, model }, true);
+            const { runner, model, emptyModel } = parseRunnerModelKey(ev.target.value);
+            onUpdate({ runner, model, emptyModel }, true);
           }}
         >
           <option value="">All runners / models</option>
@@ -397,7 +404,7 @@ function ReviewsContent({
             type="button"
             className="btn btn-ghost btn-sm"
             data-action="clear-review-filters"
-            onClick={() => onUpdate({ repo: '', q: '', status: '', since: 'all', runner: '', model: '' }, true)}
+            onClick={() => onUpdate({ repo: '', q: '', status: '', since: 'all', runner: '', model: '', emptyModel: false }, true)}
           >
             Clear filters
           </button>
@@ -490,19 +497,21 @@ function ReviewsPage({ loaded }: PageProps<ReviewsPart>) {
   const frame = useFrame();
   const acts = useNewActs(async () => { await page.refresh(now); });
   if (isStandalone(frame)) return <Standalone />;
-  const filters = readFilters(frame);
+  const filters = readFilters(frame.state);
   const admin = adminAllowed(frame.state, null);
 
   const onUpdate = (patch: Partial<FilterValues>, resetOffset = true) => {
-    const next: FilterValues = {
-      ...filters,
-      ...patch,
-      ...(resetOffset ? { offset: 0 } : {}),
-    };
-    frame.ui.navigate('reviews', {
-      repo: next.repo,
-      search: next.q,
-      params: buildFilterParams(next),
+    frame.ui.patchRoute('reviews', (cur) => {
+      const next: FilterValues = {
+        ...readFilters(cur),
+        ...patch,
+        ...(resetOffset ? { offset: 0 } : {}),
+      };
+      return {
+        repo: next.repo,
+        search: next.q,
+        params: buildFilterParams(next),
+      };
     });
   };
 

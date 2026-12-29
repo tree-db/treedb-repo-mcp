@@ -140,3 +140,181 @@ func TestDashboardAutoReviewsRollupFailureReturnsValidPage(t *testing.T) {
 		t.Fatalf("deep offset unexpected: %+v", gotDeep)
 	}
 }
+
+func TestDashboardAutoReviewsRollupsOnlySkipsListPage(t *testing.T) {
+	tmp := t.TempDir()
+	cfg, err := config.DefaultConfig(filepath.Join(tmp, "repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+
+	reg := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl"),
+		DisableTracesDB: true,
+		AutoReview: &config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeShadow,
+			Allowlist: []string{"tree-db/*"},
+		},
+	}
+	md, err := daemon.NewMultiWithRegistry("", reg, []config.NamedRepoConfig{{Name: "tree-db/alpha", Config: cfg}}, "", "", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() { _ = md.Close() }()
+
+	st := md.AutoReviewStore()
+	out, err := st.TryClaim("tree-db/alpha", 21, strings.Repeat("2", 40), autoreview.ClaimOptions{
+		PRTitle: "Rollup only test",
+		Mode:    "shadow",
+		Runner:  "pi",
+		Model:   "",
+		Now:     time.Now().UTC(),
+	})
+	if err != nil || !out.Claimed {
+		t.Fatalf("TryClaim: claimed=%v err=%v", out.Claimed, err)
+	}
+	if _, err := st.MarkResult(out.Record.ID, autoreview.ResultUpdate{
+		Status:  autoreview.StatusCompleted,
+		Summary: "Clean",
+		Now:     time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("MarkResult: %v", err)
+	}
+
+	origList := listAutoReviewsPage
+	origSum := summarizeAutoReviews
+	listCalls := 0
+	listAutoReviewsPage = func(store *autoreview.Store, filter autoreview.ListFilter) ([]autoreview.ReviewRecord, int, error) {
+		listCalls++
+		return origList(store, filter)
+	}
+	t.Cleanup(func() {
+		listAutoReviewsPage = origList
+		summarizeAutoReviews = origSum
+	})
+
+	var lastSummaryFilter autoreview.ListFilter
+	summarizeAutoReviews = func(store *autoreview.Store, filter autoreview.ListFilter) (autoreview.ReviewSummary, error) {
+		lastSummaryFilter = filter
+		return origSum(store, filter)
+	}
+
+	h := New(md)
+
+	// 1. rollups_only=true skips listAutoReviewsPage completely and forwards EmptyModel to Summarize.
+	req := httptest.NewRequest(http.MethodGet, "/api/auto-reviews?rollups_only=true&runner=pi&empty_model=1&limit=25&offset=10", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rollups_only status=%d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	if listCalls != 0 {
+		t.Fatalf("listAutoReviewsPage called %d times on rollups_only=true, want 0", listCalls)
+	}
+	if lastSummaryFilter.Runner != "pi" || !lastSummaryFilter.EmptyModel || lastSummaryFilter.Model != "" {
+		t.Fatalf("summaryFilter unexpected: %+v", lastSummaryFilter)
+	}
+	var got struct {
+		Items            []autoreview.ReviewRecord `json:"items"`
+		Total            int                       `json:"total"`
+		Offset           int                       `json:"offset"`
+		Limit            int                       `json:"limit"`
+		HasMore          bool                      `json:"has_more"`
+		RollupsAvailable *bool                     `json:"rollups_available"`
+		RollupsError     string                    `json:"rollups_error"`
+		Rollups          autoreview.ReviewSummary  `json:"rollups"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode rollups_only: %v", err)
+	}
+	if len(got.Items) != 0 || got.Total != 1 || got.Offset != 0 || got.Limit != 0 || got.HasMore {
+		t.Fatalf("rollups_only pagination/items unexpected: %+v", got)
+	}
+	if got.RollupsAvailable == nil || !*got.RollupsAvailable || len(got.Rollups.ByRunnerModel) != 1 {
+		t.Fatalf("rollups_only summary unexpected: %+v", got)
+	}
+
+	// 2. Non-validation summarize error with rollups_only=true returns 200 with rollups_available=false and total=0.
+	summarizeAutoReviews = func(*autoreview.Store, autoreview.ListFilter) (autoreview.ReviewSummary, error) {
+		return autoreview.ReviewSummary{}, errors.New("corrupt summary record")
+	}
+	reqErr := httptest.NewRequest(http.MethodGet, "/api/auto-reviews?rollups_only=true", nil)
+	recErr := httptest.NewRecorder()
+	h.ServeHTTP(recErr, reqErr)
+	if recErr.Code != http.StatusOK {
+		t.Fatalf("rollups_only summarize error status=%d body=%s, want 200", recErr.Code, recErr.Body.String())
+	}
+	if listCalls != 0 {
+		t.Fatalf("listAutoReviewsPage called %d times on rollups_only error path, want 0", listCalls)
+	}
+	got = struct {
+		Items            []autoreview.ReviewRecord `json:"items"`
+		Total            int                       `json:"total"`
+		Offset           int                       `json:"offset"`
+		Limit            int                       `json:"limit"`
+		HasMore          bool                      `json:"has_more"`
+		RollupsAvailable *bool                     `json:"rollups_available"`
+		RollupsError     string                    `json:"rollups_error"`
+		Rollups          autoreview.ReviewSummary  `json:"rollups"`
+	}{}
+	if err := json.Unmarshal(recErr.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode rollups_only error: %v", err)
+	}
+	if got.RollupsAvailable == nil || *got.RollupsAvailable || !strings.Contains(got.RollupsError, "corrupt summary record") ||
+		got.Total != 0 || got.Offset != 0 || got.Limit != 0 || got.HasMore || len(got.Items) != 0 {
+		t.Fatalf("rollups_only error payload unexpected: %+v", got)
+	}
+
+	// 3. Validation error (ErrInvalidFilter) from summarizeAutoReviews maps to 400.
+	summarizeAutoReviews = func(*autoreview.Store, autoreview.ListFilter) (autoreview.ReviewSummary, error) {
+		return autoreview.ReviewSummary{}, autoreview.ErrInvalidFilter
+	}
+	reqInvalid := httptest.NewRequest(http.MethodGet, "/api/auto-reviews?rollups_only=true", nil)
+	recInvalid := httptest.NewRecorder()
+	h.ServeHTTP(recInvalid, reqInvalid)
+	if recInvalid.Code != http.StatusBadRequest {
+		t.Fatalf("ErrInvalidFilter from summarize status=%d body=%s, want 400", recInvalid.Code, recInvalid.Body.String())
+	}
+
+	// 4. Nil-daemon handles rollups_only=true (limit=0) and rejects malformed params with 400.
+	hNil := New(nil)
+	reqNilRollup := httptest.NewRequest(http.MethodGet, "/api/auto-reviews?rollups_only=true", nil)
+	recNilRollup := httptest.NewRecorder()
+	hNil.ServeHTTP(recNilRollup, reqNilRollup)
+	if recNilRollup.Code != http.StatusOK {
+		t.Fatalf("nil-daemon rollups_only status=%d body=%s, want 200", recNilRollup.Code, recNilRollup.Body.String())
+	}
+	var gotNil struct {
+		Items   []autoreview.ReviewRecord `json:"items"`
+		Total   int                       `json:"total"`
+		Offset  int                       `json:"offset"`
+		Limit   int                       `json:"limit"`
+		HasMore bool                      `json:"has_more"`
+	}
+	if err := json.Unmarshal(recNilRollup.Body.Bytes(), &gotNil); err != nil {
+		t.Fatalf("decode nil-daemon rollups_only: %v", err)
+	}
+	if len(gotNil.Items) != 0 || gotNil.Total != 0 || gotNil.Offset != 0 || gotNil.Limit != 0 || gotNil.HasMore {
+		t.Fatalf("nil-daemon rollups_only unexpected: %+v", gotNil)
+	}
+
+	for _, bad := range []string{
+		"/api/auto-reviews?rollups_only=bogus",
+		"/api/auto-reviews?empty_model=bogus",
+		"/api/auto-reviews?model=gpt-5&empty_model=1",
+		"/api/auto-reviews?pr=0",
+		"/api/auto-reviews?since=not-valid",
+		"/api/auto-reviews?repo=https://",
+	} {
+		reqBad := httptest.NewRequest(http.MethodGet, bad, nil)
+		recBad := httptest.NewRecorder()
+		hNil.ServeHTTP(recBad, reqBad)
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("nil-daemon GET %s status=%d body=%s, want 400", bad, recBad.Code, recBad.Body.String())
+		}
+	}
+}

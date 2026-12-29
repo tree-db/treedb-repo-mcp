@@ -20,7 +20,9 @@ export interface Frame {
   };
   ui: {
     navigate(view: string, place?: Place): void;
+    patchRoute(view: string, updater: (current: Frame['state']) => Place | null | void): void;
     setSubview(subview: string): void;
+    setSearch(q: string): void;
     refresh(): void;
     refreshOverview(): Promise<unknown>; // the numbers in the frame
     emitToast(text: string, tone?: string): void;
