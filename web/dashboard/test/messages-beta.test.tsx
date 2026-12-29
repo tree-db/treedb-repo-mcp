@@ -1190,7 +1190,7 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'multi-page-th' } });
   await tick();
   expect(api.get).toHaveBeenCalledWith(
-    '/api/messages?thread_id=multi-page-th&include_expired=true&preserve_root=false&limit=200&offset=200',
+    '/api/messages?thread_id=multi-page-th&include_expired=true&preserve_root=true&limit=200&offset=200',
   );
   expect($('[data-ambiguous-repos]')).toBeTruthy();
   expect($('[data-choose-repo="org/a"]')).toBeTruthy();

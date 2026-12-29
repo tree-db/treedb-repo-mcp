@@ -1263,7 +1263,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       let pagesFetched = 1;
       while (hasMore && pagesFetched < MAX_DISCOVERY_PAGES && !cancelled && here.current) {
         const resN = await api.get(
-          `/api/messages?thread_id=${encoded}&include_expired=true&preserve_root=false&limit=200&offset=${nextOffset}`,
+          `/api/messages?thread_id=${encoded}&include_expired=true&preserve_root=true&limit=200&offset=${nextOffset}`,
         );
         if (cancelled || !here.current) return;
         const listN: BoardMessage[] = Array.isArray(resN?.messages) ? resN.messages : [];
