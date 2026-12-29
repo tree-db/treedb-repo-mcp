@@ -2378,10 +2378,23 @@ test('tracks in-flight composer send across migration, exposes colliding compose
   );
   expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Canonical draft text');
   expect($('[data-conflicting-composer-draft]')).toBeTruthy();
-  $('[data-conflicting-composer-draft] button').click();
+  // Recovery swap is disabled while a composer submission is in flight.
+  let resolveSwapGuard!: (v: unknown) => void;
+  api.post.mockReset();
+  api.post.mockImplementationOnce(() => new Promise((res) => { resolveSwapGuard = res; }));
+  $('#msgBetaComposer').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
   await tick();
-  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Alias draft text');
+  expect($<HTMLButtonElement>('[data-conflicting-composer-draft] button').disabled).toBe(true);
   $('[data-conflicting-composer-draft] button').click();
   await tick();
   expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Canonical draft text');
+  resolveSwapGuard({ delivery_mode: 'queued' });
+  await tick();
+  await tick();
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('');
+  // Alias draft survived intact and is still recoverable after the send completes.
+  $('[data-conflicting-composer-draft] button').click();
+  await tick();
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Alias draft text');
+  expect($('[data-conflicting-composer-draft]')).toBeNull();
 });

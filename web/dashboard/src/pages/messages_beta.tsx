@@ -2419,7 +2419,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
+                    disabled={composerSending}
                     onClick={() => {
+                      if (composerBusy.current) return;
                       setDraftsByKey((prev) => {
                         const cur = prev[draftKey];
                         const next = { ...prev, [draftKey]: hit.draft };
