@@ -1027,3 +1027,64 @@ func TestQueueStore_PreservesUnreconciledSeqMaximaAndRejectsExhaustion(t *testin
 		t.Fatalf("PromoteQueueItemTop at MaxUint64 err = %v, want ErrQueueSeqExhausted", err)
 	}
 }
+
+func TestQueueStore_ReconcileNotCachedBeforePersistedAfterExhaustionError(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cs, err := telemetry.OpenControlStore(dir)
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	st, err := autoreview.OpenOnManager(cs.CollectionManager(), cs.SyncDurable, cs.WriteMutex())
+	if err != nil {
+		_ = cs.Close()
+		t.Fatalf("OpenOnManager: %v", err)
+	}
+
+	item := makeTestQueueItem("tree-db/treedb", 1079, testSHA('1'), autoreview.ReviewPriorityNormal, 50)
+	item.PinnedTop = true
+	item.PinSeq = math.MaxUint64
+	if _, err := st.UpsertQueueItem(item); err != nil {
+		t.Fatalf("UpsertQueueItem: %v", err)
+	}
+	metaCol, err := cs.CollectionManager().OpenCollection(autoreview.ColAutoReviewMeta)
+	if err != nil {
+		t.Fatalf("OpenCollection meta: %v", err)
+	}
+	lagRaw, err := jsoncodec.Marshal(autoreview.QueueMeta{
+		ID:         "auto_review_queue_meta",
+		EnqueueSeq: 10,
+		PinSeq:     3,
+	})
+	if err != nil {
+		t.Fatalf("Marshal lag meta: %v", err)
+	}
+	if _, err := doccodec.UpsertJSON(metaCol, []byte("auto_review_queue_meta"), lagRaw); err != nil {
+		t.Fatalf("UpsertJSON lag meta: %v", err)
+	}
+	if err := cs.SyncDurable(); err != nil {
+		t.Fatalf("SyncDurable: %v", err)
+	}
+	_ = st.Close()
+	_ = cs.Close()
+
+	cs2, err := telemetry.OpenControlStore(dir)
+	if err != nil {
+		t.Fatalf("OpenControlStore 2: %v", err)
+	}
+	defer cs2.Close()
+	st2, err := autoreview.OpenOnManager(cs2.CollectionManager(), cs2.SyncDurable, cs2.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager 2: %v", err)
+	}
+	defer st2.Close()
+
+	// NextPinSeq fails before saving recovered meta; NextEnqueueSeq must still recover 50 -> 51.
+	if _, err := st2.NextPinSeq(); !errors.Is(err, autoreview.ErrQueueSeqExhausted) {
+		t.Fatalf("NextPinSeq err = %v, want ErrQueueSeqExhausted", err)
+	}
+	enq, err := st2.NextEnqueueSeq()
+	if err != nil || enq != 51 {
+		t.Fatalf("NextEnqueueSeq = (%d, %v), want (51, nil)", enq, err)
+	}
+}

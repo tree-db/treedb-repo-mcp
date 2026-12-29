@@ -264,13 +264,18 @@ func (s *Store) reconcileQueueMetaLocked() (QueueMeta, bool, error) {
 	if scanErr != nil {
 		return QueueMeta{}, false, scanErr
 	}
+	raised := false
 	if maxEnq > meta.EnqueueSeq {
 		meta.EnqueueSeq = maxEnq
+		raised = true
 	}
 	if maxPin > meta.PinSeq {
 		meta.PinSeq = maxPin
+		raised = true
 	}
-	s.queueSeqReconciled = true
+	if !raised {
+		s.queueSeqReconciled = true
+	}
 	return meta, found, nil
 }
 
@@ -535,6 +540,7 @@ func (s *Store) PromoteQueueItemTop(id string) (QueueItem, error) {
 			err = wErr
 			return
 		}
+		s.queueSeqReconciled = true
 		item.PinnedTop = true
 		item.PinSeq = meta.PinSeq
 		item.UpdatedAt = nowUnix
@@ -750,6 +756,7 @@ func (s *Store) nextQueueSeq(isEnqueue bool) (uint64, error) {
 			err = wErr
 			return
 		}
+		s.queueSeqReconciled = true
 	}()
 	if err != nil {
 		return 0, err
