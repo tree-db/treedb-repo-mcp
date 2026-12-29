@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -913,27 +914,67 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 		t.Fatalf("deepen mutated HEAD: before=%s after=%s", beforeHead, afterHead)
 	}
 
-	// Also verify ensureBaseCommitAvailableWithRef falls back to bounded
-	// refs/heads/release/1.0 fetch (--depth=50 / --deepen=...) when direct SHA
-	// fetch is rejected and the pinned base commit is absent locally.
+	// Also verify ensureBaseCommitAvailableWithRef bounds the initial transfer of
+	// an untracked long target branch via an isolated --depth=50 seed without
+	// shortening existing deepened mirror history.
+	longOrigin := filepath.Join(tmp, "origin-long")
+	if err := os.MkdirAll(longOrigin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, longOrigin, "init", "-b", "main")
+	runGitTest(t, longOrigin, "config", "user.email", "test@example.com")
+	runGitTest(t, longOrigin, "config", "user.name", "Test")
+	for i := 0; i < 65; i++ {
+		if err := os.WriteFile(filepath.Join(longOrigin, "main.txt"), []byte(fmt.Sprintf("m%d\n", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, longOrigin, "add", ".")
+		runGitTest(t, longOrigin, "commit", "-m", fmt.Sprintf("main-%d", i))
+	}
+	runGitTest(t, longOrigin, "checkout", "-b", "release/long")
+	for i := 0; i < 65; i++ {
+		if err := os.WriteFile(filepath.Join(longOrigin, "rel.txt"), []byte(fmt.Sprintf("r%d\n", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, longOrigin, "add", ".")
+		runGitTest(t, longOrigin, "commit", "-m", fmt.Sprintf("rel-%d", i))
+	}
+	longRelTip := runGitTest(t, longOrigin, "rev-parse", "HEAD")
+	runGitTest(t, longOrigin, "checkout", "main")
+	longOriginURL := "file://" + filepath.ToSlash(longOrigin)
+
 	freshDir := filepath.Join(tmp, "managed-fresh-base")
-	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", originURL, freshDir)
-	var baseSHARejected, baseNamedBoundedFetched atomic.Bool
+	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", longOriginURL, freshDir)
+	// Deepen main to 60 commits (> 50) so shortening would be immediately visible.
+	runGitTest(t, freshDir, "fetch", "--no-tags", "--deepen=59", "origin", "main")
+	beforeMainCount, err := strconv.Atoi(runGitTest(t, freshDir, "rev-list", "--count", "HEAD"))
+	if err != nil || beforeMainCount != 60 {
+		t.Fatalf("expected 60 commits on main before fallback, got %d (err=%v)", beforeMainCount, err)
+	}
+	var baseSHARejected, baseSeedBoundedFetched atomic.Bool
 	runGitFetchFn = func(fctx context.Context, dir string, args ...string) ([]byte, error) {
-		if len(args) >= 4 && args[0] == "fetch" && args[3] == targetTip {
+		if len(args) >= 4 && args[0] == "fetch" && args[3] == longRelTip {
 			baseSHARejected.Store(true)
 			return nil, errors.New("git fetch: server does not allow request for unadvertised object")
 		}
-		if len(args) >= 5 && args[0] == "fetch" && strings.HasPrefix(args[2], "--deepen=") && args[4] == "refs/heads/release/1.0" {
-			baseNamedBoundedFetched.Store(true)
+		if len(args) >= 5 && args[0] == "fetch" && args[2] == "--depth=50" && strings.HasPrefix(args[4], "refs/heads/release/long:") {
+			baseSeedBoundedFetched.Store(true)
 		}
 		return origFetchFn(fctx, dir, args...)
 	}
-	if err := ensureBaseCommitAvailableWithRef(ctx, freshDir, targetTip, "release/1.0"); err != nil {
-		t.Fatalf("ensureBaseCommitAvailableWithRef(release/1.0) failed: %v", err)
+	if err := ensureBaseCommitAvailableWithRef(ctx, freshDir, longRelTip, "release/long"); err != nil {
+		t.Fatalf("ensureBaseCommitAvailableWithRef(release/long) failed: %v", err)
 	}
-	if !baseSHARejected.Load() || !baseNamedBoundedFetched.Load() {
-		t.Fatalf("expected base SHA rejection (%v) and relative --deepen named branch fetch (%v)", baseSHARejected.Load(), baseNamedBoundedFetched.Load())
+	if !baseSHARejected.Load() || !baseSeedBoundedFetched.Load() {
+		t.Fatalf("expected base SHA rejection (%v) and isolated --depth=50 seed fetch (%v)", baseSHARejected.Load(), baseSeedBoundedFetched.Load())
+	}
+	afterMainCount, err := strconv.Atoi(runGitTest(t, freshDir, "rev-list", "--count", "HEAD"))
+	if err != nil || afterMainCount < beforeMainCount {
+		t.Fatalf("existing main shallow history shortened: before=%d after=%d (err=%v)", beforeMainCount, afterMainCount, err)
+	}
+	afterRelCount, err := strconv.Atoi(runGitTest(t, freshDir, "rev-list", "--count", longRelTip))
+	if err != nil || afterRelCount != 50 {
+		t.Fatalf("expected untracked release/long transfer bounded to 50 commits, got %d (err=%v)", afterRelCount, err)
 	}
 
 	// Verify ErrShallowHistoryUncertain is terminal (not retried as infra error)
@@ -943,13 +984,18 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 	}
 
 	// Verify git shallow.lock contention is classified as retryable and preserved
-	// through deepenManagedMirrorForMergeBase so worker schedules an infra retry.
+	// through deepenManagedMirrorForMergeBase on a fresh shallow clone.
+	lockShallowDir := filepath.Join(tmp, "managed-lock-contention")
+	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", originURL, lockShallowDir)
+	injectedLockErr := errors.New("git fetch: exit status 128: fatal: Unable to create '/tmp/repo/.git/shallow.lock': File exists.")
+	var lockStubCalled atomic.Bool
 	runGitFetchFn = func(fctx context.Context, dir string, args ...string) ([]byte, error) {
-		return nil, errors.New("git fetch: exit status 128: fatal: Unable to create '/tmp/repo/.git/shallow.lock': File exists.")
+		lockStubCalled.Store(true)
+		return nil, injectedLockErr
 	}
-	_, lockErr := deepenManagedMirrorForMergeBase(ctx, freshDir, 606, "release/1.0", targetTip, prHead)
-	if lockErr == nil || !IsRetryableInfraError(lockErr) || errors.Is(lockErr, search.ErrShallowHistoryUncertain) {
-		t.Fatalf("expected retryable shallow.lock error, got: %v", lockErr)
+	_, lockErr := deepenManagedMirrorForMergeBase(ctx, lockShallowDir, 606, "release/1.0", targetTip, prHead)
+	if !lockStubCalled.Load() || !errors.Is(lockErr, injectedLockErr) || !IsRetryableInfraError(lockErr) || errors.Is(lockErr, search.ErrShallowHistoryUncertain) {
+		t.Fatalf("expected injected retryable shallow.lock error (stubCalled=%v), got: %v", lockStubCalled.Load(), lockErr)
 	}
 
 	// Verify timeout returned by runGitFetchFn aborts deepen immediately as a

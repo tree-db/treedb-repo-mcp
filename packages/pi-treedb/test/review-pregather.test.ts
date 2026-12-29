@@ -18,6 +18,16 @@ test("extractReviewTarget parses commit-pinned review prompts and ignores non-re
 
   assert.equal(extractReviewTarget(`Explain commit ${BASE} and ${HEAD}`), undefined);
   assert.equal(extractReviewTarget(`Review pull request #490 at ${HEAD}`, "tree-db/treedb"), undefined);
+
+  // Equal explicitly labeled base_sha and head_sha (PR head already in target)
+  // must skip pre-gather rather than pairing target_sha with head_sha.
+  const TARGET_TIP = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  assert.equal(
+    extractReviewTarget(
+      `Review pull request #490 in repository \`tree-db/treedb\` (target_sha=${TARGET_TIP}, base_sha=${HEAD}, head_sha=${HEAD}).`,
+    ),
+    undefined,
+  );
 });
 
 test("pregatherReviewDossier fetches outline/hunks/evidence in parallel, verifies snapshot, and pre-credits ReviewCoverage", async () => {

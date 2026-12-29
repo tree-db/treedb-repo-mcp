@@ -35,6 +35,13 @@ export function extractReviewTarget(
   const baseLabeled = /(?:base_ref|base_sha|base commit|merge_base_sha|base)\s*(?:=|:|\s)?\s*[`"']?([a-f0-9]{40})[`"']?/i.exec(prompt)?.[1]?.toLowerCase();
   const headLabeled = /(?:head_ref|head_sha|head commit|head|(?<![a-z_])ref)\s*(?:=|:|\s)?\s*[`"']?([a-f0-9]{40})[`"']?/i.exec(prompt)?.[1]?.toLowerCase();
 
+  // When both endpoints are explicitly labeled and identical (e.g. PR head is
+  // already an ancestor of the target tip), the PR diff is empty — skip
+  // pre-gather rather than falling back to another SHA such as target_sha.
+  if (baseLabeled && headLabeled && baseLabeled === headLabeled) {
+    return undefined;
+  }
+
   let baseRef = baseLabeled;
   let headRef = headLabeled;
   if (!baseRef || !headRef || baseRef === headRef) {

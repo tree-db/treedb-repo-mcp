@@ -105,6 +105,34 @@ func ensureBaseCommitAvailable(ctx context.Context, repoDir, baseNorm string) er
 	return ensureBaseCommitAvailableWithRef(ctx, repoDir, baseNorm, "")
 }
 
+func seedBoundedTargetBranchIntoShallowRepo(ctx context.Context, repoDir, targetRef string, depth int) error {
+	originOut, err := runGitCommand(ctx, repoDir, "config", "--get", "remote.origin.url")
+	if err != nil {
+		return err
+	}
+	originURL := strings.TrimSpace(string(originOut))
+	if originURL == "" {
+		return errors.New("autoreview: remote.origin.url is empty")
+	}
+	seedDir, err := os.MkdirTemp("", "treedb-base-seed-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(seedDir) }()
+
+	if _, err := runGitCommand(ctx, seedDir, "init", "--bare"); err != nil {
+		return err
+	}
+	depthFlag := fmt.Sprintf("--depth=%d", depth)
+	if _, err := runGitFetchFn(ctx, seedDir, "fetch", "--no-tags", depthFlag, originURL, targetRef+":refs/heads/seed"); err != nil {
+		return err
+	}
+	if _, err := runGitCommand(ctx, repoDir, "fetch", "--no-tags", "--update-shallow", seedDir, "refs/heads/seed"); err != nil {
+		return err
+	}
+	return nil
+}
+
 func ensureBaseCommitAvailableWithRef(ctx context.Context, repoDir, baseNorm, baseRef string) error {
 	if _, err := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); err != nil {
 		// Best-effort direct fetch of baseSHA (validated 40-char hex).
@@ -118,18 +146,47 @@ func ensureBaseCommitAvailableWithRef(ctx context.Context, repoDir, baseNorm, ba
 			// that branch into FETCH_HEAD and verify the original pinned baseNorm.
 			if fetchErr != nil && !IsRetryableInfraError(fetchErr) {
 				if targetRef, ok := normalizeGitBranchRef(baseRef); ok {
-					// Use relative --deepen steps (never absolute --depth) so a shared
-					// mirror's previously deepened history is never shortened while
-					// still bounding history transferred for missing non-default bases.
-					for _, depthFlag := range []string{"--deepen=50", "--deepen=200", "--deepen=1000"} {
-						if cErr := ctx.Err(); cErr != nil {
-							return cErr
+					shallowPath := resolveGitShallowFilePath(ctx, repoDir)
+					isShallow := false
+					if shallowPath != "" {
+						if _, statErr := os.Stat(shallowPath); statErr == nil {
+							isShallow = true
 						}
-						_, refErr := runGitFetchFn(ctx, repoDir, "fetch", "--no-tags", depthFlag, "origin", targetRef)
+					}
+					if !isShallow {
+						_, refErr := runGitFetchFn(ctx, repoDir, "fetch", "--no-tags", "origin", targetRef)
 						if _, vErr2 := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr2 == nil {
 							return nil
 						} else if refErr != nil && IsRetryableInfraError(refErr) {
 							return fmt.Errorf("autoreview: base commit %s not available locally: %w (branch fetch failed: %w)", baseNorm, vErr2, refErr)
+						}
+					} else {
+						// Seed an unseen target branch with an isolated --depth=50 fetch and
+						// import via --update-shallow so both invariants hold simultaneously:
+						// (1) an untracked target branch never triggers an unbounded history
+						// transfer, and (2) the shared mirror's existing deepened history is
+						// never shortened. Then deepen relative to that boundary if needed.
+						if seedErr := seedBoundedTargetBranchIntoShallowRepo(ctx, repoDir, targetRef, 50); seedErr != nil {
+							if cErr := ctx.Err(); cErr != nil {
+								return cErr
+							}
+							if IsRetryableInfraError(seedErr) {
+								return fmt.Errorf("autoreview: base commit %s not available locally: %w (branch seed failed: %w)", baseNorm, vErr, seedErr)
+							}
+						} else if _, vErr2 := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr2 == nil {
+							return nil
+						} else {
+							for _, depthFlag := range []string{"--deepen=200", "--deepen=1000"} {
+								if cErr := ctx.Err(); cErr != nil {
+									return cErr
+								}
+								_, refErr := runGitFetchFn(ctx, repoDir, "fetch", "--no-tags", depthFlag, "origin", targetRef)
+								if _, vErr3 := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr3 == nil {
+									return nil
+								} else if refErr != nil && IsRetryableInfraError(refErr) {
+									return fmt.Errorf("autoreview: base commit %s not available locally: %w (branch fetch failed: %w)", baseNorm, vErr3, refErr)
+								}
+							}
 						}
 					}
 				}
