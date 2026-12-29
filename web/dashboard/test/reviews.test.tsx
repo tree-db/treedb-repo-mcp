@@ -394,5 +394,43 @@ describe('top-level Reviews page', () => {
     const opts = $$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value);
     expect(opts).toContain(reviewRunnerModelKey('pi', 'opus'));
     expect(opts).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
+
+    // Switching status via dropdown includes skipped and skipped_already_posted.
+    const statusSelect = $<HTMLSelectElement>('#reviewsStatusFilter');
+    const statusOpts = [...statusSelect.options].map((o) => o.value);
+    expect(statusOpts).toContain('skipped');
+    expect(statusOpts).toContain('skipped_already_posted');
+
+    // Refreshing with rollups_available: false preserves the last good runner/model options.
+    api.get.mockClear();
+    await press($('[data-action="refresh-reviews"]'));
+    await tick();
+    const optsAfter = $$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value);
+    expect(optsAfter).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
+    expect(api.get.mock.calls.filter(([u]) => String(u).includes('limit=1'))).toHaveLength(1);
+  });
+
+  test('preserves cached runner/model options when facet response has rollups_available: false', async () => {
+    let failFacet = false;
+    api.get.mockImplementation(async (url: string) => {
+      if (url.includes('limit=1')) {
+        return failFacet
+          ? { items: [], rollups_available: false, rollups: { by_runner_model: [] } }
+          : { items: [], rollups_available: true, rollups: { by_runner_model: [{ runner: 'pi', model: 'opus', total: 4 }, { runner: 'codex', model: 'gpt-6', total: 2 }] } };
+      }
+      return { items: [review('r1', { runner: 'pi', model: 'opus' })], total: 1, offset: 0, limit: 50, has_more: false, rollups_available: true, rollups: { by_runner_model: [{ runner: 'pi', model: 'opus', total: 1 }] } };
+    });
+    at({ overview: { allow_repo_admin: true }, repo: '', search: '', params: { runner: 'pi', model: 'opus' } });
+    await page.refresh(t.frame);
+    await tick();
+    await tick();
+    expect($$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value)).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
+
+    // Re-running with rollups_available: false must NOT wipe cached options.
+    failFacet = true;
+    await press($('[data-action="refresh-reviews"]'));
+    await tick();
+    await tick();
+    expect($$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value)).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
   });
 });

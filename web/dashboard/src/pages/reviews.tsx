@@ -11,6 +11,7 @@ import {
   normalizeReviewOffset,
   normalizeReviewSince,
   parseRunnerModelKey,
+  REVIEW_STATUSES,
   REVIEW_TIME_WINDOWS,
   type ReviewItem,
   type ReviewRollup,
@@ -121,7 +122,11 @@ function ReviewsContent({
   const { act, again, busy } = useActs();
   const [expandedId, setExpandedId] = useState('');
   const [retryingId, setRetryingId] = useState('');
-  const [facetRollups, setFacetRollups] = useState<{ key: string; rollups: ReviewRollup[] } | null>(null);
+  const [facetRev, setFacetRev] = useState(0);
+  const [facetRollups, setFacetRollups] = useState<{ key: string; rev: number; rollups: ReviewRollup[] } | null>(null);
+  const facetCacheRef = useRef<Map<string, { rev: number; rollups: ReviewRollup[] }>>(new Map());
+  const apiRef = useRef(frame.api);
+  apiRef.current = frame.api;
   const [open, setOpen] = useState(false);
   const [said, setSaid] = useState<Said | null>(null);
   const target = useRef<HTMLInputElement>(null);
@@ -155,26 +160,49 @@ function ReviewsContent({
   const data = part?.data || undefined;
   const items = data?.items || [];
   const pager = data ? reviewPagination(data, filters.offset, filters.limit) : null;
+  const hasRunnerModelFilter = Boolean(filters.runner || filters.model);
   const facetKey = JSON.stringify([defaultSlug, filters.q.trim(), filters.since]);
   useEffect(() => {
-    if (!filters.runner && !filters.model) return;
+    if (hasRunnerModelFilter) return;
+    if (!data || data.rollups_available === false) return;
+    const list = data.rollups?.by_runner_model;
+    if (!Array.isArray(list)) return;
+    const entry = { rev: facetRev, rollups: list };
+    facetCacheRef.current.set(facetKey, entry);
+    setFacetRollups({ key: facetKey, ...entry });
+  }, [hasRunnerModelFilter, data, facetKey, facetRev]);
+  useEffect(() => {
+    if (!hasRunnerModelFilter) return;
+    const cached = facetCacheRef.current.get(facetKey);
+    if (cached && cached.rev === facetRev) {
+      if (!facetRollups || facetRollups.key !== facetKey || facetRollups.rev !== cached.rev) {
+        setFacetRollups({ key: facetKey, ...cached });
+      }
+      return;
+    }
     let cancelled = false;
     const q = new URLSearchParams({ limit: '1' });
     if (defaultSlug) q.set('repo', defaultSlug);
     if (filters.q.trim()) q.set('q', filters.q.trim());
     if (filters.since && filters.since !== 'all') q.set('since', filters.since);
-    Promise.resolve(frame.api.get(`/api/auto-reviews?${q}`))
+    Promise.resolve(apiRef.current.get(`/api/auto-reviews?${q}`))
       .then((res) => {
         if (cancelled) return;
+        if (res?.rollups_available === false) return;
         const list = res?.rollups?.by_runner_model;
-        if (Array.isArray(list)) setFacetRollups({ key: facetKey, rollups: list });
+        if (!Array.isArray(list)) return;
+        const entry = { rev: facetRev, rollups: list };
+        facetCacheRef.current.set(facetKey, entry);
+        setFacetRollups({ key: facetKey, ...entry });
       })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [frame.api, defaultSlug, filters.q, filters.since, filters.runner, filters.model, facetKey]);
-  const runnerOptionSource = (filters.runner || filters.model) && facetRollups?.key === facetKey
-    ? facetRollups.rollups
-    : data?.rollups?.by_runner_model;
+  }, [hasRunnerModelFilter, defaultSlug, filters.q, filters.since, facetKey, facetRev]);
+  const cachedFacet = facetCacheRef.current.get(facetKey)?.rollups
+    || (facetRollups?.key === facetKey ? facetRollups.rollups : undefined);
+  const runnerOptionSource = hasRunnerModelFilter
+    ? (cachedFacet || (data?.rollups_available !== false ? data?.rollups?.by_runner_model : undefined))
+    : (data?.rollups_available !== false ? data?.rollups?.by_runner_model : cachedFacet);
   const runnerOptions = reviewRunnerModelOptions(runnerOptionSource, {
     runner: filters.runner,
     model: filters.model,
@@ -252,7 +280,10 @@ function ReviewsContent({
             type="button"
             className="btn btn-ghost btn-sm"
             data-action="refresh-reviews"
-            onClick={() => void again()}
+            onClick={() => {
+              setFacetRev((n) => n + 1);
+              void again();
+            }}
           >
             Refresh
           </button>
@@ -295,6 +326,17 @@ function ReviewsContent({
           value={filters.repo}
           onDone={(repo) => onUpdate({ repo }, true)}
         />
+        <select
+          id="reviewsStatusFilter"
+          aria-label="Filter reviews by status"
+          value={filters.status}
+          onChange={(ev) => onUpdate({ status: ev.target.value }, true)}
+        >
+          <option value="">All statuses</option>
+          {REVIEW_STATUSES.map((status) => (
+            <option key={status} value={status}>{status}</option>
+          ))}
+        </select>
         <select
           id="reviewsRunnerFilter"
           aria-label="Filter reviews by runner and model"
