@@ -2950,6 +2950,7 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		if raw := strings.TrimSpace(r.URL.Query().Get("include_total")); raw != "" {
 			includeTotal = parseTruthyQueryParam(raw)
 		}
+		discoverRepos := parseTruthyQueryParam(r.URL.Query().Get("discover_repos"))
 		resp := map[string]any{
 			"messages": []any{},
 			"summary":  messageSummary{},
@@ -2959,6 +2960,10 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		}
 		if includeTotal {
 			resp["total"] = 0
+		}
+		if discoverRepos {
+			resp["repo_samples"] = []any{}
+			resp["repo_discovery_complete"] = true
 		}
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -2974,6 +2979,7 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	agentID := strings.TrimSpace(q.Get("agent_id"))
 	noRepo := parseTruthyQueryParam(q.Get("no_repo"))
+	discoverRepos := parseTruthyQueryParam(q.Get("discover_repos"))
 	repoParam := q.Get("repo")
 	if noRepo && strings.TrimSpace(repoParam) != "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo and no_repo cannot both be specified"})
@@ -2982,6 +2988,10 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	if agentID != "" && strings.EqualFold(q.Get("inbox"), "true") {
 		if noRepo {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no_repo is not supported with inbox=true"})
+			return
+		}
+		if discoverRepos {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "discover_repos is not supported with inbox=true"})
 			return
 		}
 		limit := 100
@@ -3064,18 +3074,34 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		Offset:         offset,
 		Limit:          limit,
 	}
+	if discoverRepos {
+		if threadID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "thread_id is required when discover_repos=true"})
+			return
+		}
+		if strings.TrimSpace(repoParam) != "" || noRepo {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "discover_repos cannot be combined with repo or no_repo"})
+			return
+		}
+		if offset > 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "offset is not supported with discover_repos=true"})
+			return
+		}
+	}
 	var (
 		page coord.MessageListPage
 		err  error
 	)
-	if includeTotal {
+	if discoverRepos {
+		page, err = coordSvc.DiscoverThreadMessages(r.Context(), listOpts)
+	} else if includeTotal {
 		page, err = coordSvc.ListMessagesPage(r.Context(), listOpts)
 	} else {
 		page, err = coordSvc.ListMessagesFeed(r.Context(), listOpts)
 	}
 	if err != nil {
 		switch {
-		case errors.Is(err, coord.ErrDeepOffsetBudgetExceeded):
+		case errors.Is(err, coord.ErrDeepOffsetBudgetExceeded), errors.Is(err, coord.ErrInvalidThreadDiscovery):
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		case errors.Is(err, context.DeadlineExceeded):
 			writeJSON(w, http.StatusGatewayTimeout, map[string]string{"error": err.Error()})
@@ -3097,7 +3123,18 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		"limit":    page.Limit,
 		"has_more": page.HasMore,
 	}
-	if includeTotal {
+	if discoverRepos {
+		samples := page.RepoSamples
+		if samples == nil {
+			samples = []coord.MessageRecord{}
+		}
+		complete := page.RepoDiscoveryComplete != nil && *page.RepoDiscoveryComplete
+		resp["repo_samples"] = samples
+		resp["repo_discovery_complete"] = complete
+		if includeTotal && complete {
+			resp["total"] = page.Total
+		}
+	} else if includeTotal {
 		resp["total"] = page.Total
 	}
 	writeJSON(w, http.StatusOK, resp)

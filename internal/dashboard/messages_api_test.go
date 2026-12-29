@@ -616,3 +616,107 @@ func TestMessagesAPI_IncludeTotalFalseBestEffortFeedAndArchiveCorruption(t *test
 		t.Fatalf("closed store GET include_total=false status=%d body=%s, want 500", recClosed.Code, recClosed.Body.String())
 	}
 }
+
+func TestMessagesAPI_DiscoverReposSingleRequestAndValidation(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	svc := h.coordService()
+	base := time.Now().UTC().Truncate(time.Second)
+
+	svc.SetNowFunc(func() time.Time { return base.Add(-120 * time.Second) })
+	oldB, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "worker-b",
+		ToAgentID:   "owner",
+		Repo:        "org/beta",
+		ThreadID:    "api-disc-th",
+		Subject:     "Old beta",
+		Body:        "older repo B",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage beta: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		ts := base.Add(time.Duration(-40+i*5) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts })
+		if _, err := svc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "worker-a",
+			ToAgentID:   "owner",
+			Repo:        "org/alpha",
+			ThreadID:    "api-disc-th",
+			Subject:     "Alpha",
+			Body:        fmt.Sprintf("alpha-%d", i),
+		}); err != nil {
+			t.Fatalf("SendMessage alpha %d: %v", i, err)
+		}
+	}
+	svc.SetNowFunc(func() time.Time { return base })
+
+	// 1. Single request with limit=2 still surfaces older org/beta in repo_samples with repo_discovery_complete=true and omits total.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id=api-disc-th&discover_repos=true&include_total=false&include_expired=true&preserve_root=true&limit=2", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET discover_repos status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Messages              []coord.MessageRecord `json:"messages"`
+		HasMore               bool                  `json:"has_more"`
+		Total                 *int                  `json:"total"`
+		RepoSamples           []coord.MessageRecord `json:"repo_samples"`
+		RepoDiscoveryComplete *bool                 `json:"repo_discovery_complete"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode discover response: %v", err)
+	}
+	if payload.Total != nil {
+		t.Fatalf("discover_repos+include_total=false must omit total, got %d", *payload.Total)
+	}
+	if payload.RepoDiscoveryComplete == nil || !*payload.RepoDiscoveryComplete || !payload.HasMore || len(payload.Messages) != 2 {
+		t.Fatalf("unexpected discovery payload: %+v", payload)
+	}
+	foundBeta := false
+	for _, s := range payload.RepoSamples {
+		if s.ID == oldB.ID && s.Repo == "org/beta" {
+			foundBeta = true
+		}
+	}
+	if len(payload.RepoSamples) != 2 || !foundBeta {
+		t.Fatalf("expected 2 repo_samples including org/beta (%s), got %+v", oldB.ID, payload.RepoSamples)
+	}
+
+	// 2. Cap hit returns repo_discovery_complete=false and omits total even when include_total is omitted.
+	svc.SetThreadDiscoveryCapsForTest(2, 64)
+	recCap := httptest.NewRecorder()
+	h.ServeHTTP(recCap, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id=api-disc-th&discover_repos=true&include_expired=true&limit=2", nil))
+	svc.SetThreadDiscoveryCapsForTest(0, 0)
+	if recCap.Code != http.StatusOK {
+		t.Fatalf("GET discover_repos cap status=%d body=%s", recCap.Code, recCap.Body.String())
+	}
+	var capPayload struct {
+		Total                 *int  `json:"total"`
+		RepoDiscoveryComplete *bool `json:"repo_discovery_complete"`
+	}
+	if err := json.Unmarshal(recCap.Body.Bytes(), &capPayload); err != nil {
+		t.Fatalf("decode capPayload: %v", err)
+	}
+	if capPayload.RepoDiscoveryComplete == nil || *capPayload.RepoDiscoveryComplete || capPayload.Total != nil {
+		t.Fatalf("expected repo_discovery_complete=false and omitted total, got %+v", capPayload)
+	}
+
+	// 3. Invalid parameter combinations return HTTP 400.
+	badURLs := []string{
+		"/api/messages?discover_repos=true",
+		"/api/messages?thread_id=api-disc-th&discover_repos=true&repo=org/alpha",
+		"/api/messages?thread_id=api-disc-th&discover_repos=true&no_repo=true",
+		"/api/messages?thread_id=api-disc-th&discover_repos=true&offset=1",
+		"/api/messages?agent_id=bob&inbox=true&thread_id=api-disc-th&discover_repos=true",
+	}
+	for _, u := range badURLs {
+		rBad := httptest.NewRecorder()
+		h.ServeHTTP(rBad, httptest.NewRequest(http.MethodGet, u, nil))
+		if rBad.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s status=%d body=%s, want 400", u, rBad.Code, rBad.Body.String())
+		}
+	}
+}

@@ -149,12 +149,19 @@ type MessageListOptions struct {
 
 // MessageListPage is a paginated slice of messages returned by ListMessagesPage.
 type MessageListPage struct {
-	Messages []MessageRecord `json:"messages"`
-	Total    int             `json:"total"`
-	Offset   int             `json:"offset"`
-	Limit    int             `json:"limit"`
-	HasMore  bool            `json:"has_more"`
+	Messages              []MessageRecord `json:"messages"`
+	Total                 int             `json:"total"`
+	Offset                int             `json:"offset"`
+	Limit                 int             `json:"limit"`
+	HasMore               bool            `json:"has_more"`
+	RepoSamples           []MessageRecord `json:"repo_samples,omitempty"`
+	RepoDiscoveryComplete *bool           `json:"repo_discovery_complete,omitempty"`
 }
+
+// ErrInvalidThreadDiscovery is returned when DiscoverThreadMessages is called
+// with invalid or conflicting filter parameters (e.g. missing thread_id, non-zero
+// offset, or an explicit repo/no_repo scope).
+var ErrInvalidThreadDiscovery = errors.New("coord: invalid thread repo discovery options")
 
 // AckInput marks one or more messages read by AgentID.
 type AckInput struct {
@@ -463,6 +470,8 @@ type Service struct {
 	testMaxIndexedCandidates    int
 	testMaxTimeOrderSelectorIDs int
 	testSelectionWindowCap      int
+	testDiscoverMaxScanRows     int
+	testDiscoverMaxRepos        int
 }
 
 // OpenOnManager attaches the coordination collections to an existing TreeDB CollectionManager.
@@ -696,6 +705,18 @@ func (s *Service) SetIndexPostingErrorHookForTest(fn func(index string, visits i
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.testPostingCursorErr = fn
+}
+
+// SetThreadDiscoveryCapsForTest overrides the row-scan and distinct-repo caps used
+// by DiscoverThreadMessages (intended for deterministic cap-exhaustion tests).
+func (s *Service) SetThreadDiscoveryCapsForTest(maxScanRows, maxRepos int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.testDiscoverMaxScanRows = maxScanRows
+	s.testDiscoverMaxRepos = maxRepos
 }
 
 func (s *Service) now() time.Time {
@@ -3014,7 +3035,6 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 		)
 		stream := func(emit func(id string) error) (bool, bool, error) {
 			var legacyBatch map[string]string
-			emittedLegacy := false
 			secVerifier := &createdAtSecondVerifier{
 				ctx:       ctx,
 				view:      view,
@@ -3038,7 +3058,6 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 					filtered = legacyBatch
 				}
 				if len(filtered) > 0 {
-					emittedLegacy = true
 					legacyIDs := make([]string, 0, len(filtered))
 					for id := range filtered {
 						legacyIDs = append(legacyIDs, id)
@@ -3105,7 +3124,10 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 			if err := flushLegacy(); err != nil {
 				return true, false, err
 			}
-			return true, !emittedLegacy, nil
+			// Both the primary selector stream and the sorted legacy tail read the same
+			// pinned read view deterministically; let selectPageFromIDStream's Pass-1
+			// observed monotonicity check decide whether positional paging is safe.
+			return true, true, nil
 		}
 
 		var tryTimeOrdered func(expectedNonRootTotal int, expectedHasRoot bool) (MessageListPage, bool, error)
@@ -4066,6 +4088,319 @@ func (s *Service) listMessagesPageWithOptions(ctx context.Context, opts MessageL
 		return MessageListPage{}, scanErr
 	}
 	return paginateMatchedMessages(ctx, out, offset, limit, preserveRootID)
+}
+
+func sortMessagesNewestFirst(msgs []MessageRecord) {
+	sort.Slice(msgs, func(i, j int) bool { return messageIsNewer(msgs[i], msgs[j]) })
+}
+
+const (
+	defaultThreadDiscoverMaxScanRows = 10000
+	defaultThreadDiscoverMaxRepos    = 64
+)
+
+var errStopThreadDiscover = errors.New("coord: stop thread repo discovery")
+
+// DiscoverThreadMessages performs a bounded single-pass, single-snapshot read
+// for an unscoped thread_id, returning the newest limit messages (optionally
+// preserving the thread root) alongside one representative message per distinct
+// raw repository observed across the thread and an explicit completeness flag.
+// Store, index, and context errors propagate strictly; corrupt single-record
+// payloads are skipped and mark RepoDiscoveryComplete=false (fail-closed so
+// callers never auto-lock on incomplete discovery).
+func (s *Service) DiscoverThreadMessages(ctx context.Context, opts MessageListOptions) (MessageListPage, error) {
+	if s == nil {
+		return MessageListPage{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return MessageListPage{}, err
+	}
+	threadRaw := strings.TrimSpace(opts.ThreadID)
+	threadLower := strings.ToLower(threadRaw)
+	if threadLower == "" {
+		return MessageListPage{}, fmt.Errorf("%w: thread_id is required", ErrInvalidThreadDiscovery)
+	}
+	if opts.Offset != 0 {
+		return MessageListPage{}, fmt.Errorf("%w: offset must be 0", ErrInvalidThreadDiscovery)
+	}
+	if strings.TrimSpace(opts.Repo) != "" || opts.RepoEmptyOnly {
+		return MessageListPage{}, fmt.Errorf("%w: repo and no_repo cannot be combined with discovery", ErrInvalidThreadDiscovery)
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	preserveRootID := ""
+	if opts.PreserveRoot {
+		preserveRootID = threadLower
+	}
+
+	s.mu.RLock()
+	if s.closed || s.msgCol == nil {
+		s.mu.RUnlock()
+		done := true
+		return MessageListPage{
+			Messages:              []MessageRecord{},
+			Limit:                 limit,
+			RepoSamples:           []MessageRecord{},
+			RepoDiscoveryComplete: &done,
+		}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		s.mu.RUnlock()
+		return MessageListPage{}, err
+	}
+	nowUnix := s.now().Unix()
+	maxScanRows := defaultThreadDiscoverMaxScanRows
+	if s.testDiscoverMaxScanRows > 0 {
+		maxScanRows = s.testDiscoverMaxScanRows
+	}
+	maxRepos := defaultThreadDiscoverMaxRepos
+	if s.testDiscoverMaxRepos > 0 {
+		maxRepos = s.testDiscoverMaxRepos
+	}
+
+	matches := func(rec MessageRecord) bool {
+		if opts.ExcludeSessionPinned && strings.TrimSpace(rec.ToSessionID) != "" {
+			return false
+		}
+		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
+			return false
+		}
+		if opts.SinceUnix > 0 && rec.CreatedAt < opts.SinceUnix {
+			return false
+		}
+		recThread := strings.ToLower(strings.TrimSpace(rec.ThreadID))
+		if recThread == "" {
+			recThread = strings.ToLower(strings.TrimSpace(rec.ID))
+		}
+		return recThread == threadLower
+	}
+
+	var (
+		top          messageMinHeap
+		rootRec      MessageRecord
+		hasRoot      bool
+		matchedCount int
+		complete     = true
+		repoSamples  = make(map[string]MessageRecord)
+	)
+	recordMatch := func(rec MessageRecord) {
+		matchedCount++
+		rawRk := strings.ToLower(strings.TrimSpace(rec.Repo))
+		if prev, exists := repoSamples[rawRk]; exists {
+			if messageIsNewer(rec, prev) {
+				repoSamples[rawRk] = rec
+			}
+		} else if len(repoSamples) < maxRepos {
+			repoSamples[rawRk] = rec
+		} else {
+			complete = false
+		}
+		if preserveRootID != "" && strings.ToLower(strings.TrimSpace(rec.ID)) == preserveRootID {
+			rootRec = rec
+			hasRoot = true
+			return
+		}
+		if len(top) < limit {
+			heap.Push(&top, rec)
+		} else if len(top) > 0 && messageIsNewer(rec, top[0]) {
+			top[0] = rec
+			heap.Fix(&top, 0)
+		}
+	}
+
+	usedIndexed := false
+	if !s.readOnly && collectionHasIndex(s.msgCol, "thread_lower") {
+		view, vErr := s.msgCol.OpenCollectionReadViewContext(ctx)
+		if vErr != nil {
+			s.mu.RUnlock()
+			return MessageListPage{}, vErr
+		}
+		var mat *collections.StoredDocumentJSONMaterializer
+		if doccodec.IsTemplateV1(s.msgCol) {
+			var mErr error
+			mat, mErr = s.msgCol.NewStoredDocumentJSONMaterializer()
+			if mErr != nil {
+				_ = view.Close()
+				s.mu.RUnlock()
+				return MessageListPage{}, mErr
+			}
+		}
+		seedIDs := [][]byte{[]byte(threadLower)}
+		if threadRaw != threadLower {
+			seedIDs = append(seedIDs, []byte(threadRaw))
+		}
+		selectors := []messageIndexSelector{{
+			indexes: []string{"thread_lower"},
+			seedIDs: seedIDs,
+			lookups: []messageIndexLookup{{index: "thread_lower", value: threadLower}},
+		}}
+		var (
+			rawBuf  []byte
+			jsonBuf []byte
+			scanned int
+		)
+		usedIdx, handled, iErr := streamIntersectedSelectorsOnReadView(
+			ctx, view, selectors, s.testOnIndexPostingVisit, s.testPostingCursorErr,
+			func(id string) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if scanned >= maxScanRows {
+					complete = false
+					return errStopThreadDiscover
+				}
+				scanned++
+				var (
+					raw    []byte
+					format collections.DocumentFormat
+					found  bool
+					gErr   error
+				)
+				idBytes := []byte(id)
+				if s.testReadMessageErr != nil {
+					gErr = s.testReadMessageErr(idBytes)
+				}
+				if gErr == nil {
+					raw, format, found, gErr = view.GetIntoWithFormat(idBytes, rawBuf[:0])
+					if raw != nil {
+						rawBuf = raw
+					}
+				}
+				if gErr != nil {
+					return gErr
+				}
+				if !found || len(raw) == 0 {
+					return nil
+				}
+				jsonDoc := raw
+				if format == collections.DocumentFormatTemplateV1 {
+					if mat == nil {
+						complete = false
+						return nil
+					}
+					inRaw := raw
+					if s.testCorruptTemplatePayload != nil && s.testCorruptTemplatePayload(idBytes) {
+						inRaw = []byte("TD1D\xff\xff\xff\xff")
+					}
+					out, mErr := mat.MaterializeJSONInto(jsonBuf[:0], inRaw)
+					if mErr != nil || len(out) == 0 {
+						complete = false
+						return nil
+					}
+					jsonBuf = out
+					jsonDoc = out
+				}
+				var rec MessageRecord
+				if dErr := DecodeMessageRecord(jsonDoc, &rec); dErr != nil {
+					complete = false
+					return nil
+				}
+				if !matches(rec) {
+					return nil
+				}
+				recordMatch(rec)
+				return nil
+			},
+		)
+		if mat != nil {
+			_ = mat.Close()
+		}
+		_ = view.Close()
+		if errors.Is(iErr, errStopThreadDiscover) {
+			iErr = nil
+		}
+		if handled {
+			if len(usedIdx) > 0 {
+				s.stats.recordIndexed(ColAgentMessages, usedIdx...)
+			}
+			if iErr != nil {
+				s.mu.RUnlock()
+				return MessageListPage{}, iErr
+			}
+			usedIndexed = true
+		} else if iErr != nil && !isIndexMissingErr(iErr) {
+			s.mu.RUnlock()
+			return MessageListPage{}, iErr
+		}
+	}
+
+	if !usedIndexed {
+		s.stats.recordFullScan()
+		onMatErr := func(_ []byte, _ error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			complete = false
+			return nil
+		}
+		scanErr := forEachDocWithMaterializePolicy(s.msgCol, onMatErr, func(_ []byte, doc []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var rec MessageRecord
+			if dErr := DecodeMessageRecord(doc, &rec); dErr != nil {
+				complete = false
+				return nil
+			}
+			if !matches(rec) {
+				return nil
+			}
+			if matchedCount >= maxScanRows {
+				complete = false
+				return errStopThreadDiscover
+			}
+			recordMatch(rec)
+			return nil
+		})
+		if errors.Is(scanErr, errStopThreadDiscover) {
+			scanErr = nil
+		}
+		if scanErr != nil {
+			s.mu.RUnlock()
+			return MessageListPage{}, scanErr
+		}
+	}
+	s.mu.RUnlock()
+
+	msgs := make([]MessageRecord, len(top))
+	copy(msgs, top)
+	sortMessagesNewestFirst(msgs)
+	if hasRoot {
+		if len(msgs) >= limit {
+			msgs = append(msgs[:limit-1], rootRec)
+		} else {
+			msgs = append(msgs, rootRec)
+		}
+		sortMessagesNewestFirst(msgs)
+	}
+	samples := make([]MessageRecord, 0, len(repoSamples))
+	for _, rec := range repoSamples {
+		samples = append(samples, rec)
+	}
+	sortMessagesNewestFirst(samples)
+
+	completeVal := complete
+	total := 0
+	if complete {
+		total = matchedCount
+	}
+	return MessageListPage{
+		Messages:              msgs,
+		Total:                 total,
+		Offset:                0,
+		Limit:                 limit,
+		HasMore:               !complete || matchedCount > len(msgs),
+		RepoSamples:           samples,
+		RepoDiscoveryComplete: &completeVal,
+	}, nil
 }
 
 // AckMessages marks messages as acknowledged/read by in.AgentID (and its canonical session if bound).

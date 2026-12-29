@@ -347,6 +347,7 @@ interface ThreadPanelProps {
   ambiguousThreads?: BoardThread[];
   partialUnscopedHistory?: boolean;
   threadId: string;
+  draftStorageKey?: string;
   loading: boolean;
   error: string;
   truncated: boolean;
@@ -355,6 +356,7 @@ interface ThreadPanelProps {
   canReply?: boolean;
   initialReplyDraft?: { body: string; priority: string; toOverride: string | null };
   onReplyDraftChange?: (draft: { body: string; priority: string; toOverride: string | null }) => void;
+  onReplyDraftClear?: (submittedKey: string, submittedBody: string) => void;
   agentMap: Map<string, BoardAgent>;
   agents: BoardAgent[];
   resolveRepo?: (raw: string) => string;
@@ -372,6 +374,7 @@ function ThreadPanel({
   ambiguousThreads = [],
   partialUnscopedHistory = false,
   threadId,
+  draftStorageKey = '',
   loading,
   error,
   truncated,
@@ -380,6 +383,7 @@ function ThreadPanel({
   canReply = true,
   initialReplyDraft,
   onReplyDraftChange,
+  onReplyDraftClear,
   agentMap,
   agents,
   resolveRepo = (r) => r.trim().toLowerCase(),
@@ -434,6 +438,7 @@ function ThreadPanel({
     ev?.preventDefault();
     if (!thread || busy.current) return;
     const submittedThreadId = threadId;
+    const submittedDraftKey = draftStorageKey;
     const submittedBody = replyBody;
     const text = submittedBody.trim();
     if (!text) {
@@ -474,10 +479,12 @@ function ThreadPanel({
         payload.subject = replySubject(thread.root);
       }
       const receipt = formatSendReceipt(await api.post('/api/messages', payload));
-      if (!here.current) return;
-      if (activeThreadIdRef.current === submittedThreadId) {
+      // Clear the submitted body in the parent draft store even if this ThreadPanel
+      // unmounted while the POST was in flight (preserving any newer user edit).
+      onReplyDraftClear?.(submittedDraftKey, submittedBody);
+      if (here.current && activeThreadIdRef.current === submittedThreadId) {
         if (replyBodyRef.current === submittedBody) {
-          syncReplyDraft('', replyPriorityRef.current, replyToOverrideRef.current);
+          replyBodyRef.current = '';
           setAutoReplyTo(null);
         }
         setReplyBody((cur) => (cur === submittedBody ? '' : cur));
@@ -491,7 +498,7 @@ function ThreadPanel({
       }
     } finally {
       busy.current = false;
-      setSending(false);
+      if (here.current) setSending(false);
     }
   };
 
@@ -824,6 +831,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const overviewRef = useRef(state.overview);
   overviewRef.current = state.overview;
   const resolveRepo = useMemo(() => buildRepoResolver(overviewRef.current), [overviewKey]);
+  const resolveRepoRef = useRef(resolveRepo);
+  resolveRepoRef.current = resolveRepo;
   const mountedRepos = useMemo(() => mountedRepoKeys(overviewRef.current), [overviewKey]);
   const channels = useMemo(() => buildChannels(allMessages, state.repo || '', resolveRepo), [allMessages, state.repo, resolveRepo]);
   const allThreads = useMemo(() => groupThreads(allMessages, resolveRepo), [allMessages, resolveRepo]);
@@ -1190,7 +1199,20 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     const sameRepoOwner = prevDraftOwner.resolvedKey !== '__empty__'
       && currentResolvedDraftOwner !== '__empty__'
       && threadKeyOf(resolveRepo(prevDraftOwner.resolvedKey)) === currentResolvedDraftOwner;
-    if (!sameRepoOwner) {
+    if (sameRepoOwner) {
+      // Verified same-owner alias resolution (e.g. legacy/a -> org/a): migrate the
+      // stored draft to the canonical scope key so switching threads and returning
+      // without editing still restores it, without ever carrying drafts across owners.
+      const fromDraftKey = `scope:${prevDraftOwner.resolvedKey}\0${activeThreadKey}`;
+      const toDraftKey = `scope:${currentResolvedDraftOwner}\0${activeThreadKey}`;
+      const existing = threadReplyDraftsRef.current.get(fromDraftKey);
+      if (existing) {
+        if (!threadReplyDraftsRef.current.has(toDraftKey)) {
+          threadReplyDraftsRef.current.set(toDraftKey, existing);
+        }
+        threadReplyDraftsRef.current.delete(fromDraftKey);
+      }
+    } else {
       prevDraftOwner.epoch += 1;
     }
     prevDraftOwner.resolvedKey = currentResolvedDraftOwner;
@@ -1203,6 +1225,31 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     : resolvedThreadScope.kind === 'repo'
       ? `scope:${threadKeyOf(resolvedThreadScope.repo)}\0${activeThreadKey}`
       : `any:\0${activeThreadKey}`;
+
+  const clearSubmittedReplyDraft = (submittedKey: string, submittedBody: string) => {
+    const clearAt = (key: string) => {
+      const cur = threadReplyDraftsRef.current.get(key);
+      if (!cur || cur.body !== submittedBody) return false;
+      if (cur.priority !== 'normal' || cur.toOverride !== null) {
+        threadReplyDraftsRef.current.set(key, { ...cur, body: '' });
+      } else {
+        threadReplyDraftsRef.current.delete(key);
+      }
+      return true;
+    };
+    if (clearAt(submittedKey)) return;
+    if (submittedKey.startsWith('scope:')) {
+      const sep = submittedKey.indexOf('\0');
+      if (sep > 6) {
+        const rawOwner = submittedKey.slice(6, sep);
+        const tid = submittedKey.slice(sep + 1);
+        const canonicalOwner = threadKeyOf(resolveRepoRef.current(rawOwner));
+        if (canonicalOwner && canonicalOwner !== rawOwner) {
+          clearAt(`scope:${canonicalOwner}\0${tid}`);
+        }
+      }
+    }
+  };
 
   const isAmbiguousLegacyPin = (pinKey: string, item: PinnedThreadMeta): boolean => {
     if (pinKey.startsWith('legacy_id:\0') || typeof item.repo === 'string') return false;
@@ -1404,8 +1451,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       ? `&repo=${encodeURIComponent(fetchScopeRepo)}`
       : fetchScopeKind === 'empty'
         ? '&no_repo=true'
-        : '';
-    const MAX_DISCOVERY_PAGES = 25;
+        : '&discover_repos=true&include_total=false';
     const runFetch = async () => {
       const res0 = await api.get(`/api/messages?thread_id=${encoded}${scopeParam}&include_expired=true&preserve_root=true&limit=200`);
       if (cancelled || !here.current) return;
@@ -1427,84 +1473,54 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         return;
       }
 
-      // Fleet-wide discovery: paginate beyond the first 200 rows when has_more is true
-      // so older repositories sharing the thread ID still appear in the repository picker.
-      // Deduplicate retained samples by normalized RAW repository key (not aliased key)
-      // so later overview alias changes can regroup all distinct raw repositories accurately.
-      const seenRawRepoKeys = new Set<string>();
+      // Single-request atomic server-side discovery: merge the newest 200 messages
+      // with one representative raw-repo sample per distinct repository discovered
+      // on the server's single pinned read view (zero serial client offset rescans).
+      const repoSamples: BoardMessage[] = Array.isArray(res0?.repo_samples)
+        ? res0.repo_samples.filter((m: BoardMessage) => m && m.id)
+        : [];
+      const seenIds = new Set<string>();
+      const combined: BoardMessage[] = [];
       for (const m of clean0) {
-        seenRawRepoKeys.add(threadKeyOf(m.repo || ''));
-      }
-      const extraSamples: BoardMessage[] = [];
-      let hasMore = Boolean(res0?.has_more);
-      let nextOffset = clean0.length;
-      let pagesFetched = 1;
-      let continuationRequested = false;
-      const publishDiscovery = (stillTruncated: boolean) => {
-        const combined = extraSamples.length ? [...clean0, ...extraSamples] : clean0;
-        setDiscoveryPage0Truncated((prev) => {
-          const next = new Map(prev);
-          next.set(cacheKey, page0HasMore);
-          return next;
-        });
-        setThreadTruncatedById((prev) => {
-          const next = new Map(prev);
-          next.set(cacheKey, stillTruncated);
-          return next;
-        });
-        setFetchedThreadMsgs((prev) => {
-          const next = new Map(prev);
-          next.set(cacheKey, combined);
-          return next;
-        });
-        discoveryCompletedTokenRef.current.set(cacheKey, currentToken);
-        setDiscoveryCompletedToken((prev) => {
-          const next = new Map(prev);
-          next.set(cacheKey, currentToken);
-          return next;
-        });
-      };
-
-      try {
-        while (hasMore && pagesFetched < MAX_DISCOVERY_PAGES && !cancelled && here.current) {
-          continuationRequested = true;
-          const resN = await api.get(
-            `/api/messages?thread_id=${encoded}&include_expired=true&preserve_root=true&limit=200&offset=${nextOffset}`,
-          );
-          if (cancelled || !here.current) return;
-          const listN: BoardMessage[] = Array.isArray(resN?.messages) ? resN.messages : [];
-          const cleanN = listN.filter((m) => m && m.id);
-          if (cleanN.length === 0) {
-            hasMore = false;
-            break;
-          }
-          for (const m of cleanN) {
-            const rawRk = threadKeyOf(m.repo || '');
-            if (!seenRawRepoKeys.has(rawRk)) {
-              seenRawRepoKeys.add(rawRk);
-              extraSamples.push(m);
-            }
-          }
-          hasMore = Boolean(resN?.has_more);
-          nextOffset += cleanN.length;
-          pagesFetched++;
+        if (!seenIds.has(m.id)) {
+          seenIds.add(m.id);
+          combined.push(m);
         }
-      } catch (contErr) {
-        if (cancelled || !here.current) return;
-        // Preserve repositories discovered on earlier successful pages as partial
-        // discovery (never auto-locking) while surfacing the continuation error + retry.
-        if (clean0.length > 0 || extraSamples.length > 0) {
-          publishDiscovery(true);
-        }
-        throw contErr;
       }
-      if (cancelled || !here.current) return;
-      // Each paginated offset request opens a fresh server read view, so a reply in a
-      // second repository can land in an already-read prefix between requests — even if
-      // the continuation returns zero rows. Require explicit repository confirmation
-      // whenever any continuation request was issued.
-      const discoveryStillTruncated = continuationRequested || hasMore || (typeof res0?.has_more !== 'boolean' && clean0.length >= 200);
-      publishDiscovery(discoveryStillTruncated);
+      for (const m of repoSamples) {
+        if (!seenIds.has(m.id)) {
+          seenIds.add(m.id);
+          combined.push(m);
+        }
+      }
+      // Require explicit repository confirmation whenever server-side discovery hit
+      // a scan/repo cap or skipped corrupt rows (repo_discovery_complete === false),
+      // or when talking to a legacy/mock payload without repo_discovery_complete
+      // whose first page was truncated.
+      const discoveryStillTruncated = typeof res0?.repo_discovery_complete === 'boolean'
+        ? !res0.repo_discovery_complete
+        : page0HasMore;
+      setDiscoveryPage0Truncated((prev) => {
+        const next = new Map(prev);
+        next.set(cacheKey, page0HasMore);
+        return next;
+      });
+      setThreadTruncatedById((prev) => {
+        const next = new Map(prev);
+        next.set(cacheKey, discoveryStillTruncated);
+        return next;
+      });
+      setFetchedThreadMsgs((prev) => {
+        const next = new Map(prev);
+        next.set(cacheKey, combined);
+        return next;
+      });
+      discoveryCompletedTokenRef.current.set(cacheKey, currentToken);
+      setDiscoveryCompletedToken((prev) => {
+        const next = new Map(prev);
+        next.set(cacheKey, currentToken);
+        return next;
+      });
     };
     Promise.resolve(runFetch())
       .catch((err) => {
@@ -2108,6 +2124,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             ambiguousThreads={ambiguousUnscopedThreads}
             partialUnscopedHistory={partialUnscopedHistory}
             threadId={activeThreadId}
+            draftStorageKey={replyDraftStorageKey}
             loading={threadFetchBusy}
             error={threadFetchError}
             truncated={activeCacheTruncated}
@@ -2122,6 +2139,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
                 threadReplyDraftsRef.current.delete(replyDraftStorageKey);
               }
             }}
+            onReplyDraftClear={clearSubmittedReplyDraft}
             agentMap={agentMap}
             agents={agents}
             resolveRepo={resolveRepo}
@@ -2131,6 +2149,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             onCopyId={(id) => void copyId(id)}
             onAck={ack}
             onReplySent={() => {
+              if (!here.current) return Promise.resolve();
               refreshActiveThread();
               return everything();
             }}

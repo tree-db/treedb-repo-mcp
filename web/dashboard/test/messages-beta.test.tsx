@@ -893,7 +893,7 @@ test('resolves #all and #broadcasts repository aliases before synthetic channels
   ambigAllBtn.click();
   await tick();
   expect(api.get).toHaveBeenCalledWith(
-    '/api/messages?thread_id=shared-id&include_expired=true&preserve_root=true&limit=200',
+    '/api/messages?thread_id=shared-id&discover_repos=true&include_total=false&include_expired=true&preserve_root=true&limit=200',
   );
   api.get.mockClear();
   broadcastBtn.click();
@@ -1105,7 +1105,7 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
   expect(api.get).toHaveBeenCalledTimes(1);
   expect(api.get).toHaveBeenCalledWith(
-    '/api/messages?thread_id=shared-th&include_expired=true&preserve_root=true&limit=200',
+    '/api/messages?thread_id=shared-th&discover_repos=true&include_total=false&include_expired=true&preserve_root=true&limit=200',
   );
   resolveDiscoveryConflict({
     messages: [
@@ -1134,7 +1134,7 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   await tick();
   expect(api.get).toHaveBeenCalledTimes(1);
   expect(api.get).toHaveBeenCalledWith(
-    '/api/messages?thread_id=unique-empty&include_expired=true&preserve_root=true&limit=200',
+    '/api/messages?thread_id=unique-empty&discover_repos=true&include_total=false&include_expired=true&preserve_root=true&limit=200',
   );
   await setVal('msgBetaReplyBody', 'Reply meant for empty repo');
   expect($('#msgBetaThread').textContent).toContain('Empty repo msg');
@@ -1168,28 +1168,27 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($('#msgBetaThread').textContent).not.toContain('Replacement named repo msg');
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft locked across feed refresh');
 
-  // 6a. Paginated fleet-wide discovery finds repositories BEYOND the first 200-message page:
-  // page 0 is full of org/a (has_more: true), page 1 contains an older message in org/b
-  // (has_more: false) -> picker offers BOTH org/a and org/b, and selecting org/b fetches
-  // org/b's history capped separately.
+  // 6a. Single-request server-side discovery (`discover_repos=true&include_total=false`)
+  // finds older repositories BEYOND the 200-message page via `repo_samples` in ONE request:
+  // page 0 is full of org/a (has_more: true), repo_samples also contains an older message
+  // in org/b -> picker offers BOTH org/a and org/b with zero serial offset rescans!
   api.get.mockClear();
-  api.get
-    .mockResolvedValueOnce({
-      messages: Array.from({ length: 200 }, (_, i) => (
-        message(`pa-${i}`, { thread_id: 'multi-page-th', repo: 'org/a', from_agent_id: 'agent-a', body: `A ${i}`, created_at: NOW - 200 + i })
-      )),
-      has_more: true,
-      total: 201,
-    })
-    .mockResolvedValueOnce({
-      messages: [message('pb-old', { thread_id: 'multi-page-th', repo: 'org/b', from_agent_id: 'agent-b', body: 'Older repo B', created_at: NOW - 500 })],
-      has_more: false,
-      total: 201,
-    });
+  api.get.mockResolvedValueOnce({
+    messages: Array.from({ length: 200 }, (_, i) => (
+      message(`pa-${i}`, { thread_id: 'multi-page-th', repo: 'org/a', from_agent_id: 'agent-a', body: `A ${i}`, created_at: NOW - 200 + i })
+    )),
+    repo_samples: [
+      message('pa-199', { thread_id: 'multi-page-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'A 199', created_at: NOW - 1 }),
+      message('pb-old', { thread_id: 'multi-page-th', repo: 'org/b', from_agent_id: 'agent-b', body: 'Older repo B', created_at: NOW - 500 }),
+    ],
+    repo_discovery_complete: true,
+    has_more: true,
+  });
   await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'multi-page-th' } });
   await tick();
+  expect(api.get).toHaveBeenCalledTimes(1);
   expect(api.get).toHaveBeenCalledWith(
-    '/api/messages?thread_id=multi-page-th&include_expired=true&preserve_root=true&limit=200&offset=200',
+    '/api/messages?thread_id=multi-page-th&discover_repos=true&include_total=false&include_expired=true&preserve_root=true&limit=200',
   );
   expect($('[data-ambiguous-repos]')).toBeTruthy();
   expect($('[data-choose-repo="org/a"]')).toBeTruthy();
@@ -1208,13 +1207,14 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($('#msgBetaThreadReplyForm')).toBeTruthy();
   expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(false);
 
-  // 6b. Discovery that remains truncated after hitting the safety page cap (25 pages)
-  // still requires explicit repository confirmation before enabling replies/pin.
+  // 6b. Incomplete server-side discovery (`repo_discovery_complete: false`) still
+  // requires explicit repository confirmation before enabling replies/pin.
   api.get.mockReset();
-  api.get.mockResolvedValue({
+  api.get.mockResolvedValueOnce({
     messages: [message('part-1', { thread_id: 'partial-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Still truncated', created_at: NOW - 5 })],
+    repo_samples: [message('part-1', { thread_id: 'partial-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Still truncated', created_at: NOW - 5 })],
+    repo_discovery_complete: false,
     has_more: true,
-    total: 9999,
   });
   await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'partial-th' } });
   await tick();
@@ -1284,7 +1284,7 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   $('[data-saved-thread="both-id"]').click();
   await tick();
   expect(api.get).toHaveBeenCalledWith(
-    '/api/messages?thread_id=both-id&include_expired=true&preserve_root=true&limit=200',
+    '/api/messages?thread_id=both-id&discover_repos=true&include_total=false&include_expired=true&preserve_root=true&limit=200',
   );
   expect($('[data-ambiguous-repos]')).toBeTruthy();
   expect($('#msgBetaThreadReplyForm')).toBeNull();
@@ -1323,7 +1323,7 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   legacySavedBtn.click();
   await tick();
   expect(api.get).toHaveBeenCalledWith(
-    '/api/messages?thread_id=colliding-legacy-id&include_expired=true&preserve_root=true&limit=200',
+    '/api/messages?thread_id=colliding-legacy-id&discover_repos=true&include_total=false&include_expired=true&preserve_root=true&limit=200',
   );
   expect($('[data-ambiguous-repos]')).toBeTruthy();
   expect($('#msgBetaThreadReplyForm')).toBeNull();
@@ -1358,7 +1358,7 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($('#msgBetaThreadReplyForm')).toBeNull();
   expect(api.get).toHaveBeenCalledTimes(1);
   expect(api.get).toHaveBeenCalledWith(
-    '/api/messages?thread_id=revisit-th&include_expired=true&preserve_root=true&limit=200',
+    '/api/messages?thread_id=revisit-th&discover_repos=true&include_total=false&include_expired=true&preserve_root=true&limit=200',
   );
   resolveRevisit({
     messages: [
@@ -1372,38 +1372,33 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($('#msgBetaThreadReplyForm')).toBeNull();
 
   // 10. Unchanged 15s overview polls (new overview object reference with identical repo
-  // mappings) MUST NOT cancel or restart an in-flight multi-page discovery scan at page 0.
+  // mappings) MUST NOT cancel or restart an in-flight server-side discovery request.
   api.get.mockClear();
-  let resolvePage1!: (v: unknown) => void;
-  api.get
-    .mockResolvedValueOnce({
-      messages: Array.from({ length: 200 }, (_, i) => (
-        message(`poll-a-${i}`, { thread_id: 'poll-multi', repo: 'org/a', from_agent_id: 'agent-a', body: `Poll A ${i}`, created_at: NOW - 200 + i })
-      )),
-      has_more: true,
-      total: 201,
-    })
-    .mockImplementationOnce(() => new Promise((res) => { resolvePage1 = res; }));
+  let resolvePollDisc!: (v: unknown) => void;
+  api.get.mockImplementationOnce(() => new Promise((res) => { resolvePollDisc = res; }));
   const mkPollOverview = () => ({
     repos_list: [{ name: 'org/a', github_repo: 'org/a', aliases: ['legacy/a'], lookup_keys: ['org/a', 'legacy/a'] }],
   });
   await show(answer([]), { overview: mkPollOverview(), repo: '', params: { thread_id: 'poll-multi' } });
-  await vi.waitFor(() => {
-    expect(api.get).toHaveBeenCalledTimes(2);
-  });
+  expect(api.get).toHaveBeenCalledTimes(1);
   // Simulate an AppShell 15s refresh delivering a new overview object with unchanged mappings.
   await show(answer([]), { overview: mkPollOverview(), repo: '', params: { thread_id: 'poll-multi' } });
   await tick();
-  // Must NOT have restarted page 0 (still exactly 2 calls: page 0 + pending page 1).
-  expect(api.get).toHaveBeenCalledTimes(2);
-  expect(api.get).toHaveBeenNthCalledWith(
-    2,
-    '/api/messages?thread_id=poll-multi&include_expired=true&preserve_root=true&limit=200&offset=200',
+  // Must NOT have restarted discovery (still exactly 1 single-pass server request).
+  expect(api.get).toHaveBeenCalledTimes(1);
+  expect(api.get).toHaveBeenCalledWith(
+    '/api/messages?thread_id=poll-multi&discover_repos=true&include_total=false&include_expired=true&preserve_root=true&limit=200',
   );
-  resolvePage1({
-    messages: [message('poll-b-old', { thread_id: 'poll-multi', repo: 'org/b', from_agent_id: 'agent-b', body: 'Older repo B', created_at: NOW - 600 })],
-    has_more: false,
-    total: 201,
+  resolvePollDisc({
+    messages: Array.from({ length: 200 }, (_, i) => (
+      message(`poll-a-${i}`, { thread_id: 'poll-multi', repo: 'org/a', from_agent_id: 'agent-a', body: `Poll A ${i}`, created_at: NOW - 200 + i })
+    )),
+    repo_samples: [
+      message('poll-a-199', { thread_id: 'poll-multi', repo: 'org/a', from_agent_id: 'agent-a', body: 'Poll A 199', created_at: NOW - 1 }),
+      message('poll-b-old', { thread_id: 'poll-multi', repo: 'org/b', from_agent_id: 'agent-b', body: 'Older repo B', created_at: NOW - 600 }),
+    ],
+    repo_discovery_complete: true,
+    has_more: true,
   });
   await vi.waitFor(() => {
     expect($('[data-ambiguous-repos]')).toBeTruthy();
@@ -1477,33 +1472,32 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft across alias revalidation');
   expect($<HTMLSelectElement>('#msgBetaReplyPriority').value).toBe('urgent');
 
-  // 11b. Multi-page discovery spanning multiple offset requests (non-atomic read views) MUST
-  // require explicit repository selection before enabling replies or migrating an unresolved
-  // legacy pin — even if every fetched page observed only a single repository and page 1
-  // ended with has_more: false!
+  // 11b. Incomplete server-side discovery (`repo_discovery_complete: false`) MUST require
+  // explicit repository selection before enabling replies or migrating an unresolved
+  // legacy pin — even if the partial repo_samples observed only one canonical repository,
+  // and removing an alias later still recovers all retained raw repo samples!
   at({ overview: aliasedOverview, repo: '', params: {} });
   page.unmount();
   localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(['multipage-pin-th']));
   page.mount(t.frame);
   api.get.mockReset();
-  api.get
-    .mockResolvedValueOnce({
-      messages: Array.from({ length: 200 }, (_, i) => (
-        message(`mp-a-${i}`, { thread_id: 'multipage-pin-th', repo: 'org/a', from_agent_id: 'agent-a', body: `Org A ${i}`, created_at: NOW - 200 + i })
-      )),
-      has_more: true,
-      total: 201,
-    })
-    .mockResolvedValueOnce({
-      messages: [message('mp-b-old', { thread_id: 'multipage-pin-th', repo: 'legacy/b', from_agent_id: 'agent-b', body: 'Legacy B', created_at: NOW - 700 })],
-      has_more: false,
-      total: 201,
-    });
+  api.get.mockResolvedValueOnce({
+    messages: Array.from({ length: 200 }, (_, i) => (
+      message(`mp-a-${i}`, { thread_id: 'multipage-pin-th', repo: 'org/a', from_agent_id: 'agent-a', body: `Org A ${i}`, created_at: NOW - 200 + i })
+    )),
+    repo_samples: [
+      message('mp-a-199', { thread_id: 'multipage-pin-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Org A 199', created_at: NOW - 1 }),
+      message('mp-b-old', { thread_id: 'multipage-pin-th', repo: 'legacy/b', from_agent_id: 'agent-b', body: 'Legacy B', created_at: NOW - 700 }),
+    ],
+    repo_discovery_complete: false,
+    has_more: true,
+  });
   await show(answer([]), { overview: aliasedOverview, repo: '', params: {} });
   $('[data-saved-thread="multipage-pin-th"]').click();
   await vi.waitFor(() => {
     expect($('[data-ambiguous-repos]')).toBeTruthy();
   });
+  expect(api.get).toHaveBeenCalledTimes(1);
   expect($('#msgBetaThreadReplyForm')).toBeNull();
   expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
   // Unresolved legacy string pin must NOT have been migrated without explicit user confirmation!
@@ -1582,29 +1576,27 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('');
   expect($<HTMLSelectElement>('#msgBetaReplyPriority').value).toBe('normal');
 
-  // 14. Empty first continuation page (page 0 has_more: true, page 1 returns messages: [])
-  // STILL spanned two non-atomic snapshots and MUST require explicit repository confirmation.
+  // 14. Complete atomic server-side discovery (`repo_discovery_complete: true`) for a
+  // >200-message single-repo thread auto-locks in ONE request (even when `has_more: true`),
+  // while still showing the 200-message display truncation notice.
   api.get.mockReset();
-  api.get
-    .mockResolvedValueOnce({
-      messages: [message('ec-1', { thread_id: 'empty-cont-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Page 0 row', created_at: NOW - 10 })],
-      has_more: true,
-    })
-    .mockResolvedValueOnce({
-      messages: [],
-      has_more: false,
-    });
-  await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'empty-cont-th' } });
-  await vi.waitFor(() => {
-    expect($('[data-ambiguous-repos]')).toBeTruthy();
+  api.get.mockResolvedValueOnce({
+    messages: [message('big-1', { thread_id: 'big-single-repo-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Newest of 500', created_at: NOW - 10 })],
+    repo_samples: [message('big-1', { thread_id: 'big-single-repo-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Newest of 500', created_at: NOW - 10 })],
+    repo_discovery_complete: true,
+    has_more: true,
   });
-  expect($('#msgBetaThreadReplyForm')).toBeNull();
-  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
+  await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'big-single-repo-th' } });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+  });
+  expect(api.get).toHaveBeenCalledTimes(1);
+  expect($('#msgBetaThread').textContent).toContain('200 most recent messages');
 
   // 15. Stale feed-only match when fleet-wide discovery returns 0 rows MUST NOT auto-lock
   // or enable replies/pinning without explicit repository confirmation.
   api.get.mockReset();
-  api.get.mockResolvedValueOnce({ messages: [], has_more: false });
+  api.get.mockResolvedValueOnce({ messages: [], repo_samples: [], repo_discovery_complete: true, has_more: false });
   await show(answer([
     message('stale-feed-1', { thread_id: 'stale-feed-th', repo: 'org/stale', from_agent_id: 'agent-s', body: 'Stale cached feed row', created_at: NOW - 30 }),
   ]), { overview: undefined, repo: '', params: { thread_id: 'stale-feed-th' } });
@@ -1622,6 +1614,8 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   api.get
     .mockResolvedValueOnce({
       messages: [message('am-1', { thread_id: 'alias-move-lock', repo: 'shared/alias', from_agent_id: 'agent-one', body: 'Under owner one', created_at: NOW - 20 })],
+      repo_samples: [message('am-1', { thread_id: 'alias-move-lock', repo: 'shared/alias', from_agent_id: 'agent-one', body: 'Under owner one', created_at: NOW - 20 })],
+      repo_discovery_complete: true,
       has_more: false,
     })
     .mockImplementationOnce(() => new Promise((res) => { resolveFreshDisc = res; }));
@@ -1641,6 +1635,11 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
       message('am-1', { thread_id: 'alias-move-lock', repo: 'org/owner-one', from_agent_id: 'agent-one', body: 'Under owner one', created_at: NOW - 20 }),
       message('am-2', { thread_id: 'alias-move-lock', repo: 'shared/alias', from_agent_id: 'agent-two', body: 'Under owner two', created_at: NOW - 5 }),
     ],
+    repo_samples: [
+      message('am-1', { thread_id: 'alias-move-lock', repo: 'org/owner-one', from_agent_id: 'agent-one', body: 'Under owner one', created_at: NOW - 20 }),
+      message('am-2', { thread_id: 'alias-move-lock', repo: 'shared/alias', from_agent_id: 'agent-two', body: 'Under owner two', created_at: NOW - 5 }),
+    ],
+    repo_discovery_complete: true,
     has_more: false,
   });
   await vi.waitFor(() => {
@@ -1649,54 +1648,111 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($('[data-choose-repo="org/owner-one"]')).toBeTruthy();
   expect($('[data-choose-repo="org/owner-two"]')).toBeTruthy();
 
-  // 17. When a later discovery continuation page fails after earlier pages succeeded,
-  // publish already-discovered repositories as partial discovery alongside the retry
-  // error notice (never auto-locking) and allow selecting one cleanly.
+  // 17. Verified same-owner alias resolution migrates stored reply drafts from the alias
+  // key to the canonical key so switching directly to another thread and back WITHOUT
+  // editing after overview loads still restores the draft body and priority.
+  const feedWithTwoThreads = answer([
+    message('mig-a', { thread_id: 'mig-thread-a', repo: 'legacy/alias-a', from_agent_id: 'agent-a', body: 'Thread A', created_at: NOW - 20 }),
+    message('mig-b', { thread_id: 'mig-thread-b', repo: 'org/canonical-a', from_agent_id: 'agent-b', body: 'Thread B', created_at: NOW - 10 }),
+  ]);
+  const migOverview = {
+    repos_list: [
+      { name: 'org/canonical-a', github_repo: 'org/canonical-a', aliases: ['legacy/alias-a'], lookup_keys: ['org/canonical-a', 'legacy/alias-a'] },
+    ],
+  };
   api.get.mockReset();
-  api.get
-    .mockResolvedValueOnce({
-      messages: [message('pf-1', { thread_id: 'partial-fail-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Page 0 repo A', created_at: NOW - 20 })],
-      has_more: true,
-    })
-    .mockResolvedValueOnce({
-      messages: [message('pf-2', { thread_id: 'partial-fail-th', repo: 'org/b', from_agent_id: 'agent-b', body: 'Page 1 repo B', created_at: NOW - 10 })],
-      has_more: true,
-    })
-    .mockRejectedValueOnce(new Error('backend timeout on page 2'))
-    .mockResolvedValueOnce({
-      messages: [message('pf-2', { thread_id: 'partial-fail-th', repo: 'org/b', from_agent_id: 'agent-b', body: 'Page 1 repo B', created_at: NOW - 10 })],
-      has_more: false,
-    });
-  await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'partial-fail-th' } });
-  await vi.waitFor(() => {
-    expect($('[data-ambiguous-repos]')).toBeTruthy();
+  api.get.mockResolvedValue({
+    messages: [message('mig-a', { thread_id: 'mig-thread-a', repo: 'legacy/alias-a', from_agent_id: 'agent-a', body: 'Thread A', created_at: NOW - 20 })],
+    has_more: false,
   });
-  expect($('[role="alert"]')?.textContent).toContain('backend timeout on page 2');
-  expect($('[data-choose-repo="org/a"]')).toBeTruthy();
-  expect($('[data-choose-repo="org/b"]')).toBeTruthy();
-  expect($('#msgBetaThreadReplyForm')).toBeNull();
-  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
-  $('[data-choose-repo="org/b"]').click();
+  await show(feedWithTwoThreads, { overview: undefined, repo: 'legacy/alias-a', params: { thread_id: 'mig-thread-a' } });
   await vi.waitFor(() => {
     expect($('#msgBetaThreadReplyForm')).toBeTruthy();
   });
-  expect($('#msgBetaThread').textContent).toContain('Page 1 repo B');
+  await setVal('msgBetaReplyBody', 'Draft before overview alias resolution');
+  await setVal('msgBetaReplyPriority', 'high', 'change');
 
-  // 18. Single-repo page 0 followed by a rejected continuation page still renders
-  // the retry alert alongside the repository confirmation picker and never auto-locks.
-  api.get.mockReset();
-  api.get
-    .mockResolvedValueOnce({
-      messages: [message('pf1-1', { thread_id: 'partial-single-fail-th', repo: 'org/only', from_agent_id: 'agent-a', body: 'Page 0 only', created_at: NOW - 15 })],
-      has_more: true,
-    })
-    .mockRejectedValueOnce(new Error('continuation HTTP 503'));
-  await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'partial-single-fail-th' } });
-  await vi.waitFor(() => {
-    expect($('[data-ambiguous-repos]')).toBeTruthy();
+  // Overview resolves legacy/alias-a -> org/canonical-a; user does NOT edit before switching to Thread B!
+  await show(feedWithTwoThreads, { overview: migOverview, repo: 'legacy/alias-a', params: { thread_id: 'mig-thread-a' } });
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft before overview alias resolution');
+
+  api.get.mockResolvedValueOnce({
+    messages: [message('mig-b', { thread_id: 'mig-thread-b', repo: 'org/canonical-a', from_agent_id: 'agent-b', body: 'Thread B', created_at: NOW - 10 })],
+    has_more: false,
   });
-  expect($('[role="alert"]')?.textContent).toContain('continuation HTTP 503');
-  expect($('[data-choose-repo="org/only"]')).toBeTruthy();
-  expect($('#msgBetaThreadReplyForm')).toBeNull();
-  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
+  $('[data-open-thread="mig-thread-b"]').click();
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Thread B');
+  });
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('');
+
+  // Switch back to Thread A without having edited after resolution -> draft MUST restore!
+  api.get.mockResolvedValueOnce({
+    messages: [message('mig-a', { thread_id: 'mig-thread-a', repo: 'legacy/alias-a', from_agent_id: 'agent-a', body: 'Thread A', created_at: NOW - 20 })],
+    has_more: false,
+  });
+  $('[data-open-thread="mig-thread-a"]').click();
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Thread A');
+  });
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft before overview alias resolution');
+  expect($<HTMLSelectElement>('#msgBetaReplyPriority').value).toBe('high');
+
+  // 18. Switching away from Thread A while its reply POST is in flight MUST still clear
+  // Thread A's submitted draft on success so returning to Thread A does not restore the
+  // already-sent text (while preserving any newer edit typed before POST resolves).
+  let resolveSendA!: (v: unknown) => void;
+  api.post.mockReset();
+  api.post.mockImplementationOnce(() => new Promise((res) => { resolveSendA = res; }));
+  api.batch.mockResolvedValue(feedWithTwoThreads);
+  await setVal('msgBetaReplyBody', 'Sent before switching away');
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+
+  // Switch to Thread B BEFORE POST resolves (unmounts Thread A's ThreadPanel).
+  api.get.mockResolvedValueOnce({
+    messages: [message('mig-b', { thread_id: 'mig-thread-b', repo: 'org/canonical-a', from_agent_id: 'agent-b', body: 'Thread B', created_at: NOW - 10 })],
+    has_more: false,
+  });
+  $('[data-open-thread="mig-thread-b"]').click();
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Thread B');
+  });
+
+  // POST resolves while Thread B is open -> Thread A's stored draft MUST be cleared!
+  resolveSendA({ delivery_mode: 'queued' });
+  await tick();
+  await tick();
+
+  // Return to Thread A -> reply textarea MUST be empty (no duplicate-send hazard)!
+  api.get.mockResolvedValueOnce({
+    messages: [message('mig-a', { thread_id: 'mig-thread-a', repo: 'legacy/alias-a', from_agent_id: 'agent-a', body: 'Thread A', created_at: NOW - 20 })],
+    has_more: false,
+  });
+  $('[data-open-thread="mig-thread-a"]').click();
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Thread A');
+  });
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('');
+
+  // And if the user switches back and types a NEWER draft before an in-flight POST resolves,
+  // the older POST resolving MUST preserve the newer edit!
+  let resolveSendA2!: (v: unknown) => void;
+  api.post.mockImplementationOnce(() => new Promise((res) => { resolveSendA2 = res; }));
+  await setVal('msgBetaReplyBody', 'First in-flight send');
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  $('[data-open-thread="mig-thread-b"]').click();
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Thread B');
+  });
+  $('[data-open-thread="mig-thread-a"]').click();
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Thread A');
+  });
+  await setVal('msgBetaReplyBody', 'Brand new unsent edit');
+  resolveSendA2({ delivery_mode: 'queued' });
+  await tick();
+  await tick();
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Brand new unsent edit');
 });

@@ -3733,3 +3733,209 @@ func TestListMessagesFeed_IndexedReadAndScanErrorsPropagateAndFullScanSkipsCorru
 		t.Fatalf("closed read-only ListMessagesFeed succeeded, want store error")
 	}
 }
+
+func TestListMessagesPage_MonotonicLegacyTailUsesPositionalPaging(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC)
+
+	// Insert 12 monotonic legacy IDs (in ascending ID order AND ascending CreatedAt order)
+	// under repo "tree-db/legacy-tail" so flushLegacy emits a deterministic, monotonic tail.
+	for i := 0; i < 12; i++ {
+		id := fmt.Sprintf("zlegacy-%02d", i)
+		ts := base.Add(time.Duration(i*10) * time.Second).Unix()
+		rec := MessageRecord{
+			ID:          id,
+			FromAgentID: "alice",
+			FromLower:   "alice",
+			ToAgentID:   "bob",
+			ToLower:     "bob",
+			Repo:        "tree-db/legacy-tail",
+			RepoLower:   "tree-db/legacy-tail",
+			ThreadID:    "legacy-tail-th",
+			ThreadLower: "legacy-tail-th",
+			Body:        fmt.Sprintf("legacy-%02d", i),
+			Priority:    "normal",
+			CreatedAt:   ts,
+			ExpiresAt:   ts + 86400,
+		}
+		raw, err := jsoncodec.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", id, err)
+		}
+		if _, err := doccodec.InsertJSON(svc.msgCol, []byte(id), raw); err != nil {
+			t.Fatalf("InsertJSON %s: %v", id, err)
+		}
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(5 * time.Minute) })
+
+	// Force time-ordered fallback to decline (both |S| and |T| > 1) AND cap selection window
+	// so non-monotonic heap passes would exceed maxNonMonotonicHeapPasses (offset=9, limit=2 -> 6 passes > 4).
+	svc.testMaxTimeOrderSelectorIDs = 1
+	svc.testSelectionWindowCap = 1
+	passes := 0
+	svc.testOnStreamPass = func() { passes++ }
+
+	pg, err := svc.ListMessagesPage(ctx, MessageListOptions{
+		Repo:           "tree-db/legacy-tail",
+		SinceUnix:      base.Unix(),
+		IncludeExpired: true,
+		Offset:         9,
+		Limit:          2,
+	})
+	if err != nil {
+		t.Fatalf("monotonic legacy tail deep-offset ListMessagesPage failed: %v", err)
+	}
+	if passes != 2 {
+		t.Fatalf("expected 2-pass positional paging on monotonic legacy tail, got %d passes", passes)
+	}
+	if pg.Total != 12 || !pg.HasMore || len(pg.Messages) != 2 || pg.Messages[0].ID != "zlegacy-02" || pg.Messages[1].ID != "zlegacy-01" {
+		t.Fatalf("got page %+v, want [zlegacy-02, zlegacy-01] total=12 has_more=true", pg)
+	}
+}
+
+func TestDiscoverThreadMessages_SinglePassRepoSamplesCapsAndCorruption(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 17, 0, 0, 0, time.UTC)
+
+	// Older messages in repo B and empty repo, plus 25 newer messages in repo A (with limit=5).
+	svc.SetNowFunc(func() time.Time { return base.Add(-100 * time.Second) })
+	emptyMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "*",
+		ThreadID:    "disc-shared",
+		Subject:     "Fleet thread",
+		Body:        "empty repo message",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage empty: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(-90 * time.Second) })
+	repoBMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "worker-b",
+		ToAgentID:   "owner",
+		Repo:        "org/beta",
+		ThreadID:    "disc-shared",
+		Subject:     "Beta thread",
+		Body:        "older repo B message",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage beta: %v", err)
+	}
+	var lastRepoA MessageRecord
+	for i := 0; i < 10; i++ {
+		ts := base.Add(time.Duration(-50+i) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts })
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "worker-a",
+			ToAgentID:   "owner",
+			Repo:        "org/alpha",
+			ThreadID:    "disc-shared",
+			Subject:     "Alpha thread",
+			Body:        fmt.Sprintf("alpha-%d", i),
+		})
+		if err != nil {
+			t.Fatalf("SendMessage alpha %d: %v", i, err)
+		}
+		lastRepoA = rec
+	}
+	svc.SetNowFunc(func() time.Time { return base })
+
+	// 1. Single-pass discovery with limit=5 returns 5 newest messages, has_more=true,
+	// repo_discovery_complete=true, and repo_samples covering ALL 3 raw repos (including older beta & empty)!
+	disc, err := svc.DiscoverThreadMessages(ctx, MessageListOptions{
+		ThreadID:       "disc-shared",
+		IncludeExpired: true,
+		PreserveRoot:   true,
+		Limit:          5,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverThreadMessages: %v", err)
+	}
+	if disc.RepoDiscoveryComplete == nil || !*disc.RepoDiscoveryComplete {
+		t.Fatalf("expected RepoDiscoveryComplete=true, got %+v", disc.RepoDiscoveryComplete)
+	}
+	if !disc.HasMore || disc.Total != 12 || len(disc.Messages) != 5 || disc.Messages[0].ID != lastRepoA.ID {
+		t.Fatalf("unexpected discovery page: total=%d has_more=%v len=%d", disc.Total, disc.HasMore, len(disc.Messages))
+	}
+	sampleRepos := map[string]string{}
+	for _, s := range disc.RepoSamples {
+		sampleRepos[strings.ToLower(strings.TrimSpace(s.Repo))] = s.ID
+	}
+	if len(sampleRepos) != 3 || sampleRepos["org/alpha"] != lastRepoA.ID || sampleRepos["org/beta"] != repoBMsg.ID || sampleRepos[""] != emptyMsg.ID {
+		t.Fatalf("unexpected repo_samples: %+v", sampleRepos)
+	}
+
+	// 2. Scan-row cap exceeded marks RepoDiscoveryComplete=false without failing.
+	svc.SetThreadDiscoveryCapsForTest(4, 64)
+	cappedScan, err := svc.DiscoverThreadMessages(ctx, MessageListOptions{
+		ThreadID:       "disc-shared",
+		IncludeExpired: true,
+		Limit:          5,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverThreadMessages scan cap: %v", err)
+	}
+	if cappedScan.RepoDiscoveryComplete == nil || *cappedScan.RepoDiscoveryComplete || !cappedScan.HasMore {
+		t.Fatalf("expected scan-capped discovery incomplete+has_more, got complete=%v has_more=%v", cappedScan.RepoDiscoveryComplete, cappedScan.HasMore)
+	}
+
+	// 3. Distinct-repo cap exceeded marks RepoDiscoveryComplete=false and caps samples at maxRepos.
+	svc.SetThreadDiscoveryCapsForTest(100, 2)
+	cappedRepos, err := svc.DiscoverThreadMessages(ctx, MessageListOptions{
+		ThreadID:       "disc-shared",
+		IncludeExpired: true,
+		Limit:          5,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverThreadMessages repo cap: %v", err)
+	}
+	if cappedRepos.RepoDiscoveryComplete == nil || *cappedRepos.RepoDiscoveryComplete || len(cappedRepos.RepoSamples) != 2 {
+		t.Fatalf("expected repo-capped discovery incomplete with 2 samples, got complete=%v len=%d", cappedRepos.RepoDiscoveryComplete, len(cappedRepos.RepoSamples))
+	}
+	svc.SetThreadDiscoveryCapsForTest(0, 0)
+
+	// 4. Corrupt TemplateV1 payload on one row skips the row and marks RepoDiscoveryComplete=false (fail-closed).
+	svc.testCorruptTemplatePayload = func(id []byte) bool { return string(id) == repoBMsg.ID }
+	corruptDisc, err := svc.DiscoverThreadMessages(ctx, MessageListOptions{
+		ThreadID:       "disc-shared",
+		IncludeExpired: true,
+		Limit:          5,
+	})
+	svc.testCorruptTemplatePayload = nil
+	if err != nil {
+		t.Fatalf("DiscoverThreadMessages corrupt payload: %v", err)
+	}
+	if corruptDisc.RepoDiscoveryComplete == nil || *corruptDisc.RepoDiscoveryComplete {
+		t.Fatalf("expected corrupt payload to mark RepoDiscoveryComplete=false, got %v", corruptDisc.RepoDiscoveryComplete)
+	}
+
+	// 5. Store/document read errors propagate strictly.
+	readErr := errors.New("discover-doc-read-err")
+	svc.SetMessageReadErrorHookForTest(func(id []byte) error {
+		if string(id) == repoBMsg.ID {
+			return readErr
+		}
+		return nil
+	})
+	if _, err := svc.DiscoverThreadMessages(ctx, MessageListOptions{ThreadID: "disc-shared", IncludeExpired: true, Limit: 5}); !errors.Is(err, readErr) {
+		t.Fatalf("DiscoverThreadMessages read error = %v, want %v", err, readErr)
+	}
+	svc.SetMessageReadErrorHookForTest(nil)
+
+	// 6. Invalid discovery arguments fail closed with ErrInvalidThreadDiscovery.
+	if _, err := svc.DiscoverThreadMessages(ctx, MessageListOptions{}); !errors.Is(err, ErrInvalidThreadDiscovery) {
+		t.Fatalf("missing thread_id err = %v, want ErrInvalidThreadDiscovery", err)
+	}
+	if _, err := svc.DiscoverThreadMessages(ctx, MessageListOptions{ThreadID: "disc-shared", Repo: "org/alpha"}); !errors.Is(err, ErrInvalidThreadDiscovery) {
+		t.Fatalf("repo+discover err = %v, want ErrInvalidThreadDiscovery", err)
+	}
+	if _, err := svc.DiscoverThreadMessages(ctx, MessageListOptions{ThreadID: "disc-shared", Offset: 1}); !errors.Is(err, ErrInvalidThreadDiscovery) {
+		t.Fatalf("offset+discover err = %v, want ErrInvalidThreadDiscovery", err)
+	}
+}
