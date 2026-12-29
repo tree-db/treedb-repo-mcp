@@ -2980,6 +2980,20 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	agentID := strings.TrimSpace(q.Get("agent_id"))
 	noRepo := parseTruthyQueryParam(q.Get("no_repo"))
 	discoverRepos := parseTruthyQueryParam(q.Get("discover_repos"))
+	var beforeCreatedAt int64
+	if raw := strings.TrimSpace(q.Get("before_created_at")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "before_created_at must be a positive unix timestamp"})
+			return
+		}
+		beforeCreatedAt = v
+	}
+	beforeID := strings.TrimSpace(q.Get("before_id"))
+	if beforeID != "" && beforeCreatedAt <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "before_id requires before_created_at"})
+		return
+	}
 	repoParam := q.Get("repo")
 	if noRepo && strings.TrimSpace(repoParam) != "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo and no_repo cannot both be specified"})
@@ -2992,6 +3006,10 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		}
 		if discoverRepos {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "discover_repos is not supported with inbox=true"})
+			return
+		}
+		if beforeCreatedAt > 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "before_created_at is not supported with inbox=true"})
 			return
 		}
 		limit := 100
@@ -3058,21 +3076,23 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		includeTotal = parseTruthyQueryParam(raw)
 	}
 	listOpts := coord.MessageListOptions{
-		AgentID:        agentID,
-		Sender:         strings.TrimSpace(q.Get("sender")),
-		Participant:    strings.TrimSpace(q.Get("participant")),
-		BroadcastOnly:  parseTruthyQueryParam(q.Get("broadcast")),
-		Repo:           repoParam,
-		RepoEmptyOnly:  noRepo,
-		TaskRef:        q.Get("task_ref"),
-		ThreadID:       threadID,
-		Priority:       q.Get("priority"),
-		Query:          q.Get("q"),
-		SinceUnix:      sinceUnix,
-		IncludeExpired: includeExpired,
-		PreserveRoot:   preserveRoot,
-		Offset:         offset,
-		Limit:          limit,
+		AgentID:         agentID,
+		Sender:          strings.TrimSpace(q.Get("sender")),
+		Participant:     strings.TrimSpace(q.Get("participant")),
+		BroadcastOnly:   parseTruthyQueryParam(q.Get("broadcast")),
+		Repo:            repoParam,
+		RepoEmptyOnly:   noRepo,
+		TaskRef:         q.Get("task_ref"),
+		ThreadID:        threadID,
+		Priority:        q.Get("priority"),
+		Query:           q.Get("q"),
+		SinceUnix:       sinceUnix,
+		IncludeExpired:  includeExpired,
+		PreserveRoot:    preserveRoot,
+		BeforeCreatedAt: beforeCreatedAt,
+		BeforeID:        beforeID,
+		Offset:          offset,
+		Limit:           limit,
 	}
 	if discoverRepos {
 		if threadID == "" {
@@ -3083,8 +3103,8 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "discover_repos cannot be combined with repo or no_repo"})
 			return
 		}
-		if offset > 0 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "offset is not supported with discover_repos=true"})
+		if offset > 0 || beforeCreatedAt > 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "offset and before_created_at are not supported with discover_repos=true"})
 			return
 		}
 	}
@@ -3134,8 +3154,25 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		if includeTotal && complete {
 			resp["total"] = page.Total
 		}
-	} else if includeTotal {
-		resp["total"] = page.Total
+	} else {
+		if includeTotal {
+			resp["total"] = page.Total
+		}
+		if page.HasMore && len(msgs) > 0 {
+			// Emit a filter-preserving keyset continuation cursor from the oldest
+			// non-root row on this page so callers can always advance past deep
+			// offset budgets in a single pass (offset=0&before_created_at=...&before_id=...).
+			for i := len(msgs) - 1; i >= 0; i-- {
+				if preserveRoot && threadID != "" && strings.EqualFold(strings.TrimSpace(msgs[i].ID), threadID) {
+					continue
+				}
+				if msgs[i].CreatedAt > 0 {
+					resp["next_before_created_at"] = msgs[i].CreatedAt
+					resp["next_before_id"] = msgs[i].ID
+				}
+				break
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

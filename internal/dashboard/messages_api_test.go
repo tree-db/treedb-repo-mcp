@@ -718,6 +718,11 @@ func TestMessagesAPI_DiscoverReposSingleRequestAndValidation(t *testing.T) {
 		"/api/messages?thread_id=api-disc-th&discover_repos=true&task_ref=pr:1",
 		"/api/messages?thread_id=api-disc-th&discover_repos=true&priority=urgent",
 		"/api/messages?thread_id=api-disc-th&discover_repos=true&q=alpha",
+		"/api/messages?thread_id=api-disc-th&discover_repos=true&before_created_at=100",
+		"/api/messages?before_created_at=notanint",
+		"/api/messages?before_created_at=0",
+		"/api/messages?before_id=msg-1",
+		"/api/messages?agent_id=bob&inbox=true&before_created_at=100",
 	}
 	for _, u := range badURLs {
 		rBad := httptest.NewRecorder()
@@ -725,5 +730,42 @@ func TestMessagesAPI_DiscoverReposSingleRequestAndValidation(t *testing.T) {
 		if rBad.Code != http.StatusBadRequest {
 			t.Fatalf("GET %s status=%d body=%s, want 400", u, rBad.Code, rBad.Body.String())
 		}
+	}
+
+	// 4. Filter-preserving keyset continuation cursor (next_before_created_at / next_before_id)
+	// walks every page of a filtered query at offset=0 without losing rows or duplicating.
+	var seenIDs []string
+	nextURL := "/api/messages?repo=org/alpha&include_expired=true&limit=2"
+	for pageNum := 0; pageNum < 5; pageNum++ {
+		recPg := httptest.NewRecorder()
+		h.ServeHTTP(recPg, httptest.NewRequest(http.MethodGet, nextURL, nil))
+		if recPg.Code != http.StatusOK {
+			t.Fatalf("cursor page %d (%s) status=%d body=%s", pageNum, nextURL, recPg.Code, recPg.Body.String())
+		}
+		var pg struct {
+			Messages            []coord.MessageRecord `json:"messages"`
+			HasMore             bool                  `json:"has_more"`
+			NextBeforeCreatedAt int64                 `json:"next_before_created_at"`
+			NextBeforeID        string                `json:"next_before_id"`
+		}
+		if err := json.Unmarshal(recPg.Body.Bytes(), &pg); err != nil {
+			t.Fatalf("decode cursor page %d: %v", pageNum, err)
+		}
+		for _, m := range pg.Messages {
+			seenIDs = append(seenIDs, m.ID)
+		}
+		if !pg.HasMore {
+			if pg.NextBeforeCreatedAt != 0 || pg.NextBeforeID != "" {
+				t.Fatalf("final page should omit next_before_* cursor, got (%d, %q)", pg.NextBeforeCreatedAt, pg.NextBeforeID)
+			}
+			break
+		}
+		if pg.NextBeforeCreatedAt <= 0 || pg.NextBeforeID == "" {
+			t.Fatalf("has_more=true page %d missing next_before_* cursor: %+v", pageNum, pg)
+		}
+		nextURL = fmt.Sprintf("/api/messages?repo=org/alpha&include_expired=true&limit=2&before_created_at=%d&before_id=%s", pg.NextBeforeCreatedAt, pg.NextBeforeID)
+	}
+	if len(seenIDs) != 4 {
+		t.Fatalf("keyset cursor walked %d org/alpha messages (%v), want 4", len(seenIDs), seenIDs)
 	}
 }

@@ -417,7 +417,7 @@ test('scopes thread history cache by repository and refreshes open thread on boa
     .mockResolvedValueOnce({ messages: [message('rel-b', { thread_id: 'release', repo: 'org/b', from_agent_id: 'agent-b', body: 'Repo B release' })] });
 
   await show(answer([]), { repo: 'org/a', params: { thread_id: 'release' } });
-  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fa&include_expired=true&preserve_root=true&limit=200');
+  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fa&include_total=false&include_expired=true&preserve_root=true&limit=200');
   expect($('#msgBetaThread').textContent).toContain('Repo A release');
 
   // Board-local Refresh button refetches active thread history alongside feed.
@@ -428,7 +428,7 @@ test('scopes thread history cache by repository and refreshes open thread on boa
 
   // Switching repo scope fetches org/b's thread instead of reusing org/a's cache.
   await show(answer([]), { repo: 'org/b', params: { thread_id: 'release' } });
-  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fb&include_expired=true&preserve_root=true&limit=200');
+  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fb&include_total=false&include_expired=true&preserve_root=true&limit=200');
   expect($('#msgBetaThread').textContent).toContain('Repo B release');
   expect($('#msgBetaThread').textContent).not.toContain('Repo A');
 });
@@ -543,7 +543,7 @@ test('opens pinned thread in its own repo without showing another repo thread wh
 
   $('[data-saved-thread="release"]').click();
   await tick();
-  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fb&include_expired=true&preserve_root=true&limit=200');
+  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fb&include_total=false&include_expired=true&preserve_root=true&limit=200');
   expect($('#msgBetaThread').textContent).not.toContain('Wrong repo body');
 
   resolveHistory({ messages: [] });
@@ -856,7 +856,7 @@ test('resolves #all and #broadcasts repository aliases before synthetic channels
   $('[data-open-thread="t-hash-all"]').click();
   await tick();
   expect(api.get).toHaveBeenCalledWith(
-    '/api/messages?thread_id=t-hash-all&repo=org%2Fspecial&include_expired=true&preserve_root=true&limit=200',
+    '/api/messages?thread_id=t-hash-all&repo=org%2Fspecial&include_total=false&include_expired=true&preserve_root=true&limit=200',
   );
   expect($('#msgBetaThread button[aria-pressed]').getAttribute('aria-pressed')).toBe('true');
 
@@ -899,7 +899,7 @@ test('resolves #all and #broadcasts repository aliases before synthetic channels
   broadcastBtn.click();
   await tick();
   expect(api.get).toHaveBeenCalledWith(
-    '/api/messages?thread_id=shared-id&no_repo=true&include_expired=true&preserve_root=true&limit=200',
+    '/api/messages?thread_id=shared-id&no_repo=true&include_total=false&include_expired=true&preserve_root=true&limit=200',
   );
 });
 
@@ -927,7 +927,7 @@ test('keeps explicit empty-repo pins out of repository threads and opens them wi
   $('[data-saved-thread="release"]').click();
   await tick();
   expect(api.get).toHaveBeenCalledWith(
-    '/api/messages?thread_id=release&no_repo=true&include_expired=true&preserve_root=true&limit=200',
+    '/api/messages?thread_id=release&no_repo=true&include_total=false&include_expired=true&preserve_root=true&limit=200',
   );
   expect($('#msgBetaThread').textContent).toContain('Fleet broadcast body');
   expect($('#msgBetaThread').textContent).not.toContain('Wrong repo body');
@@ -1152,7 +1152,7 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   await tick();
   await tick();
   expect(api.get).toHaveBeenLastCalledWith(
-    '/api/messages?thread_id=unique-empty&no_repo=true&include_expired=true&preserve_root=true&limit=200',
+    '/api/messages?thread_id=unique-empty&no_repo=true&include_total=false&include_expired=true&preserve_root=true&limit=200',
   );
   const lastPost = api.post.mock.calls.at(-1)?.[1] as Record<string, unknown>;
   expect(lastPost.body).toBe('Reply meant for empty repo');
@@ -1202,7 +1202,7 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   $('[data-choose-repo="org/b"]').click();
   await tick();
   expect(api.get).toHaveBeenLastCalledWith(
-    '/api/messages?thread_id=multi-page-th&repo=org%2Fb&include_expired=true&preserve_root=true&limit=200',
+    '/api/messages?thread_id=multi-page-th&repo=org%2Fb&include_total=false&include_expired=true&preserve_root=true&limit=200',
   );
   expect($('#msgBetaThreadReplyForm')).toBeTruthy();
   expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(false);
@@ -1847,5 +1847,135 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   });
   await vi.waitFor(() => {
     expect($('#msgBetaThread').textContent).toContain('Fresh owner-two');
+  });
+
+  // 21. In-flight reply POST started under an alias MUST NOT clear an independent draft
+  // typed under a DIFFERENT owner even if overview remaps the alias and both drafts have
+  // identical body text!
+  api.get.mockReset();
+  api.get.mockResolvedValue({
+    messages: [message('iso-1', { thread_id: 'remap-post-th', repo: 'org/owner-one', from_agent_id: 'agent-one', body: 'Owner One', created_at: NOW - 20 })],
+    has_more: false,
+  });
+  let resolveRemapPost!: (v: unknown) => void;
+  api.post.mockReset();
+  api.post.mockImplementationOnce(() => new Promise((res) => { resolveRemapPost = res; }));
+  api.batch.mockResolvedValue(answer([]));
+  await show(answer([]), { overview: ownerOneOverview, repo: 'shared/alias', params: { thread_id: 'remap-post-th' } });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+  });
+  await setVal('msgBetaReplyBody', 'Identical body text');
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+
+  // While POST is in flight, overview remaps shared/alias to owner-two -> remounts panel cleanly.
+  api.get.mockResolvedValue({
+    messages: [message('iso-2', { thread_id: 'remap-post-th', repo: 'org/owner-two', from_agent_id: 'agent-two', body: 'Owner Two', created_at: NOW - 5 })],
+    has_more: false,
+  });
+  await show(answer([]), { overview: ownerTwoOverview, repo: 'shared/alias', params: { thread_id: 'remap-post-th' } });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Owner Two');
+  });
+  // User independently types the exact same text in owner-two!
+  await setVal('msgBetaReplyBody', 'Identical body text');
+  resolveRemapPost({ delivery_mode: 'queued' });
+  await tick();
+  await tick();
+  // Owner-two's independent draft MUST NOT be cleared by owner-one's completing POST!
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Identical body text');
+
+  // 22. Incomplete empty discovery (0 messages, repo_discovery_complete: false) MUST show
+  // an incomplete-discovery notice with Retry rather than claiming "Thread not found".
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [],
+    repo_samples: [],
+    repo_discovery_complete: false,
+    has_more: true,
+  });
+  await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'capped-empty-th' } });
+  await vi.waitFor(() => {
+    expect($('[data-discovery-incomplete]')).toBeTruthy();
+  });
+  expect($('#msgBetaThread').textContent).not.toContain('Thread not found');
+
+  // 23. Adding a new alias to an open scoped repository refetches scoped thread history
+  // (with include_total=false) to surface older alias-stored replies while keeping drafts.
+  const baseAliasOverview = {
+    repos_list: [
+      { name: 'org/a', github_repo: 'org/a', aliases: [], lookup_keys: ['org/a'] },
+    ],
+  };
+  const addedAliasOverview = {
+    repos_list: [
+      { name: 'org/a', github_repo: 'org/a', aliases: ['legacy/old-a'], lookup_keys: ['org/a', 'legacy/old-a'] },
+    ],
+  };
+  api.get.mockReset();
+  api.get
+    .mockResolvedValueOnce({
+      messages: [message('alr-1', { thread_id: 'alias-refetch-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Canonical reply only', created_at: NOW - 10 })],
+      has_more: false,
+    })
+    .mockResolvedValueOnce({
+      messages: [
+        message('alr-1', { thread_id: 'alias-refetch-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Canonical reply only', created_at: NOW - 10 }),
+        message('alr-old', { thread_id: 'alias-refetch-th', repo: 'legacy/old-a', from_agent_id: 'agent-old', body: 'Older alias reply recovered', created_at: NOW - 400 }),
+      ],
+      has_more: false,
+    });
+  await show(answer([]), { overview: baseAliasOverview, repo: 'org/a', params: { thread_id: 'alias-refetch-th' } });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Canonical reply only');
+  });
+  await setVal('msgBetaReplyBody', 'Keep my draft across alias expansion');
+  await show(answer([]), { overview: addedAliasOverview, repo: 'org/a', params: { thread_id: 'alias-refetch-th' } });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Older alias reply recovered');
+  });
+  expect(api.get).toHaveBeenCalledTimes(2);
+  expect(api.get).toHaveBeenLastCalledWith(
+    '/api/messages?thread_id=alias-refetch-th&repo=org%2Fa&include_total=false&include_expired=true&preserve_root=true&limit=200',
+  );
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Keep my draft across alias expansion');
+
+  // 24. Confirmed saved pin stays bound to its original repository identity: if owner-one
+  // disappears and owner-two claims owner-one's name as an alias, owner-one's saved pin is
+  // NOT silently rewritten to owner-two, does NOT merge with owner-two's pin, and requires
+  // explicit confirmation via fleet-wide discovery when clicked!
+  at({ overview: ownerOneOverview, repo: '', params: {} });
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([
+    { id: 'pin-takeover-th', subject: 'Owner One Pin', repo: 'org/owner-one', repoConfirmed: true, channel: 'org/owner-one', replyCount: 2, lastAt: NOW - 20 },
+    { id: 'pin-takeover-th', subject: 'Owner Two Pin', repo: 'org/owner-two', repoConfirmed: true, channel: 'org/owner-two', replyCount: 1, lastAt: NOW - 5 },
+  ]));
+  page.mount(t.frame);
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [
+      message('pt-1', { thread_id: 'pin-takeover-th', repo: 'org/owner-two', from_agent_id: 'agent-two', body: 'Owner Two Body', created_at: NOW - 5 }),
+    ],
+    repo_samples: [
+      message('pt-1', { thread_id: 'pin-takeover-th', repo: 'org/owner-two', from_agent_id: 'agent-two', body: 'Owner Two Body', created_at: NOW - 5 }),
+    ],
+    repo_discovery_complete: true,
+    has_more: false,
+  });
+  await show(answer([]), { overview: takeoverOverview, repo: '', params: {} });
+  // Both pins MUST stay distinct (never merged into 1 pin or rewritten to org/owner-two)!
+  const takeoverPins = $$('[data-saved-thread="pin-takeover-th"]');
+  expect(takeoverPins).toHaveLength(2);
+  const storedTakeoverPins = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(storedTakeoverPins.some((p: any) => p.subject === 'Owner One Pin' && p.repo === 'org/owner-one')).toBe(true);
+  expect(storedTakeoverPins.some((p: any) => p.subject === 'Owner Two Pin' && p.repo === 'org/owner-two')).toBe(true);
+  // Clicking the orphaned Owner One pin runs fleet-wide discovery (NOT scoped directly to org/owner-two).
+  const ownerOnePinBtn = takeoverPins.find((b) => (b.textContent || '').includes('Owner One Pin'))!;
+  ownerOnePinBtn.click();
+  await vi.waitFor(() => {
+    expect(api.get).toHaveBeenCalledWith(
+      '/api/messages?thread_id=pin-takeover-th&discover_repos=true&include_total=false&include_expired=true&preserve_root=true&limit=200',
+    );
   });
 });

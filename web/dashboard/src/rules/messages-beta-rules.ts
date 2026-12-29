@@ -73,6 +73,7 @@ export interface PinnedThreadMeta {
   id: string;
   subject: string;
   repo?: string;
+  repoConfirmed?: boolean;
   channel: string;
   replyCount: number;
   lastAt: number;
@@ -230,6 +231,53 @@ export function mountedRepoKeys(overview: any): Set<string> {
     }
   }
   return keys;
+}
+
+// Returns strictly the canonical repository identities (github_repo || name) mounted
+// in overview, excluding aliases/lookup_keys so an alias claimed by another repository
+// is never mistaken for the original canonical owner still being mounted.
+export function canonicalRepoNames(overview: any): Set<string> {
+  const names = new Set<string>();
+  const reposList = overview?.repos_list;
+  if (!Array.isArray(reposList)) return names;
+  for (const r of reposList) {
+    if (!r || typeof r !== 'object') continue;
+    const canonical = String(r.github_repo || r.name || '').trim().toLowerCase();
+    if (canonical) names.add(canonical);
+  }
+  return names;
+}
+
+// Returns a deterministic signature of all alias/lookup keys belonging to the given
+// canonical repository in overview so scoped history fetches rerun when a repository's
+// alias membership changes without changing its canonical name.
+export function repoAliasSignatureFor(overview: any, repo: string): string {
+  const target = String(repo || '').trim().toLowerCase();
+  if (!target) return '';
+  const reposList = overview?.repos_list;
+  if (!Array.isArray(reposList)) return '';
+  const members = new Set<string>();
+  for (const r of reposList) {
+    if (!r || typeof r !== 'object') continue;
+    const canonical = String(r.github_repo || r.name || '').trim().toLowerCase();
+    const name = String(r.name || '').trim().toLowerCase();
+    if (canonical !== target && name !== target) continue;
+    if (canonical) members.add(canonical);
+    if (name) members.add(name);
+    if (Array.isArray(r.aliases)) {
+      for (const a of r.aliases) {
+        const k = String(a || '').trim().toLowerCase();
+        if (k) members.add(k);
+      }
+    }
+    if (Array.isArray(r.lookup_keys)) {
+      for (const k of r.lookup_keys) {
+        const s = String(k || '').trim().toLowerCase();
+        if (s) members.add(s);
+      }
+    }
+  }
+  return [...members].sort().join(',');
 }
 
 export function buildChannels(
@@ -788,6 +836,7 @@ export function loadPinnedMap(): Map<string, PinnedThreadMeta> {
           lastAt: Number.isFinite(Number(m.lastAt)) ? Number(m.lastAt) : 0,
         };
         if (hasExplicitRepo) meta.repo = repo;
+        if (m.repoConfirmed === true) meta.repoConfirmed = true;
         put(key, meta);
       }
     }

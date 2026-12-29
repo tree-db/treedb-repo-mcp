@@ -3705,13 +3705,10 @@ func TestListMessagesFeed_IndexedReadAndScanErrorsPropagateAndFullScanSkipsCorru
 	roSvc.SetNowFunc(func() time.Time { return time.Unix(baseTS+100, 0).UTC() })
 
 	// Inject corrupt TD1D bytes for middle row ro-msg-2 before full-scan materialization.
-	doccodec.SetForEachRawTransformForTest(func(id, raw []byte) []byte {
-		if bytes.Equal(id, []byte("ro-msg-2")) {
-			return []byte("TD1D\xff\xff\xff\xff")
-		}
-		return raw
-	})
-	defer doccodec.SetForEachRawTransformForTest(nil)
+	roSvc.testCorruptTemplatePayload = func(id []byte) bool {
+		return bytes.Equal(id, []byte("ro-msg-2"))
+	}
+	defer func() { roSvc.testCorruptTemplatePayload = nil }()
 
 	roFeed, err := roSvc.ListMessagesFeed(ctx, MessageListOptions{IncludeExpired: true, Limit: 10})
 	if err != nil {
@@ -4036,16 +4033,15 @@ func TestDiscoverThreadMessages_SinglePassRepoSamplesCapsAndCorruption(t *testin
 	roSvc.SetNowFunc(func() time.Time { return base.Add(time.Minute) })
 	roSvc.SetThreadDiscoveryCapsForTest(3, 64)
 	rawVisited := 0
-	doccodec.SetForEachRawTransformForTest(func(_ []byte, raw []byte) []byte {
+	roSvc.testOnFallbackRawRow = func() {
 		rawVisited++
-		return raw
-	})
+	}
 	roDisc, err := roSvc.DiscoverThreadMessages(ctx, MessageListOptions{
 		ThreadID:       "target-tail-thread",
 		IncludeExpired: true,
 		Limit:          10,
 	})
-	doccodec.SetForEachRawTransformForTest(nil)
+	roSvc.testOnFallbackRawRow = nil
 	roSvc.Close()
 	_ = roMgr.Close()
 	_ = roClose()
@@ -4088,5 +4084,103 @@ func TestDiscoverThreadMessages_SinglePassRepoSamplesCapsAndCorruption(t *testin
 	}
 	if rwDisc.RepoDiscoveryComplete == nil || *rwDisc.RepoDiscoveryComplete {
 		t.Fatalf("expected RepoDiscoveryComplete=false after incomplete backfill, got %v", rwDisc.RepoDiscoveryComplete)
+	}
+}
+
+func TestListMessagesPage_PartialFinalPageFitsBudgetAndKeysetCursorContinuesPastBudget(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 18, 0, 0, 0, time.UTC)
+
+	// Insert 8 non-monotonic legacy IDs (ID order reverses CreatedAt order) under repo
+	// "tree-db/cursor" so non-monotonic heap passes are exercised with windowCap=2.
+	for i := 0; i < 8; i++ {
+		id := fmt.Sprintf("nm-%02d", 7-i) // nm-07 oldest .. nm-00 newest (reversed vs CreatedAt)
+		ts := base.Add(time.Duration(i*10) * time.Second).Unix()
+		rec := MessageRecord{
+			ID:          id,
+			FromAgentID: "alice",
+			FromLower:   "alice",
+			ToAgentID:   "bob",
+			ToLower:     "bob",
+			Repo:        "tree-db/cursor",
+			RepoLower:   "tree-db/cursor",
+			Body:        fmt.Sprintf("msg-%d", i),
+			Priority:    "normal",
+			CreatedAt:   ts,
+			ExpiresAt:   ts + 86400,
+		}
+		raw, err := jsoncodec.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", id, err)
+		}
+		if _, err := doccodec.InsertJSON(svc.msgCol, []byte(id), raw); err != nil {
+			t.Fatalf("InsertJSON %s: %v", id, err)
+		}
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(5 * time.Minute) })
+	// Disable time-ordered fallback and set windowCap=2 (max 4 passes = 8 rows).
+	svc.testMaxTimeOrderSelectorIDs = 1
+	svc.testSelectionWindowCap = 2
+
+	// 1. Final partial page with offset=7, limit=2, windowCap=2 over 8 rows:
+	// offset+limit=9 would estimate ceil(9/2)=5 passes (>4) and fail, but
+	// min(offset+limit, nonRootTotal)=8 fits in exactly 4 heap passes and MUST succeed!
+	pgPartial, err := svc.ListMessagesPage(ctx, MessageListOptions{
+		Repo:           "tree-db/cursor",
+		IncludeExpired: true,
+		Offset:         7,
+		Limit:          2,
+	})
+	if err != nil {
+		t.Fatalf("final partial page within budget failed: %v", err)
+	}
+	if pgPartial.Total != 8 || pgPartial.HasMore || len(pgPartial.Messages) != 1 || pgPartial.Messages[0].ID != "nm-07" {
+		t.Fatalf("partial final page = %+v, want [nm-07] total=8 has_more=false", pgPartial)
+	}
+
+	// 2. With windowCap=1 and limit=1 (max 4 passes = 4 rows), offset=5 exceeds the offset budget,
+	// while filter-preserving keyset cursor pagination (offset=0 + BeforeCreatedAt/BeforeID)
+	// reaches ALL 8 rows in 1 pass per page without hitting ErrDeepOffsetBudgetExceeded!
+	svc.testSelectionWindowCap = 1
+	if _, err := svc.ListMessagesPage(ctx, MessageListOptions{
+		Repo:           "tree-db/cursor",
+		IncludeExpired: true,
+		Offset:         5,
+		Limit:          1,
+	}); !errors.Is(err, ErrDeepOffsetBudgetExceeded) {
+		t.Fatalf("offset=5 limit=1 windowCap=1 err = %v, want ErrDeepOffsetBudgetExceeded", err)
+	}
+
+	var walked []string
+	var cursorTS int64
+	var cursorID string
+	for {
+		pg, err := svc.ListMessagesPage(ctx, MessageListOptions{
+			Repo:            "tree-db/cursor",
+			IncludeExpired:  true,
+			BeforeCreatedAt: cursorTS,
+			BeforeID:        cursorID,
+			Offset:          0,
+			Limit:           2,
+		})
+		if err != nil {
+			t.Fatalf("cursor page after (%d,%q): %v", cursorTS, cursorID, err)
+		}
+		for _, m := range pg.Messages {
+			walked = append(walked, m.ID)
+		}
+		if !pg.HasMore || len(pg.Messages) == 0 {
+			break
+		}
+		last := pg.Messages[len(pg.Messages)-1]
+		cursorTS = last.CreatedAt
+		cursorID = last.ID
+	}
+	wantOrder := []string{"nm-00", "nm-01", "nm-02", "nm-03", "nm-04", "nm-05", "nm-06", "nm-07"}
+	if !reflect.DeepEqual(walked, wantOrder) {
+		t.Fatalf("cursor-walked IDs = %v, want %v", walked, wantOrder)
 	}
 }

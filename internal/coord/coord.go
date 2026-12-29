@@ -143,6 +143,8 @@ type MessageListOptions struct {
 	IncludeExpired       bool
 	ExcludeSessionPinned bool
 	PreserveRoot         bool
+	BeforeCreatedAt      int64
+	BeforeID             string
 	Offset               int
 	Limit                int
 }
@@ -472,6 +474,7 @@ type Service struct {
 	testSelectionWindowCap      int
 	testDiscoverMaxScanRows     int
 	testDiscoverMaxRepos        int
+	testOnFallbackRawRow        func()
 }
 
 // OpenOnManager attaches the coordination collections to an existing TreeDB CollectionManager.
@@ -1151,46 +1154,103 @@ func pathSlicesOverlap(a, b []string) bool {
 }
 
 func forEachDoc(col *collections.Collection, fn func(id, doc []byte) error) error {
-	return forEachDocWithMaterializePolicy(col, nil, fn)
-}
-
-func forEachDocWithMaterializePolicy(
-	col *collections.Collection,
-	onMaterializeErr func(id []byte, err error) error,
-	fn func(id, doc []byte) error,
-) error {
-	_, err := forEachDocBoundedWithMaterializePolicy(col, 0, onMaterializeErr, fn)
+	var err error
+	for attempt := 0; attempt < 16; attempt++ {
+		emitted := false
+		err = doccodec.ForEachJSON(col, 4096, func(id, doc []byte) error {
+			emitted = true
+			return fn(id, doc)
+		})
+		if err == nil || emitted || !isRetriableRootPublishErr(err) {
+			return err
+		}
+		time.Sleep(time.Duration(1<<min(attempt, 6)) * time.Microsecond)
+	}
 	return err
 }
 
-func forEachDocBoundedWithMaterializePolicy(
-	col *collections.Collection,
+// scanMessageDocsLocked performs a message-specific full scan of s.msgCol using
+// ScanDocumentsAfterFunc + doccodec.Reader, charging every raw row against maxRows
+// (unlimited when <= 0) before TemplateV1 materialization and routing single-record
+// materialization errors to onMaterializeErr. Caller must hold s.mu.RLock().
+func (s *Service) scanMessageDocsLocked(
+	ctx context.Context,
 	maxRows int,
 	onMaterializeErr func(id []byte, err error) error,
 	fn func(id, doc []byte) error,
 ) (bool, error) {
-	var (
-		truncated bool
-		err       error
-	)
+	if s.msgCol == nil {
+		return false, nil
+	}
+	pageSize := 4096
+	if maxRows > 0 && pageSize > maxRows+1 {
+		pageSize = maxRows + 1
+	}
+	var err error
 	for attempt := 0; attempt < 16; attempt++ {
 		emitted := false
-		truncated, err = doccodec.ForEachJSONBounded(col, 4096, maxRows, func(id []byte, mErr error) error {
-			emitted = true
-			if onMaterializeErr != nil {
-				return onMaterializeErr(id, mErr)
+		seen := 0
+		truncated := false
+		err = func() error {
+			reader, rErr := doccodec.NewReader(s.msgCol)
+			if rErr != nil {
+				return rErr
 			}
-			return mErr
-		}, func(id, doc []byte) error {
-			emitted = true
-			return fn(id, doc)
-		})
+			defer reader.Close()
+			var afterID []byte
+			for {
+				var lastID []byte
+				more, sErr := s.msgCol.ScanDocumentsAfterFunc(afterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
+					if cErr := ctx.Err(); cErr != nil {
+						return false, cErr
+					}
+					if maxRows > 0 && seen >= maxRows {
+						truncated = true
+						return false, errStopThreadDiscover
+					}
+					seen++
+					emitted = true
+					if s.testOnFallbackRawRow != nil {
+						s.testOnFallbackRawRow()
+					}
+					lastID = append(lastID[:0], rec.ID...)
+					rawDoc := rec.Document
+					if s.testCorruptTemplatePayload != nil && s.testCorruptTemplatePayload(rec.ID) {
+						rawDoc = []byte("TD1D\xff\xff\xff\xff")
+					}
+					doc, mErr := reader.JSON(rawDoc)
+					if mErr != nil {
+						if onMaterializeErr != nil {
+							if hErr := onMaterializeErr(rec.ID, mErr); hErr != nil {
+								return false, hErr
+							}
+							return true, nil
+						}
+						return false, mErr
+					}
+					if fErr := fn(rec.ID, doc); fErr != nil {
+						return false, fErr
+					}
+					return true, nil
+				})
+				if errors.Is(sErr, errStopThreadDiscover) {
+					return nil
+				}
+				if sErr != nil {
+					return sErr
+				}
+				if !more || len(lastID) == 0 {
+					return nil
+				}
+				afterID = append(afterID[:0], lastID...)
+			}
+		}()
 		if err == nil || emitted || !isRetriableRootPublishErr(err) {
 			return truncated, err
 		}
 		time.Sleep(time.Duration(1<<min(attempt, 6)) * time.Microsecond)
 	}
-	return truncated, err
+	return false, err
 }
 
 func retryBackoff(attempt int) time.Duration {
@@ -2790,8 +2850,11 @@ func selectPageFromIDStream(
 
 	// Deep non-monotonic offset: prefer constant-pass time-ordered scan on the same pinned
 	// read view (preserving secondary-index selector exclusions before decoding) when
-	// repeated upper-bound heap windows would take more than 2 passes.
-	neededHeapPasses := (nonRootOffset + limit + windowCap - 1) / windowCap
+	// repeated upper-bound heap windows would take more than 2 passes. Base the estimate
+	// on actual remaining matches (min(nonRootOffset+limit, nonRootTotal)) so final partial
+	// pages that fit the budget are not over-rejected.
+	targetEnd := min(nonRootOffset+limit, nonRootTotal)
+	neededHeapPasses := (targetEnd + windowCap - 1) / windowCap
 	if tryTimeOrdered != nil && neededHeapPasses > 2 {
 		if tPage, ok, tErr := tryTimeOrdered(nonRootTotal, hasRoot); ok {
 			return tPage, true, tErr
@@ -2932,6 +2995,7 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 	selectors []messageIndexSelector,
 	hasCreatedAtIdx bool,
 	lower collections.IndexRangeBound,
+	upperMaxCreatedAt int64,
 	nowUnix int64,
 	offset, limit int,
 	preserveRootID string,
@@ -3222,7 +3286,7 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 	// past MaxMessageTTLSec for older non-expiring rows.
 	if !needTotal && offset == 0 && limit > 0 && preserveRootID == "" {
 		page, ok, scanErr := s.scanCreatedAtRecentSliceOnReadView(
-			ctx, view, lower, nowUnix, limit, checkHasMore, readAndMatch,
+			ctx, view, lower, upperMaxCreatedAt, nowUnix, limit, checkHasMore, readAndMatch,
 		)
 		if !ok {
 			return MessageListPage{}, nil, false, nil
@@ -3248,6 +3312,7 @@ func (s *Service) scanCreatedAtRecentSliceOnReadView(
 	ctx context.Context,
 	view *collections.CollectionReadView,
 	lower collections.IndexRangeBound,
+	upperMaxCreatedAt int64,
 	nowUnix int64,
 	limit int,
 	checkHasMore bool,
@@ -3260,11 +3325,15 @@ func (s *Service) scanCreatedAtRecentSliceOnReadView(
 	if checkHasMore {
 		target = limit + 1
 	}
+	anchor := nowUnix
+	if upperMaxCreatedAt > 0 && upperMaxCreatedAt < anchor {
+		anchor = upperMaxCreatedAt
+	}
 	cutoffs := [...]int64{
-		nowUnix - 3600,
-		nowUnix - 86400,
-		nowUnix - 7*86400,
-		nowUnix - MaxMessageTTLSec,
+		anchor - 3600,
+		anchor - 86400,
+		anchor - 7*86400,
+		anchor - MaxMessageTTLSec,
 	}
 	var minVal int64
 	hasLower := false
@@ -3282,7 +3351,9 @@ func (s *Service) scanCreatedAtRecentSliceOnReadView(
 			return MessageListPage{}, true, err
 		}
 		upper := collections.IndexRangeBound{Unbounded: true}
-		if i > 0 {
+		if i == 0 && upperMaxCreatedAt > 0 {
+			upper = collections.IndexRangeBound{Value: upperMaxCreatedAt, Inclusive: true}
+		} else if i > 0 {
 			upper = collections.IndexRangeBound{Value: prevLower, Inclusive: false}
 		}
 		var wLower collections.IndexRangeBound
@@ -3908,6 +3979,7 @@ func (s *Service) listMessagesPageWithOptions(ctx context.Context, opts MessageL
 	}
 	nowUnix := s.now().Unix()
 
+	beforeID := strings.TrimSpace(opts.BeforeID)
 	matches := func(rec MessageRecord) bool {
 		if opts.ExcludeSessionPinned && strings.TrimSpace(rec.ToSessionID) != "" {
 			return false
@@ -3917,6 +3989,14 @@ func (s *Service) listMessagesPageWithOptions(ctx context.Context, opts MessageL
 		}
 		if opts.SinceUnix > 0 && rec.CreatedAt < opts.SinceUnix {
 			return false
+		}
+		if opts.BeforeCreatedAt > 0 {
+			if rec.CreatedAt > opts.BeforeCreatedAt {
+				return false
+			}
+			if rec.CreatedAt == opts.BeforeCreatedAt && (beforeID == "" || rec.ID >= beforeID) {
+				return false
+			}
 		}
 		if agentLower != "" &&
 			strings.ToLower(strings.TrimSpace(rec.FromAgentID)) != agentLower &&
@@ -4058,7 +4138,7 @@ func (s *Service) listMessagesPageWithOptions(ctx context.Context, opts MessageL
 			lower = collections.IndexRangeBound{Value: opts.SinceUnix, Inclusive: true}
 		}
 		page, usedIdx, handled, err := s.queryMessagesPageOnReadViewLocked(
-			ctx, selectors, hasCreatedAtIdx, lower, nowUnix, offset, limit, preserveRootID, strictStoreErr, strictRecordDecode, needTotal, checkHasMore, matches,
+			ctx, selectors, hasCreatedAtIdx, lower, opts.BeforeCreatedAt, nowUnix, offset, limit, preserveRootID, strictStoreErr, strictRecordDecode, needTotal, checkHasMore, matches,
 		)
 		if handled {
 			if len(usedIdx) > 0 {
@@ -4086,7 +4166,7 @@ func (s *Service) listMessagesPageWithOptions(ctx context.Context, opts MessageL
 		}
 		return nil
 	}
-	scanErr := forEachDocWithMaterializePolicy(s.msgCol, onMatErr, func(id, doc []byte) error {
+	_, scanErr := s.scanMessageDocsLocked(ctx, 0, onMatErr, func(id, doc []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -4142,8 +4222,8 @@ func (s *Service) DiscoverThreadMessages(ctx context.Context, opts MessageListOp
 	if threadLower == "" {
 		return MessageListPage{}, fmt.Errorf("%w: thread_id is required", ErrInvalidThreadDiscovery)
 	}
-	if opts.Offset != 0 {
-		return MessageListPage{}, fmt.Errorf("%w: offset must be 0", ErrInvalidThreadDiscovery)
+	if opts.Offset != 0 || opts.BeforeCreatedAt > 0 || strings.TrimSpace(opts.BeforeID) != "" {
+		return MessageListPage{}, fmt.Errorf("%w: offset and keyset cursor params cannot be combined with discovery", ErrInvalidThreadDiscovery)
 	}
 	if strings.TrimSpace(opts.Repo) != "" || opts.RepoEmptyOnly {
 		return MessageListPage{}, fmt.Errorf("%w: repo and no_repo cannot be combined with discovery", ErrInvalidThreadDiscovery)
@@ -4194,6 +4274,7 @@ func (s *Service) DiscoverThreadMessages(ctx context.Context, opts MessageListOp
 		maxRepos = s.testDiscoverMaxRepos
 	}
 
+	beforeID := strings.TrimSpace(opts.BeforeID)
 	matches := func(rec MessageRecord) bool {
 		if opts.ExcludeSessionPinned && strings.TrimSpace(rec.ToSessionID) != "" {
 			return false
@@ -4203,6 +4284,14 @@ func (s *Service) DiscoverThreadMessages(ctx context.Context, opts MessageListOp
 		}
 		if opts.SinceUnix > 0 && rec.CreatedAt < opts.SinceUnix {
 			return false
+		}
+		if opts.BeforeCreatedAt > 0 {
+			if rec.CreatedAt > opts.BeforeCreatedAt {
+				return false
+			}
+			if rec.CreatedAt == opts.BeforeCreatedAt && (beforeID == "" || rec.ID >= beforeID) {
+				return false
+			}
 		}
 		recThread := strings.ToLower(strings.TrimSpace(rec.ThreadID))
 		if recThread == "" {
@@ -4374,7 +4463,7 @@ func (s *Service) DiscoverThreadMessages(ctx context.Context, opts MessageListOp
 		}
 		// Enforce maxScanRows BEFORE materializing/decoding/filtering raw rows so an
 		// absent or rare thread on a read-only/unindexed store cannot scan unboundedly.
-		truncated, scanErr := forEachDocBoundedWithMaterializePolicy(s.msgCol, maxScanRows, onMatErr, func(_ []byte, doc []byte) error {
+		truncated, scanErr := s.scanMessageDocsLocked(ctx, maxScanRows, onMatErr, func(_ []byte, doc []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}

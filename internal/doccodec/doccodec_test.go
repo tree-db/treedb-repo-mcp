@@ -1,7 +1,6 @@
 package doccodec_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -417,107 +416,5 @@ func TestUpdateBatchJSONContext_RLSAtomicBatch(t *testing.T) {
 				t.Fatalf("expected context.Canceled on non-RLS path, got %v", err)
 			}
 		})
-	}
-}
-
-func TestForEachJSONWithMaterializeError_SkipsCorruptTemplateV1(t *testing.T) {
-	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, t.TempDir())
-	opts.BackgroundCheckpointInterval = -1
-	opts.BackgroundCheckpointIdleDuration = -1
-	opts.BackgroundIndexVacuumInterval = -1
-	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
-
-	backend, closeDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
-	if err != nil {
-		t.Fatalf("open backend: %v", err)
-	}
-	defer closeDB()
-
-	mgr := collections.NewCollectionManager(backend)
-	defer mgr.Close()
-
-	meta := &collections.CollectionMeta{
-		Name: "t1_corrupt_scan",
-		Options: collections.CollectionOptions{
-			DocumentFormat: collections.DocumentFormatTemplateV1,
-		},
-	}
-	if _, err := mgr.CreateCollection(meta); err != nil {
-		t.Fatalf("CreateCollection: %v", err)
-	}
-	col, err := mgr.OpenCollection("t1_corrupt_scan")
-	if err != nil {
-		t.Fatalf("OpenCollection: %v", err)
-	}
-
-	for _, id := range []string{"doc-1", "doc-2", "doc-3"} {
-		if _, err := doccodec.InsertJSON(col, []byte(id), []byte(`{"id":"`+id+`","body":"ok"}`)); err != nil {
-			t.Fatalf("InsertJSON(%s): %v", id, err)
-		}
-	}
-
-	// Inject corrupt TD1D bytes for doc-2 before TemplateV1 materialization.
-	doccodec.SetForEachRawTransformForTest(func(id, raw []byte) []byte {
-		if bytes.Equal(id, []byte("doc-2")) {
-			return []byte("TD1D\xff\xff\xff\xff")
-		}
-		return raw
-	})
-	defer doccodec.SetForEachRawTransformForTest(nil)
-
-	// Strict ForEachJSON aborts on the corrupt middle row.
-	if err := doccodec.ForEachJSON(col, 64, func(_, _ []byte) error { return nil }); err == nil {
-		t.Fatalf("expected strict ForEachJSON to fail on corrupt TemplateV1 row")
-	}
-
-	// Best-effort policy skips doc-2 and visits readable rows on both sides.
-	var seen, skipped []string
-	if err := doccodec.ForEachJSONWithMaterializeError(col, 64, func(id []byte, _ error) error {
-		skipped = append(skipped, string(id))
-		return nil
-	}, func(id, _ []byte) error {
-		seen = append(seen, string(id))
-		return nil
-	}); err != nil {
-		t.Fatalf("ForEachJSONWithMaterializeError skip policy: %v", err)
-	}
-	if len(skipped) != 1 || skipped[0] != "doc-2" {
-		t.Fatalf("skipped = %v, want [doc-2]", skipped)
-	}
-	if len(seen) != 2 || seen[0] != "doc-1" || seen[1] != "doc-3" {
-		t.Fatalf("seen = %v, want [doc-1 doc-3]", seen)
-	}
-
-	// Returning a sentinel error from onMaterializeErr aborts immediately with that error.
-	sentinel := errors.New("abort-on-corrupt")
-	if err := doccodec.ForEachJSONWithMaterializeError(col, 64, func(_ []byte, _ error) error {
-		return sentinel
-	}, func(_, _ []byte) error { return nil }); !errors.Is(err, sentinel) {
-		t.Fatalf("ForEachJSONWithMaterializeError abort err = %v, want %v", err, sentinel)
-	}
-
-	// ForEachJSONBounded charges every raw row (including corrupt doc-2) against maxRows
-	// BEFORE TemplateV1 materialization, returning truncated=true when row 3 exists.
-	var boundedSeen, boundedSkipped []string
-	truncated, err := doccodec.ForEachJSONBounded(col, 64, 2, func(id []byte, _ error) error {
-		boundedSkipped = append(boundedSkipped, string(id))
-		return nil
-	}, func(id, _ []byte) error {
-		boundedSeen = append(boundedSeen, string(id))
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("ForEachJSONBounded(maxRows=2): %v", err)
-	}
-	if !truncated {
-		t.Fatalf("expected truncated=true for maxRows=2 over 3 docs")
-	}
-	if len(boundedSeen) != 1 || boundedSeen[0] != "doc-1" || len(boundedSkipped) != 1 || boundedSkipped[0] != "doc-2" {
-		t.Fatalf("bounded(maxRows=2) seen=%v skipped=%v, want seen=[doc-1] skipped=[doc-2]", boundedSeen, boundedSkipped)
-	}
-	// Exact capacity (maxRows=3 over 3 docs) finishes with truncated=false.
-	truncated3, err := doccodec.ForEachJSONBounded(col, 64, 3, func(_ []byte, _ error) error { return nil }, func(_, _ []byte) error { return nil })
-	if err != nil || truncated3 {
-		t.Fatalf("ForEachJSONBounded(maxRows=3) truncated=%v err=%v, want false nil", truncated3, err)
 	}
 }

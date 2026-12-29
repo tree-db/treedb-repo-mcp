@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"sync/atomic"
 
 	"treedb.dev/collections"
 	"treedb.dev/collections/chunking"
@@ -516,92 +515,25 @@ func (r *Reader) GetIntoJSONContext(ctx context.Context, id, rawBuf []byte) (jso
 // ForEachJSON scans all documents in col in primary key order, invoking fn with
 // materialized JSON bytes. The jsonDoc slice is reused across iterations.
 func ForEachJSON(col *collections.Collection, pageSize int, fn func(id, jsonDoc []byte) error) error {
-	return ForEachJSONWithMaterializeError(col, pageSize, nil, fn)
-}
-
-var testForEachRawTransform atomic.Pointer[func(id, raw []byte) []byte]
-
-// SetForEachRawTransformForTest installs a test-only transform applied to raw
-// stored document bytes immediately before TemplateV1 materialization inside
-// ForEachJSONWithMaterializeError. Pass nil to clear.
-func SetForEachRawTransformForTest(fn func(id, raw []byte) []byte) {
-	if fn == nil {
-		testForEachRawTransform.Store(nil)
-		return
-	}
-	testForEachRawTransform.Store(&fn)
-}
-
-var errStopBoundedScan = errors.New("doccodec: bounded scan cap reached")
-
-// ForEachJSONWithMaterializeError scans all documents in col in primary key
-// order, invoking fn with materialized JSON bytes. When TemplateV1
-// materialization fails for a single document, onMaterializeErr (if non-nil)
-// decides whether to abort scanning (non-nil error) or skip that corrupt
-// document and continue (nil). Store scan errors and callback errors from fn
-// always propagate.
-func ForEachJSONWithMaterializeError(
-	col *collections.Collection,
-	pageSize int,
-	onMaterializeErr func(id []byte, err error) error,
-	fn func(id, jsonDoc []byte) error,
-) error {
-	_, err := ForEachJSONBounded(col, pageSize, 0, onMaterializeErr, fn)
-	return err
-}
-
-// ForEachJSONBounded scans up to maxRows raw documents in col in primary key
-// order (unlimited when maxRows <= 0), charging every raw row — including
-// corrupt and non-matching rows — against maxRows BEFORE TemplateV1
-// materialization. It returns truncated=true when col contains more than
-// maxRows documents. Store scan errors and callback errors from fn propagate.
-func ForEachJSONBounded(
-	col *collections.Collection,
-	pageSize, maxRows int,
-	onMaterializeErr func(id []byte, err error) error,
-	fn func(id, jsonDoc []byte) error,
-) (bool, error) {
 	if col == nil {
-		return false, nil
+		return nil
 	}
 	if pageSize <= 0 {
 		pageSize = 4096
 	}
-	if maxRows > 0 && pageSize > maxRows+1 {
-		pageSize = maxRows + 1
-	}
 	reader, err := NewReader(col)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer reader.Close()
 
-	var (
-		afterID   []byte
-		seen      int
-		truncated bool
-	)
+	var afterID []byte
 	for {
 		var lastID []byte
 		more, err := col.ScanDocumentsAfterFunc(afterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
-			if maxRows > 0 && seen >= maxRows {
-				truncated = true
-				return false, errStopBoundedScan
-			}
-			seen++
 			lastID = append(lastID[:0], rec.ID...)
-			rawDoc := rec.Document
-			if hook := testForEachRawTransform.Load(); hook != nil && *hook != nil {
-				rawDoc = (*hook)(rec.ID, rawDoc)
-			}
-			doc, mErr := reader.JSON(rawDoc)
+			doc, mErr := reader.JSON(rec.Document)
 			if mErr != nil {
-				if onMaterializeErr != nil {
-					if handleErr := onMaterializeErr(rec.ID, mErr); handleErr != nil {
-						return false, handleErr
-					}
-					return true, nil
-				}
 				return false, mErr
 			}
 			if err := fn(rec.ID, doc); err != nil {
@@ -609,14 +541,11 @@ func ForEachJSONBounded(
 			}
 			return true, nil
 		})
-		if errors.Is(err, errStopBoundedScan) {
-			return true, nil
-		}
 		if err != nil {
-			return truncated, err
+			return err
 		}
 		if !more || len(lastID) == 0 {
-			return truncated, nil
+			return nil
 		}
 		afterID = append(afterID[:0], lastID...)
 	}
