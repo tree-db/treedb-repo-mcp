@@ -1903,3 +1903,346 @@ func newHelper(x int, strict bool) int {
 		}
 	})
 }
+
+func TestReviewContext_DefaultBaseRefResolvesMergeBaseOnDivergedMain(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+
+	writeMergeBaseFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Commit 1 (mergeBaseSHA): shared ancestor of feature branch and advancing main.
+	writeMergeBaseFile("core.go", `package demo
+
+func Compute(x int) int {
+	return x + 1
+}
+`)
+	writeMergeBaseFile("caller.go", `package demo
+
+func CallCompute(x int) int {
+	return Compute(x)
+}
+`)
+	writeMergeBaseFile("main_touched.go", `package demo
+
+func MainStable() int {
+	return 10
+}
+`)
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "merge base commit")
+	mergeBaseSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	// Feature PR branch off mergeBaseSHA: modifies core.go and adds pr_feature.go.
+	runGitCommit(t, repoDir, "checkout", "-b", "feat/pr-merge-base", mergeBaseSHA)
+	writeMergeBaseFile("core.go", `package demo
+
+func Compute(x int, scale int) int {
+	return (x + 1) * scale
+}
+`)
+	writeMergeBaseFile("pr_feature.go", `package demo
+
+func PRFeature() int {
+	return 99
+}
+`)
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "pr head commit")
+	headSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	// Advance main independently after feat/pr-merge-base branched: adds unrelated_main.go
+	// and modifies main_touched.go, then index TreeDB at indexedSHA.
+	runGitCommit(t, repoDir, "checkout", "main")
+	writeMergeBaseFile("unrelated_main.go", `package demo
+
+func UnrelatedMainOnly() int {
+	return 777
+}
+`)
+	writeMergeBaseFile("main_touched.go", `package demo
+
+func MainStable() int {
+	return 20
+}
+`)
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "unrelated commit on main")
+	indexedSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	if indexedSHA == mergeBaseSHA || indexedSHA == headSHA {
+		t.Fatalf("expected distinct SHAs: mergeBase=%s indexed=%s head=%s", mergeBaseSHA, indexedSHA, headSHA)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo at indexedSHA: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+
+	// 1. Default BaseRef == "" on diverged main must anchor diff to mergeBaseSHA..headSHA,
+	// excluding target-branch-only commits (unrelated_main.go, main_touched.go).
+	res, err := eng.ReviewContext(ctx, search.ReviewContextOptions{
+		Ref:             headSHA,
+		IncludeEvidence: true,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext(Ref=headSHA, BaseRef=\"\"): %v", err)
+	}
+	if res.Snapshot == nil {
+		t.Fatal("expected non-nil snapshot")
+	}
+	if res.Snapshot.VerifiedCommit != headSHA {
+		t.Fatalf("Snapshot.VerifiedCommit = %s, want %s", res.Snapshot.VerifiedCommit, headSHA)
+	}
+	if res.Snapshot.BaseCommit != mergeBaseSHA {
+		t.Fatalf("Snapshot.BaseCommit = %s, want merge-base %s", res.Snapshot.BaseCommit, mergeBaseSHA)
+	}
+	if res.Snapshot.IndexedCommit != indexedSHA {
+		t.Fatalf("Snapshot.IndexedCommit = %s, want %s", res.Snapshot.IndexedCommit, indexedSHA)
+	}
+	if res.Snapshot.Drift {
+		t.Fatalf("expected Drift=false, got true")
+	}
+
+	var gotPaths []string
+	for _, cf := range res.ChangedFiles {
+		gotPaths = append(gotPaths, cf.Path)
+		if cf.Path == "unrelated_main.go" || cf.Path == "main_touched.go" {
+			t.Fatalf("target-branch-only file %q leaked into ChangedFiles: %+v", cf.Path, res.ChangedFiles)
+		}
+	}
+	wantPaths := []string{"core.go", "pr_feature.go"}
+	if !reflect.DeepEqual(gotPaths, wantPaths) {
+		t.Fatalf("ChangedFiles paths = %v, want %v (full=%+v)", gotPaths, wantPaths, res.ChangedFiles)
+	}
+	for _, cs := range res.ChangedSymbols {
+		if cs.Path == "unrelated_main.go" || cs.Path == "main_touched.go" || cs.Name == "UnrelatedMainOnly" || cs.Name == "MainStable" {
+			t.Fatalf("target-branch-only symbol leaked into ChangedSymbols: %+v", cs)
+		}
+	}
+	wireBytes, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal response: %v", err)
+	}
+	if strings.Contains(string(wireBytes), "unrelated_main.go") || strings.Contains(string(wireBytes), "UnrelatedMainOnly") {
+		t.Fatalf("target-branch-only artifact leaked into review_context JSON: %s", wireBytes)
+	}
+
+	// Verify two-stage PrepareReviewContext + ComputePreparedReviewEvidence stays 100% consistent when BaseRef == "".
+	prep, err := eng.PrepareReviewContext(ctx, search.ReviewContextOptions{Ref: headSHA})
+	if err != nil {
+		t.Fatalf("PrepareReviewContext(BaseRef=\"\"): %v", err)
+	}
+	if prep.Response.Snapshot == nil || prep.Response.Snapshot.BaseCommit != mergeBaseSHA || prep.Response.Snapshot.IndexedCommit != indexedSHA {
+		t.Fatalf("unexpected PrepareReviewContext snapshot: %+v", prep.Response.Snapshot)
+	}
+	ev, err := eng.ComputePreparedReviewEvidence(ctx, prep, nil)
+	if err != nil {
+		t.Fatalf("ComputePreparedReviewEvidence(BaseRef=\"\"): %v", err)
+	}
+	if !reflect.DeepEqual(ev, res.Evidence) {
+		t.Fatalf("ComputePreparedReviewEvidence mismatch:\ngot=%+v\nwant=%+v", ev, res.Evidence)
+	}
+
+	// 2. Explicit BaseRef != "" continues to perform exact two-commit comparison (indexedSHA..headSHA).
+	explicitRes, err := eng.ReviewContext(ctx, search.ReviewContextOptions{
+		BaseRef: indexedSHA,
+		Ref:     headSHA,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext(explicit BaseRef=indexedSHA): %v", err)
+	}
+	if explicitRes.Snapshot.BaseCommit != indexedSHA || explicitRes.Snapshot.IndexedCommit != "" {
+		t.Fatalf("unexpected explicit BaseRef snapshot: %+v", explicitRes.Snapshot)
+	}
+	foundUnrelatedInExplicit := false
+	for _, cf := range explicitRes.ChangedFiles {
+		if cf.Path == "unrelated_main.go" && cf.Status == "D" {
+			foundUnrelatedInExplicit = true
+		}
+	}
+	if !foundUnrelatedInExplicit {
+		t.Fatalf("expected explicit two-commit diff indexedSHA..headSHA to report unrelated_main.go deleted, got %+v", explicitRes.ChangedFiles)
+	}
+}
+
+func TestReviewContext_DefaultBaseRefFailsClosedOnOrphanAndCrissCross(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("OrphanHistoryZeroMergeBases", func(t *testing.T) {
+		tmp := t.TempDir()
+		repoDir := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, repoDir, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package demo\n\nfunc MainRoot() int { return 1 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, repoDir, "add", ".")
+		runGitCommit(t, repoDir, "commit", "-m", "main root")
+		indexedSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+		// Create an unrelated orphan branch with 0 common ancestors.
+		runGitCommit(t, repoDir, "checkout", "--orphan", "orphan-pr")
+		runGitCommit(t, repoDir, "rm", "-rf", ".")
+		if err := os.WriteFile(filepath.Join(repoDir, "orphan.go"), []byte("package demo\n\nfunc OrphanFunc() int { return 2 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, repoDir, "add", "orphan.go")
+		runGitCommit(t, repoDir, "commit", "-m", "orphan root")
+		orphanSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+		runGitCommit(t, repoDir, "checkout", "main")
+
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(tmp, "data")
+		cfg.DisableGitHub = true
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo: %v", err)
+		}
+
+		eng := search.NewEngine(st)
+		if _, err := eng.ReviewContext(ctx, search.ReviewContextOptions{Ref: orphanSHA}); err == nil || !strings.Contains(err.Error(), "review requires one merge base") {
+			t.Fatalf("expected fail-closed 'review requires one merge base' for orphan branch with empty BaseRef, got: %v", err)
+		}
+
+		// Explicit BaseRef still performs exact two-commit comparison without requiring a merge base.
+		explicitRes, err := eng.ReviewContext(ctx, search.ReviewContextOptions{
+			BaseRef: indexedSHA,
+			Ref:     orphanSHA,
+		})
+		if err != nil {
+			t.Fatalf("expected explicit BaseRef on orphan branch to succeed, got: %v", err)
+		}
+		if explicitRes.Snapshot == nil || explicitRes.Snapshot.BaseCommit != indexedSHA || explicitRes.Snapshot.VerifiedCommit != orphanSHA {
+			t.Fatalf("unexpected explicit BaseRef snapshot on orphan branch: %+v", explicitRes.Snapshot)
+		}
+	})
+
+	t.Run("CrissCrossAmbiguousMergeBases", func(t *testing.T) {
+		tmp := t.TempDir()
+		repoDir := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, repoDir, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(repoDir, "root.go"), []byte("package demo\n\nfunc Root() int { return 0 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, repoDir, "add", ".")
+		runGitCommit(t, repoDir, "commit", "-m", "root")
+		rootSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+		// Branch A1 off rootSHA.
+		runGitCommit(t, repoDir, "checkout", "-b", "side-a", rootSHA)
+		if err := os.WriteFile(filepath.Join(repoDir, "a.go"), []byte("package demo\n\nfunc SideA() int { return 1 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, repoDir, "add", "a.go")
+		runGitCommit(t, repoDir, "commit", "-m", "A1")
+		a1SHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+		// Branch B1 off rootSHA.
+		runGitCommit(t, repoDir, "checkout", "-b", "side-b", rootSHA)
+		if err := os.WriteFile(filepath.Join(repoDir, "b.go"), []byte("package demo\n\nfunc SideB() int { return 2 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, repoDir, "add", "b.go")
+		runGitCommit(t, repoDir, "commit", "-m", "B1")
+		b1SHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+		// Criss-cross side 1 (main / indexedSHA): merge B1 into A1, plus a main-only file.
+		runGitCommit(t, repoDir, "checkout", "main")
+		runGitCommit(t, repoDir, "reset", "--hard", a1SHA)
+		runGitCommit(t, repoDir, "merge", "--no-ff", "-m", "M1: merge B1 into A1", b1SHA)
+		if err := os.WriteFile(filepath.Join(repoDir, "m1.go"), []byte("package demo\n\nfunc MergeOne() int { return 11 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, repoDir, "add", "m1.go")
+		runGitCommit(t, repoDir, "commit", "-m", "M1 tip")
+		indexedSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+		// Criss-cross side 2 (criss-pr / headSHA): merge A1 into B1, plus a PR-only file.
+		runGitCommit(t, repoDir, "checkout", "-b", "criss-pr", b1SHA)
+		runGitCommit(t, repoDir, "merge", "--no-ff", "-m", "M2: merge A1 into B1", a1SHA)
+		if err := os.WriteFile(filepath.Join(repoDir, "m2.go"), []byte("package demo\n\nfunc MergeTwo() int { return 22 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, repoDir, "add", "m2.go")
+		runGitCommit(t, repoDir, "commit", "-m", "M2 tip")
+		crissHeadSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+		runGitCommit(t, repoDir, "checkout", "main")
+
+		// Sanity-check that git merge-base --all reports >1 merge bases (A1 and B1).
+		mbOut := runGitCommit(t, repoDir, "merge-base", "--all", indexedSHA, crissHeadSHA)
+		if lines := strings.Fields(mbOut); len(lines) < 2 {
+			t.Fatalf("expected >=2 merge bases in criss-cross fixture, got %v (%q)", lines, mbOut)
+		}
+
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(tmp, "data")
+		cfg.DisableGitHub = true
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo: %v", err)
+		}
+
+		eng := search.NewEngine(st)
+		if _, err := eng.ReviewContext(ctx, search.ReviewContextOptions{Ref: crissHeadSHA}); err == nil || !strings.Contains(err.Error(), "review requires one merge base") {
+			t.Fatalf("expected fail-closed 'review requires one merge base' for criss-cross history with empty BaseRef, got: %v", err)
+		}
+
+		// Explicit BaseRef resolves cleanly even on criss-cross history.
+		explicitRes, err := eng.ReviewContext(ctx, search.ReviewContextOptions{
+			BaseRef: b1SHA,
+			Ref:     crissHeadSHA,
+		})
+		if err != nil {
+			t.Fatalf("expected explicit BaseRef on criss-cross history to succeed, got: %v", err)
+		}
+		if explicitRes.Snapshot == nil || explicitRes.Snapshot.BaseCommit != b1SHA || explicitRes.Snapshot.IndexedCommit != indexedSHA {
+			t.Fatalf("unexpected explicit BaseRef snapshot on criss-cross history: %+v", explicitRes.Snapshot)
+		}
+	})
+}

@@ -4188,10 +4188,12 @@ test("issue #569: default mode, old server lacking view='evidence', and SKILL.md
   const piSkill = readFileSync(join(pkgRoot, "skills", "treedb-code-review", "SKILL.md"), "utf8");
   assert.equal(piSkill, rootSkill, "Pi bundled SKILL.md must be byte-identical to root skills/treedb-code-review/SKILL.md");
 
-  // 4. Required #569 playbook guidance and anti-leakage checks.
+  // 4. Required #569 & #1090 playbook guidance and anti-leakage checks.
   assert.match(rootSkill, /view="evidence"/);
   assert.match(rootSkill, /code_graph\(mode="callers"/);
   assert.match(rootSkill, /\{"path":"pkg\/x\.go","start_line":10,"end_line":40\}/);
+  assert.match(rootSkill, /base_ref="<base_sha>"/);
+  assert.match(rootSkill, /PR-caused attribution & minimal-boundary guidance/);
   assert.doesNotMatch(rootSkill, /\bbatch_query\b/);
   assert.doesNotMatch(rootSkill, /\bvacuum_online\b/i);
 });

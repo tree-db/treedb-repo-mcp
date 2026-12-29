@@ -463,6 +463,12 @@ func (e *Engine) prepareReviewContextWithOverlay(
 			return nil, fmt.Errorf("review_context failed closed: %w", err)
 		}
 		baseSHA = resolvedBase
+	} else if indexedSHA != "" && indexedSHA != headSHA {
+		mergeBaseSHA, err := gitResolveUniqueMergeBaseScrubbed(ctx, repoDir, indexedSHA, headSHA)
+		if err != nil {
+			return nil, err
+		}
+		baseSHA = mergeBaseSHA
 	}
 
 	snap := &ReviewSnapshot{
@@ -1992,6 +1998,45 @@ func gitResolveCommitSHAScrubbed(ctx context.Context, repoDir, ref string) (stri
 		return "", fmt.Errorf("resolve git ref %q: empty commit SHA", ref)
 	}
 	return sha, nil
+}
+
+func isValidCommitSHAHex(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA, headSHA string) (string, error) {
+	out, err := gitRunStdoutScrubbed(ctx, repoDir, nil, "merge-base", "--all", indexedSHA, headSHA)
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf(
+			"review_context failed closed: review requires one merge base between %s and %s",
+			shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+		)
+	}
+	var bases []string
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if sha := strings.TrimSpace(line); sha != "" {
+			bases = append(bases, sha)
+		}
+	}
+	if len(bases) != 1 || !isValidCommitSHAHex(bases[0]) {
+		return "", fmt.Errorf(
+			"review_context failed closed: review requires one merge base between %s and %s",
+			shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+		)
+	}
+	return strings.ToLower(bases[0]), nil
 }
 
 func gitRepoSubdirPrefixScrubbed(ctx context.Context, repoDir string) (string, error) {

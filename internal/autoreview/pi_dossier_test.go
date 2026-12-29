@@ -322,6 +322,11 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
 	for _, want := range []string{
 		"# Custom override skill",
 		"Execution Efficiency (Parallel & Batched Tool Calls)",
+		`base_ref="<base_sha>"`,
+		`ref="<head_sha>"`,
+		"PR-Caused Attribution & Minimal-Boundary Guidance",
+		"untouched pre-existing subsystem debt",
+		"minimal fail-closed boundary",
 		"batch_query",
 		"<treedb-review-dossier ",
 		"<outline>",
@@ -623,5 +628,24 @@ func TestPregatherPiReviewDossierWithWait_MidSyncRecoveryTimeoutAndCancel(t *tes
 		2*time.Second, pollBase, piDossierTimeout, nil,
 	); err != nil || !strings.Contains(d, "<hunks-page-2>") {
 		t.Fatalf("expected hunks-page-2 invalidation to wait and recover, got dossier=%q err=%v", d, err)
+	}
+}
+
+func TestPiDossier_ScopeAttributionAndFollowUpBaseRefGuidance(t *testing.T) {
+	t.Parallel()
+
+	augmented := augmentPiPrompt("# Review Prompt", `<treedb-review-dossier repo="o/r" base_ref="aaaa" head_ref="bbbb"></treedb-review-dossier>`)
+	for _, want := range []string{
+		`base_ref="<base_sha>"`,
+		`ref="<head_sha>"`,
+		"match the turn-0 dossier commit pair identically",
+		"## PR-Caused Attribution & Minimal-Boundary Guidance",
+		"inspect base_sha to verify whether the behavior or debt already existed unchanged before the PR",
+		"Do NOT report untouched pre-existing subsystem debt or target-branch-only commits as actionable PR findings.",
+		"prefer minimal fail-closed boundary suggestions at the changed seam over broad subsystem rewrites.",
+	} {
+		if !strings.Contains(augmented, want) {
+			t.Fatalf("augmentPiPrompt missing %q:\n%s", want, augmented)
+		}
 	}
 }

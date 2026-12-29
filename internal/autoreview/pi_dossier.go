@@ -33,9 +33,14 @@ const (
 // minimize serial 1-tool-per-turn execution without overfitting to any PR.
 const piExecutionEfficiencyPrompt = `## Execution Efficiency (Parallel & Batched Tool Calls)
 - **Use the turn-0 dossier when present:** If <treedb-review-dossier> below already contains verified outline, hunks, and/or evidence payloads for this commit pair, do NOT re-call review_context for those delivered views at offset 0 and do NOT re-read already-delivered spans.
+- **Pin both SHAs on follow-up review_context calls:** Whenever calling review_context (for continuation pages, additional views, or legacy fallback), always pass base_ref="<base_sha>" (the verified merge-base SHA from the prompt/turn-0 dossier) alongside ref="<head_sha>" so follow-up pages match the turn-0 dossier commit pair identically.
 - **Batch independent lookups in one turn:** Avoid issuing 1 tool call per turn. Issue independent get_file_context, code_graph, find_symbol, search_code, and phrase_search calls together in parallel in the same turn, or combine heterogeneous read-only lookups in a single batch_query call.
 - **Pack multi-span reads:** Merge overlapping or nearby line ranges (within ~20 lines) and pack multiple spans into one get_file_context(paths=[...]) call (up to 16 spans) rather than stepping through files serially.
-- **Stop cleanly once verified:** Keep at least one direct verified get_file_context read at head_sha for audit, verify material callers of changed code, and emit the final JSON as soon as every changed hunk is checked.`
+- **Stop cleanly once verified:** Keep at least one direct verified get_file_context read at head_sha for audit, verify material callers of changed code, and emit the final JSON as soon as every changed hunk is checked.
+
+## PR-Caused Attribution & Minimal-Boundary Guidance
+- **Verify PR causation against base_sha:** Before reporting a finding outside the changed hunks, inspect base_sha to verify whether the behavior or debt already existed unchanged before the PR and is not newly activated, widened, or worsened by the PR. Do NOT report untouched pre-existing subsystem debt or target-branch-only commits as actionable PR findings.
+- **Prefer minimal fail-closed boundaries on untouched subsystems:** When a changed planner, validator, or caller interacts with an unsupported option combination on an untouched subsystem, prefer minimal fail-closed boundary suggestions at the changed seam over broad subsystem rewrites.`
 
 var dossierTagEscapeRe = regexp.MustCompile(`(?i)<(/?)treedb-review-dossier`)
 

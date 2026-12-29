@@ -52,6 +52,10 @@ func TestBundledCodeReviewSkill(t *testing.T) {
 		`{"path":"pkg/x.go","start_line":10,"end_line":40}`,
 		"get_file_context",
 		"[STALE CODE]",
+		`base_ref="<base_sha>"`,
+		"PR-caused attribution & minimal-boundary guidance",
+		"untouched pre-existing subsystem debt",
+		"minimal fail-closed boundary",
 		"zero findings",
 	} {
 		if !strings.Contains(md, want) {
