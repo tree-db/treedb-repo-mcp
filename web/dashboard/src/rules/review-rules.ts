@@ -1,7 +1,7 @@
 // Shared types, constants, and pure helpers for Auto Reviews.
 export const SAFE_TRACE_ID = /^[0-9a-f]{16,64}$/i;
 
-export const REVIEW_STATUSES = ['running', 'completed', 'shadow', 'dry_run', 'skipped', 'failed'] as const;
+export const REVIEW_STATUSES = ['running', 'completed', 'shadow', 'dry_run', 'skipped', 'skipped_already_posted', 'failed'] as const;
 export type ReviewStatus = (typeof REVIEW_STATUSES)[number];
 
 export const REVIEW_COUNTERS: readonly [string, string, string][] = [
@@ -30,6 +30,7 @@ export interface ReviewItem {
   repo: string;
   pr_number: number;
   pr_title?: string;
+  pr_url?: string;
   head_sha?: string;
   trace_id?: string;
   mode?: string;
@@ -126,6 +127,18 @@ export interface ReviewPagination {
   start: number;
   end: number;
   label: string;
+}
+
+export function safeHttpUrl(raw: unknown): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.href;
+  } catch {
+    return '';
+  }
+  return '';
 }
 
 export function reviewStatusTone(status: unknown): string {

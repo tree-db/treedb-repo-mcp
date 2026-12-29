@@ -1,6 +1,6 @@
 // Top-level Reviews history view with server-backed pagination, filters, and expandable detail drawer.
 import './reviews.css';
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ADMIN_DISABLED_TIP, adminAllowed, formatApiErr, githubSlug, isStandalone } from '../rules/repos-rules';
 import {
   type AutoReviewsResponse,
@@ -13,6 +13,7 @@ import {
   parseRunnerModelKey,
   REVIEW_TIME_WINDOWS,
   type ReviewItem,
+  type ReviewRollup,
   reviewPagination,
   reviewRunnerModelKey,
   reviewRunnerModelOptions,
@@ -120,25 +121,32 @@ function ReviewsContent({
   const { act, again, busy } = useActs();
   const [expandedId, setExpandedId] = useState('');
   const [retryingId, setRetryingId] = useState('');
+  const [facetRollups, setFacetRollups] = useState<{ key: string; rollups: ReviewRollup[] } | null>(null);
   const [open, setOpen] = useState(false);
   const [said, setSaid] = useState<Said | null>(null);
   const target = useRef<HTMLInputElement>(null);
   const number = useRef<HTMLInputElement>(null);
   const defaultSlug = slugOf(frame, filters.repo);
   const offeredSlug = useRef(defaultSlug);
+  const offeredFilterRepo = useRef(filters.repo);
   const sending = busy.has('review');
   const retryInFlight = busy.has('review-retry');
 
   const syncTargetRepo = () => {
-    if (sending || !target.current || document.activeElement === target.current || number.current?.value.trim()) return;
-    // Preserve manually typed repositories and drafts with a PR number; only follow filter updates when unchanged.
+    if (sending || !target.current || document.activeElement === target.current) return;
+    const sameFilter = offeredFilterRepo.current === filters.repo;
+    const hasPR = Boolean(number.current?.value.trim());
+    // Preserve manually typed repositories and populated drafts when switching repo filters,
+    // while still allowing late alias resolution for the same filter.
+    if (!sameFilter && hasPR) return;
     if (target.current.value === offeredSlug.current) {
       target.current.value = defaultSlug;
       offeredSlug.current = defaultSlug;
+      offeredFilterRepo.current = filters.repo;
     }
   };
 
-  useLayoutEffect(syncTargetRepo, [defaultSlug, sending]);
+  useLayoutEffect(syncTargetRepo, [defaultSlug, filters.repo, sending]);
 
   useLayoutEffect(() => {
     if (!retryInFlight && retryingId) setRetryingId('');
@@ -147,7 +155,27 @@ function ReviewsContent({
   const data = part?.data || undefined;
   const items = data?.items || [];
   const pager = data ? reviewPagination(data, filters.offset, filters.limit) : null;
-  const runnerOptions = reviewRunnerModelOptions(data?.rollups?.by_runner_model, {
+  const facetKey = JSON.stringify([defaultSlug, filters.q.trim(), filters.since]);
+  useEffect(() => {
+    if (!filters.runner && !filters.model) return;
+    let cancelled = false;
+    const q = new URLSearchParams({ limit: '1' });
+    if (defaultSlug) q.set('repo', defaultSlug);
+    if (filters.q.trim()) q.set('q', filters.q.trim());
+    if (filters.since && filters.since !== 'all') q.set('since', filters.since);
+    Promise.resolve(frame.api.get(`/api/auto-reviews?${q}`))
+      .then((res) => {
+        if (cancelled) return;
+        const list = res?.rollups?.by_runner_model;
+        if (Array.isArray(list)) setFacetRollups({ key: facetKey, rollups: list });
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [frame.api, defaultSlug, filters.q, filters.since, filters.runner, filters.model, facetKey]);
+  const runnerOptionSource = (filters.runner || filters.model) && facetRollups?.key === facetKey
+    ? facetRollups.rollups
+    : data?.rollups?.by_runner_model;
+  const runnerOptions = reviewRunnerModelOptions(runnerOptionSource, {
     runner: filters.runner,
     model: filters.model,
   });
@@ -178,6 +206,7 @@ function ReviewsContent({
           if (target.current) {
             target.current.value = defaultSlug;
             offeredSlug.current = defaultSlug;
+            offeredFilterRepo.current = filters.repo;
           }
         }
       },
@@ -187,6 +216,12 @@ function ReviewsContent({
 
   const retryReview = (review: ReviewItem) => {
     if (!admin || retryInFlight || retryingId || !review.repo || !Number.isInteger(review.pr_number) || review.pr_number <= 0) return;
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      const ok = window.confirm(
+        `Force retry ${review.repo}#${review.pr_number}?\n\nThis targets the current PR head (not necessarily the displayed SHA) and may post a GitHub comment or review if comment mode is active.`,
+      );
+      if (!ok) return;
+    }
     setRetryingId(review.id);
     void act({
       about: 'review-retry',
@@ -201,7 +236,6 @@ function ReviewsContent({
       onError: (reason) => {
         setRetryingId('');
         setSaid({ tone: 'danger', text: reason });
-        ui.emitToast(reason, 'danger');
       },
     });
   };
@@ -311,7 +345,7 @@ function ReviewsContent({
         <span className="badge badge-info">Manual Review</span>
         <input ref={target} id="reviewsTriggerRepo" type="text" placeholder="owner/repo" defaultValue={defaultSlug} onBlur={syncTargetRepo} required />
         <input ref={number} id="reviewsTriggerPR" type="number" min="1" placeholder="PR #" onInput={syncTargetRepo} required />
-        <select id="reviewsTriggerMode">
+        <select id="reviewsTriggerMode" aria-label="Review mode">
           <option value="">Default mode</option>
           {['shadow', 'comment', 'dry_run'].map((mode) => <option key={mode} value={mode}>{mode}</option>)}
         </select>
@@ -361,6 +395,7 @@ function ReviewsContent({
                 total={p.total}
                 label={p.label}
                 hasMore={p.hasMore}
+                disabled={stale}
                 onPage={(offset) => {
                   setExpandedId('');
                   onUpdate({ offset }, false);

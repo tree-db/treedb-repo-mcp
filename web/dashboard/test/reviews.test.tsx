@@ -11,7 +11,9 @@ import {
   reviewRunnerModelKey,
   reviewRunnerModelOptions,
   reviewStatusTone,
+  safeHttpUrl,
 } from '../src/rules/review-rules';
+import { createStore } from '../src/shell/state';
 import { inFrame, tick } from './tools';
 
 const t = inFrame(page as any);
@@ -29,6 +31,7 @@ const show = async (data: unknown = {}, change: Record<string, unknown> = {}) =>
 let clock = 0;
 beforeEach(() => {
   vi.spyOn(performance, 'now').mockImplementation(() => clock);
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
 });
 
 const press = async (node: HTMLElement) => {
@@ -121,6 +124,7 @@ describe('top-level Reviews page', () => {
 
     expect($('.reviews-quota-banner').textContent).toContain('quota paused');
     expect($('[data-status-chip="failed"]').textContent).toBe('Failed8');
+    expect(t.root().querySelector('[data-status-chip="skipped"]')).toBeNull();
     expect($('[data-status-chip="all"]').getAttribute('aria-pressed')).toBe('true');
     expect($('[data-review-range]').textContent).toBe('51–51 of 120');
     expect($$('[data-action="reviews-prev"]')[0].hasAttribute('disabled')).toBe(false);
@@ -171,7 +175,8 @@ describe('top-level Reviews page', () => {
         error: 'Rate limit exceeded: retry later',
         summary: 'Reviewed 4 changed files before hitting limit.',
         retry_count: 2,
-        retry_after: '30s',
+        retry_after: 1798500000,
+        pr_url: 'https://ghe.example.com/tree-db/treedb/pull/42',
         runner: 'pi',
         provider: 'anthropic',
         model: 'opus',
@@ -201,6 +206,10 @@ describe('top-level Reviews page', () => {
     expect(detail.textContent).toContain('Rate limit exceeded: retry later');
     expect(detail.textContent).toContain('Reviewed 4 changed files before hitting limit.');
     expect(detail.textContent).toContain('2 retries');
+    expect(detail.textContent).toContain('retry after ');
+    expect(detail.textContent).not.toContain('1798500000');
+    const prLink = $<HTMLAnchorElement>('.review-detail-links a');
+    expect(prLink.getAttribute('href')).toBe('https://ghe.example.com/tree-db/treedb/pull/42');
     expect(detail.textContent).toContain('12.0k');
     expect(detail.textContent).toContain('3.0k');
     expect(detail.textContent).toContain('45.0k');
@@ -274,10 +283,116 @@ describe('top-level Reviews page', () => {
     expect(repoInput.value).toBe('tree-db/other');
   });
 
+  test('allows late overview alias resolution for the same filter even with a PR number', async () => {
+    await show({ items: [review('r1')], total: 1 }, { overview: { allow_repo_admin: true }, repo: 'treedb', params: {} });
+    await press($('[data-action="toggle-trigger-review"]'));
+    const repoInput = $<HTMLInputElement>('#reviewsTriggerRepo');
+    const prInput = $<HTMLInputElement>('#reviewsTriggerPR');
+    const modeSelect = $<HTMLSelectElement>('#reviewsTriggerMode');
+    expect(modeSelect.getAttribute('aria-label')).toBe('Review mode');
+    expect(repoInput.value).toBe('treedb');
+    prInput.value = '99';
+    prInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+    await show({ items: [review('r1')], total: 1 }, {
+      overview: { allow_repo_admin: true, asked_repo: 'treedb', active_repo: 'tree-db/treedb' },
+      repo: 'treedb',
+      params: {},
+    });
+    expect(repoInput.value).toBe('tree-db/treedb');
+  });
+
+  test('emits only one error toast when retry fails', async () => {
+    await show({ items: [review('r1', { status: 'failed' })], total: 1 }, { overview: { allow_repo_admin: true }, params: {} });
+    await press($('[data-action="toggle-review-detail"][data-review-id="r1"]'));
+    ui.emitToast.mockClear();
+    api.post.mockRejectedValueOnce(new Error('HTTP 503: retry later'));
+    await press($('[data-action="retry-review"][data-review-id="r1"]'));
+    expect(ui.emitToast).toHaveBeenCalledTimes(1);
+    expect(ui.emitToast).toHaveBeenCalledWith('HTTP 503: retry later', 'danger');
+  });
+
+  test('disables pager controls while a filtered response is stale', async () => {
+    await show({
+      items: [review('r1')],
+      total: 200,
+      offset: 100,
+      limit: 50,
+      has_more: true,
+    }, { overview: { allow_repo_admin: true }, params: { offset: '100' } });
+    expect($<HTMLButtonElement>('[data-action="reviews-prev"]').disabled).toBe(false);
+    expect($<HTMLButtonElement>('[data-action="reviews-next"]').disabled).toBe(false);
+
+    // Start a new filter load that stays pending so stale data remains rendered.
+    api.get.mockImplementationOnce(() => new Promise(() => {}));
+    at({
+      overview: { allow_repo_admin: true },
+      params: { status: 'failed' },
+    });
+    void page.refresh(t.frame);
+    await tick();
+    expect($<HTMLButtonElement>('[data-action="reviews-prev"]').disabled).toBe(true);
+    expect($<HTMLButtonElement>('[data-action="reviews-next"]').disabled).toBe(true);
+    expect($<HTMLSelectElement>('#reviewsPageSize').disabled).toBe(true);
+  });
+
   test('skips API requests in standalone memory-serve mode', async () => {
     api.get.mockClear();
     await show({}, { overview: { mode: 'memory-serve' } });
     expect(texts('h2')).toEqual(['Reviews']);
     expect(api.get).not.toHaveBeenCalled();
+  });
+
+  test('cancels retry when user declines confirmation', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValueOnce(false);
+    await show({ items: [review('r1', { status: 'failed' })], total: 1 }, { overview: { allow_repo_admin: true }, params: {} });
+    await press($('[data-action="toggle-review-detail"][data-review-id="r1"]'));
+    api.post.mockClear();
+    await press($('[data-action="retry-review"][data-review-id="r1"]'));
+    expect(api.post).not.toHaveBeenCalled();
+  });
+
+  test('safeHttpUrl allows only http/https and resetScope clears reviews offset', () => {
+    expect(safeHttpUrl('https://ghe.example.com/org/repo/pull/7')).toBe('https://ghe.example.com/org/repo/pull/7');
+    expect(safeHttpUrl('javascript:alert(1)')).toBe('');
+    expect(safeHttpUrl('not a url')).toBe('');
+
+    const store = createStore({ view: 'reviews', repo: 'org/repo', search: 'timeout', params: { offset: '100', status: 'failed' } });
+    store.resetScope();
+    expect(store.getState().repo).toBe('');
+    expect(store.getState().search).toBe('');
+    expect(store.getState().params.offset).toBeUndefined();
+    expect(store.getState().params.status).toBe('failed');
+  });
+
+  test('keeps other runner/model options available when one pair is selected', async () => {
+    api.get.mockImplementation(async (url: string) => {
+      if (url.includes('limit=1')) {
+        return {
+          items: [],
+          rollups: {
+            by_runner_model: [
+              { runner: 'pi', model: 'opus', total: 10 },
+              { runner: 'codex', model: 'gpt-6', total: 5 },
+            ],
+          },
+        };
+      }
+      return {
+        items: [review('r1', { runner: 'pi', model: 'opus' })],
+        total: 1,
+        offset: 0,
+        limit: 50,
+        has_more: false,
+        rollups: { by_runner_model: [{ runner: 'pi', model: 'opus', total: 1 }] },
+      };
+    });
+    at({ overview: { allow_repo_admin: true }, repo: '', search: '', params: { runner: 'pi', model: 'opus' } });
+    await page.refresh(t.frame);
+    await tick();
+    await tick();
+    const opts = $$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value);
+    expect(opts).toContain(reviewRunnerModelKey('pi', 'opus'));
+    expect(opts).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
   });
 });

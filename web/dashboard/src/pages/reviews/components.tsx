@@ -12,6 +12,7 @@ import {
   type ReviewRollup,
   reviewStatusTone,
   SAFE_TRACE_ID,
+  safeHttpUrl,
   workSummary,
 } from '../../rules/review-rules';
 
@@ -94,9 +95,10 @@ export function ReviewSetup({
             const unavailable = data.rollups_available === false;
             const count = unavailable ? '—' : (data.counts?.[name] ?? 0);
             const countTitle = unavailable ? (data.rollups_error || 'Counts unavailable') : undefined;
-            if (name === 'total_findings') {
+            if (name === 'total_findings' || name === 'skipped') {
+              const title = countTitle || (name === 'skipped' ? 'Counts both skipped and skipped_already_posted records' : undefined);
               return (
-                <div key={name} className={`repos-counter tone-${tone}`} title={countTitle}>
+                <div key={name} className={`repos-counter tone-${tone}`} title={title}>
                   <span className="repos-counter-label">{label}</span>
                   <strong className="repos-counter-val tabular">{count}</strong>
                 </div>
@@ -202,6 +204,7 @@ export function ReviewDetail({
   onRetry?: (review: ReviewItem) => void;
 }) {
   const { label, href } = pullRequest(r.repo, r.pr_number);
+  const prHref = safeHttpUrl(r.pr_url) || href;
   const trace = (r.trace_id || '').trim();
   const hasTrace = SAFE_TRACE_ID.test(trace);
   const inputTok = r.input_tokens || 0;
@@ -210,11 +213,17 @@ export function ReviewDetail({
   const reasonTok = r.reasoning_tokens || 0;
   const totalTok = inputTok + outputTok;
   const nextRetry = r.next_retry_at_iso || r.next_retry_at;
-  const retryText = r.retry_count || nextRetry || r.retry_after
+  const retryAfterNum = typeof r.retry_after === 'number'
+    ? r.retry_after
+    : (typeof r.retry_after === 'string' && /^\d+$/.test(r.retry_after.trim()) ? Number(r.retry_after.trim()) : NaN);
+  const retryAfterFormatted = Number.isFinite(retryAfterNum) && retryAfterNum > 0
+    ? `retry after ${fmtLocalTime(retryAfterNum) || String(retryAfterNum)}`
+    : (r.retry_after ? `retry after ${String(r.retry_after)}` : '');
+  const retryText = r.retry_count || nextRetry || retryAfterFormatted
     ? [
       typeof r.retry_count === 'number' ? `${r.retry_count} retr${r.retry_count === 1 ? 'y' : 'ies'}` : '',
       nextRetry ? `after ${fmtLocalTime(nextRetry) || String(nextRetry)}` : '',
-      r.retry_after ? `retry_after: ${String(r.retry_after)}` : '',
+      retryAfterFormatted,
     ].filter(Boolean).join(' · ')
     : '';
   const updatedIso = r.updated_at_iso || r.updated_at;
@@ -231,8 +240,8 @@ export function ReviewDetail({
     <div className="review-detail-panel" id={`review-detail-${r.id}`}>
       <div className="review-detail-head">
         <div className="review-detail-links">
-          {href ? (
-            <a className="btn btn-ghost btn-sm" href={href} target="_blank" rel="noreferrer noopener">
+          {prHref ? (
+            <a className="btn btn-ghost btn-sm" href={prHref} target="_blank" rel="noreferrer noopener">
               {`Open PR ${label}`}
             </a>
           ) : (
@@ -351,6 +360,7 @@ export function ReviewsTable({
         <tbody>
           {reviews.map((r, i) => {
             const { label, href } = pullRequest(r.repo, r.pr_number);
+            const prHref = safeHttpUrl(r.pr_url) || href;
             const trace = (r.trace_id || '').trim();
             const tokens = (r.input_tokens || 0) + (r.output_tokens || 0);
             const isExpanded = expandable && expandedId === r.id;
@@ -374,8 +384,8 @@ export function ReviewsTable({
                     </td>
                   )}
                   <td>
-                    {href ? (
-                      <a className="pr-link ref-link mono" href={href} target="_blank" rel="noreferrer noopener">{label}</a>
+                    {prHref ? (
+                      <a className="pr-link ref-link mono" href={prHref} target="_blank" rel="noreferrer noopener">{label}</a>
                     ) : (
                       <span className="ref-text mono">{label}</span>
                     )}
@@ -442,6 +452,7 @@ export function ReviewPager({
   total,
   label,
   hasMore,
+  disabled = false,
   onPage,
   onLimit,
 }: {
@@ -450,6 +461,7 @@ export function ReviewPager({
   total: number;
   label: string;
   hasMore: boolean;
+  disabled?: boolean;
   onPage: (nextOffset: number) => void;
   onLimit: (nextLimit: number) => void;
 }) {
@@ -465,6 +477,7 @@ export function ReviewPager({
               id="reviewsPageSize"
               aria-label="Reviews per page"
               value={String(limit)}
+              disabled={disabled}
               onChange={(ev) => onLimit(Number(ev.target.value))}
             >
               {REVIEW_PAGE_SIZES.map((size) => (
@@ -479,7 +492,7 @@ export function ReviewPager({
           type="button"
           className="btn btn-ghost btn-sm"
           data-action="reviews-prev"
-          disabled={!canPrev}
+          disabled={disabled || !canPrev}
           onClick={() => onPage(Math.max(0, offset - limit))}
         >
           Prev
@@ -488,7 +501,7 @@ export function ReviewPager({
           type="button"
           className="btn btn-ghost btn-sm"
           data-action="reviews-next"
-          disabled={!hasMore}
+          disabled={disabled || !hasMore}
           onClick={() => onPage(offset + limit)}
         >
           Next

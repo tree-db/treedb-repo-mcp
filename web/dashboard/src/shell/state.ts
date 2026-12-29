@@ -57,6 +57,7 @@ export interface DashboardStore {
   setRepo(repo: string): DashboardState;
   setWindow(win: string): DashboardState;
   setSearch(q: string): DashboardState;
+  resetScope(): DashboardState;
   toggleAutoRefresh(): DashboardState;
   setOverview(overview: any): DashboardState;
   subscribe(fn: StoreListener): () => void;
@@ -297,6 +298,11 @@ export function createStore(initial: Partial<DashboardState> = {}): DashboardSto
     return update({ search: String(q ?? ''), ...(nextParams ? { params: nextParams } : {}) });
   }
 
+  function resetScope(): DashboardState {
+    const nextParams = clearReviewsOffset();
+    return update({ repo: '', window: '24h', search: '', ...(nextParams ? { params: nextParams } : {}) });
+  }
+
   function toggleAutoRefresh(): DashboardState {
     return update({ autoRefresh: !state.autoRefresh });
   }
@@ -333,6 +339,7 @@ export function createStore(initial: Partial<DashboardState> = {}): DashboardSto
     setRepo,
     setWindow,
     setSearch,
+    resetScope,
     toggleAutoRefresh,
     setOverview,
     subscribe,

@@ -826,7 +826,7 @@ export function AppShell({ pageLoaders, onReload }: AppShellProps = {}) {
               <option value="">{repoOptions.length ? `All projects (${repoOptions.length})` : 'All projects'}</option>
               {repoOptions.map((name) => <option key={name} value={name}>{name}</option>)}
             </select>
-            <div className="window-wrap">
+            <div className="window-wrap" hidden={state.view === 'reviews'}>
               <select
                 id="globalWindow"
                 aria-label="Time window"
@@ -840,8 +840,8 @@ export function AppShell({ pageLoaders, onReload }: AppShellProps = {}) {
               type="button"
               className="button plain btn-sm"
               id="clearScopeBtn"
-              hidden={!(state.repo || state.window !== '24h' || state.search)}
-              onClick={() => store.update({ repo: '', window: '24h', search: '' })}
+              hidden={state.view === 'reviews' ? !(state.repo || state.search) : !(state.repo || state.window !== '24h' || state.search)}
+              onClick={() => store.resetScope()}
             >
               Reset scope
             </button>
