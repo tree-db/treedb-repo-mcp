@@ -1648,4 +1648,55 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   });
   expect($('[data-choose-repo="org/owner-one"]')).toBeTruthy();
   expect($('[data-choose-repo="org/owner-two"]')).toBeTruthy();
+
+  // 17. When a later discovery continuation page fails after earlier pages succeeded,
+  // publish already-discovered repositories as partial discovery alongside the retry
+  // error notice (never auto-locking) and allow selecting one cleanly.
+  api.get.mockReset();
+  api.get
+    .mockResolvedValueOnce({
+      messages: [message('pf-1', { thread_id: 'partial-fail-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Page 0 repo A', created_at: NOW - 20 })],
+      has_more: true,
+    })
+    .mockResolvedValueOnce({
+      messages: [message('pf-2', { thread_id: 'partial-fail-th', repo: 'org/b', from_agent_id: 'agent-b', body: 'Page 1 repo B', created_at: NOW - 10 })],
+      has_more: true,
+    })
+    .mockRejectedValueOnce(new Error('backend timeout on page 2'))
+    .mockResolvedValueOnce({
+      messages: [message('pf-2', { thread_id: 'partial-fail-th', repo: 'org/b', from_agent_id: 'agent-b', body: 'Page 1 repo B', created_at: NOW - 10 })],
+      has_more: false,
+    });
+  await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'partial-fail-th' } });
+  await vi.waitFor(() => {
+    expect($('[data-ambiguous-repos]')).toBeTruthy();
+  });
+  expect($('[role="alert"]')?.textContent).toContain('backend timeout on page 2');
+  expect($('[data-choose-repo="org/a"]')).toBeTruthy();
+  expect($('[data-choose-repo="org/b"]')).toBeTruthy();
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
+  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
+  $('[data-choose-repo="org/b"]').click();
+  await vi.waitFor(() => {
+    expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+  });
+  expect($('#msgBetaThread').textContent).toContain('Page 1 repo B');
+
+  // 18. Single-repo page 0 followed by a rejected continuation page still renders
+  // the retry alert alongside the repository confirmation picker and never auto-locks.
+  api.get.mockReset();
+  api.get
+    .mockResolvedValueOnce({
+      messages: [message('pf1-1', { thread_id: 'partial-single-fail-th', repo: 'org/only', from_agent_id: 'agent-a', body: 'Page 0 only', created_at: NOW - 15 })],
+      has_more: true,
+    })
+    .mockRejectedValueOnce(new Error('continuation HTTP 503'));
+  await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'partial-single-fail-th' } });
+  await vi.waitFor(() => {
+    expect($('[data-ambiguous-repos]')).toBeTruthy();
+  });
+  expect($('[role="alert"]')?.textContent).toContain('continuation HTTP 503');
+  expect($('[data-choose-repo="org/only"]')).toBeTruthy();
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
+  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
 });

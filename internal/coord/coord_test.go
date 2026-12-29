@@ -1,6 +1,7 @@
 package coord
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -3555,5 +3556,180 @@ func TestListMessagesPage_ReadOnlyNormalizedIndexesMissingFieldsKeepsSenderParti
 	})
 	if pgParticipant.Total != 1 || len(pgParticipant.Messages) != 1 || pgParticipant.Messages[0].ID != "legacy-unbackfilled-1" {
 		t.Fatalf("read-only Participant query = %+v, want [legacy-unbackfilled-1] total=1", pgParticipant)
+	}
+}
+
+func TestListMessagesFeed_IndexedReadAndScanErrorsPropagateAndFullScanSkipsCorruptTemplateV1(t *testing.T) {
+	// Part 1 & 2: Indexed feed path propagates BOTH index-scan errors and per-doc
+	// GetIntoWithFormat read failures (never silently omitting rows or falling back
+	// to a full scan), while still skipping corrupt TemplateV1 payloads best-effort.
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	svc.SetNowFunc(func() time.Time { return now.Add(-3 * time.Minute) })
+	m1, err := svc.SendMessage(ctx, SendMessageInput{FromAgentID: "alice", ToAgentID: "bob", Body: "first"})
+	if err != nil {
+		t.Fatalf("SendMessage m1: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return now.Add(-2 * time.Minute) })
+	m2, err := svc.SendMessage(ctx, SendMessageInput{FromAgentID: "alice", ToAgentID: "bob", Body: "second"})
+	if err != nil {
+		t.Fatalf("SendMessage m2: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return now.Add(-1 * time.Minute) })
+	m3, err := svc.SendMessage(ctx, SendMessageInput{FromAgentID: "alice", ToAgentID: "bob", Body: "third"})
+	if err != nil {
+		t.Fatalf("SendMessage m3: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return now })
+
+	// 1a. Indexed posting cursor error must fail ListMessagesFeed immediately without falling back to full scan.
+	beforeFull := svc.IndexStats().FullScanQueries
+	idxErr := errors.New("injected-index-scan-err")
+	svc.SetIndexPostingErrorHookForTest(func(index string, visits int) error {
+		if index == "created_at" && visits == 1 {
+			return idxErr
+		}
+		return nil
+	})
+	if _, err := svc.ListMessagesFeed(ctx, MessageListOptions{IncludeExpired: true, Limit: 2}); !errors.Is(err, idxErr) {
+		t.Fatalf("ListMessagesFeed index scan err = %v, want %v", err, idxErr)
+	}
+	if afterFull := svc.IndexStats().FullScanQueries; afterFull != beforeFull {
+		t.Fatalf("ListMessagesFeed fell back to full scan on indexed store error: fullScans %d -> %d", beforeFull, afterFull)
+	}
+	svc.SetIndexPostingErrorHookForTest(nil)
+
+	// 1b. Indexed document read error (GetIntoWithFormat) must fail ListMessagesFeed (not drop m2 and return wrong has_more).
+	readErr := errors.New("injected-doc-read-err")
+	svc.SetMessageReadErrorHookForTest(func(id []byte) error {
+		if string(id) == m2.ID {
+			return readErr
+		}
+		return nil
+	})
+	if _, err := svc.ListMessagesFeed(ctx, MessageListOptions{IncludeExpired: true, Limit: 2}); !errors.Is(err, readErr) {
+		t.Fatalf("ListMessagesFeed doc read err = %v, want %v", err, readErr)
+	}
+	svc.SetMessageReadErrorHookForTest(nil)
+
+	// 1c. Corrupt TemplateV1 payload on indexed feed path IS skipped best-effort while ListMessagesPage fails strictly.
+	svc.testCorruptTemplatePayload = func(id []byte) bool { return string(id) == m2.ID }
+	feedSkip, err := svc.ListMessagesFeed(ctx, MessageListOptions{IncludeExpired: true, Limit: 10})
+	if err != nil {
+		t.Fatalf("ListMessagesFeed with corrupt TemplateV1 payload failed: %v", err)
+	}
+	if feedSkip.HasMore || len(feedSkip.Messages) != 2 || feedSkip.Messages[0].ID != m3.ID || feedSkip.Messages[1].ID != m1.ID {
+		t.Fatalf("ListMessagesFeed skipped corrupt row = %+v, want [%s, %s] has_more=false", feedSkip, m3.ID, m1.ID)
+	}
+	if _, err := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Limit: 10}); err == nil {
+		t.Fatalf("ListMessagesPage with corrupt TemplateV1 payload succeeded, want error")
+	}
+	svc.testCorruptTemplatePayload = nil
+
+	// Part 3: Read-only TemplateV1 collection WITHOUT created_at index (forces full-scan path):
+	// ListMessagesFeed must skip a real corrupt middle TemplateV1 document and return readable
+	// rows on BOTH sides, while ListMessagesPage stays strict and cancellation/store errors propagate.
+	dir := t.TempDir()
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: ColAgentMessages,
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+		},
+	}); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(ColAgentMessages)
+	if err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	baseTS := now.Unix()
+	for idx, id := range []string{"ro-msg-1", "ro-msg-2", "ro-msg-3"} {
+		doc := fmt.Sprintf(
+			`{"id":%q,"from_agent_id":"alice","to_agent_id":"bob","body":"row-%d","created_at":%d,"expires_at":%d}`,
+			id, idx+1, baseTS+int64(idx*10), baseTS+86400,
+		)
+		if _, err := doccodec.InsertJSON(col, []byte(id), []byte(doc)); err != nil {
+			_ = mgr.Close()
+			_ = closeFn()
+			t.Fatalf("InsertJSON(%s): %v", id, err)
+		}
+	}
+	if err := mgr.FlushAll(); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("FlushAll: %v", err)
+	}
+	if err := backend.Checkpoint(); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	_ = mgr.Close()
+	if err := closeFn(); err != nil {
+		t.Fatalf("closeFn: %v", err)
+	}
+
+	roOpts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	roOpts.ReadOnly = true
+	roOpts.BackgroundCheckpointInterval = -1
+	roOpts.BackgroundCheckpointIdleDuration = -1
+	roOpts.BackgroundIndexVacuumInterval = -1
+	roBackend, roCloseFn, err := treedb.OpenBackendWithCachedLeafLog(roOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog readOnly: %v", err)
+	}
+	defer func() { _ = roCloseFn() }()
+	roMgr := collections.NewCollectionManager(roBackend)
+	defer func() { _ = roMgr.Close() }()
+	roSvc, err := OpenOnManager(roMgr, nil, true)
+	if err != nil {
+		t.Fatalf("OpenOnManager readOnly: %v", err)
+	}
+	defer roSvc.Close()
+	roSvc.SetNowFunc(func() time.Time { return time.Unix(baseTS+100, 0).UTC() })
+
+	// Inject corrupt TD1D bytes for middle row ro-msg-2 before full-scan materialization.
+	doccodec.SetForEachRawTransformForTest(func(id, raw []byte) []byte {
+		if bytes.Equal(id, []byte("ro-msg-2")) {
+			return []byte("TD1D\xff\xff\xff\xff")
+		}
+		return raw
+	})
+	defer doccodec.SetForEachRawTransformForTest(nil)
+
+	roFeed, err := roSvc.ListMessagesFeed(ctx, MessageListOptions{IncludeExpired: true, Limit: 10})
+	if err != nil {
+		t.Fatalf("read-only full-scan ListMessagesFeed failed on corrupt TemplateV1 row: %v", err)
+	}
+	if len(roFeed.Messages) != 2 || roFeed.Messages[0].ID != "ro-msg-3" || roFeed.Messages[1].ID != "ro-msg-1" {
+		t.Fatalf("read-only full-scan ListMessagesFeed = %+v, want [ro-msg-3, ro-msg-1]", roFeed)
+	}
+	if _, err := roSvc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Limit: 10}); err == nil {
+		t.Fatalf("read-only full-scan ListMessagesPage succeeded on corrupt TemplateV1 row, want error")
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := roSvc.ListMessagesFeed(canceledCtx, MessageListOptions{IncludeExpired: true, Limit: 10}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("read-only canceled ListMessagesFeed err = %v, want context.Canceled", err)
+	}
+	_ = roCloseFn()
+	if _, err := roSvc.ListMessagesFeed(ctx, MessageListOptions{IncludeExpired: true, Limit: 10}); err == nil {
+		t.Fatalf("closed read-only ListMessagesFeed succeeded, want store error")
 	}
 }

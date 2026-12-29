@@ -543,39 +543,54 @@ function ThreadPanel({
       </div>
 
       <div className="msgb-thread-timeline">
-        {loading && !thread && <Skeleton rows={3} />}
-        {error && !thread && <ErrorState message={error} retry={onRetry} />}
-        {!loading && !error && !thread && (ambiguousThreads.length > 1 || (ambiguousThreads.length === 1 && partialUnscopedHistory)) && (
-          <div className="msgb-notice" data-ambiguous-repos="" role="status">
-            <p>
-              {ambiguousThreads.length > 1
-                ? `Multiple repositories match thread ${threadId}. Choose a repository to view and reply:`
-                : `History for thread ${threadId} is truncated across more than 200 messages; confirm a repository scope before replying:`}
-            </p>
-            <div className="msgb-actions-row">
-              {ambiguousThreads.map((cand) => {
-                const label = cand.repo || 'No repository (fleet)';
-                const scope: ThreadRepoScope = cand.repo ? { kind: 'repo', repo: cand.repo } : { kind: 'empty' };
-                return (
-                  <button
-                    key={`${threadKeyOf(cand.repo)}\0${threadKeyOf(cand.id)}`}
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    data-choose-repo={cand.repo || '__empty__'}
-                    onClick={() => onSelectThreadScope?.(scope)}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-        {!loading && !error && !thread && ambiguousThreads.length === 0 && (
-          <EmptyState title="Thread not found in this repository scope">
-            No matching messages were returned for this thread ID. It may have expired, been deleted, or belong to another repository.
-          </EmptyState>
-        )}
+        {(() => {
+          const showRepoPicker = !loading && !thread && (
+            ambiguousThreads.length > 1 || (ambiguousThreads.length === 1 && partialUnscopedHistory)
+          );
+          return (
+            <>
+              {loading && !thread && <Skeleton rows={3} />}
+              {error && !thread && !showRepoPicker && <ErrorState message={error} retry={onRetry} />}
+              {error && !thread && showRepoPicker && (
+                <div className="msgb-notice" role="alert">
+                  <span>Discovery stopped early ({error}). Retry or choose from repositories already found:</span>{' '}
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={onRetry}>Retry</button>
+                </div>
+              )}
+              {showRepoPicker && (
+                <div className="msgb-notice" data-ambiguous-repos="" role="status">
+                  <p>
+                    {ambiguousThreads.length > 1
+                      ? `Multiple repositories match thread ${threadId}. Choose a repository to view and reply:`
+                      : `History for thread ${threadId} is incomplete or spans multiple pages; confirm a repository scope before replying:`}
+                  </p>
+                  <div className="msgb-actions-row">
+                    {ambiguousThreads.map((cand) => {
+                      const label = cand.repo || 'No repository (fleet)';
+                      const scope: ThreadRepoScope = cand.repo ? { kind: 'repo', repo: cand.repo } : { kind: 'empty' };
+                      return (
+                        <button
+                          key={`${threadKeyOf(cand.repo)}\0${threadKeyOf(cand.id)}`}
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          data-choose-repo={cand.repo || '__empty__'}
+                          onClick={() => onSelectThreadScope?.(scope)}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+              {!loading && !error && !thread && ambiguousThreads.length === 0 && (
+                <EmptyState title="Thread not found in this repository scope">
+                  No matching messages were returned for this thread ID. It may have expired, been deleted, or belong to another repository.
+                </EmptyState>
+              )}
+            </>
+          );
+        })()}
         {error && thread && (
           <div className="msgb-notice" role="alert">
             <span>Thread history may be incomplete: {error}</span>{' '}
@@ -1425,57 +1440,71 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       let nextOffset = clean0.length;
       let pagesFetched = 1;
       let continuationRequested = false;
-      while (hasMore && pagesFetched < MAX_DISCOVERY_PAGES && !cancelled && here.current) {
-        continuationRequested = true;
-        const resN = await api.get(
-          `/api/messages?thread_id=${encoded}&include_expired=true&preserve_root=true&limit=200&offset=${nextOffset}`,
-        );
-        if (cancelled || !here.current) return;
-        const listN: BoardMessage[] = Array.isArray(resN?.messages) ? resN.messages : [];
-        const cleanN = listN.filter((m) => m && m.id);
-        if (cleanN.length === 0) {
-          hasMore = false;
-          break;
-        }
-        for (const m of cleanN) {
-          const rawRk = threadKeyOf(m.repo || '');
-          if (!seenRawRepoKeys.has(rawRk)) {
-            seenRawRepoKeys.add(rawRk);
-            extraSamples.push(m);
+      const publishDiscovery = (stillTruncated: boolean) => {
+        const combined = extraSamples.length ? [...clean0, ...extraSamples] : clean0;
+        setDiscoveryPage0Truncated((prev) => {
+          const next = new Map(prev);
+          next.set(cacheKey, page0HasMore);
+          return next;
+        });
+        setThreadTruncatedById((prev) => {
+          const next = new Map(prev);
+          next.set(cacheKey, stillTruncated);
+          return next;
+        });
+        setFetchedThreadMsgs((prev) => {
+          const next = new Map(prev);
+          next.set(cacheKey, combined);
+          return next;
+        });
+        discoveryCompletedTokenRef.current.set(cacheKey, currentToken);
+        setDiscoveryCompletedToken((prev) => {
+          const next = new Map(prev);
+          next.set(cacheKey, currentToken);
+          return next;
+        });
+      };
+
+      try {
+        while (hasMore && pagesFetched < MAX_DISCOVERY_PAGES && !cancelled && here.current) {
+          continuationRequested = true;
+          const resN = await api.get(
+            `/api/messages?thread_id=${encoded}&include_expired=true&preserve_root=true&limit=200&offset=${nextOffset}`,
+          );
+          if (cancelled || !here.current) return;
+          const listN: BoardMessage[] = Array.isArray(resN?.messages) ? resN.messages : [];
+          const cleanN = listN.filter((m) => m && m.id);
+          if (cleanN.length === 0) {
+            hasMore = false;
+            break;
           }
+          for (const m of cleanN) {
+            const rawRk = threadKeyOf(m.repo || '');
+            if (!seenRawRepoKeys.has(rawRk)) {
+              seenRawRepoKeys.add(rawRk);
+              extraSamples.push(m);
+            }
+          }
+          hasMore = Boolean(resN?.has_more);
+          nextOffset += cleanN.length;
+          pagesFetched++;
         }
-        hasMore = Boolean(resN?.has_more);
-        nextOffset += cleanN.length;
-        pagesFetched++;
+      } catch (contErr) {
+        if (cancelled || !here.current) return;
+        // Preserve repositories discovered on earlier successful pages as partial
+        // discovery (never auto-locking) while surfacing the continuation error + retry.
+        if (clean0.length > 0 || extraSamples.length > 0) {
+          publishDiscovery(true);
+        }
+        throw contErr;
       }
       if (cancelled || !here.current) return;
-      const combined = extraSamples.length ? [...clean0, ...extraSamples] : clean0;
       // Each paginated offset request opens a fresh server read view, so a reply in a
       // second repository can land in an already-read prefix between requests — even if
       // the continuation returns zero rows. Require explicit repository confirmation
       // whenever any continuation request was issued.
       const discoveryStillTruncated = continuationRequested || hasMore || (typeof res0?.has_more !== 'boolean' && clean0.length >= 200);
-      setDiscoveryPage0Truncated((prev) => {
-        const next = new Map(prev);
-        next.set(cacheKey, page0HasMore);
-        return next;
-      });
-      setThreadTruncatedById((prev) => {
-        const next = new Map(prev);
-        next.set(cacheKey, discoveryStillTruncated);
-        return next;
-      });
-      setFetchedThreadMsgs((prev) => {
-        const next = new Map(prev);
-        next.set(cacheKey, combined);
-        return next;
-      });
-      discoveryCompletedTokenRef.current.set(cacheKey, currentToken);
-      setDiscoveryCompletedToken((prev) => {
-        const next = new Map(prev);
-        next.set(cacheKey, currentToken);
-        return next;
-      });
+      publishDiscovery(discoveryStillTruncated);
     };
     Promise.resolve(runFetch())
       .catch((err) => {

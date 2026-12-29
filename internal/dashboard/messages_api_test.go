@@ -578,7 +578,37 @@ func TestMessagesAPI_IncludeTotalFalseBestEffortFeedAndArchiveCorruption(t *test
 		t.Fatalf("strict GET /api/messages with corrupt row status=%d body=%s, want 500", recStrict.Code, recStrict.Body.String())
 	}
 
-	// 4. Store-level failure (closed underlying store) STILL returns HTTP 500 even with include_total=false.
+	// 4. Indexed scan error MUST reach the dashboard handler as HTTP 500 even when
+	// the collection is open and a full scan would succeed (never fall back to full scan).
+	coordSvc.SetIndexPostingErrorHookForTest(func(index string, visits int) error {
+		if index == "created_at" && visits == 1 {
+			return fmt.Errorf("simulated index scan failure")
+		}
+		return nil
+	})
+	recIdxErr := httptest.NewRecorder()
+	h.ServeHTTP(recIdxErr, httptest.NewRequest(http.MethodGet, "/api/messages?limit=2&include_total=false", nil))
+	coordSvc.SetIndexPostingErrorHookForTest(nil)
+	if recIdxErr.Code != http.StatusInternalServerError {
+		t.Fatalf("indexed scan error GET include_total=false status=%d body=%s, want 500", recIdxErr.Code, recIdxErr.Body.String())
+	}
+
+	// 5. Indexed document read error MUST reach the dashboard handler as HTTP 500
+	// rather than silently dropping a row and returning an inaccurate has_more.
+	coordSvc.SetMessageReadErrorHookForTest(func(id []byte) error {
+		if string(id) == sent[2].ID {
+			return fmt.Errorf("simulated document read failure")
+		}
+		return nil
+	})
+	recDocErr := httptest.NewRecorder()
+	h.ServeHTTP(recDocErr, httptest.NewRequest(http.MethodGet, "/api/messages?limit=2&include_total=false", nil))
+	coordSvc.SetMessageReadErrorHookForTest(nil)
+	if recDocErr.Code != http.StatusInternalServerError {
+		t.Fatalf("indexed doc read error GET include_total=false status=%d body=%s, want 500", recDocErr.Code, recDocErr.Body.String())
+	}
+
+	// 6. Store-level failure (closed underlying store) STILL returns HTTP 500 even with include_total=false.
 	_ = st.Close()
 	recClosed := httptest.NewRecorder()
 	h.ServeHTTP(recClosed, httptest.NewRequest(http.MethodGet, "/api/messages?limit=10&include_total=false", nil))

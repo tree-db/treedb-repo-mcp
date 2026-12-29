@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync/atomic"
 
 	"treedb.dev/collections"
 	"treedb.dev/collections/chunking"
@@ -515,6 +516,34 @@ func (r *Reader) GetIntoJSONContext(ctx context.Context, id, rawBuf []byte) (jso
 // ForEachJSON scans all documents in col in primary key order, invoking fn with
 // materialized JSON bytes. The jsonDoc slice is reused across iterations.
 func ForEachJSON(col *collections.Collection, pageSize int, fn func(id, jsonDoc []byte) error) error {
+	return ForEachJSONWithMaterializeError(col, pageSize, nil, fn)
+}
+
+var testForEachRawTransform atomic.Pointer[func(id, raw []byte) []byte]
+
+// SetForEachRawTransformForTest installs a test-only transform applied to raw
+// stored document bytes immediately before TemplateV1 materialization inside
+// ForEachJSONWithMaterializeError. Pass nil to clear.
+func SetForEachRawTransformForTest(fn func(id, raw []byte) []byte) {
+	if fn == nil {
+		testForEachRawTransform.Store(nil)
+		return
+	}
+	testForEachRawTransform.Store(&fn)
+}
+
+// ForEachJSONWithMaterializeError scans all documents in col in primary key
+// order, invoking fn with materialized JSON bytes. When TemplateV1
+// materialization fails for a single document, onMaterializeErr (if non-nil)
+// decides whether to abort scanning (non-nil error) or skip that corrupt
+// document and continue (nil). Store scan errors and callback errors from fn
+// always propagate.
+func ForEachJSONWithMaterializeError(
+	col *collections.Collection,
+	pageSize int,
+	onMaterializeErr func(id []byte, err error) error,
+	fn func(id, jsonDoc []byte) error,
+) error {
 	if col == nil {
 		return nil
 	}
@@ -532,8 +561,18 @@ func ForEachJSON(col *collections.Collection, pageSize int, fn func(id, jsonDoc 
 		var lastID []byte
 		more, err := col.ScanDocumentsAfterFunc(afterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
 			lastID = append(lastID[:0], rec.ID...)
-			doc, mErr := reader.JSON(rec.Document)
+			rawDoc := rec.Document
+			if hook := testForEachRawTransform.Load(); hook != nil && *hook != nil {
+				rawDoc = (*hook)(rec.ID, rawDoc)
+			}
+			doc, mErr := reader.JSON(rawDoc)
 			if mErr != nil {
+				if onMaterializeErr != nil {
+					if handleErr := onMaterializeErr(rec.ID, mErr); handleErr != nil {
+						return false, handleErr
+					}
+					return true, nil
+				}
 				return false, mErr
 			}
 			if err := fn(rec.ID, doc); err != nil {

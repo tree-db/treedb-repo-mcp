@@ -676,6 +676,28 @@ func (s *Service) SetNowFunc(fn func() time.Time) {
 	s.nowFn = fn
 }
 
+// SetMessageReadErrorHookForTest injects a per-document storage read error on the
+// indexed message read path (intended for tests verifying strict store error propagation).
+func (s *Service) SetMessageReadErrorHookForTest(fn func(id []byte) error) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.testReadMessageErr = fn
+}
+
+// SetIndexPostingErrorHookForTest injects an index-scan error on the indexed
+// message query path (intended for tests verifying strict store error propagation).
+func (s *Service) SetIndexPostingErrorHookForTest(fn func(index string, visits int) error) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.testPostingCursorErr = fn
+}
+
 func (s *Service) now() time.Time {
 	if s != nil && s.nowFn != nil {
 		return s.nowFn().UTC()
@@ -1108,10 +1130,18 @@ func pathSlicesOverlap(a, b []string) bool {
 }
 
 func forEachDoc(col *collections.Collection, fn func(id, doc []byte) error) error {
+	return forEachDocWithMaterializePolicy(col, nil, fn)
+}
+
+func forEachDocWithMaterializePolicy(
+	col *collections.Collection,
+	onMaterializeErr func(id []byte, err error) error,
+	fn func(id, doc []byte) error,
+) error {
 	var err error
 	for attempt := 0; attempt < 16; attempt++ {
 		emitted := false
-		err = doccodec.ForEachJSON(col, 4096, func(id, doc []byte) error {
+		err = doccodec.ForEachJSONWithMaterializeError(col, 4096, onMaterializeErr, func(id, doc []byte) error {
 			emitted = true
 			return fn(id, doc)
 		})
@@ -2865,6 +2895,7 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 	nowUnix int64,
 	offset, limit int,
 	preserveRootID string,
+	strictStoreErr bool,
 	strictRecordDecode bool,
 	needTotal bool,
 	checkHasMore bool,
@@ -2919,7 +2950,7 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 			}
 		}
 		if gErr != nil {
-			if strictRecordDecode {
+			if strictStoreErr || strictRecordDecode {
 				return zero, false, gErr
 			}
 			return zero, false, nil
@@ -3247,9 +3278,16 @@ func (s *Service) scanCreatedAtRecentSliceOnReadView(
 			Upper:     upper,
 			BorrowIDs: true,
 		}
+		rangeVisits := 0
 		if _, err := view.VisitIndexRangeIDs("created_at", scanOpts, func(id []byte) (bool, error) {
 			if err := ctx.Err(); err != nil {
 				return false, err
+			}
+			rangeVisits++
+			if s.testPostingCursorErr != nil {
+				if pErr := s.testPostingCursorErr("created_at", rangeVisits); pErr != nil {
+					return false, pErr
+				}
 			}
 			rec, ok, rErr := readAndMatch(id)
 			if rErr != nil {
@@ -3979,7 +4017,7 @@ func (s *Service) listMessagesPageWithOptions(ctx context.Context, opts MessageL
 			lower = collections.IndexRangeBound{Value: opts.SinceUnix, Inclusive: true}
 		}
 		page, usedIdx, handled, err := s.queryMessagesPageOnReadViewLocked(
-			ctx, selectors, hasCreatedAtIdx, lower, nowUnix, offset, limit, preserveRootID, strictRecordDecode, needTotal, checkHasMore, matches,
+			ctx, selectors, hasCreatedAtIdx, lower, nowUnix, offset, limit, preserveRootID, strictStoreErr, strictRecordDecode, needTotal, checkHasMore, matches,
 		)
 		if handled {
 			if len(usedIdx) > 0 {
@@ -3989,7 +4027,7 @@ func (s *Service) listMessagesPageWithOptions(ctx context.Context, opts MessageL
 				s.mu.RUnlock()
 				return page, nil
 			}
-			if strictRecordDecode || ctx.Err() != nil || errors.Is(err, ErrDeepOffsetBudgetExceeded) {
+			if strictStoreErr || strictRecordDecode || ctx.Err() != nil || errors.Is(err, ErrDeepOffsetBudgetExceeded) {
 				s.mu.RUnlock()
 				return MessageListPage{}, err
 			}
@@ -3998,7 +4036,16 @@ func (s *Service) listMessagesPageWithOptions(ctx context.Context, opts MessageL
 
 	var out []MessageRecord
 	s.stats.recordFullScan()
-	scanErr := forEachDoc(s.msgCol, func(id, doc []byte) error {
+	onMatErr := func(id []byte, mErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if strictRecordDecode {
+			return fmt.Errorf("coord: materialize message %q: %w", string(id), mErr)
+		}
+		return nil
+	}
+	scanErr := forEachDocWithMaterializePolicy(s.msgCol, onMatErr, func(id, doc []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
