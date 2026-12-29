@@ -57,11 +57,12 @@ type ReviewContextOptions struct {
 
 // ReviewSnapshot identifies the exact verified commit pair and overlay stats for review_context.
 type ReviewSnapshot struct {
-	VerifiedCommit string `json:"verified_commit"`
-	BaseCommit     string `json:"base_commit"`
-	IndexedCommit  string `json:"indexed_commit,omitempty"`
-	Drift          bool   `json:"drift"`
-	OverlayFiles   int    `json:"overlay_files"`
+	VerifiedCommit    string `json:"verified_commit"`
+	BaseCommit        string `json:"base_commit"`
+	IndexedCommit     string `json:"indexed_commit,omitempty"`
+	MergeBaseResolved bool   `json:"merge_base_resolved,omitempty"`
+	Drift             bool   `json:"drift"`
+	OverlayFiles      int    `json:"overlay_files"`
 }
 
 // DiffHunkRange is a 1-based inclusive line span modified in a changed file.
@@ -458,6 +459,7 @@ func (e *Engine) prepareReviewContextWithOverlay(
 	headSHA := ov.TargetSHA
 	indexedSHA := ov.BaseSHA
 	baseSHA := indexedSHA
+	mergeBaseResolved := false
 	if baseRef != "" {
 		resolvedBase, err := gitResolveCommitSHAScrubbed(ctx, repoDir, baseRef)
 		if err != nil {
@@ -476,13 +478,15 @@ func (e *Engine) prepareReviewContextWithOverlay(
 			)
 		}
 		baseSHA = mergeBaseSHA
+		mergeBaseResolved = true
 	}
 
 	snap := &ReviewSnapshot{
-		VerifiedCommit: headSHA,
-		BaseCommit:     baseSHA,
-		Drift:          false,
-		OverlayFiles:   len(ov.MaskedPaths),
+		VerifiedCommit:    headSHA,
+		BaseCommit:        baseSHA,
+		MergeBaseResolved: mergeBaseResolved,
+		Drift:             false,
+		OverlayFiles:      len(ov.MaskedPaths),
 	}
 	if indexedSHA != "" && indexedSHA != baseSHA {
 		snap.IndexedCommit = indexedSHA

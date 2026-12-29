@@ -641,6 +641,7 @@ func TestPiDossier_ScopeAttributionAndFollowUpBaseRefGuidance(t *testing.T) {
 		`base_ref="<base_sha>"`,
 		`ref="<head_sha>"`,
 		"distinct from PR merge-base ancestry",
+		"snapshot.merge_base_resolved",
 		"snapshot.indexed_commit",
 		"trusted PR target SHA",
 		"match the verified commit pair identically",

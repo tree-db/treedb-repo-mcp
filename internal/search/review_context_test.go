@@ -210,6 +210,9 @@ func FreshAdded() int {
 	if res.Snapshot.IndexedCommit != indexedSHA {
 		t.Fatalf("expected indexed_commit=%s, got %s", indexedSHA, res.Snapshot.IndexedCommit)
 	}
+	if res.Snapshot.MergeBaseResolved {
+		t.Fatalf("expected merge_base_resolved=false when explicit BaseRef is passed")
+	}
 	if res.Snapshot.Drift {
 		t.Fatalf("expected drift=false, got true")
 	}
@@ -353,7 +356,7 @@ func FreshAdded() int {
 	if err != nil {
 		t.Fatalf("ReviewContext(default BaseRef): %v", err)
 	}
-	if defRes.Snapshot.BaseCommit != indexedSHA || defRes.Snapshot.IndexedCommit != "" {
+	if defRes.Snapshot.BaseCommit != indexedSHA || defRes.Snapshot.IndexedCommit != "" || !defRes.Snapshot.MergeBaseResolved {
 		t.Fatalf("unexpected default base snapshot: %+v", defRes.Snapshot)
 	}
 	for _, cf := range defRes.ChangedFiles {
@@ -2026,6 +2029,9 @@ func MainStable() int {
 	if res.Snapshot.IndexedCommit != indexedSHA {
 		t.Fatalf("Snapshot.IndexedCommit = %s, want %s", res.Snapshot.IndexedCommit, indexedSHA)
 	}
+	if !res.Snapshot.MergeBaseResolved {
+		t.Fatalf("expected Snapshot.MergeBaseResolved=true when BaseRef is omitted on diverged history")
+	}
 	if res.Snapshot.Drift {
 		t.Fatalf("expected Drift=false, got true")
 	}
@@ -2053,6 +2059,9 @@ func MainStable() int {
 	if strings.Contains(string(wireBytes), "unrelated_main.go") || strings.Contains(string(wireBytes), "UnrelatedMainOnly") {
 		t.Fatalf("target-branch-only artifact leaked into review_context JSON: %s", wireBytes)
 	}
+	if !strings.Contains(string(wireBytes), `"merge_base_resolved":true`) {
+		t.Fatalf("expected merge_base_resolved:true on wire for implicit merge-base resolution: %s", wireBytes)
+	}
 
 	// Verify two-stage PrepareReviewContext + ComputePreparedReviewEvidence stays 100% consistent when BaseRef == "".
 	prep, err := eng.PrepareReviewContext(ctx, search.ReviewContextOptions{Ref: headSHA})
@@ -2078,7 +2087,7 @@ func MainStable() int {
 	if err != nil {
 		t.Fatalf("ReviewContext(explicit BaseRef=indexedSHA): %v", err)
 	}
-	if explicitRes.Snapshot.BaseCommit != indexedSHA || explicitRes.Snapshot.IndexedCommit != "" {
+	if explicitRes.Snapshot.BaseCommit != indexedSHA || explicitRes.Snapshot.IndexedCommit != "" || explicitRes.Snapshot.MergeBaseResolved {
 		t.Fatalf("unexpected explicit BaseRef snapshot: %+v", explicitRes.Snapshot)
 	}
 	foundUnrelatedInExplicit := false
@@ -2809,7 +2818,8 @@ func TestReviewContext_DefaultBaseRefRejectsStrictAncestorHead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected BaseRef=\"\", Ref=indexedSHA to return empty review cleanly, got: %v", err)
 	}
-	if len(sameIndexedRes.ChangedFiles) != 0 || sameIndexedRes.Snapshot == nil || sameIndexedRes.Snapshot.BaseCommit != indexedSHA {
+	if len(sameIndexedRes.ChangedFiles) != 0 || sameIndexedRes.Snapshot == nil ||
+		sameIndexedRes.Snapshot.BaseCommit != indexedSHA || sameIndexedRes.Snapshot.MergeBaseResolved {
 		t.Fatalf("unexpected empty review for Ref==indexedSHA: %+v", sameIndexedRes)
 	}
 
