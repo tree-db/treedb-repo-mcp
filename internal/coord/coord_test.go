@@ -4724,6 +4724,43 @@ func TestListMessagesFeed_RepoScopedRecentSliceSkipsFullHistory(t *testing.T) {
 	if pgSparseAll.HasMore || len(pgSparseAll.Messages) != 5 {
 		t.Fatalf("sparse-repo feed all = %+v, want len=5 has_more=false", pgSparseAll)
 	}
+
+	// An unrelated recent document read error must NOT fail a filtered feed whose matching
+	// rows are all readable; fall back to the selector path cleanly. A read error on a
+	// matching row MUST still propagate.
+	unrelatedErr := fmt.Errorf("injected unrelated doc read error")
+	svc.testReadMessageErr = func(id []byte) error {
+		if string(id) != wantBusy[3] && string(id) != wantBusy[2] && string(id) != wantBusy[1] && string(id) != wantBusy[0] {
+			return unrelatedErr
+		}
+		return nil
+	}
+	pgBusyFallback, err := svc.ListMessagesFeed(ctx, MessageListOptions{
+		Repo:           "tree-db/busy-repo",
+		IncludeExpired: true,
+		Limit:          3,
+	})
+	if err != nil {
+		t.Fatalf("busy-repo feed failed on unrelated recent doc read error: %v", err)
+	}
+	if !pgBusyFallback.HasMore || len(pgBusyFallback.Messages) != 3 || pgBusyFallback.Messages[0].ID != wantBusy[3] {
+		t.Fatalf("busy-repo fallback feed = %+v, want newest 3 with has_more=true", pgBusyFallback)
+	}
+
+	targetErr := fmt.Errorf("injected target doc read error")
+	svc.testReadMessageErr = func(id []byte) error {
+		if string(id) == wantBusy[3] {
+			return targetErr
+		}
+		return nil
+	}
+	if _, err := svc.ListMessagesFeed(ctx, MessageListOptions{
+		Repo:           "tree-db/busy-repo",
+		IncludeExpired: true,
+		Limit:          3,
+	}); !errors.Is(err, targetErr) {
+		t.Fatalf("busy-repo feed err on matching doc = %v, want %v", err, targetErr)
+	}
 }
 
 func TestDiscoverThreadMessages_FallbackSingleSnapshotAcrossBatchBoundary(t *testing.T) {

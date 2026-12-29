@@ -3279,9 +3279,13 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 				ctx, view, lower, upper, beforeCreatedAt, beforeID, nowUnix, limit, checkHasMore, maxRecentReads, readAndMatch,
 			)
 			if rErr != nil {
-				return MessageListPage{}, []string{"created_at"}, true, rErr
-			}
-			if rOK {
+				if ctx.Err() != nil {
+					return MessageListPage{}, []string{"created_at"}, true, rErr
+				}
+				// Speculative probe reads recent docs before secondary-selector checks;
+				// fall back to the selector path so unrelated document-read errors never
+				// fail a filtered feed whose matching rows are all readable.
+			} else if rOK {
 				return rPage, []string{"created_at"}, true, nil
 			}
 		}

@@ -2444,3 +2444,109 @@ test('incomplete discovery with partial candidates offers all mounted repos, fle
     expect($('#msgBetaThread').textContent).toContain('Found in missed repo');
   });
 });
+
+test('confirmed draft owner prevents cross-repo leak after alias takeover and preserves id/rev across swap', async () => {
+  // 1. Draft written under confirmed repo A must NOT be offered as a conflict inside repo B
+  // after A is unmounted and B claims A's former name as an alias.
+  api.get.mockReset();
+  const ovA = {
+    repos_list: [
+      { name: 'org/repo-a', github_repo: 'org/repo-a', lookup_keys: ['org/repo-a'] },
+    ],
+  };
+  await show(
+    answer([message('leak-a1', { thread_id: 'leak-th', repo: 'org/repo-a', from_agent_id: 'agent-a', body: 'A thread', created_at: NOW - 10 })]),
+    { overview: ovA, repo: 'org/repo-a', params: { thread_id: 'leak-th' } },
+  );
+  await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
+  await setVal('msgBetaReplyBody', 'Secret draft for repo A');
+
+  // Unmount A and let B claim org/repo-a as an alias.
+  const ovB = {
+    repos_list: [
+      { name: 'org/repo-b', github_repo: 'org/repo-b', aliases: ['org/repo-a'], lookup_keys: ['org/repo-b', 'org/repo-a'] },
+    ],
+  };
+  await show(
+    answer([message('leak-b1', { thread_id: 'leak-th', repo: 'org/repo-b', from_agent_id: 'agent-b', body: 'B thread', created_at: NOW - 5 })]),
+    { overview: ovB, repo: 'org/repo-b', params: { thread_id: 'leak-th' } },
+  );
+  await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('');
+  expect($('[data-conflicting-draft]')).toBeNull();
+
+  // 2. Swapping a colliding same-owner alias draft after closing/reopening during an
+  // in-flight reply POST preserves id/rev so completion clears the submitted draft.
+  page.unmount();
+  at({ overview: undefined, repo: '', params: {} });
+  page.mount(t.frame);
+  api.get.mockReset();
+  api.get.mockImplementation(async (_url: string, opts?: Record<string, unknown>) => {
+    const q = (opts?.query || opts || {}) as Record<string, string>;
+    if (q.repo === 'legacy/sw-alias') {
+      return {
+        messages: [message('sw-1', { thread_id: 'swap-inflight-th', repo: 'legacy/sw-alias', from_agent_id: 'agent-a', body: 'Alias msg', created_at: NOW - 15 })],
+        repo_samples: [],
+        repo_discovery_complete: true,
+        has_more: false,
+      };
+    }
+    return {
+      messages: [message('sw-2', { thread_id: 'swap-inflight-th', repo: 'org/sw-canon', from_agent_id: 'agent-b', body: 'Canon msg', created_at: NOW - 10 })],
+      repo_samples: [],
+      repo_discovery_complete: true,
+      has_more: false,
+    };
+  });
+  await show(
+    answer([message('sw-1', { thread_id: 'swap-inflight-th', repo: 'legacy/sw-alias', from_agent_id: 'agent-a', body: 'Alias msg', created_at: NOW - 15 })]),
+    { overview: undefined, repo: 'legacy/sw-alias', params: { thread_id: 'swap-inflight-th' } },
+  );
+  await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
+  await setVal('msgBetaReplyBody', 'Alias colliding draft');
+  $('[data-close-thread]').click();
+  await tick();
+
+  await show(
+    answer([message('sw-2', { thread_id: 'swap-inflight-th', repo: 'org/sw-canon', from_agent_id: 'agent-b', body: 'Canon msg', created_at: NOW - 10 })]),
+    { overview: undefined, repo: 'org/sw-canon', params: { thread_id: 'swap-inflight-th' } },
+  );
+  await vi.waitFor(() => expect($('[data-open-thread="swap-inflight-th"]')).toBeTruthy());
+  $('[data-open-thread="swap-inflight-th"]').click();
+  await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
+  await setVal('msgBetaReplyBody', 'In-flight canon reply');
+
+  // Hydrate overview resolving legacy/sw-alias -> org/sw-canon (creates collision).
+  const ovSw = {
+    repos_list: [
+      { name: 'org/sw-canon', github_repo: 'org/sw-canon', aliases: ['legacy/sw-alias'], lookup_keys: ['org/sw-canon', 'legacy/sw-alias'] },
+    ],
+  };
+  await show(
+    answer([message('sw-2', { thread_id: 'swap-inflight-th', repo: 'org/sw-canon', from_agent_id: 'agent-b', body: 'Canon msg', created_at: NOW - 10 })]),
+    { overview: ovSw, repo: 'org/sw-canon', params: { thread_id: 'swap-inflight-th' } },
+  );
+  await vi.waitFor(() => expect($('[data-conflicting-draft]')).toBeTruthy());
+
+  // Start reply POST, close and reopen the thread while it is still pending.
+  let resolveSend!: (v: unknown) => void;
+  api.post.mockReset();
+  api.post.mockImplementationOnce(() => new Promise((res) => { resolveSend = res; }));
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  $('[data-close-thread]').click();
+  await tick();
+  $('[data-open-thread="swap-inflight-th"]').click();
+  await vi.waitFor(() => expect($('[data-conflicting-draft]')).toBeTruthy());
+
+  // Swap the alias draft into the active slot while the POST is still in flight.
+  $('[data-conflicting-draft] button').click();
+  await tick();
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Alias colliding draft');
+  expect($('[data-conflicting-draft]')).toBeTruthy();
+
+  // Resolve the in-flight POST -> the submitted draft (swapped into conflictKey) MUST be cleared!
+  resolveSend({ delivery_mode: 'queued' });
+  await vi.waitFor(() => expect($('[data-conflicting-draft]')).toBeNull());
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Alias colliding draft');
+});

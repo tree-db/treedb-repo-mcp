@@ -352,6 +352,7 @@ interface ReplyDraftEntry {
   toOverride: string | null;
   autoTo: string | null;
   hadOverview?: boolean;
+  confirmedOwner?: string;
 }
 
 interface ThreadPanelProps {
@@ -997,9 +998,11 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           const tidKey = k.slice(sep + 1);
           const resolvedKey = threadKeyOf(resolveRepo(rawRepoKey));
           if (resolvedKey && resolvedKey !== rawRepoKey) {
-            toMigrate.push({ fromKey: k, toKey: `scope:${resolvedKey}\0${tidKey}`, entry: { ...entry, hadOverview: true } });
+            toMigrate.push({ fromKey: k, toKey: `scope:${resolvedKey}\0${tidKey}`, entry: { ...entry, hadOverview: true, confirmedOwner: resolvedKey } });
             continue;
           }
+          migrated.set(k, { ...entry, hadOverview: true, confirmedOwner: resolvedKey || rawRepoKey });
+          continue;
         }
       }
       migrated.set(k, entry.hadOverview ? entry : { ...entry, hadOverview: true });
@@ -1485,11 +1488,11 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       const existing = threadReplyDraftsRef.current.get(fromDraftKey);
       if (existing) {
         if (!threadReplyDraftsRef.current.has(toDraftKey)) {
-          threadReplyDraftsRef.current.set(toDraftKey, { ...existing, hadOverview: true });
+          threadReplyDraftsRef.current.set(toDraftKey, { ...existing, hadOverview: true, confirmedOwner: currentResolvedDraftOwner });
           threadReplyDraftsRef.current.delete(fromDraftKey);
         } else {
           // Collision: preserve BOTH drafts instead of discarding the alias draft.
-          threadReplyDraftsRef.current.set(fromDraftKey, { ...existing, hadOverview: true });
+          threadReplyDraftsRef.current.set(fromDraftKey, { ...existing, hadOverview: true, confirmedOwner: currentResolvedDraftOwner });
           prevDraftOwner.epoch += 1;
         }
       }
@@ -1520,7 +1523,10 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       const rawRepoKey = k.slice('scope:'.length, sep);
       const tidKey = k.slice(sep + 1);
       if (tidKey !== activeThreadKey) continue;
-      if (threadKeyOf(resolveRepo(rawRepoKey)) === canonKey) {
+      // Only offer drafts verified to belong to the active canonical owner; never
+      // infer ownership from the current alias map (prevents cross-repo leak after
+      // unmount + alias takeover).
+      if (entry.confirmedOwner === canonKey) {
         return { key: k, label: rawRepoKey, body: entry.body };
       }
     }
@@ -2524,10 +2530,15 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             conflictingDraft={conflictingDraft}
             onRestoreConflictingDraft={(conflictKey) => {
               const other = threadReplyDraftsRef.current.get(conflictKey);
-              if (!other) return;
+              if (!other || resolvedThreadScope.kind !== 'repo') return;
+              const canonKey = threadKeyOf(resolvedThreadScope.repo);
+              if (other.confirmedOwner !== canonKey) return;
               const cur = threadReplyDraftsRef.current.get(replyDraftStorageKey);
-              threadReplyDraftsRef.current.set(replyDraftStorageKey, { ...other, id: nextReplyDraftIdRef.current++, rev: nextReplyDraftRevRef.current++ });
-              if (cur) threadReplyDraftsRef.current.set(conflictKey, { ...cur, id: nextReplyDraftIdRef.current++, rev: nextReplyDraftRevRef.current++ });
+              // Preserve each draft's id and rev across the key swap so any in-flight
+              // reply POST started before reopening the thread still clears the exact
+              // submitted draft version.
+              threadReplyDraftsRef.current.set(replyDraftStorageKey, { ...other });
+              if (cur) threadReplyDraftsRef.current.set(conflictKey, { ...cur });
               else threadReplyDraftsRef.current.delete(conflictKey);
               draftOwnerRef.current.epoch += 1;
               setDraftConflictRev((n) => n + 1);
@@ -2547,7 +2558,10 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
               if (draft.body || draft.priority !== 'normal' || draft.toOverride !== null) {
                 const prev = threadReplyDraftsRef.current.get(replyDraftStorageKey);
                 const id = prev ? prev.id : nextReplyDraftIdRef.current++;
-                threadReplyDraftsRef.current.set(replyDraftStorageKey, { id, rev, ...draft, hadOverview: hasOverview });
+                const confirmedOwner = hasOverview && resolvedThreadScope.kind === 'repo'
+                  ? threadKeyOf(resolvedThreadScope.repo)
+                  : prev?.confirmedOwner;
+                threadReplyDraftsRef.current.set(replyDraftStorageKey, { id, rev, ...draft, hadOverview: hasOverview, confirmedOwner });
                 return { id, rev };
               }
               threadReplyDraftsRef.current.delete(replyDraftStorageKey);
