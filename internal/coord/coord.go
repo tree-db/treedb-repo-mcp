@@ -1836,6 +1836,9 @@ func (s *Service) ListMessages(ctx context.Context, opts MessageListOptions) []M
 
 // ListMessagesPage returns a paginated slice of messages across all agents for
 // dashboard / owner inspection, ordered newest-first (CreatedAt DESC, ID DESC).
+// When PreserveRoot is true with a non-empty ThreadID, any matching root message
+// (ID == ThreadID) is promoted to index 0 before pagination so page 0 retains
+// the root without dropping or duplicating messages across subsequent pages.
 func (s *Service) ListMessagesPage(_ context.Context, opts MessageListOptions) MessageListPage {
 	if s == nil {
 		return MessageListPage{}
@@ -2032,24 +2035,19 @@ func (s *Service) ListMessagesPage(_ context.Context, opts MessageListOptions) M
 		}
 		return out[i].ID > out[j].ID
 	})
-	total := len(out)
-	if opts.PreserveRoot && threadLower != "" && offset == 0 && limit > 0 && len(out) > limit {
-		for i := limit; i < len(out); i++ {
+	if opts.PreserveRoot && threadLower != "" {
+		for i := 1; i < len(out); i++ {
 			if strings.ToLower(strings.TrimSpace(out[i].ID)) == threadLower {
-				// Preserve the thread root inside capped thread-filtered responses.
-				out[limit-1] = out[i]
+				// Promote the thread root to index 0 before pagination so page 0
+				// always includes the root while subsequent pages remain complete.
+				root := out[i]
+				copy(out[1:i+1], out[:i])
+				out[0] = root
 				break
 			}
 		}
-		page := out[:limit]
-		return MessageListPage{
-			Messages: page,
-			Total:    total,
-			Offset:   0,
-			Limit:    limit,
-			HasMore:  limit < total,
-		}
 	}
+	total := len(out)
 	if offset >= total {
 		return MessageListPage{
 			Messages: nil,

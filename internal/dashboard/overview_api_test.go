@@ -1183,7 +1183,10 @@ func TestOverviewAPI_RepoAliasesUnambiguous(t *testing.T) {
 
 	// tree-db/alpha: keeps unambiguous short suffixes and configured aliases,
 	// omits exact case-insensitive duplicates of Name / GitHubRepo, "global", and colliding "shared-alias".
-	alpha := byName["tree-db/alpha"]
+	alpha, ok := byName["tree-db/alpha"]
+	if !ok {
+		t.Fatalf("expected tree-db/alpha in overview repos_list, got keys: %#v", byName)
+	}
 	wantAlpha := []string{"alpha", "snissn/alpha-legacy", "alpha-legacy", "alpha-gh"}
 	if strings.Join(alpha.Aliases, ",") != strings.Join(wantAlpha, ",") {
 		t.Fatalf("tree-db/alpha aliases = %q, want %q", alpha.Aliases, wantAlpha)
@@ -1191,21 +1194,34 @@ func TestOverviewAPI_RepoAliasesUnambiguous(t *testing.T) {
 
 	// org-a/shared and org-b/shared: colliding suffix "shared" and colliding alias "shared-alias" excluded;
 	// each keeps only its unambiguous alias.
-	sharedA := byName["org-a/shared"]
+	sharedA, ok := byName["org-a/shared"]
+	if !ok {
+		t.Fatalf("expected org-a/shared in overview repos_list, got keys: %#v", byName)
+	}
 	if strings.Join(sharedA.Aliases, ",") != "unique-a" {
 		t.Fatalf("org-a/shared aliases = %q, want [unique-a]", sharedA.Aliases)
 	}
-	sharedB := byName["org-b/shared"]
+	sharedB, ok := byName["org-b/shared"]
+	if !ok {
+		t.Fatalf("expected org-b/shared in overview repos_list, got keys: %#v", byName)
+	}
 	if strings.Join(sharedB.Aliases, ",") != "unique-b" {
 		t.Fatalf("org-b/shared aliases = %q, want [unique-b]", sharedB.Aliases)
 	}
 
 	// team/global: "global" suffix is excluded, leaving no distinct aliases -> omitted from JSON.
-	teamGlobal := byName["team/global"]
+	teamGlobal, ok := byName["team/global"]
+	if !ok {
+		t.Fatalf("expected team/global in overview repos_list, got keys: %#v", byName)
+	}
 	if len(teamGlobal.Aliases) != 0 {
 		t.Fatalf("team/global aliases = %q, want empty", teamGlobal.Aliases)
 	}
-	if _, hasAliasesKey := rawByName["team/global"]["aliases"]; hasAliasesKey {
-		t.Fatalf("expected team/global to omit aliases key via omitempty, got %#v", rawByName["team/global"])
+	rawTeamGlobal, ok := rawByName["team/global"]
+	if !ok {
+		t.Fatalf("expected team/global in raw overview repos_list, got keys: %#v", rawByName)
+	}
+	if _, hasAliasesKey := rawTeamGlobal["aliases"]; hasAliasesKey {
+		t.Fatalf("expected team/global to omit aliases key via omitempty, got %#v", rawTeamGlobal)
 	}
 }

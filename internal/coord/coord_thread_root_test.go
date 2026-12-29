@@ -123,7 +123,8 @@ func TestListMessagesThreadIDPreservesRootWhenCapped(t *testing.T) {
 		t.Fatalf("expected root %s on page 2, found=%v subject=%q", root.ID, found, m.Subject)
 	}
 
-	// Opt-in PreserveRoot=true with Offset=0 keeps the root inside the capped first page.
+	// Opt-in PreserveRoot=true with Offset=0 promotes the root to index 0 and keeps
+	// multi-page traversal lossless (no dropped replies and no duplicated root).
 	preserved := svc.ListMessagesPage(ctx, MessageListOptions{
 		ThreadID:       root.ID,
 		IncludeExpired: true,
@@ -134,13 +135,36 @@ func TestListMessagesThreadIDPreservesRootWhenCapped(t *testing.T) {
 		t.Fatalf("unexpected preserved page: len=%d total=%d offset=%d limit=%d hasMore=%v",
 			len(preserved.Messages), preserved.Total, preserved.Offset, preserved.Limit, preserved.HasMore)
 	}
-	if m, found := containsRoot(preserved.Messages); !found {
-		t.Fatalf("expected root %s to be preserved when PreserveRoot=true and Offset=0", root.ID)
-	} else if m.Subject != "Old root subject" {
-		t.Fatalf("unexpected root subject: %q", m.Subject)
+	if preserved.Messages[0].ID != root.ID || preserved.Messages[0].Subject != "Old root subject" {
+		t.Fatalf("expected root %s at index 0 when PreserveRoot=true, got id=%s subject=%q",
+			root.ID, preserved.Messages[0].ID, preserved.Messages[0].Subject)
+	}
+	preservedPage2 := svc.ListMessagesPage(ctx, MessageListOptions{
+		ThreadID:       root.ID,
+		IncludeExpired: true,
+		PreserveRoot:   true,
+		Offset:         200,
+		Limit:          200,
+	})
+	if len(preservedPage2.Messages) != 6 || preservedPage2.Total != 206 || preservedPage2.Offset != 200 || preservedPage2.Limit != 200 || preservedPage2.HasMore {
+		t.Fatalf("unexpected preserved page2: len=%d total=%d offset=%d limit=%d hasMore=%v",
+			len(preservedPage2.Messages), preservedPage2.Total, preservedPage2.Offset, preservedPage2.Limit, preservedPage2.HasMore)
+	}
+	if _, found := containsRoot(preservedPage2.Messages); found {
+		t.Fatalf("expected root %s NOT to be duplicated on preserved page 2", root.ID)
+	}
+	seenPreserved := make(map[string]struct{}, 206)
+	for _, m := range append(append([]MessageRecord(nil), preserved.Messages...), preservedPage2.Messages...) {
+		if _, dup := seenPreserved[m.ID]; dup {
+			t.Fatalf("duplicate message %s across PreserveRoot pages", m.ID)
+		}
+		seenPreserved[m.ID] = struct{}{}
+	}
+	if len(seenPreserved) != 206 {
+		t.Fatalf("expected all 206 unique messages across PreserveRoot pages, got %d", len(seenPreserved))
 	}
 
-	// PreserveRoot=true with Offset>0 must NOT swap the root into the offset slice.
+	// PreserveRoot=true with Offset>0 must NOT duplicate or swap the root into the offset slice.
 	offsetPage := svc.ListMessagesPage(ctx, MessageListOptions{
 		ThreadID:       root.ID,
 		IncludeExpired: true,
@@ -153,6 +177,63 @@ func TestListMessagesThreadIDPreservesRootWhenCapped(t *testing.T) {
 			len(offsetPage.Messages), offsetPage.Total, offsetPage.Offset, offsetPage.Limit, offsetPage.HasMore)
 	}
 	if _, found := containsRoot(offsetPage.Messages); found {
-		t.Fatalf("expected root %s NOT to be swapped when Offset>0", root.ID)
+		t.Fatalf("expected root %s NOT to appear when Offset>0", root.ID)
+	}
+}
+
+func TestListMessagesPage_PreserveRootLosslessSmallPagination(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	root, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "worker-a",
+		Subject:     "Root",
+		Body:        "root",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage root: %v", err)
+	}
+	replies := make([]MessageRecord, 3)
+	for i := range replies {
+		r, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "worker-a",
+			ToAgentID:   "owner",
+			ThreadID:    root.ID,
+			Body:        "reply",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage reply %d: %v", i, err)
+		}
+		replies[i] = r
+	}
+
+	// With sorted [reply2, reply1, reply0, root] and limit=2, PreserveRoot=true
+	// promotes root to index 0 -> [root, reply2], [reply1, reply0] (zero drops, zero dups).
+	p0 := svc.ListMessagesPage(ctx, MessageListOptions{
+		ThreadID:     root.ID,
+		PreserveRoot: true,
+		Offset:       0,
+		Limit:        2,
+	})
+	if len(p0.Messages) != 2 || p0.Total != 4 || p0.Offset != 0 || p0.Limit != 2 || !p0.HasMore {
+		t.Fatalf("page 0 = %+v", p0)
+	}
+	if p0.Messages[0].ID != root.ID || p0.Messages[1].ID != replies[2].ID {
+		t.Fatalf("page 0 IDs = [%s, %s], want [%s, %s]", p0.Messages[0].ID, p0.Messages[1].ID, root.ID, replies[2].ID)
+	}
+
+	p1 := svc.ListMessagesPage(ctx, MessageListOptions{
+		ThreadID:     root.ID,
+		PreserveRoot: true,
+		Offset:       2,
+		Limit:        2,
+	})
+	if len(p1.Messages) != 2 || p1.Total != 4 || p1.Offset != 2 || p1.Limit != 2 || p1.HasMore {
+		t.Fatalf("page 1 = %+v", p1)
+	}
+	if p1.Messages[0].ID != replies[1].ID || p1.Messages[1].ID != replies[0].ID {
+		t.Fatalf("page 1 IDs = [%s, %s], want [%s, %s]", p1.Messages[0].ID, p1.Messages[1].ID, replies[1].ID, replies[0].ID)
 	}
 }

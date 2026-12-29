@@ -269,7 +269,8 @@ func TestMessagesAPI_PreserveRootOptInAndInboxBranchUntouched(t *testing.T) {
 		t.Fatalf("default thread should displace root: %+v", noPres)
 	}
 
-	// With preserve_root=true (and =1) at offset=0 -> root is preserved.
+	// With preserve_root=true (and =1) at offset=0 -> root is promoted to index 0,
+	// and walking all pages via offset recovers every message with zero drops and zero duplicates.
 	for _, flag := range []string{"true", "1", "%20TRUE%20"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3&preserve_root="+flag, nil))
@@ -280,12 +281,49 @@ func TestMessagesAPI_PreserveRootOptInAndInboxBranchUntouched(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &pres); err != nil {
 			t.Fatalf("decode preserve_root=%s: %v", flag, err)
 		}
-		if pres.Total != 7 || len(pres.Messages) != 3 || !pres.HasMore || !hasRoot(pres.Messages) {
-			t.Fatalf("preserve_root=%s should keep root: %+v", flag, pres)
+		if pres.Total != 7 || len(pres.Messages) != 3 || !pres.HasMore || pres.Messages[0].ID != root.ID {
+			t.Fatalf("preserve_root=%s should promote root to index 0: %+v", flag, pres)
 		}
 	}
 
-	// With preserve_root=true and offset>0 -> root is NOT swapped in.
+	// Walk full thread pagination with preserve_root=true&limit=2 (4 pages covering 7 unique messages).
+	seen := make(map[string]struct{}, 7)
+	for offset := 0; ; {
+		recPage := httptest.NewRecorder()
+		h.ServeHTTP(recPage, httptest.NewRequest(http.MethodGet,
+			fmt.Sprintf("/api/messages?thread_id=%s&limit=2&offset=%d&preserve_root=true", root.ID, offset), nil))
+		if recPage.Code != http.StatusOK {
+			t.Fatalf("GET preserve_root page offset=%d status=%d", offset, recPage.Code)
+		}
+		var pg testMessagesListResponse
+		if err := json.Unmarshal(recPage.Body.Bytes(), &pg); err != nil {
+			t.Fatalf("decode preserve_root page offset=%d: %v", offset, err)
+		}
+		if pg.Total != 7 || pg.Offset != offset || pg.Limit != 2 {
+			t.Fatalf("unexpected page metadata at offset=%d: %+v", offset, pg)
+		}
+		if offset == 0 && (len(pg.Messages) == 0 || pg.Messages[0].ID != root.ID) {
+			t.Fatalf("expected root at page 0 index 0, got %+v", pg.Messages)
+		}
+		if offset > 0 && hasRoot(pg.Messages) {
+			t.Fatalf("expected root NOT to be duplicated at offset=%d, got %+v", offset, pg.Messages)
+		}
+		for _, m := range pg.Messages {
+			if _, dup := seen[m.ID]; dup {
+				t.Fatalf("duplicate message %s across preserve_root pages", m.ID)
+			}
+			seen[m.ID] = struct{}{}
+		}
+		if !pg.HasMore {
+			break
+		}
+		offset += len(pg.Messages)
+	}
+	if len(seen) != 7 {
+		t.Fatalf("expected all 7 unique thread messages via preserve_root pagination, got %d", len(seen))
+	}
+
+	// With preserve_root=true and offset>0 -> root is NOT duplicated into the offset slice.
 	recOff := httptest.NewRecorder()
 	h.ServeHTTP(recOff, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3&offset=1&preserve_root=true", nil))
 	if recOff.Code != http.StatusOK {
@@ -296,7 +334,7 @@ func TestMessagesAPI_PreserveRootOptInAndInboxBranchUntouched(t *testing.T) {
 		t.Fatalf("decode offset>0: %v", err)
 	}
 	if offResp.Total != 7 || offResp.Offset != 1 || len(offResp.Messages) != 3 || !offResp.HasMore || hasRoot(offResp.Messages) {
-		t.Fatalf("preserve_root=true with offset=1 must not swap root: %+v", offResp)
+		t.Fatalf("preserve_root=true with offset=1 must not include root: %+v", offResp)
 	}
 
 	// inbox=true branch remains untouched (supports limit<=500 and returns agent_id/unread_count/messages/summary).
