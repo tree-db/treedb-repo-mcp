@@ -671,7 +671,7 @@ func popQueuedSliceHead(q *[]queuedCandidate) (queuedCandidate, bool) {
 	return item, true
 }
 
-func (m *Manager) evictLowestPendingLocked(incoming ReviewPriority) bool {
+func (m *Manager) evictLowestPendingLocked(incoming ReviewPriority) (queuedCandidate, bool) {
 	var (
 		evicted queuedCandidate
 		ok      bool
@@ -685,16 +685,22 @@ func (m *Manager) evictLowestPendingLocked(incoming ReviewPriority) bool {
 	case ReviewPriorityNormal:
 		evicted, ok = popQueuedSliceTail(&m.pendingLow)
 	default:
-		return false
+		return queuedCandidate{}, false
 	}
 	if !ok {
-		return false
+		return queuedCandidate{}, false
 	}
 	if evicted.recID != "" {
 		delete(m.inQueued, evicted.recID)
 		delete(m.inQueuedForce, evicted.recID)
 	}
-	return true
+	// If the evicted candidate was enqueued by an automatic retry timer
+	// (which already deleted its timer entry), ensure persisted retryable
+	// StatusFailed records are rediscovered once worker capacity frees up,
+	// even if the PR has closed/merged and open-PR polling will not revisit it.
+	m.retryOverflowPending = true
+	m.retryOverflowGen++
+	return evicted, true
 }
 
 func providerModelConfigKey(cfg config.AutoReviewConfig) string {
@@ -1541,24 +1547,27 @@ func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string)
 		effMode = strings.ToLower(strings.TrimSpace(cand.Mode))
 	}
 
+	var evictedUnclaimed *queuedCandidate
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if effMode == "" {
 		effMode = m.cfg.EffectiveMode()
 	}
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		m.mu.Unlock()
 		return SubmitClosed, ""
 	}
 	if existingMode, exists := m.inQueued[recID]; exists {
 		if cand.ForceRetryFailed {
 			m.inQueuedForce[recID] = true
 		}
+		m.mu.Unlock()
 		return SubmitDuplicate, existingMode
 	}
 	if existingMode, exists := m.quotaDeferredModes[recID]; exists {
 		if cand.ForceRetryFailed {
 			m.inQueuedForce[recID] = true
 		}
+		m.mu.Unlock()
 		return SubmitDuplicate, existingMode
 	}
 	if m.quotaTripped {
@@ -1572,13 +1581,21 @@ func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string)
 			p.hasFallbackResubmit = true
 			p.fallbackCand = fallback
 			p.fallbackEffMode = p.effMode
-			return SubmitDuplicate, p.effMode
+			fallbackMode := p.effMode
+			m.mu.Unlock()
+			return SubmitDuplicate, fallbackMode
 		}
 	}
 	prio := m.repoPriorityLocked(normRepo)
 	if m.pendingLenLocked()+len(m.quotaDeferred) >= m.queueCap {
-		if !m.evictLowestPendingLocked(prio) {
+		evicted, ok := m.evictLowestPendingLocked(prio)
+		if !ok {
+			m.mu.Unlock()
 			return SubmitQueueFull, ""
+		}
+		if evicted.cand.preClaimRetries > 0 && m.started && !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil) {
+			e := evicted
+			evictedUnclaimed = &e
 		}
 	}
 	m.enqueuePendingLocked(queuedCandidate{cand: cand, recID: recID}, prio)
@@ -1587,6 +1604,21 @@ func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string)
 		m.inQueuedForce[recID] = true
 	}
 	m.notifyQuotaWaitersLocked()
+	m.mu.Unlock()
+
+	if evictedUnclaimed != nil {
+		wait := m.effectiveRetryQueueFullWait(0)
+		m.scheduleRetryAt(
+			evictedUnclaimed.cand,
+			evictedUnclaimed.recID,
+			evictedUnclaimed.cand.HeadSHA,
+			m.now().Add(wait),
+			1,
+			true,
+			false,
+			false,
+		)
+	}
 	return SubmitQueued, effMode
 }
 

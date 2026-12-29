@@ -6358,4 +6358,205 @@ func TestManager_RepoPriorityTiers(t *testing.T) {
 				leakedQueued, leakedForce, leakedDeferred)
 		}
 	})
+
+	t.Run("evicted_retry_candidate_recovers_via_overflow_refill", func(t *testing.T) {
+		t.Parallel()
+		fx := m8NewMultiPRGitFixture(t, 9861, 9862, 9863, 9864)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		var (
+			lowRetryAttempts atomic.Int32
+			lowRetryFailed   = make(chan struct{})
+			blockerEntered   = make(chan struct{})
+			releaseBlocker   = make(chan struct{})
+			lowRetryDone     = make(chan struct{})
+		)
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:           true,
+				Mode:              config.AutoReviewModeShadow,
+				Allowlist:         []string{"tree-db/*"},
+				HighPriorityRepos: []string{"tree-db/treedb"},
+				LowPriorityRepos:  []string{"tree-db/rusty-gopher"},
+				MaxConcurrency:    1,
+			},
+			QueueSize: 2,
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(ctx context.Context, req ReviewRequest) (ReviewOutput, error) {
+				switch req.PRNumber {
+				case 9861:
+					if lowRetryAttempts.Add(1) == 1 {
+						return ReviewOutput{}, fmt.Errorf("%w: transient 502 on attempt 1", ErrRetryableRunner)
+					}
+					defer close(lowRetryDone)
+					return ReviewOutput{Summary: "low-retry-recovered"}, nil
+				case 9862:
+					close(blockerEntered)
+					select {
+					case <-releaseBlocker:
+					case <-ctx.Done():
+						return ReviewOutput{}, ctx.Err()
+					}
+					return ReviewOutput{Summary: "blocker"}, nil
+				default:
+					return ReviewOutput{Summary: fmt.Sprintf("pr-%d", req.PRNumber)}, nil
+				}
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.retryBackoffFn = func(int, error) time.Duration { return 20 * time.Millisecond }
+		mgr.retryQueueFullWait = 15 * time.Millisecond
+
+		lowRetry := fx.Cands[0]
+		lowRetry.Repo = "tree-db/rusty-gopher"
+		blocker := fx.Cands[1]
+		blocker.Repo = "tree-db/demo"
+		lowFiller := fx.Cands[2]
+		lowFiller.Repo = "tree-db/rusty-gopher"
+		highPreempt := fx.Cands[3]
+		highPreempt.Repo = "tree-db/treedb"
+
+		lowRetryID := ReviewRecordID(lowRetry.Repo, lowRetry.PRNumber, lowRetry.HeadSHA)
+		highPreemptID := ReviewRecordID(highPreempt.Repo, highPreempt.PRNumber, highPreempt.HeadSHA)
+
+		allowRetryFire := make(chan struct{})
+		var allowRetryOnce sync.Once
+		releaseRetryFire := func() { allowRetryOnce.Do(func() { close(allowRetryFire) }) }
+		mgr.retryTimerBeforeFireHook = func(recID string) {
+			if recID == lowRetryID {
+				<-allowRetryFire
+			}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer func() {
+			releaseRetryFire()
+			mgr.Close()
+		}()
+
+		// 1. Submit lowRetry; attempt 1 fails retryably and arms a retry timer.
+		if !mgr.Submit(lowRetry) {
+			t.Fatal("submit lowRetry failed")
+		}
+		go func() {
+			dl := time.Now().Add(5 * time.Second)
+			for time.Now().Before(dl) {
+				if rec, ok, gErr := st.Get(lowRetryID); gErr == nil && ok && rec.Status == StatusFailed && rec.RetryAfter > 0 {
+					close(lowRetryFailed)
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+		select {
+		case <-lowRetryFailed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for lowRetry attempt 1 to persist retryable StatusFailed")
+		}
+
+		// 2. Occupy the sole worker with blocker and fill queue slot 1/2 with lowFiller
+		// before allowing lowRetry's retry timer callback to proceed.
+		if !mgr.Submit(blocker) {
+			t.Fatal("submit blocker failed")
+		}
+		select {
+		case <-blockerEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for blocker to enter runner")
+		}
+		if res, _ := mgr.TrySubmit(lowFiller); res != SubmitQueued {
+			t.Fatalf("submit lowFiller = %q, want queued", res)
+		}
+		releaseRetryFire()
+
+		// 3. Wait for lowRetry's retry timer to fire, delete its timer entry, and
+		// enqueue lowRetry into queue slot 2/2 (tail of pendingLow).
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			_, inQ := mgr.inQueued[lowRetryID]
+			_, hasTimer := mgr.retryTimers[lowRetryID]
+			lowDepth := len(mgr.pendingLow)
+			mgr.mu.Unlock()
+			if inQ && !hasTimer && lowDepth == 2 {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("timed out waiting for retry timer to enqueue lowRetry into full pendingLow (inQ=%v hasTimer=%v lowDepth=%d)", inQ, hasTimer, lowDepth)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// 4. Submit highPreempt -> queue is full -> evicts tail of pendingLow (lowRetry)
+		// and marks retryOverflowPending so persisted retry recovery survives eviction.
+		if res, _ := mgr.TrySubmit(highPreempt); res != SubmitQueued {
+			t.Fatalf("TrySubmit(highPreempt) = %q, want queued via preemption", res)
+		}
+		mgr.mu.Lock()
+		_, lowRetryStillQueued := mgr.inQueued[lowRetryID]
+		overflowMarked := mgr.retryOverflowPending
+		mgr.mu.Unlock()
+		if lowRetryStillQueued {
+			t.Fatal("expected lowRetry (newest tail of pendingLow) to be evicted by highPreempt")
+		}
+		if !overflowMarked {
+			t.Fatal("expected eviction to mark retryOverflowPending=true")
+		}
+
+		// 5. Release blocker WITHOUT re-submitting lowRetry (simulating a closed/merged PR).
+		// Both highPreempt and the evicted lowRetry must complete automatically.
+		close(releaseBlocker)
+		select {
+		case <-lowRetryDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("evicted lowRetry did not recover automatically via persisted overflow refill")
+		}
+
+		dl = time.Now().Add(5 * time.Second)
+		for {
+			recLow, okLow, errLow := st.Get(lowRetryID)
+			recHigh, okHigh, errHigh := st.Get(highPreemptID)
+			if errLow == nil && okLow && recLow.Status == StatusShadow && recLow.Summary == "low-retry-recovered" &&
+				errHigh == nil && okHigh && recHigh.Status == StatusShadow && recHigh.Summary == "pr-9864" {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("timed out waiting for completed shadow records: low=(%v,%+v,%v) high=(%v,%+v,%v)",
+					okLow, recLow, errLow, okHigh, recHigh, errHigh)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := lowRetryAttempts.Load(); got != 2 {
+			t.Fatalf("lowRetry attempts = %d, want 2", got)
+		}
+
+		dl = time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			qLen := len(mgr.inQueued)
+			fLen := len(mgr.inQueuedForce)
+			tLen := len(mgr.retryTimers)
+			mgr.mu.Unlock()
+			if qLen == 0 && fLen == 0 && tLen == 0 {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("leaked queue/retry state after recovery: inQueued=%d inQueuedForce=%d retryTimers=%d", qLen, fLen, tLen)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
 }
