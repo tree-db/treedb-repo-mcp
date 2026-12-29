@@ -14,6 +14,21 @@ import (
 	"testing"
 )
 
+// SetBeforeMergeBaseHookForTest installs a test-only callback invoked immediately
+// before git merge-base --all runs (after snapBefore and pinned boundary setup)
+// in gitResolveUniqueMergeBaseScrubbed, and returns a cleanup function.
+func SetBeforeMergeBaseHookForTest(fn func()) func() {
+	var ptr *func()
+	if fn != nil {
+		f := fn
+		ptr = &f
+	}
+	prev := testBeforeMergeBaseHook.Swap(ptr)
+	return func() {
+		testBeforeMergeBaseHook.Store(prev)
+	}
+}
+
 // SetAfterMergeBaseHookForTest installs a test-only callback invoked immediately
 // after git merge-base --all returns in gitResolveUniqueMergeBaseScrubbed, and
 // returns a cleanup function restoring the previous hook.
@@ -219,7 +234,7 @@ func TestGitRevListIntersectsShallowScrubbed_StreamingAndIncompleteWalk(t *testi
 	// 1. Complete walk without hitting shallowSet returns (false, nil).
 	hit, err := gitRevListIntersectsShallowScrubbed(ctx, repoDir, mergeBase, indexedSHA, headSHA, map[string]struct{}{
 		mergeBase: {},
-	})
+	}, nil)
 	if err != nil || hit {
 		t.Fatalf("clean walk: hit=%v err=%v, want hit=false err=nil", hit, err)
 	}
@@ -227,15 +242,36 @@ func TestGitRevListIntersectsShallowScrubbed_StreamingAndIncompleteWalk(t *testi
 	// 2. Shallow boundary hit mid-stream cancels early and returns (true, nil).
 	hit, err = gitRevListIntersectsShallowScrubbed(ctx, repoDir, mergeBase, indexedSHA, headSHA, map[string]struct{}{
 		c2: {},
-	})
+	}, nil)
 	if err != nil || !hit {
 		t.Fatalf("mid-stream shallow hit: hit=%v err=%v, want hit=true err=nil", hit, err)
+	}
+
+	// 2b. Pinned boundary env overrides live .git/shallow: poison live .git/shallow at headSHA
+	// (which would hide c1 if Git read live .git/shallow) while pinning GIT_SHALLOW_FILE to an
+	// absent path so rev-list still traverses c2 -> c1 and detects c1 in shallowSet.
+	liveShallow := filepath.Join(repoDir, ".git", "shallow")
+	if err := os.WriteFile(liveShallow, []byte(headSHA+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pinDir := t.TempDir()
+	pinnedEnv := []string{
+		"GIT_SHALLOW_FILE=" + filepath.Join(pinDir, "no.shallow"),
+		"GIT_GRAFT_FILE=" + filepath.Join(pinDir, "no.grafts"),
+		"GIT_NO_REPLACE_OBJECTS=1",
+	}
+	hit, err = gitRevListIntersectsShallowScrubbed(ctx, repoDir, mergeBase, indexedSHA, headSHA, map[string]struct{}{
+		c1: {},
+	}, pinnedEnv)
+	_ = os.Remove(liveShallow)
+	if err != nil || !hit {
+		t.Fatalf("pinned boundary override: expected rev-list to ignore live .git/shallow and hit c1, got hit=%v err=%v", hit, err)
 	}
 
 	// 3. Empty walk (mergeBase == indexedSHA == headSHA) fails closed as incomplete.
 	if hit, err := gitRevListIntersectsShallowScrubbed(ctx, repoDir, headSHA, headSHA, headSHA, map[string]struct{}{
 		mergeBase: {},
-	}); err == nil || hit {
+	}, nil); err == nil || hit {
 		t.Fatalf("expected empty rev-list walk to fail closed, got hit=%v err=%v", hit, err)
 	}
 
@@ -251,7 +287,7 @@ func TestGitRevListIntersectsShallowScrubbed_StreamingAndIncompleteWalk(t *testi
 	}
 	if hit, err := gitRevListIntersectsShallowScrubbed(ctx, repoDir, mergeBase, indexedSHA, headSHA, map[string]struct{}{
 		mergeBase: {},
-	}); err == nil || hit {
+	}, nil); err == nil || hit {
 		t.Fatalf("expected incomplete walk on missing object to fail closed, got hit=%v err=%v", hit, err)
 	}
 }

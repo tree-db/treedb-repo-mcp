@@ -268,7 +268,7 @@ export async function pregatherReviewDossier(
 
   const buildIntro = (views: string[]): string => {
     const skipClause = views.length > 0
-      ? `For this verified (base_ref, head_ref) pair, do NOT re-call review_context(view=${views.join("/")}) at offset 0 (restart at offset 0 only if PR merge-base verification establishes a different base_ref; otherwise fetch only omitted/paginated views).`
+      ? `For this verified (base_ref, head_ref) pair, do NOT re-call review_context(view=${views.join("/")}) at offset 0 (restart a view at 0 only if merge-base verification changes base_ref or its continuation is rejected for the same SHAs; else fetch omitted/next pages).`
       : "";
     return `TreeDB pre-gathered commit-verified review data below (delivered head lines are credited in review coverage). ${skipClause} Batch missing source reads via get_file_context(paths=[...]) and stop once changed hunks are verified.`;
   };

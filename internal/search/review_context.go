@@ -1932,6 +1932,14 @@ func scrubbedGitEnv() []string {
 	return out
 }
 
+func scrubbedGitEnvWithOverrides(extraEnv ...string) []string {
+	env := scrubbedGitEnv()
+	if len(extraEnv) == 0 {
+		return env
+	}
+	return append(env, extraEnv...)
+}
+
 type limitedReviewStdout struct {
 	buf      bytes.Buffer
 	limit    int64
@@ -1957,13 +1965,17 @@ func (l *limitedReviewStdout) Write(p []byte) (int, error) {
 }
 
 func gitRunStdoutScrubbedLimit(ctx context.Context, repoDir string, stdin io.Reader, maxBytes int64, args ...string) ([]byte, error) {
+	return gitRunStdoutScrubbedLimitWithEnv(ctx, repoDir, stdin, maxBytes, nil, args...)
+}
+
+func gitRunStdoutScrubbedLimitWithEnv(ctx context.Context, repoDir string, stdin io.Reader, maxBytes int64, extraEnv []string, args ...string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, "git", append([]string{"--no-replace-objects", "-C", repoDir}, args...)...)
-	cmd.Env = scrubbedGitEnv()
+	cmd.Env = scrubbedGitEnvWithOverrides(extraEnv...)
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
@@ -2042,10 +2054,14 @@ const (
 	maxReviewShallowSyncAttempts = 4
 )
 
-// testAfterMergeBaseHook is an optional test-only hook invoked immediately after
-// git merge-base --all returns inside gitResolveUniqueMergeBaseScrubbed to exercise
-// concurrent shallow-boundary mutations (e.g. git fetch --unshallow).
-var testAfterMergeBaseHook atomic.Pointer[func()]
+// testBeforeMergeBaseHook and testAfterMergeBaseHook are optional test-only hooks
+// invoked immediately before and after git merge-base --all inside
+// gitResolveUniqueMergeBaseScrubbed to exercise concurrent or transient A-B-A
+// shallow/graft boundary mutations.
+var (
+	testBeforeMergeBaseHook atomic.Pointer[func()]
+	testAfterMergeBaseHook  atomic.Pointer[func()]
+)
 
 type shallowFileSnapshot struct {
 	exists     bool
@@ -2137,16 +2153,20 @@ func readMetadataFileSnapshot(filePath string, parseHexSHAs bool) (shallowFileSn
 	}
 	if parseHexSHAs {
 		shallowSet := make(map[string]struct{})
-		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-			sha := strings.TrimSpace(line)
-			if sha == "" {
-				continue
+		trimmedRaw := strings.TrimSuffix(string(raw), "\n")
+		trimmedRaw = strings.TrimSuffix(trimmedRaw, "\r")
+		if len(raw) > 0 {
+			for _, line := range strings.Split(trimmedRaw, "\n") {
+				sha := strings.TrimSuffix(line, "\r")
+				if !isValidCommitSHAHex(sha) {
+					snap.invalidSHA = true
+					break
+				}
+				shallowSet[strings.ToLower(sha)] = struct{}{}
 			}
-			if !isValidCommitSHAHex(sha) {
+			if len(shallowSet) == 0 {
 				snap.invalidSHA = true
-				break
 			}
-			shallowSet[strings.ToLower(sha)] = struct{}{}
 		}
 		snap.shallowSet = shallowSet
 	}
@@ -2242,11 +2262,38 @@ func resolveGitHistoryBoundaryPathsScrubbed(ctx context.Context, repoDir string)
 	return resolveAbs(sPath), resolveAbs(gPath), nil
 }
 
+func preparePinnedGitBoundaryEnv(snap gitHistoryBoundarySnapshot) (extraEnv []string, cleanup func(), isShallow bool, err error) {
+	pinDir, err := os.MkdirTemp("", "treedb-git-boundary-*")
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("create pinned git boundary dir: %w", err)
+	}
+	cleanup = func() { _ = os.RemoveAll(pinDir) }
+
+	isShallow = snap.shallow.exists && len(snap.shallow.shallowSet) > 0
+	pinnedShallowPath := filepath.Join(pinDir, "no.shallow")
+	if isShallow {
+		pinnedShallowPath = filepath.Join(pinDir, "pinned.shallow")
+		if err := os.WriteFile(pinnedShallowPath, snap.shallow.raw, 0o600); err != nil {
+			cleanup()
+			return nil, nil, false, fmt.Errorf("write pinned shallow boundary: %w", err)
+		}
+	}
+	pinnedGraftsPath := filepath.Join(pinDir, "no.grafts")
+	extraEnv = []string{
+		"GIT_SHALLOW_FILE=" + pinnedShallowPath,
+		"GIT_GRAFT_FILE=" + pinnedGraftsPath,
+		"GIT_NO_REPLACE_OBJECTS=1",
+	}
+	return extraEnv, cleanup, isShallow, nil
+}
+
 // gitResolveUniqueMergeBaseScrubbed resolves a unique merge base between indexedSHA
-// and headSHA while holding a verified stable snapshot of the repository's shallow
-// and info/grafts boundary files across both merge-base selection and the
-// (mergeBase..indexedSHA) U (mergeBase..headSHA) boundary walk. If active commit
-// grafts exist in info/grafts, implicit merge-base derivation fails closed. If a
+// and headSHA while pinning both merge-base selection and the
+// (mergeBase..indexedSHA) U (mergeBase..headSHA) boundary walk to the exact
+// immutable shallow/graft boundary captured in snapBefore (via private
+// GIT_SHALLOW_FILE / GIT_GRAFT_FILE overrides and core.commitGraph=false) and
+// verifying live metadata stability across the attempt. If active commit grafts
+// exist in info/grafts, implicit merge-base derivation fails closed. If a
 // concurrent fetch deepens or unshallows the repository mid-check, it retries up to
 // maxReviewShallowSyncAttempts times and fails closed if state remains unstable or
 // exposes != 1 merge bases.
@@ -2256,36 +2303,66 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 		return "", err
 	}
 
-	for attempt := 0; attempt < maxReviewShallowSyncAttempts; attempt++ {
+	runAttempt := func() (mergeBase string, retry bool, err error) {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
-				return "", err
+				return "", false, err
 			}
 		}
 		snapBefore, err := readGitHistoryBoundarySnapshot(shallowPath, graftsPath)
 		if err != nil {
-			return "", fmt.Errorf("review_context failed closed: inspect git shallow/graft state: %w", err)
+			return "", false, fmt.Errorf("review_context failed closed: inspect git shallow/graft state: %w", err)
 		}
 		if snapBefore.unstable() {
-			continue
+			return "", true, nil
 		}
 		if hasActiveCommitGrafts(snapBefore.grafts) {
 			snapConfirm, cErr := readGitHistoryBoundarySnapshot(shallowPath, graftsPath)
 			if cErr != nil {
-				return "", fmt.Errorf("review_context failed closed: inspect git shallow/graft state: %w", cErr)
+				return "", false, fmt.Errorf("review_context failed closed: inspect git shallow/graft state: %w", cErr)
 			}
 			if !snapBefore.sameStable(snapConfirm) {
-				continue
+				return "", true, nil
 			}
-			return "", fmt.Errorf(
+			return "", false, fmt.Errorf(
 				"review_context failed closed: commit grafts in info/grafts make implicit merge base between %s and %s uncertain; remove grafts or supply explicit base_ref",
 				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
 			)
 		}
+		if snapBefore.shallow.invalidSHA {
+			snapConfirm, cErr := readGitHistoryBoundarySnapshot(shallowPath, graftsPath)
+			if cErr != nil {
+				return "", false, fmt.Errorf("review_context failed closed: inspect git shallow/graft state: %w", cErr)
+			}
+			if !snapBefore.sameStable(snapConfirm) {
+				return "", true, nil
+			}
+			return "", false, fmt.Errorf(
+				"review_context failed closed: shallow history makes merge base between %s and %s uncertain; deepen checkout or supply explicit base_ref",
+				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+			)
+		}
 
-		out, mbErr := gitRunStdoutScrubbedLimit(ctx, repoDir, nil, 4096, "merge-base", "--all", indexedSHA, headSHA)
+		pinnedEnv, cleanupPin, isShallow, err := preparePinnedGitBoundaryEnv(snapBefore)
+		if err != nil {
+			return "", false, fmt.Errorf("review_context failed closed: %w", err)
+		}
+		defer cleanupPin()
+
+		if hookPtr := testBeforeMergeBaseHook.Load(); hookPtr != nil && *hookPtr != nil {
+			(*hookPtr)()
+		}
+		out, mbErr := gitRunStdoutScrubbedLimitWithEnv(
+			ctx,
+			repoDir,
+			nil,
+			4096,
+			pinnedEnv,
+			"-c", "core.commitGraph=false",
+			"merge-base", "--all", indexedSHA, headSHA,
+		)
 		if mbErr != nil && ctx != nil && ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", false, ctx.Err()
 		}
 		if hookPtr := testAfterMergeBaseHook.Load(); hookPtr != nil && *hookPtr != nil {
 			(*hookPtr)()
@@ -2293,27 +2370,20 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 
 		snapMid, err := readGitHistoryBoundarySnapshot(shallowPath, graftsPath)
 		if err != nil {
-			return "", fmt.Errorf("review_context failed closed: inspect git shallow/graft state: %w", err)
+			return "", false, fmt.Errorf("review_context failed closed: inspect git shallow/graft state: %w", err)
 		}
 		if !snapBefore.sameStable(snapMid) {
-			continue
+			return "", true, nil
 		}
 
-		isShallow := snapBefore.shallow.exists && (len(snapBefore.shallow.shallowSet) > 0 || snapBefore.shallow.invalidSHA)
-		if snapBefore.shallow.invalidSHA {
-			return "", fmt.Errorf(
-				"review_context failed closed: shallow history makes merge base between %s and %s uncertain; deepen checkout or supply explicit base_ref",
-				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
-			)
-		}
 		if mbErr != nil {
 			if isShallow {
-				return "", fmt.Errorf(
+				return "", false, fmt.Errorf(
 					"review_context failed closed: review requires one merge base between %s and %s (shallow history may hide common ancestors; deepen checkout or supply explicit base_ref)",
 					shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
 				)
 			}
-			return "", fmt.Errorf(
+			return "", false, fmt.Errorf(
 				"review_context failed closed: review requires one merge base between %s and %s",
 				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
 			)
@@ -2326,14 +2396,14 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 			}
 		}
 		if len(bases) != 1 || !isValidCommitSHAHex(bases[0]) {
-			return "", fmt.Errorf(
+			return "", false, fmt.Errorf(
 				"review_context failed closed: review requires one merge base between %s and %s",
 				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
 			)
 		}
-		mergeBase := strings.ToLower(bases[0])
+		mergeBase = strings.ToLower(bases[0])
 		if !isShallow || strings.EqualFold(mergeBase, indexedSHA) || strings.EqualFold(mergeBase, headSHA) {
-			return mergeBase, nil
+			return mergeBase, false, nil
 		}
 
 		hitBoundary, rlErr := gitRevListIntersectsShallowScrubbed(
@@ -2343,31 +2413,40 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 			indexedSHA,
 			headSHA,
 			snapBefore.shallow.shallowSet,
+			pinnedEnv,
 		)
 		if rlErr != nil && ctx != nil && ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", false, ctx.Err()
 		}
 
 		snapAfter, err := readGitHistoryBoundarySnapshot(shallowPath, graftsPath)
 		if err != nil {
-			return "", fmt.Errorf("review_context failed closed: inspect git shallow/graft state: %w", err)
+			return "", false, fmt.Errorf("review_context failed closed: inspect git shallow/graft state: %w", err)
 		}
 		if !snapBefore.sameStable(snapAfter) {
-			continue
+			return "", true, nil
 		}
 		if rlErr != nil {
-			return "", fmt.Errorf(
+			return "", false, fmt.Errorf(
 				"review_context failed closed: shallow history makes merge base between %s and %s uncertain (%w); deepen checkout or supply explicit base_ref",
 				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA), rlErr,
 			)
 		}
 		if hitBoundary {
-			return "", fmt.Errorf(
+			return "", false, fmt.Errorf(
 				"review_context failed closed: shallow history makes merge base between %s and %s uncertain; deepen checkout or supply explicit base_ref",
 				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
 			)
 		}
-		return mergeBase, nil
+		return mergeBase, false, nil
+	}
+
+	for attempt := 0; attempt < maxReviewShallowSyncAttempts; attempt++ {
+		mergeBase, retry, err := runAttempt()
+		if retry {
+			continue
+		}
+		return mergeBase, err
 	}
 
 	return "", fmt.Errorf(
@@ -2412,6 +2491,7 @@ func gitRevListIntersectsShallowScrubbed(
 	ctx context.Context,
 	repoDir, mergeBase, indexedSHA, headSHA string,
 	shallowSet map[string]struct{},
+	extraEnv []string,
 ) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -2423,13 +2503,14 @@ func gitRevListIntersectsShallowScrubbed(
 		runCtx,
 		"git",
 		"--no-replace-objects",
+		"-c", "core.commitGraph=false",
 		"-C", repoDir,
 		"rev-list",
 		mergeBase+".."+indexedSHA,
 		mergeBase+".."+headSHA,
 		"--",
 	)
-	cmd.Env = scrubbedGitEnv()
+	cmd.Env = scrubbedGitEnvWithOverrides(extraEnv...)
 	stderr := &limitedReviewStdout{limit: 4096}
 	cmd.Stderr = stderr
 	stdoutPipe, err := cmd.StdoutPipe()

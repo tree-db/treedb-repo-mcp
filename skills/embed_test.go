@@ -55,6 +55,8 @@ func TestBundledCodeReviewSkill(t *testing.T) {
 		`base_ref="<base_sha>"`,
 		`base_ref="<merge_base_sha>"`,
 		"distinct from verifying PR merge-base ancestry",
+		"base_verified: true",
+		"continuation token for that view is rejected",
 		"snapshot.merge_base_resolved",
 		"snapshot.indexed_commit",
 		"trusted PR target SHA",
