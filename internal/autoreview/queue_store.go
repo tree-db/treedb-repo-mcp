@@ -193,7 +193,7 @@ func (s *Store) writeQueueMetaLocked(meta QueueMeta) error {
 	if err := upsertJSONWithRetry(s.metaCol, []byte(autoReviewQueueMetaDocID), payload); err != nil {
 		return fmt.Errorf("autoreview: persist queue meta: %w", err)
 	}
-	s.queueMetaSynced = false
+	s.queueMetaGen++
 	return nil
 }
 
@@ -360,8 +360,10 @@ func (s *Store) DeleteQueueItem(id string) (bool, error) {
 	defer s.closeMu.RUnlock()
 
 	var (
-		deleted bool
-		err     error
+		deleted   bool
+		needFlush bool
+		flushGen  uint64
+		err       error
 	)
 	func() {
 		unlock := s.lockWriteHoldingClose()
@@ -376,21 +378,33 @@ func (s *Store) DeleteQueueItem(id string) (bool, error) {
 			return
 		}
 		if len(existing) == 0 {
+			if s.queueDeleteGen > s.queueDeleteFlushedGen {
+				needFlush = true
+				flushGen = s.queueDeleteGen
+			}
 			return
 		}
 		if dErr := deleteDocumentWithRetry(s.queueCol, []byte(id)); dErr != nil {
 			err = fmt.Errorf("autoreview: delete queue item %q: %w", id, dErr)
 			return
 		}
+		s.queueDeleteGen++
+		flushGen = s.queueDeleteGen
 		deleted = true
+		needFlush = true
 	}()
 	if err != nil {
 		return false, err
 	}
-	if deleted {
+	if needFlush {
 		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
 			return false, fmt.Errorf("autoreview: flush delete queue item %q: %w", id, fErr)
 		}
+		s.mu.Lock()
+		if flushGen > s.queueDeleteFlushedGen {
+			s.queueDeleteFlushedGen = flushGen
+		}
+		s.mu.Unlock()
 	}
 	return deleted, nil
 }
@@ -709,6 +723,7 @@ func (s *Store) SetQueuePaused(paused bool) error {
 
 	var (
 		needFlush bool
+		flushGen  uint64
 		err       error
 	)
 	func() {
@@ -724,7 +739,10 @@ func (s *Store) SetQueuePaused(paused bool) error {
 			return
 		}
 		if found && meta.Paused == paused {
-			needFlush = !s.queueMetaSynced
+			if s.queueMetaGen > s.queueMetaFlushedGen {
+				needFlush = true
+				flushGen = s.queueMetaGen
+			}
 			return
 		}
 		meta.Paused = paused
@@ -733,6 +751,7 @@ func (s *Store) SetQueuePaused(paused bool) error {
 			err = wErr
 			return
 		}
+		flushGen = s.queueMetaGen
 		needFlush = true
 	}()
 	if err != nil {
@@ -743,7 +762,9 @@ func (s *Store) SetQueuePaused(paused bool) error {
 			return fmt.Errorf("autoreview: flush queue paused: %w", fErr)
 		}
 		s.mu.Lock()
-		s.queueMetaSynced = true
+		if flushGen > s.queueMetaFlushedGen {
+			s.queueMetaFlushedGen = flushGen
+		}
 		s.mu.Unlock()
 	}
 	return nil

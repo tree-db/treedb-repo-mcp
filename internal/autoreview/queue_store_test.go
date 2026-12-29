@@ -841,3 +841,62 @@ func TestQueueStore_SetQueuePausedRetriesFlushAfterFailure(t *testing.T) {
 		t.Fatalf("flushCalls on synced no-op = %d, want 3", got)
 	}
 }
+
+func TestQueueStore_DeleteQueueItemRetriesFlushAfterFailure(t *testing.T) {
+	t.Parallel()
+	cs, err := telemetry.OpenControlStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer cs.Close()
+
+	var failFlush atomic.Bool
+	var flushCalls atomic.Int32
+	boom := errors.New("injected delete flush failure")
+	st, err := autoreview.OpenOnManager(cs.CollectionManager(), func() error {
+		flushCalls.Add(1)
+		if failFlush.Load() {
+			return boom
+		}
+		return cs.SyncDurable()
+	}, cs.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager: %v", err)
+	}
+	defer st.Close()
+
+	item := makeTestQueueItem("tree-db/treedb", 1079, testSHA('d'), autoreview.ReviewPriorityNormal, 1)
+	if _, err := st.UpsertQueueItem(item); err != nil {
+		t.Fatalf("UpsertQueueItem: %v", err)
+	}
+
+	baseCalls := flushCalls.Load()
+	failFlush.Store(true)
+	if _, err := st.DeleteQueueItem(item.ID); !errors.Is(err, boom) {
+		t.Fatalf("first DeleteQueueItem err = %v, want injected flush failure", err)
+	}
+	// Retry on now-absent item while flush is still failing must NOT report durable nil.
+	if _, err := st.DeleteQueueItem(item.ID); !errors.Is(err, boom) {
+		t.Fatalf("second DeleteQueueItem err = %v, want injected flush failure", err)
+	}
+	if got := flushCalls.Load() - baseCalls; got != 2 {
+		t.Fatalf("flushCalls while failing = %d, want 2", got)
+	}
+	failFlush.Store(false)
+	deleted, err := st.DeleteQueueItem(item.ID)
+	if err != nil {
+		t.Fatalf("third DeleteQueueItem err = %v, want nil", err)
+	}
+	if deleted {
+		t.Fatalf("third DeleteQueueItem deleted = true, want false (already absent in memtable)")
+	}
+	if got := flushCalls.Load() - baseCalls; got != 3 {
+		t.Fatalf("flushCalls after recovery = %d, want 3", got)
+	}
+	if _, err := st.DeleteQueueItem(item.ID); err != nil {
+		t.Fatalf("fourth DeleteQueueItem err = %v, want nil", err)
+	}
+	if got := flushCalls.Load() - baseCalls; got != 3 {
+		t.Fatalf("flushCalls on synced absent delete = %d, want 3", got)
+	}
+}
