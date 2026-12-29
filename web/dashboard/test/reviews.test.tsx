@@ -423,12 +423,14 @@ describe('top-level Reviews page', () => {
     });
     at({ overview: { allow_repo_admin: true }, repo: '', search: '', params: { runner: 'pi', model: 'opus' } });
     await page.refresh(t.frame);
+    await tick();
     expect($$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value)).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
 
     // After the TTL expires, re-running with rollups_available: false must NOT wipe previous options for this scope.
     fakeNow += 61_000;
     failFacet = true;
     await page.refresh(t.frame);
+    await tick();
     expect($$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value)).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
     vi.restoreAllMocks();
   });
@@ -450,8 +452,8 @@ describe('top-level Reviews page', () => {
       });
     });
     at({ overview: { allow_repo_admin: true }, repo: '', search: '', params: { runner: 'pi', model: 'opus' } });
-    const refreshing = page.refresh(t.frame);
-    await tick();
+    // Main refresh resolves immediately while the optional facet request is still in flight.
+    await page.refresh(t.frame);
     expect(t.root().textContent).toContain('Instant row');
 
     resolveFacet({
@@ -459,7 +461,7 @@ describe('top-level Reviews page', () => {
       rollups_available: true,
       rollups: { by_runner_model: [{ runner: 'pi', model: 'opus', total: 1 }, { runner: 'codex', model: 'gpt-6', total: 3 }] },
     });
-    await refreshing;
+    await tick();
     expect($$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value)).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
   });
 });

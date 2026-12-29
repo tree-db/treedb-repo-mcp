@@ -136,24 +136,34 @@ async function load(frame: Frame, loading: Loading<ReviewsPart>): Promise<Review
       facetFetchedAt: prevFacetAt,
     };
   }
-  const facetPromise = Promise.resolve(frame.api.get(facetPathOf(repoSlug, f.q, f.since), { signal: loading.signal }))
-    .then((res) => (res?.rollups_available !== false && Array.isArray(res?.rollups?.by_runner_model)
-      ? { rollups: res.rollups.by_runner_model, fetchedAt: Date.now() }
-      : { rollups: prevFacet, fetchedAt: prevFacetAt }))
-    .catch(() => ({ rollups: prevFacet, fetchedAt: prevFacetAt }));
+  const facetPromise = Promise.resolve(frame.api.get(facetPathOf(repoSlug, f.q, f.since), { signal: loading.signal }));
   const part = await fetchMain();
-  if (loading.signal?.aborted) {
-    return { ...part, facetKey, facetRollups: prevFacet, facetFetchedAt: prevFacetAt };
-  }
-  // Publish main rows and pagination immediately instead of blocking on the optional facet scan.
-  loading.show({ ...part, facetKey, facetRollups: prevFacet, facetFetchedAt: prevFacetAt });
-  const facet = await facetPromise;
-  return {
+  const initial: ReviewsPart = {
     ...part,
     facetKey,
-    facetRollups: facet.rollups,
-    facetFetchedAt: facet.fetchedAt,
+    facetRollups: prevFacet,
+    facetFetchedAt: prevFacetAt,
   };
+  if (!loading.signal?.aborted) {
+    // Update the dropdown after load() returns without holding open the shell refresh cycle.
+    // Deferring via queueMicrotask ensures a pre-resolved facet never gets overwritten by load()'s return.
+    void facetPromise
+      .then((res) => {
+        if (loading.signal?.aborted) return;
+        if (res?.rollups_available === false || !Array.isArray(res?.rollups?.by_runner_model)) return;
+        const updated: ReviewsPart = {
+          ...part,
+          facetKey,
+          facetRollups: res.rollups.by_runner_model,
+          facetFetchedAt: Date.now(),
+        };
+        queueMicrotask(() => {
+          if (!loading.signal?.aborted) loading.show(updated);
+        });
+      })
+      .catch(() => {});
+  }
+  return initial;
 }
 
 function Standalone() {

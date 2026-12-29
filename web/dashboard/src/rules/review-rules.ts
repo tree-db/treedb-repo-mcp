@@ -162,8 +162,13 @@ export function filterReviews(items: any[], search: unknown): any[] {
       r.pr_title,
       r.head_sha,
       r.base_sha,
+      r.mode,
+      r.status,
       r.runner,
+      r.provider,
       r.model,
+      r.effort,
+      r.trace_id,
       r.error,
       r.summary,
     ].filter(Boolean).join(' ').toLowerCase();
