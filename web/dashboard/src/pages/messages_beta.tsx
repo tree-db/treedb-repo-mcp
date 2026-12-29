@@ -343,6 +343,7 @@ interface ThreadPanelProps {
   pinned: boolean;
   agentMap: Map<string, BoardAgent>;
   agents: BoardAgent[];
+  resolveRepo?: (raw: string) => string;
   onClose: () => void;
   onTogglePin: () => void;
   onCopyId: (id: string) => void;
@@ -360,6 +361,7 @@ function ThreadPanel({
   pinned,
   agentMap,
   agents,
+  resolveRepo = (r) => r.trim().toLowerCase(),
   onClose,
   onTogglePin,
   onCopyId,
@@ -412,9 +414,16 @@ function ThreadPanel({
     setSending(true);
     setReplyStatus({ text: 'Sending…', tone: 'neutral' });
     try {
-      const replyRepos = [...new Set(thread.all.map((m) => String(m.repo || '').trim()).filter(Boolean))];
-      const replyRepo = hasRoot ? String(thread.root.repo || '').trim() : (replyRepos.length === 1 ? replyRepos[0] : '');
-      if (!hasRoot && replyRepos.length > 1) {
+      const replyRepoSet = new Map<string, string>();
+      for (const m of thread.all) {
+        const raw = String(m.repo || '').trim();
+        if (!raw) continue;
+        const canonical = threadKeyOf(resolveRepo(raw));
+        if (canonical && !replyRepoSet.has(canonical)) replyRepoSet.set(canonical, raw);
+      }
+      const replyRepoKeys = [...replyRepoSet.keys()];
+      const replyRepo = hasRoot ? String(thread.root.repo || '').trim() : (replyRepoKeys.length === 1 ? (replyRepoSet.get(replyRepoKeys[0]) || '') : '');
+      if (!hasRoot && replyRepoKeys.length > 1) {
         setReplyStatus({ text: 'Reply repository is ambiguous because the root message is not loaded.', tone: 'danger' });
         return;
       }
@@ -758,13 +767,12 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       for (const [pinKey, old] of prev.entries()) {
         const oldRepoKey = old.channel && !old.channel.startsWith('#') ? threadKeyOf(resolveRepo(old.channel)) : '';
         const canonicalOldKey = `${oldRepoKey}\0${threadKeyOf(old.id)}`;
+        const fallback = (old.channel === '#all' || old.channel === '#broadcasts')
+          ? mergedThreadsById.get(threadKeyOf(old.id))
+          : (repoScopeKey === oldRepoKey ? mergedThreadsById.get(threadKeyOf(old.id)) : undefined);
         const live = threadsByRepoAndKey.get(pinKey)
           || (oldRepoKey ? threadsByRepoAndKey.get(canonicalOldKey) : undefined)
-          || (
-            (old.channel === '#all' || old.channel === '#broadcasts')
-              ? mergedThreadsById.get(threadKeyOf(old.id))
-              : (repoScopeKey === oldRepoKey ? mergedThreadsById.get(threadKeyOf(old.id)) : undefined)
-          );
+          || (fallback && (!oldRepoKey || threadKeyOf(resolveRepo(fallback.root.repo || '')) === oldRepoKey) ? fallback : undefined);
         if (!live) continue;
         const meta = pinnedMetaOf(live);
         const hasActualRoot = live.all.some((m) => threadKeyOf(m.id) === threadKeyOf(old.id));
@@ -1406,6 +1414,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             pinned={pinnedMap.has(savedThreadKey(activeThreadId, activeThread?.root.repo || effectiveThreadRepo))}
             agentMap={agentMap}
             agents={agents}
+            resolveRepo={resolveRepo}
             onClose={() => openThread('', '')}
             onTogglePin={() => togglePin(activeThreadId, activeThread ? pinnedMetaOf(activeThread) : undefined)}
             onCopyId={(id) => void copyId(id)}

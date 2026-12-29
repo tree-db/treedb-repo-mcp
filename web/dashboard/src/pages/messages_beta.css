@@ -239,7 +239,7 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
-  overflow: hidden;
+  overflow-y: auto;
 }
 
 .msgb-feed-head {
@@ -335,7 +335,6 @@
   display: inline-flex;
   border: 1px solid var(--line);
   border-radius: 7px;
-  overflow: hidden;
   background: var(--bg);
 }
 
@@ -347,6 +346,14 @@
   color: var(--secondary);
   font: 600 0.75rem/1 var(--font-body);
   cursor: pointer;
+}
+
+.msgb-density-btn:first-child {
+  border-radius: 6px 0 0 6px;
+}
+
+.msgb-density-btn:last-child {
+  border-radius: 0 6px 6px 0;
 }
 
 .msgb-density-btn:hover {
@@ -803,6 +810,9 @@ button.msgb-chip:hover {
 }
 
 .msgb-thread-head {
+  flex-shrink: 0;
+  max-height: 40%;
+  overflow-y: auto;
   padding: 12px 14px;
   border-bottom: 1px solid var(--line);
   display: flex;
@@ -926,10 +936,13 @@ button.msgb-chip:hover {
   }
   .msgb-feed {
     position: static;
-    height: auto;
+    height: calc(100vh - 92px);
+    overflow-y: auto;
   }
   .msgb-feed-body {
-    overflow-y: visible;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
   }
   .msgb-layout.has-thread .msgb-sidebar,
   .msgb-layout.has-thread .msgb-feed {

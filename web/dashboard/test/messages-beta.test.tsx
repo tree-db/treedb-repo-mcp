@@ -531,3 +531,45 @@ test('migrates legacy ID-only pin keys on refresh and removes by exact key', asy
   await tick();
   expect($$('[data-saved-thread="t-legacy"]')).toHaveLength(0);
 });
+
+test('preserves saved pin repo when unscoped feed only contains same ID in another repo', async () => {
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([{
+    id: 'release',
+    subject: 'Release B',
+    channel: 'org/b',
+    replyCount: 2,
+    lastAt: NOW - 5,
+  }]));
+  page.mount(t.frame);
+  await show(answer([
+    message('rel-a', { thread_id: 'release', repo: 'org/a', subject: 'Release A', created_at: NOW - 1 }),
+  ]), { repo: '', params: {} });
+
+  const pinText = $('[data-saved-thread="release"]').textContent || '';
+  expect(pinText).toContain('Release B');
+  expect(pinText).toContain('org/b');
+  expect(pinText).not.toContain('org/a');
+});
+
+test('normalizes repository aliases before rejecting rootless thread replies', async () => {
+  const overview = {
+    repos_list: [{ name: 'alias-a', github_repo: 'org/a', aliases: ['legacy/a'] }],
+  };
+  api.get.mockResolvedValueOnce({
+    messages: [
+      message('r1', { thread_id: 'syn-alias', repo: 'legacy/a', from_agent_id: 'agent-a', body: 'First', created_at: NOW - 20 }),
+      message('r2', { thread_id: 'syn-alias', repo: 'org/a', from_agent_id: 'agent-a', body: 'Second', created_at: NOW - 10 }),
+    ],
+  });
+  await show(answer([]), { overview, repo: 'org/a', params: { thread_id: 'syn-alias' } });
+  await setVal('msgBetaReplyBody', 'Reply on canonical alias');
+  api.post.mockResolvedValueOnce({ delivery_mode: 'piggyback' });
+  api.batch.mockResolvedValueOnce(answer([]));
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  expect(api.post).toHaveBeenCalledWith('/api/messages', expect.objectContaining({
+    thread_id: 'syn-alias',
+    body: 'Reply on canonical alias',
+  }));
+});
