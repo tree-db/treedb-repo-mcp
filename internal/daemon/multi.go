@@ -3337,14 +3337,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	autoManaged := false
 
 	if localPath == "" {
-		mirrorsDir := strings.TrimSpace(config.ExpandHomePath(regSnap.ManagedMirrorsDir))
-		if mirrorsDir == "" {
-			if m.registryPath != "" {
-				mirrorsDir = filepath.Join(filepath.Dir(config.ExpandHomePath(m.registryPath)), "mirrors")
-			} else {
-				mirrorsDir = filepath.Join(os.TempDir(), "treedb-mcp-mirrors")
-			}
-		}
+		mirrorsDir := m.effectiveManagedMirrorsDir(regSnap)
 		if err := os.MkdirAll(mirrorsDir, 0o755); err != nil {
 			return RegisterRepoResult{}, fmt.Errorf("create managed_mirrors_dir: %w", err)
 		}
@@ -3742,6 +3735,17 @@ func (m *MultiDaemon) RemoveRepo(_ context.Context, name string, force, deleteDa
 		}
 	}
 	return nil
+}
+
+func (m *MultiDaemon) effectiveManagedMirrorsDir(regSnap config.RegistryConfig) string {
+	mirrorsDir := strings.TrimSpace(config.ExpandHomePath(regSnap.ManagedMirrorsDir))
+	if mirrorsDir != "" {
+		return mirrorsDir
+	}
+	if m != nil && strings.TrimSpace(m.registryPath) != "" {
+		return filepath.Join(filepath.Dir(config.ExpandHomePath(m.registryPath)), "mirrors")
+	}
+	return filepath.Join(os.TempDir(), "treedb-mcp-mirrors")
 }
 
 func isStrictlyUnderDir(target, baseDir string) bool {

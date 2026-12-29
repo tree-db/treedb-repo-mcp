@@ -2287,6 +2287,12 @@ func preparePinnedGitBoundaryEnv(snap gitHistoryBoundarySnapshot) (extraEnv []st
 	return extraEnv, cleanup, isShallow, nil
 }
 
+// ErrShallowHistoryUncertain is returned (wrapped) by ResolveUniqueMergeBase
+// when a repository's shallow boundary prevents proving a unique merge base.
+// Daemon-managed shallow mirrors may react by deepening within a bounded budget
+// and retrying verification, while user-managed checkouts remain fail-closed.
+var ErrShallowHistoryUncertain = errors.New("shallow history makes merge base uncertain")
+
 // ResolveUniqueMergeBase resolves the unique merge base between baseSHA and
 // headSHA while failing closed on active commit grafts, reachable shallow
 // boundaries, ambiguous criss-cross merge bases, or concurrent metadata churn.
@@ -2386,8 +2392,8 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 		if mbErr != nil {
 			if isShallow {
 				return "", false, fmt.Errorf(
-					"review_context failed closed: review requires one merge base between %s and %s (shallow history may hide common ancestors; deepen checkout or supply explicit base_ref)",
-					shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+					"review_context failed closed: review requires one merge base between %s and %s (%w; deepen checkout or supply explicit base_ref)",
+					shortReviewSHA(indexedSHA), shortReviewSHA(headSHA), ErrShallowHistoryUncertain,
 				)
 			}
 			return "", false, fmt.Errorf(
@@ -2441,8 +2447,8 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 		}
 		if hitBoundary {
 			return "", false, fmt.Errorf(
-				"review_context failed closed: shallow history makes merge base between %s and %s uncertain; deepen checkout or supply explicit base_ref",
-				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+				"review_context failed closed: %w between %s and %s; deepen checkout or supply explicit base_ref",
+				ErrShallowHistoryUncertain, shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
 			)
 		}
 		return mergeBase, false, nil

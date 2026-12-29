@@ -1,8 +1,13 @@
 package autoreview
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -10,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
 )
 
 func withTestFetchPRHeadRetry(t *testing.T, delays []time.Duration, sleepFn func(context.Context, time.Duration) error) {
@@ -383,4 +389,302 @@ type funcRunner struct {
 
 func (f *funcRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput, error) {
 	return f.fn(ctx, req)
+}
+
+func TestWorker_DeepensManagedShallowMirrorOnly(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	originDir := filepath.Join(tmp, "origin.git")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(originDir, 0o755); err != nil {
+		t.Fatalf("mkdir origin: %v", err)
+	}
+	runGitTest(t, originDir, "init", "--bare")
+	runGitTest(t, tmp, "clone", originDir, workDir)
+	runGitTest(t, workDir, "config", "user.email", "test@example.com")
+	runGitTest(t, workDir, "config", "user.name", "Test User")
+	runGitTest(t, workDir, "checkout", "-b", "main")
+
+	writeTestFile(t, filepath.Join(workDir, "base.go"), "package demo\n\nfunc Base() int { return 0 }\n")
+	runGitTest(t, workDir, "add", "base.go")
+	runGitTest(t, workDir, "commit", "-m", "m0 base")
+	mergeBaseSHA := runGitTest(t, workDir, "rev-parse", "HEAD")
+
+	// Advance main by 4 target-only commits beyond the fork point.
+	for i := 1; i <= 4; i++ {
+		writeTestFile(t, filepath.Join(workDir, "main_only.go"), fmt.Sprintf("package demo\n\nfunc MainOnly() int { return %d }\n", i))
+		runGitTest(t, workDir, "add", "main_only.go")
+		runGitTest(t, workDir, "commit", "-m", fmt.Sprintf("main commit %d", i))
+	}
+	targetTipSHA := runGitTest(t, workDir, "rev-parse", "HEAD")
+	runGitTest(t, workDir, "push", "origin", "main")
+
+	// Create PR branch from m0 with 4 commits and push to refs/pull/404/head.
+	runGitTest(t, workDir, "checkout", "-b", "pr-404", mergeBaseSHA)
+	for i := 1; i <= 4; i++ {
+		writeTestFile(t, filepath.Join(workDir, "pr_change.go"), fmt.Sprintf("package demo\n\nfunc PRChange() int { return %d }\n", i))
+		runGitTest(t, workDir, "add", "pr_change.go")
+		runGitTest(t, workDir, "commit", "-m", fmt.Sprintf("pr commit %d", i))
+	}
+	prHeadSHA := runGitTest(t, workDir, "rev-parse", "HEAD")
+	runGitTest(t, workDir, "push", "origin", "HEAD:refs/pull/404/head")
+
+	originURL := "file://" + originDir
+	cloneShallow := func(name string) string {
+		dir := filepath.Join(tmp, name)
+		runGitTest(t, tmp, "clone", "--depth=2", "--branch", "main", originURL, dir)
+		return dir
+	}
+
+	cand := PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 404,
+		BaseSHA:  targetTipSHA,
+		HeadSHA:  prHeadSHA,
+		PRTitle:  "Long-lived PR on shallow mirror",
+		PRAuthor: "dev",
+	}
+
+	// 1. User-managed shallow checkout (IsManagedMirror == false): must NOT be
+	// deepened and must fail closed without invoking the runner.
+	userShallowDir := cloneShallow("user-shallow")
+	beforeUserShallow, err := os.ReadFile(filepath.Join(userShallowDir, ".git", "shallow"))
+	if err != nil {
+		t.Fatalf("expected user-shallow .git/shallow: %v", err)
+	}
+	userStore, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open user store: %v", err)
+	}
+	defer func() { _ = userStore.Close() }()
+
+	var userRunnerCalls atomic.Int32
+	userMgr, err := NewManager(ManagerConfig{
+		Store: userStore,
+		Config: config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeShadow,
+			Allowlist: []string{"tree-db/*"},
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return userShallowDir, nil },
+		IsManagedMirror: func(string, string) bool { return false },
+		Runner: &funcRunner{fn: func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			userRunnerCalls.Add(1)
+			return ReviewOutput{Summary: "unexpected"}, nil
+		}},
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(user): %v", err)
+	}
+	userRec, userErr := userMgr.RunOnce(ctx, cand)
+	if userErr == nil {
+		t.Fatalf("expected fail-closed error on non-managed shallow checkout, got nil (rec=%+v)", userRec)
+	}
+	if userRunnerCalls.Load() != 0 {
+		t.Fatalf("runner invoked %d times on non-managed shallow checkout, want 0", userRunnerCalls.Load())
+	}
+	afterUserShallow, err := os.ReadFile(filepath.Join(userShallowDir, ".git", "shallow"))
+	if err != nil || !bytes.Equal(beforeUserShallow, afterUserShallow) {
+		t.Fatalf("non-managed shallow checkout was mutated: before=%q after=%q err=%v", beforeUserShallow, afterUserShallow, err)
+	}
+
+	// 2. Daemon-managed shallow mirror (IsManagedMirror == true): deepens within
+	// budget, resolves exact merge-base m0, and passes verified direct diff to runner.
+	managedShallowDir := cloneShallow("managed-shallow")
+	managedStore, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open managed store: %v", err)
+	}
+	defer func() { _ = managedStore.Close() }()
+
+	var gotReq ReviewRequest
+	var managedRunnerCalls atomic.Int32
+	managedMgr, err := NewManager(ManagerConfig{
+		Store: managedStore,
+		Config: config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeShadow,
+			Allowlist: []string{"tree-db/*"},
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return managedShallowDir, nil },
+		IsManagedMirror: func(repo, dir string) bool {
+			return repo == "tree-db/demo" && dir == managedShallowDir
+		},
+		Runner: &funcRunner{fn: func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+			managedRunnerCalls.Add(1)
+			gotReq = req
+			return ReviewOutput{Summary: "ok"}, nil
+		}},
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(managed): %v", err)
+	}
+	managedRec, managedErr := managedMgr.RunOnce(ctx, cand)
+	if managedErr != nil {
+		t.Fatalf("ReviewNow(managed shallow mirror) failed: %v (rec=%+v)", managedErr, managedRec)
+	}
+	if managedRunnerCalls.Load() != 1 {
+		t.Fatalf("runner calls = %d, want 1", managedRunnerCalls.Load())
+	}
+	if !gotReq.BaseVerified || gotReq.BaseSHA != mergeBaseSHA || gotReq.TargetSHA != targetTipSHA || gotReq.HeadSHA != prHeadSHA {
+		t.Fatalf("unexpected review request bases: verified=%v base=%s (want %s) target=%s (want %s) head=%s (want %s)",
+			gotReq.BaseVerified, gotReq.BaseSHA, mergeBaseSHA, gotReq.TargetSHA, targetTipSHA, gotReq.HeadSHA, prHeadSHA)
+	}
+	if !strings.Contains(gotReq.Diff, "pr_change.go") || strings.Contains(gotReq.Diff, "main_only.go") {
+		t.Fatalf("direct diff should contain only PR changes, got:\n%s", gotReq.Diff)
+	}
+	if _, ok := gotReq.DiffHunks["pr_change.go"]; !ok {
+		t.Fatalf("DiffHunks missing pr_change.go: %+v", gotReq.DiffHunks)
+	}
+	if _, leaked := gotReq.DiffHunks["main_only.go"]; leaked {
+		t.Fatalf("DiffHunks leaked target-only main_only.go: %+v", gotReq.DiffHunks)
+	}
+}
+
+func TestDirectDiffHelpers_TwoTreeWithoutMergeBaseAndNoRenames(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	runGitTest(t, repoDir, "init")
+	runGitTest(t, repoDir, "config", "user.email", "test@example.com")
+	runGitTest(t, repoDir, "config", "user.name", "Test User")
+	runGitTest(t, repoDir, "checkout", "-b", "main")
+
+	writeTestFile(t, filepath.Join(repoDir, "go.mod"), "module example.com/demo\n\ngo 1.24\n")
+	writeTestFile(t, filepath.Join(repoDir, "pkg/oldpkg/helper.go"), "package oldpkg\n\nfunc Helper() string { return \"same-body-for-rename-detection\" }\n")
+	writeTestFile(t, filepath.Join(repoDir, "pkg/app/app.go"), "package app\n\nimport \"example.com/demo/pkg/oldpkg\"\n\nfunc Use() string { return oldpkg.Helper() }\n")
+	runGitTest(t, repoDir, "add", ".")
+	runGitTest(t, repoDir, "commit", "-m", "base")
+	baseSHA := runGitTest(t, repoDir, "rev-parse", "HEAD")
+
+	// Move helper.go to pkg/newpkg/helper.go with identical content (git rename)
+	// and update pkg/app import to newpkg on an orphan branch so `--merge-base`
+	// has no common ancestor at all, proving direct two-tree diff works cleanly.
+	runGitTest(t, repoDir, "checkout", "--orphan", "orphan-head")
+	runGitTest(t, repoDir, "rm", "-rf", ".")
+	writeTestFile(t, filepath.Join(repoDir, "go.mod"), "module example.com/demo\n\ngo 1.24\n")
+	writeTestFile(t, filepath.Join(repoDir, "pkg/newpkg/helper.go"), "package newpkg\n\nfunc Helper() string { return \"same-body-for-rename-detection\" }\n")
+	writeTestFile(t, filepath.Join(repoDir, "pkg/app/app.go"), "package app\n\nimport \"example.com/demo/pkg/newpkg\"\n\nfunc Use() string { return newpkg.Helper() }\n")
+	runGitTest(t, repoDir, "add", ".")
+	runGitTest(t, repoDir, "commit", "-m", "orphan head")
+	headSHA := runGitTest(t, repoDir, "rev-parse", "HEAD")
+
+	// Legacy --merge-base helpers must fail on unrelated histories, while direct
+	// two-tree helpers succeed deterministically.
+	if _, _, err := GetBoundedDiff(ctx, repoDir, baseSHA, headSHA, DefaultMaxDiffBytes); err == nil {
+		t.Fatalf("expected GetBoundedDiff(--merge-base) to fail on unrelated histories")
+	}
+	diffText, truncated, err := GetBoundedDirectDiff(ctx, repoDir, baseSHA, headSHA, DefaultMaxDiffBytes)
+	if err != nil || truncated || !strings.Contains(diffText, "pkg/newpkg/helper.go") {
+		t.Fatalf("GetBoundedDirectDiff failed: trunc=%v err=%v diff=%q", truncated, err, diffText)
+	}
+
+	hunks, err := GetDirectDiffHunks(ctx, repoDir, baseSHA, headSHA)
+	if err != nil {
+		t.Fatalf("GetDirectDiffHunks: %v", err)
+	}
+	if _, ok := hunks["pkg/newpkg/helper.go"]; !ok {
+		t.Fatalf("GetDirectDiffHunks missing pkg/newpkg/helper.go: %+v", hunks)
+	}
+
+	changed := collectChangedFilesFromDirectDiff(ctx, repoDir, baseSHA, headSHA, hunks)
+	if len(changed) == 0 {
+		t.Fatalf("collectChangedFilesFromDirectDiff returned empty")
+	}
+
+	graphFiles := collectChangedFilesForGraphDiffWithMode(ctx, repoDir, baseSHA, headSHA, nil, false)
+	hasOld, hasNew := false, false
+	for _, f := range graphFiles {
+		if f == "pkg/oldpkg/helper.go" {
+			hasOld = true
+		}
+		if f == "pkg/newpkg/helper.go" {
+			hasNew = true
+		}
+	}
+	if !hasOld || !hasNew {
+		t.Fatalf("collectChangedFilesForGraphDiffWithMode(--no-renames) = %v, want both pkg/oldpkg/helper.go and pkg/newpkg/helper.go", graphFiles)
+	}
+
+	pkgDiff := computeGoPackageGraphDirectDiff(ctx, repoDir, baseSHA, headSHA, hunks)
+	if pkgDiff == nil || len(pkgDiff.AddedEdges) == 0 || len(pkgDiff.RemovedEdges) == 0 {
+		t.Fatalf("computeGoPackageGraphDirectDiff missing expected added/removed edges: %+v", pkgDiff)
+	}
+}
+
+func TestDeepenManagedMirrorForMergeBase_BudgetExhaustedAndRetryableInfraError(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	originDir := filepath.Join(tmp, "origin.git")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(originDir, 0o755); err != nil {
+		t.Fatalf("mkdir origin: %v", err)
+	}
+	runGitTest(t, originDir, "init", "--bare")
+	runGitTest(t, tmp, "clone", originDir, workDir)
+	runGitTest(t, workDir, "config", "user.email", "test@example.com")
+	runGitTest(t, workDir, "config", "user.name", "Test User")
+	runGitTest(t, workDir, "checkout", "-b", "main")
+
+	writeTestFile(t, filepath.Join(workDir, "base.go"), "package demo\n\nfunc Base() int { return 0 }\n")
+	runGitTest(t, workDir, "add", "base.go")
+	runGitTest(t, workDir, "commit", "-m", "m0")
+	m0 := runGitTest(t, workDir, "rev-parse", "HEAD")
+
+	for i := 1; i <= 5; i++ {
+		writeTestFile(t, filepath.Join(workDir, "main.go"), fmt.Sprintf("package demo\n\nfunc Main() int { return %d }\n", i))
+		runGitTest(t, workDir, "add", "main.go")
+		runGitTest(t, workDir, "commit", "-m", fmt.Sprintf("main-%d", i))
+	}
+	targetTip := runGitTest(t, workDir, "rev-parse", "HEAD")
+	runGitTest(t, workDir, "push", "origin", "main")
+
+	runGitTest(t, workDir, "checkout", "-b", "pr-505", m0)
+	writeTestFile(t, filepath.Join(workDir, "pr.go"), "package demo\n\nfunc PR() int { return 1 }\n")
+	runGitTest(t, workDir, "add", "pr.go")
+	runGitTest(t, workDir, "commit", "-m", "pr-1")
+	prHead := runGitTest(t, workDir, "rev-parse", "HEAD")
+	runGitTest(t, workDir, "push", "origin", "HEAD:refs/pull/505/head")
+
+	originURL := "file://" + originDir
+
+	// 1. Budget exhausted while still shallow -> fails closed with ErrShallowHistoryUncertain.
+	shallowBudgetDir := filepath.Join(tmp, "shallow-budget")
+	runGitTest(t, tmp, "clone", "--depth=1", "--branch", "main", originURL, shallowBudgetDir)
+	if err := FetchPRHead(ctx, shallowBudgetDir, 505, targetTip, prHead); err != nil {
+		t.Fatalf("FetchPRHead: %v", err)
+	}
+	origSteps := managedMirrorDeepenSteps
+	managedMirrorDeepenSteps = []int{1}
+	t.Cleanup(func() { managedMirrorDeepenSteps = origSteps })
+
+	if mb, err := deepenManagedMirrorForMergeBase(ctx, shallowBudgetDir, 505, targetTip, prHead); !errors.Is(err, search.ErrShallowHistoryUncertain) {
+		t.Fatalf("expected ErrShallowHistoryUncertain when budget exhausted, got mb=%q err=%v", mb, err)
+	}
+
+	// 2. Transient HTTP 503 during deepen -> surfaced immediately as retryable
+	// infra error instead of being masked behind ErrShallowHistoryUncertain.
+	srv503 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+	}))
+	defer srv503.Close()
+
+	shallowInfraDir := filepath.Join(tmp, "shallow-infra")
+	runGitTest(t, tmp, "clone", "--depth=1", "--branch", "main", originURL, shallowInfraDir)
+	if err := FetchPRHead(ctx, shallowInfraDir, 505, targetTip, prHead); err != nil {
+		t.Fatalf("FetchPRHead: %v", err)
+	}
+	runGitTest(t, shallowInfraDir, "remote", "set-url", "origin", srv503.URL+"/repo.git")
+
+	_, infraErr := deepenManagedMirrorForMergeBase(ctx, shallowInfraDir, 505, targetTip, prHead)
+	if infraErr == nil {
+		t.Fatalf("expected error from HTTP 503 remote during deepen")
+	}
+	if errors.Is(infraErr, search.ErrShallowHistoryUncertain) {
+		t.Fatalf("infra error was masked as ErrShallowHistoryUncertain: %v", infraErr)
+	}
+	if !IsRetryableInfraError(infraErr) {
+		t.Fatalf("expected IsRetryableInfraError(err)=true, got false for: %v", infraErr)
+	}
 }

@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
 )
 
 const (
@@ -54,6 +56,10 @@ var (
 		8 * time.Second,
 	}
 	fetchPRHeadSleepFn = sleepWithContext
+
+	// managedMirrorDeepenSteps bounds how far daemon-managed shallow mirrors
+	// are deepened when ResolveUniqueMergeBase hits a shallow boundary.
+	managedMirrorDeepenSteps = []int{200, 1000}
 )
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
@@ -378,16 +384,140 @@ func fetchPRHeadWithRetry(ctx context.Context, repoDir string, prNumber int, bas
 	return lastErr
 }
 
+func resolveGitShallowFilePath(ctx context.Context, repoDir string) string {
+	out, err := runGitCommand(ctx, repoDir, "rev-parse", "--git-path", "shallow")
+	if err != nil {
+		return ""
+	}
+	p := strings.TrimSpace(string(out))
+	if p == "" {
+		return ""
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(repoDir, p)
+	}
+	return p
+}
+
+// deepenManagedMirrorForMergeBase progressively deepens a daemon-managed shallow
+// mirror within a bounded commit budget when ResolveUniqueMergeBase reports
+// search.ErrShallowHistoryUncertain, then re-runs strict unique merge-base
+// verification. It never mutates HEAD, the working tree, or refs/treedb-pr/<N>,
+// and stays fail-closed if history remains ambiguous or shallow after the budget
+// is exhausted.
+func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumber int, baseNorm, headNorm string) (string, error) {
+	cleanDir, baseNorm, headNorm, err := validateFetchPRHeadArgs(repoDir, prNumber, baseNorm, headNorm)
+	if err != nil {
+		return "", err
+	}
+	shallowPath := resolveGitShallowFilePath(ctx, cleanDir)
+	var lastErr error
+	for _, step := range managedMirrorDeepenSteps {
+		if cErr := ctx.Err(); cErr != nil {
+			return "", cErr
+		}
+		if step <= 0 {
+			continue
+		}
+		var (
+			beforeShallow []byte
+			beforeErr     error
+		)
+		if shallowPath != "" {
+			beforeShallow, beforeErr = os.ReadFile(shallowPath)
+			if os.IsNotExist(beforeErr) {
+				return search.ResolveUniqueMergeBase(ctx, cleanDir, baseNorm, headNorm)
+			}
+		}
+
+		deepenFlag := fmt.Sprintf("--deepen=%d", step)
+		var retryableFetchErr error
+		if _, fErr := runGitCommand(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", baseNorm, headNorm); fErr != nil {
+			if cErr := ctx.Err(); cErr != nil {
+				return "", cErr
+			}
+			if IsRetryableInfraError(fErr) {
+				return "", fmt.Errorf("autoreview: deepen managed mirror %s: %w", cleanDir, fErr)
+			}
+			// Fall back to deepening via origin default refspecs + remote PR ref
+			// (without writing any local PR ref) when the remote forbids direct SHA wants.
+			prRef := fmt.Sprintf("refs/pull/%d/head", prNumber)
+			if _, dErr := runGitCommand(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin"); dErr != nil {
+				if cErr := ctx.Err(); cErr != nil {
+					return "", cErr
+				}
+				if IsRetryableInfraError(dErr) {
+					retryableFetchErr = dErr
+				}
+			}
+			if retryableFetchErr == nil {
+				if _, pErr := runGitCommand(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", prRef); pErr != nil {
+					if cErr := ctx.Err(); cErr != nil {
+						return "", cErr
+					}
+					if IsRetryableInfraError(pErr) {
+						retryableFetchErr = pErr
+					}
+				}
+			}
+		}
+		if cErr := ctx.Err(); cErr != nil {
+			return "", cErr
+		}
+
+		mb, mbErr := search.ResolveUniqueMergeBase(ctx, cleanDir, baseNorm, headNorm)
+		if mbErr == nil {
+			return mb, nil
+		}
+		if !errors.Is(mbErr, search.ErrShallowHistoryUncertain) {
+			return "", mbErr
+		}
+		lastErr = mbErr
+
+		if shallowPath != "" {
+			afterShallow, afterErr := os.ReadFile(shallowPath)
+			if os.IsNotExist(afterErr) {
+				// Concurrent unshallowing may have completed after the check above;
+				// re-verify once before returning.
+				if retryMB, retryErr := search.ResolveUniqueMergeBase(ctx, cleanDir, baseNorm, headNorm); retryErr == nil {
+					return retryMB, nil
+				} else {
+					return "", retryErr
+				}
+			}
+			if beforeErr == nil && afterErr == nil && bytes.Equal(beforeShallow, afterShallow) {
+				if retryableFetchErr != nil {
+					return "", fmt.Errorf("autoreview: deepen managed mirror %s: %w", cleanDir, retryableFetchErr)
+				}
+				break
+			}
+		}
+		if retryableFetchErr != nil {
+			return "", fmt.Errorf("autoreview: deepen managed mirror %s: %w", cleanDir, retryableFetchErr)
+		}
+	}
+	if lastErr != nil {
+		return "", lastErr
+	}
+	return search.ResolveUniqueMergeBase(ctx, cleanDir, baseNorm, headNorm)
+}
+
 // GetDiffHunks streams unified zero-context diff headers from the merge-base of
 // baseSHA and headSHA, retaining only file paths and hunk intervals within
 // bounded memory (DefaultMaxDiffHunkFiles / DefaultMaxDiffHunks). If the patch
 // exceeds metadata bounds, remaining files are omitted so findings outside the
 // retained hunk index fall back safely to body-only placement.
 func GetDiffHunks(ctx context.Context, repoDir, baseSHA, headSHA string) (map[string][]DiffHunk, error) {
-	return getDiffHunksBounded(ctx, repoDir, baseSHA, headSHA, DefaultMaxDiffHunkFiles, DefaultMaxDiffHunks)
+	return getDiffHunksBounded(ctx, repoDir, baseSHA, headSHA, DefaultMaxDiffHunkFiles, DefaultMaxDiffHunks, true)
 }
 
-func getDiffHunksBounded(ctx context.Context, repoDir, baseSHA, headSHA string, maxFiles, maxHunks int) (map[string][]DiffHunk, error) {
+// GetDirectDiffHunks streams unified zero-context diff headers directly between
+// the already-verified commit pair (baseSHA, headSHA) without recomputing merge-base.
+func GetDirectDiffHunks(ctx context.Context, repoDir, baseSHA, headSHA string) (map[string][]DiffHunk, error) {
+	return getDiffHunksBounded(ctx, repoDir, baseSHA, headSHA, DefaultMaxDiffHunkFiles, DefaultMaxDiffHunks, false)
+}
+
+func getDiffHunksBounded(ctx context.Context, repoDir, baseSHA, headSHA string, maxFiles, maxHunks int, useMergeBase bool) (map[string][]DiffHunk, error) {
 	repoDir = strings.TrimSpace(repoDir)
 	if repoDir == "" || strings.HasPrefix(repoDir, "-") {
 		return nil, fmt.Errorf("autoreview: invalid repoDir %q", repoDir)
@@ -406,7 +536,12 @@ func getDiffHunksBounded(ctx context.Context, repoDir, baseSHA, headSHA string, 
 	cmdCtx, cmdCancel := context.WithCancel(parentCtx)
 	defer cmdCancel()
 
-	cmd := exec.CommandContext(cmdCtx, "git", "-C", repoDir, "diff", "--merge-base", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", baseNorm, headNorm, "--")
+	args := []string{"-C", repoDir, "diff"}
+	if useMergeBase {
+		args = append(args, "--merge-base")
+	}
+	args = append(args, "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", baseNorm, headNorm, "--")
+	cmd := exec.CommandContext(cmdCtx, "git", args...)
 	cmd.Env = gitEnvNonInteractive()
 	configureProcessGroup(cmd)
 
@@ -704,10 +839,21 @@ func IsLineInDiffHunk(hunks map[string][]DiffHunk, filePath string, line int) bo
 	return false
 }
 
-// GetBoundedDiff returns the unified diff between baseSHA and headSHA capped to
-// maxBytes (default 64 KiB). When truncated, a concise note directs the reviewer
-// to use review_context or get_file_context at head_sha.
+// GetBoundedDiff returns the unified diff between the merge-base of baseSHA
+// and headSHA capped to maxBytes (default 64 KiB). When truncated, a concise
+// note directs the reviewer to use review_context or get_file_context at head_sha.
 func GetBoundedDiff(ctx context.Context, repoDir, baseSHA, headSHA string, maxBytes int) (string, bool, error) {
+	return getBoundedDiff(ctx, repoDir, baseSHA, headSHA, maxBytes, true)
+}
+
+// GetBoundedDirectDiff returns the direct two-tree unified diff between the
+// already-verified commit pair (baseSHA, headSHA) capped to maxBytes without
+// recomputing merge-base.
+func GetBoundedDirectDiff(ctx context.Context, repoDir, baseSHA, headSHA string, maxBytes int) (string, bool, error) {
+	return getBoundedDiff(ctx, repoDir, baseSHA, headSHA, maxBytes, false)
+}
+
+func getBoundedDiff(ctx context.Context, repoDir, baseSHA, headSHA string, maxBytes int, useMergeBase bool) (string, bool, error) {
 	repoDir = strings.TrimSpace(repoDir)
 	if repoDir == "" || strings.HasPrefix(repoDir, "-") {
 		return "", false, fmt.Errorf("autoreview: invalid repoDir %q", repoDir)
@@ -729,7 +875,12 @@ func GetBoundedDiff(ctx context.Context, repoDir, baseSHA, headSHA string, maxBy
 	cmdCtx, cmdCancel := context.WithCancel(parentCtx)
 	defer cmdCancel()
 
-	cmd := exec.CommandContext(cmdCtx, "git", "-C", repoDir, "diff", "--merge-base", "--no-color", "--no-ext-diff", "--no-textconv", baseNorm, headNorm, "--")
+	args := []string{"-C", repoDir, "diff"}
+	if useMergeBase {
+		args = append(args, "--merge-base")
+	}
+	args = append(args, "--no-color", "--no-ext-diff", "--no-textconv", baseNorm, headNorm, "--")
+	cmd := exec.CommandContext(cmdCtx, "git", args...)
 	cmd.Env = gitEnvNonInteractive()
 	configureProcessGroup(cmd)
 

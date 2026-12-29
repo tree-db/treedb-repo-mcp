@@ -56,6 +56,7 @@ type ManagerConfig struct {
 	TrustedAuthors         []string
 	SkillPrompt            string
 	RepoDirResolver        RepoDirResolver
+	IsManagedMirror        func(repo, repoDir string) bool
 	StaticAnalyzers        *AnalyzerRegistry
 	Runner                 Runner
 	GuardMemoryWriter      GuardMemoryWriter // retained for caller compatibility; unused after Pass 3 removal
@@ -155,6 +156,7 @@ type Manager struct {
 	mcpBaseURL                   string
 	skillPrompt                  string
 	repoDirResolver              RepoDirResolver
+	isManagedMirror              func(repo, repoDir string) bool
 	staticAnalyzers              *AnalyzerRegistry
 	runner                       Runner
 	ownsDefaultRunner            bool
@@ -378,6 +380,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		mcpBaseURL:            strings.TrimSpace(cfg.MCPBaseURL),
 		skillPrompt:           cfg.SkillPrompt,
 		repoDirResolver:       cfg.RepoDirResolver,
+		isManagedMirror:       cfg.IsManagedMirror,
 		staticAnalyzers:       staticAnalyzers,
 		runner:                runner,
 		ownsDefaultRunner:     ownsDefaultRunner,
@@ -1255,7 +1258,7 @@ func (m *Manager) runStaticAnalysis(
 	if m == nil || m.staticAnalyzers == nil {
 		return nil
 	}
-	changedFiles := collectChangedFilesFromDiff(ctx, repoDir, baseSHA, headSHA, hunks)
+	changedFiles := collectChangedFilesFromDirectDiff(ctx, repoDir, baseSHA, headSHA, hunks)
 	if len(changedFiles) == 0 {
 		return nil
 	}
@@ -1371,15 +1374,30 @@ func changedFileLinesFromDiff(diffText string, hunks map[string][]DiffHunk) []Ch
 }
 
 func collectChangedFilesFromDiff(ctx context.Context, repoDir, baseSHA, headSHA string, hunks map[string][]DiffHunk) []string {
+	return collectChangedFilesFromDiffWithMode(ctx, repoDir, baseSHA, headSHA, hunks, true)
+}
+
+func collectChangedFilesFromDirectDiff(ctx context.Context, repoDir, baseSHA, headSHA string, hunks map[string][]DiffHunk) []string {
+	return collectChangedFilesFromDiffWithMode(ctx, repoDir, baseSHA, headSHA, hunks, false)
+}
+
+func collectChangedFilesFromDiffWithMode(ctx context.Context, repoDir, baseSHA, headSHA string, hunks map[string][]DiffHunk, useMergeBase bool) []string {
 	seen := make(map[string]struct{}, len(hunks))
-	if out, err := runGitCommand(ctx, repoDir, "diff", "--name-only", "-z", "--merge-base", baseSHA, headSHA, "--"); err == nil {
-		for _, entry := range strings.Split(string(out), "\x00") {
-			if entry == "" {
-				continue
-			}
-			clean, ok := validateCitedPath(entry)
-			if ok {
-				seen[clean] = struct{}{}
+	if IsValidCommitSHA(baseSHA) && IsValidCommitSHA(headSHA) {
+		args := []string{"diff", "--name-only", "-z"}
+		if useMergeBase {
+			args = append(args, "--merge-base")
+		}
+		args = append(args, baseSHA, headSHA, "--")
+		if out, err := runGitCommand(ctx, repoDir, args...); err == nil {
+			for _, entry := range strings.Split(string(out), "\x00") {
+				if entry == "" {
+					continue
+				}
+				clean, ok := validateCitedPath(entry)
+				if ok {
+					seen[clean] = struct{}{}
+				}
 			}
 		}
 	}
@@ -2100,19 +2118,24 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	// The target tip is retained for the record and poster. The reviewer
 	// needs the same unique merge base as the PR diff, including after
 	// target-only commits. Reject ambiguous, grafted, or shallow-boundary
-	// merge bases fail-closed before marking BaseVerified=true.
+	// merge bases fail-closed before marking BaseVerified=true. For
+	// daemon-managed shallow mirrors, deepen within a bounded budget and
+	// re-verify before failing closed; never deepen user-managed checkouts.
 	reviewBase, err := search.ResolveUniqueMergeBase(ctx, repoDir, baseNorm, headNorm)
+	if err != nil && errors.Is(err, search.ErrShallowHistoryUncertain) && m.isManagedMirror != nil && m.isManagedMirror(normRepo, repoDir) {
+		reviewBase, err = deepenManagedMirrorForMergeBase(ctx, repoDir, cand.PRNumber, baseNorm, headNorm)
+	}
 	if err != nil {
 		return handleStepErr(err, ReviewOutput{}, nil, "")
 	}
 	if !IsValidCommitSHA(reviewBase) {
 		return handleStepErr(errors.New("review requires one merge base"), ReviewOutput{}, nil, "")
 	}
-	diffText, truncated, err := GetBoundedDiff(ctx, repoDir, reviewBase, headNorm, DefaultMaxDiffBytes)
+	diffText, truncated, err := GetBoundedDirectDiff(ctx, repoDir, reviewBase, headNorm, DefaultMaxDiffBytes)
 	if err != nil {
 		return handleStepErr(err, ReviewOutput{}, nil, "")
 	}
-	hunks, err := GetDiffHunks(ctx, repoDir, reviewBase, headNorm)
+	hunks, err := GetDirectDiffHunks(ctx, repoDir, reviewBase, headNorm)
 	if err != nil {
 		return handleStepErr(err, ReviewOutput{}, nil, "")
 	}
@@ -2205,7 +2228,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	// Only publish a trace link when the runner confirmed spans were persisted.
 	effTraceID := strings.ToLower(strings.TrimSpace(out.TraceID))
 
-	pkgGraphDiff := computeGoPackageGraphDiff(ctx, repoDir, reviewBase, headNorm, hunks)
+	pkgGraphDiff := computeGoPackageGraphDirectDiff(ctx, repoDir, reviewBase, headNorm, hunks)
 	primaryLang := DetectPrimaryPRLanguage(changedFileLinesFromDiff(diffText, hunks))
 
 	var (
