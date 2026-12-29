@@ -447,6 +447,7 @@ type Service struct {
 	lastLeaseAutoRenew map[string]int64
 
 	testReadMessageErr          func(id []byte) error
+	testCorruptTemplatePayload  func(id []byte) bool
 	testAfterCreatedAtCountHook func()
 }
 
@@ -1911,10 +1912,23 @@ func (s *Service) scanMessagesByCreatedAtPageLocked(
 		jsonDoc := raw
 		if format == collections.DocumentFormatTemplateV1 {
 			if mat == nil {
+				if strictErrors {
+					return zero, false, fmt.Errorf("coord: template-v1 document without materializer for message %q", string(id))
+				}
 				return zero, false, nil
 			}
-			out, mErr := mat.MaterializeJSONInto(jsonBuf[:0], raw)
-			if mErr != nil || len(out) == 0 {
+			inRaw := raw
+			if s.testCorruptTemplatePayload != nil && s.testCorruptTemplatePayload(id) {
+				inRaw = []byte("TD1D\xff\xff\xff\xff")
+			}
+			out, mErr := mat.MaterializeJSONInto(jsonBuf[:0], inRaw)
+			if mErr != nil {
+				if strictErrors {
+					return zero, false, mErr
+				}
+				return zero, false, nil
+			}
+			if len(out) == 0 {
 				return zero, false, nil
 			}
 			jsonBuf = out
@@ -1927,24 +1941,49 @@ func (s *Service) scanMessagesByCreatedAtPageLocked(
 		return rec, true, nil
 	}
 
+	var ring []MessageRecord
+	if offset == 0 && limit > 0 {
+		ring = make([]MessageRecord, limit)
+	}
+
 	total := 0
 	if _, err := view.VisitIndexRangeIDs("created_at", scanOpts, func(id []byte) (bool, error) {
-		_, ok, rErr := readAndMatch(id)
+		rec, ok, rErr := readAndMatch(id)
 		if rErr != nil {
 			return false, rErr
 		}
 		if ok {
+			if len(ring) > 0 {
+				ring[total%len(ring)] = rec
+			}
 			total++
 		}
 		return true, nil
 	}); err != nil {
 		return MessageListPage{}, err
 	}
-	if s.testAfterCreatedAtCountHook != nil {
-		s.testAfterCreatedAtCountHook()
-	}
 	if total == 0 || offset >= total {
 		return MessageListPage{Total: total, Offset: offset, Limit: limit}, nil
+	}
+	if offset == 0 {
+		if limit <= 0 {
+			return MessageListPage{Total: total, Offset: 0, Limit: limit, HasMore: total > 0}, nil
+		}
+		n := min(total, len(ring))
+		page := make([]MessageRecord, n)
+		for i := 0; i < n; i++ {
+			page[i] = ring[(total-1-i)%len(ring)]
+		}
+		return MessageListPage{
+			Messages: page,
+			Total:    total,
+			Offset:   0,
+			Limit:    limit,
+			HasMore:  len(page) < total,
+		}, nil
+	}
+	if s.testAfterCreatedAtCountHook != nil {
+		s.testAfterCreatedAtCountHook()
 	}
 
 	wantEnd := total - offset

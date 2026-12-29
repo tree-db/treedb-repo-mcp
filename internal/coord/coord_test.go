@@ -1356,9 +1356,12 @@ func TestListMessagesPage_CreatedAtSingleSnapshotConsistency(t *testing.T) {
 		}
 	}
 
+	// Offset > 0 executes Pass 2 after testAfterCreatedAtCountHook; both passes
+	// share one pinned CollectionReadView snapshot so the page reflects the
+	// 4-message snapshot consistently (offset=1, limit=2 -> [seeded[2], seeded[1]]).
 	pg := mustListMessagesPage(t, svcReader, ctx, MessageListOptions{
 		IncludeExpired: true,
-		Offset:         0,
+		Offset:         1,
 		Limit:          2,
 	})
 	if !hookFired {
@@ -1367,9 +1370,9 @@ func TestListMessagesPage_CreatedAtSingleSnapshotConsistency(t *testing.T) {
 	if len(injected) != 2 {
 		t.Fatalf("expected 2 concurrent messages written during scan, got %d", len(injected))
 	}
-	if pg.Total != 4 || !pg.HasMore || len(pg.Messages) != 2 ||
-		pg.Messages[0].ID != seeded[3].ID || pg.Messages[1].ID != seeded[2].ID {
-		t.Fatalf("single-snapshot page = %+v, want total=4 hasMore=true [%s, %s]", pg, seeded[3].ID, seeded[2].ID)
+	if pg.Total != 4 || pg.Offset != 1 || !pg.HasMore || len(pg.Messages) != 2 ||
+		pg.Messages[0].ID != seeded[2].ID || pg.Messages[1].ID != seeded[1].ID {
+		t.Fatalf("single-snapshot page = %+v, want total=4 offset=1 hasMore=true [%s, %s]", pg, seeded[2].ID, seeded[1].ID)
 	}
 
 	// Next read opens a fresh CollectionReadView and observes all 6 messages (including new TemplateV1 shapes).
@@ -1441,10 +1444,95 @@ func TestListMessages_BestEffortVsStrictReadError(t *testing.T) {
 		t.Fatalf("indexed ListMessages = %+v, want [%s]", idxMsgs, m2.ID)
 	}
 
-	// Clearing the read failure restores both rows on both APIs.
+	// 3. TemplateV1 materialization error on created_at streaming path:
+	// strict ListMessagesPage returns the materialization error; legacy ListMessages skips best-effort.
 	svc.testReadMessageErr = nil
+	svc.testCorruptTemplatePayload = func(id []byte) bool {
+		return string(id) == m1.ID
+	}
+	if _, err := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Limit: 10}); err == nil {
+		t.Fatalf("streaming ListMessagesPage with corrupt TemplateV1 payload succeeded, want error")
+	}
+	matSkipMsgs := svc.ListMessages(ctx, MessageListOptions{IncludeExpired: true, Limit: 10})
+	if len(matSkipMsgs) != 1 || matSkipMsgs[0].ID != m2.ID {
+		t.Fatalf("streaming ListMessages with corrupt TemplateV1 payload = %+v, want [%s]", matSkipMsgs, m2.ID)
+	}
+	svc.testCorruptTemplatePayload = nil
+
+	// Clearing the read failure restores both rows on both APIs.
 	fullPage := mustListMessagesPage(t, svc, ctx, MessageListOptions{IncludeExpired: true, Limit: 10})
 	if fullPage.Total != 2 || len(fullPage.Messages) != 2 || fullPage.Messages[0].ID != m2.ID || fullPage.Messages[1].ID != m1.ID {
 		t.Fatalf("restored ListMessagesPage = %+v, want [%s, %s]", fullPage, m2.ID, m1.ID)
+	}
+}
+
+func TestListMessagesPage_CreatedAtOffsetZeroSinglePassRing(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	var msgs []MessageRecord
+	for i := 1; i <= 5; i++ {
+		ts := base.Add(time.Duration(i) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts })
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice",
+			ToAgentID:   "bob",
+			Subject:     fmt.Sprintf("ring-%d", i),
+			Body:        fmt.Sprintf("body-%d", i),
+		})
+		if err != nil {
+			t.Fatalf("SendMessage %d: %v", i, err)
+		}
+		msgs = append(msgs, rec)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(10 * time.Second) })
+
+	reads := 0
+	svc.testReadMessageErr = func([]byte) error {
+		reads++
+		return nil
+	}
+	defer func() { svc.testReadMessageErr = nil }()
+
+	// Ring wraparound (total=5 > limit=3): must read each row strictly once.
+	reads = 0
+	pgWrap := mustListMessagesPage(t, svc, ctx, MessageListOptions{IncludeExpired: true, Offset: 0, Limit: 3})
+	if reads != 5 {
+		t.Fatalf("offset=0 limit=3 performed %d row reads, want 5 (single pass)", reads)
+	}
+	if pgWrap.Total != 5 || !pgWrap.HasMore || len(pgWrap.Messages) != 3 ||
+		pgWrap.Messages[0].ID != msgs[4].ID || pgWrap.Messages[1].ID != msgs[3].ID || pgWrap.Messages[2].ID != msgs[2].ID {
+		t.Fatalf("offset=0 limit=3 page = %+v, want [m5 m4 m3] total=5 hasMore=true", pgWrap)
+	}
+
+	// Exact fill (total=5 == limit=5): single pass, hasMore=false.
+	reads = 0
+	pgExact := mustListMessagesPage(t, svc, ctx, MessageListOptions{IncludeExpired: true, Offset: 0, Limit: 5})
+	if reads != 5 {
+		t.Fatalf("offset=0 limit=5 performed %d row reads, want 5 (single pass)", reads)
+	}
+	if pgExact.Total != 5 || pgExact.HasMore || len(pgExact.Messages) != 5 ||
+		pgExact.Messages[0].ID != msgs[4].ID || pgExact.Messages[4].ID != msgs[0].ID {
+		t.Fatalf("offset=0 limit=5 page = %+v, want [m5..m1] total=5 hasMore=false", pgExact)
+	}
+
+	// Partial ring (total=5 < limit=10): single pass, hasMore=false.
+	reads = 0
+	pgPartial := mustListMessagesPage(t, svc, ctx, MessageListOptions{IncludeExpired: true, Offset: 0, Limit: 10})
+	if reads != 5 {
+		t.Fatalf("offset=0 limit=10 performed %d row reads, want 5 (single pass)", reads)
+	}
+	if pgPartial.Total != 5 || pgPartial.HasMore || len(pgPartial.Messages) != 5 ||
+		pgPartial.Messages[0].ID != msgs[4].ID || pgPartial.Messages[4].ID != msgs[0].ID {
+		t.Fatalf("offset=0 limit=10 page = %+v, want [m5..m1] total=5 hasMore=false", pgPartial)
+	}
+
+	// Offset > 0 continues cleanly from Pass 2 with exact alignment against the ring page.
+	pgPage2 := mustListMessagesPage(t, svc, ctx, MessageListOptions{IncludeExpired: true, Offset: 3, Limit: 3})
+	if pgPage2.Total != 5 || pgPage2.HasMore || len(pgPage2.Messages) != 2 ||
+		pgPage2.Messages[0].ID != msgs[1].ID || pgPage2.Messages[1].ID != msgs[0].ID {
+		t.Fatalf("offset=3 limit=3 page = %+v, want [m2 m1] total=5 hasMore=false", pgPage2)
 	}
 }
