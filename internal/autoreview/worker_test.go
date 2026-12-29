@@ -5760,3 +5760,602 @@ func TestManager_ZombieWorkerBlockedFromPostingAndOverwritingAfterTakeover(t *te
 		}
 	})
 }
+
+func TestManager_RepoPriorityTiers(t *testing.T) {
+	t.Run("priority_dequeue_order_and_fifo_within_tier", func(t *testing.T) {
+		t.Parallel()
+		fx := m8NewMultiPRGitFixture(t, 9801, 9802, 9803, 9804, 9805, 9806, 9807)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		blockerEntered := make(chan struct{})
+		releaseBlocker := make(chan struct{})
+		var (
+			orderMu sync.Mutex
+			order   []int
+		)
+		doneAll := make(chan struct{})
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:           true,
+				Mode:              config.AutoReviewModeShadow,
+				Allowlist:         []string{"tree-db/*"},
+				HighPriorityRepos: []string{"github.com/tree-db/treedb"},
+				LowPriorityRepos:  []string{"github.com/tree-db/rusty-gopher"},
+				MaxConcurrency:    1,
+			},
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(ctx context.Context, req ReviewRequest) (ReviewOutput, error) {
+				if req.PRNumber == 9801 {
+					close(blockerEntered)
+					select {
+					case <-releaseBlocker:
+					case <-ctx.Done():
+						return ReviewOutput{}, ctx.Err()
+					}
+					return ReviewOutput{Summary: "blocker"}, nil
+				}
+				orderMu.Lock()
+				order = append(order, req.PRNumber)
+				if len(order) == 6 {
+					close(doneAll)
+				}
+				orderMu.Unlock()
+				return ReviewOutput{Summary: fmt.Sprintf("pr-%d", req.PRNumber)}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		blocker := fx.Cands[0]
+		blocker.Repo = "tree-db/demo"
+		if !mgr.Submit(blocker) {
+			t.Fatal("submit blocker failed")
+		}
+		select {
+		case <-blockerEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for blocker to enter runner")
+		}
+
+		// Submit mixed priorities while worker 1 is busy on blocker:
+		// low1(9802), normal1(9803), low2(9804), high1(9805), normal2(9806), high2(9807).
+		submits := []struct {
+			cand PRCandidate
+			repo string
+		}{
+			{fx.Cands[1], "tree-db/rusty-gopher"},
+			{fx.Cands[2], "tree-db/demo"},
+			{fx.Cands[3], "tree-db/rusty-gopher"},
+			{fx.Cands[4], "tree-db/treedb"},
+			{fx.Cands[5], "tree-db/demo"},
+			{fx.Cands[6], "tree-db/treedb"},
+		}
+		for _, s := range submits {
+			c := s.cand
+			c.Repo = s.repo
+			if res, _ := mgr.TrySubmit(c); res != SubmitQueued {
+				t.Fatalf("TrySubmit(%s#%d) = %q, want queued", c.Repo, c.PRNumber, res)
+			}
+		}
+
+		snap := mgr.StatusSnapshot()
+		if snap.QueuedHigh != 2 || snap.QueuedNormal != 2 || snap.QueuedLow != 2 {
+			t.Fatalf("unexpected queue depths while blocked: %+v", snap)
+		}
+
+		close(releaseBlocker)
+		select {
+		case <-doneAll:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for all priority PRs to run")
+		}
+
+		orderMu.Lock()
+		got := append([]int(nil), order...)
+		orderMu.Unlock()
+		want := []int{9805, 9807, 9803, 9806, 9802, 9804}
+		if len(got) != len(want) {
+			t.Fatalf("execution order = %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("execution order = %v, want %v", got, want)
+			}
+		}
+	})
+
+	t.Run("low_priority_concurrency_cap_leaves_slot_for_normal_and_high", func(t *testing.T) {
+		t.Parallel()
+		fx := m8NewMultiPRGitFixture(t, 9811, 9812, 9813)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		low1Entered := make(chan struct{})
+		releaseLow1 := make(chan struct{})
+		low2Entered := make(chan struct{})
+		normalEntered := make(chan struct{})
+		var (
+			lowInFlight atomic.Int32
+			maxLowSeen  atomic.Int32
+			low2Done    = make(chan struct{})
+			normalDone  = make(chan struct{})
+		)
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:                   true,
+				Mode:                      config.AutoReviewModeShadow,
+				Allowlist:                 []string{"tree-db/*"},
+				LowPriorityRepos:          []string{"tree-db/rusty-gopher"},
+				MaxConcurrency:            2,
+				LowPriorityMaxConcurrency: 1,
+			},
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(ctx context.Context, req ReviewRequest) (ReviewOutput, error) {
+				switch req.PRNumber {
+				case 9811:
+					cur := lowInFlight.Add(1)
+					m8UpdateMaxInt32(&maxLowSeen, cur)
+					defer lowInFlight.Add(-1)
+					close(low1Entered)
+					select {
+					case <-releaseLow1:
+					case <-ctx.Done():
+						return ReviewOutput{}, ctx.Err()
+					}
+					return ReviewOutput{Summary: "low1"}, nil
+				case 9812:
+					cur := lowInFlight.Add(1)
+					m8UpdateMaxInt32(&maxLowSeen, cur)
+					defer lowInFlight.Add(-1)
+					close(low2Entered)
+					defer close(low2Done)
+					return ReviewOutput{Summary: "low2"}, nil
+				case 9813:
+					close(normalEntered)
+					defer close(normalDone)
+					return ReviewOutput{Summary: "normal1"}, nil
+				default:
+					return ReviewOutput{Summary: "other"}, nil
+				}
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		low1 := fx.Cands[0]
+		low1.Repo = "tree-db/rusty-gopher"
+		low2 := fx.Cands[1]
+		low2.Repo = "tree-db/rusty-gopher"
+		normal1 := fx.Cands[2]
+		normal1.Repo = "tree-db/demo"
+
+		if !mgr.Submit(low1) || !mgr.Submit(low2) {
+			t.Fatal("submit low1/low2 failed")
+		}
+		select {
+		case <-low1Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for low1 to enter runner")
+		}
+
+		// With low_priority_max_concurrency=1 on max_concurrency=2, low2 must stay queued.
+		select {
+		case <-low2Entered:
+			t.Fatal("low2 started concurrently with low1 despite low_priority_max_concurrency=1")
+		case <-time.After(80 * time.Millisecond):
+		}
+		snap := mgr.StatusSnapshot()
+		if snap.RunningLow != 1 || snap.QueuedLow != 1 || snap.LowMaxConcurrency != 1 {
+			t.Fatalf("unexpected snapshot while low1 active and low2 queued: %+v", snap)
+		}
+
+		// Submitting a normal PR immediately claims slot #2 with zero wait on low1.
+		if !mgr.Submit(normal1) {
+			t.Fatal("submit normal1 failed")
+		}
+		select {
+		case <-normalEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("normal1 was starved instead of claiming free worker slot #2")
+		}
+		select {
+		case <-normalDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("normal1 did not finish")
+		}
+
+		// low2 must STILL wait until low1 releases its low-priority slot.
+		select {
+		case <-low2Entered:
+			t.Fatal("low2 entered before low1 released its slot")
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		// Releasing low1 wakes idle worker to immediately run low2.
+		close(releaseLow1)
+		select {
+		case <-low2Done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for low2 to run after low1 completed")
+		}
+
+		if got := maxLowSeen.Load(); got != 1 {
+			t.Fatalf("max concurrent low-priority executions = %d, want 1", got)
+		}
+
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			s := mgr.StatusSnapshot()
+			if s.RunningLow == 0 && s.QueuedLow == 0 {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("timed out waiting for low counters to drain: %+v", s)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+
+	t.Run("single_worker_does_not_deadlock_low_priority", func(t *testing.T) {
+		t.Parallel()
+		fx := m8NewMultiPRGitFixture(t, 9821)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		ran := make(chan struct{})
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:          true,
+				Mode:             config.AutoReviewModeShadow,
+				Allowlist:        []string{"tree-db/*"},
+				LowPriorityRepos: []string{"tree-db/rusty-gopher"},
+				MaxConcurrency:   1,
+			},
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+				close(ran)
+				return ReviewOutput{Summary: "low-single-worker"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		if snap := mgr.StatusSnapshot(); snap.LowMaxConcurrency != 1 {
+			t.Fatalf("LowMaxConcurrency = %d on max_concurrency=1, want 1", snap.LowMaxConcurrency)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/rusty-gopher"
+		if !mgr.Submit(c) {
+			t.Fatal("submit low PR on 1-worker manager failed")
+		}
+		select {
+		case <-ran:
+		case <-time.After(5 * time.Second):
+			t.Fatal("low-priority PR deadlocked on max_concurrency=1")
+		}
+	})
+
+	t.Run("queue_full_preemption_evicts_newest_low_without_leaks", func(t *testing.T) {
+		t.Parallel()
+		fx := m8NewMultiPRGitFixture(t, 9831, 9832, 9833, 9834, 9835, 9836, 9837, 9838, 9839, 9840)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		var (
+			ranMu sync.Mutex
+			ran   []int
+		)
+		doneAll := make(chan struct{})
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:           true,
+				Mode:              config.AutoReviewModeShadow,
+				Allowlist:         []string{"tree-db/*"},
+				HighPriorityRepos: []string{"tree-db/treedb"},
+				LowPriorityRepos:  []string{"tree-db/rusty-gopher"},
+				MaxConcurrency:    1,
+			},
+			QueueSize: 3,
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+				ranMu.Lock()
+				ran = append(ran, req.PRNumber)
+				if len(ran) == 3 {
+					close(doneAll)
+				}
+				ranMu.Unlock()
+				return ReviewOutput{Summary: fmt.Sprintf("pr-%d", req.PRNumber)}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		makeCand := func(idx int, repo string, force bool) PRCandidate {
+			c := fx.Cands[idx]
+			c.Repo = repo
+			c.ForceRetryFailed = force
+			return c
+		}
+
+		low1 := makeCand(0, "tree-db/rusty-gopher", false)
+		low2 := makeCand(1, "tree-db/rusty-gopher", false)
+		low3 := makeCand(2, "tree-db/rusty-gopher", true)
+		low4 := makeCand(3, "tree-db/rusty-gopher", false)
+		normal1 := makeCand(4, "tree-db/demo", true)
+		normal2 := makeCand(5, "tree-db/demo", false)
+		high1 := makeCand(6, "tree-db/treedb", false)
+		high2 := makeCand(7, "tree-db/treedb", false)
+		high3 := makeCand(8, "tree-db/treedb", true)
+		high4 := makeCand(9, "tree-db/treedb", false)
+
+		// Fill bounded queue (cap=3) with low-priority PRs.
+		for _, c := range []PRCandidate{low1, low2, low3} {
+			if res, _ := mgr.TrySubmit(c); res != SubmitQueued {
+				t.Fatalf("TrySubmit(low #%d) = %q, want queued", c.PRNumber, res)
+			}
+		}
+		if res, _ := mgr.TrySubmit(low4); res != SubmitQueueFull {
+			t.Fatalf("TrySubmit(low4) = %q, want queue_full", res)
+		}
+
+		// normal1 preempts newest low (low3) and cleans up low3's inQueued + inQueuedForce.
+		if res, _ := mgr.TrySubmit(normal1); res != SubmitQueued {
+			t.Fatalf("TrySubmit(normal1) = %q, want queued via preemption", res)
+		}
+		low3ID := ReviewRecordID(low3.Repo, low3.PRNumber, low3.HeadSHA)
+		mgr.mu.Lock()
+		_, low3Queued := mgr.inQueued[low3ID]
+		_, low3Force := mgr.inQueuedForce[low3ID]
+		mgr.mu.Unlock()
+		if low3Queued || low3Force {
+			t.Fatalf("evicted low3 leaked state: inQueued=%v inQueuedForce=%v", low3Queued, low3Force)
+		}
+		// Re-submitting evicted low3 sees queue_full (NOT duplicate).
+		if res, _ := mgr.TrySubmit(low3); res != SubmitQueueFull {
+			t.Fatalf("re-submit evicted low3 = %q, want queue_full", res)
+		}
+
+		// high1 evicts low2; high2 evicts low1 -> queue is [high1, high2, normal1].
+		if res, _ := mgr.TrySubmit(high1); res != SubmitQueued {
+			t.Fatalf("TrySubmit(high1) = %q, want queued", res)
+		}
+		if res, _ := mgr.TrySubmit(high2); res != SubmitQueued {
+			t.Fatalf("TrySubmit(high2) = %q, want queued", res)
+		}
+		// normal2 cannot evict normal1 or high items.
+		if res, _ := mgr.TrySubmit(normal2); res != SubmitQueueFull {
+			t.Fatalf("TrySubmit(normal2) = %q, want queue_full", res)
+		}
+		// high3 evicts normal1 (cleaning up normal1's ForceRetryFailed) -> queue is [high1, high2, high3].
+		if res, _ := mgr.TrySubmit(high3); res != SubmitQueued {
+			t.Fatalf("TrySubmit(high3) = %q, want queued", res)
+		}
+		normal1ID := ReviewRecordID(normal1.Repo, normal1.PRNumber, normal1.HeadSHA)
+		mgr.mu.Lock()
+		_, n1Queued := mgr.inQueued[normal1ID]
+		_, n1Force := mgr.inQueuedForce[normal1ID]
+		mgr.mu.Unlock()
+		if n1Queued || n1Force {
+			t.Fatalf("evicted normal1 leaked state: inQueued=%v inQueuedForce=%v", n1Queued, n1Force)
+		}
+		// Queue full of high-priority PRs rejects high4.
+		if res, _ := mgr.TrySubmit(high4); res != SubmitQueueFull {
+			t.Fatalf("TrySubmit(high4) = %q, want queue_full", res)
+		}
+		if snap := mgr.StatusSnapshot(); snap.QueuedHigh != 3 || snap.QueuedNormal != 0 || snap.QueuedLow != 0 {
+			t.Fatalf("unexpected pre-drain snapshot: %+v", snap)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		select {
+		case <-doneAll:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out draining preempted high-priority queue")
+		}
+		ranMu.Lock()
+		got := append([]int(nil), ran...)
+		ranMu.Unlock()
+		want := []int{9837, 9838, 9839}
+		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+			t.Fatalf("drained order = %v, want %v", got, want)
+		}
+
+		mgr.mu.Lock()
+		leakedQueued := len(mgr.inQueued)
+		leakedForce := len(mgr.inQueuedForce)
+		mgr.mu.Unlock()
+		if leakedQueued != 0 || leakedForce != 0 {
+			t.Fatalf("leaked queue state after drain: inQueued=%d inQueuedForce=%d", leakedQueued, leakedForce)
+		}
+	})
+
+	t.Run("quota_circuit_breaker_recovery_preserves_priority_order", func(t *testing.T) {
+		t.Parallel()
+		fx := m8NewMultiPRGitFixture(t, 9851, 9852, 9853, 9854)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		t0 := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+		clock := m8NewManualClock(t0)
+
+		var (
+			calls   atomic.Int32
+			orderMu sync.Mutex
+			order   []int
+		)
+		doneAll := make(chan struct{})
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:           true,
+				Mode:              config.AutoReviewModeShadow,
+				Allowlist:         []string{"tree-db/*"},
+				HighPriorityRepos: []string{"tree-db/treedb"},
+				LowPriorityRepos:  []string{"tree-db/rusty-gopher"},
+				MaxConcurrency:    1,
+			},
+			NowFn: clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+				if calls.Add(1) == 1 {
+					return ReviewOutput{}, errors.New("Codex error: The usage limit has been reached")
+				}
+				orderMu.Lock()
+				order = append(order, req.PRNumber)
+				if len(order) == 4 {
+					close(doneAll)
+				}
+				orderMu.Unlock()
+				return ReviewOutput{Summary: fmt.Sprintf("recovered-%d", req.PRNumber)}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		tripCand := fx.Cands[0]
+		tripCand.Repo = "tree-db/demo"
+		if !mgr.Submit(tripCand) {
+			t.Fatal("submit tripCand failed")
+		}
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			s := mgr.StatusSnapshot()
+			if s.QuotaPaused && s.QueuedNormal == 1 {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("timed out waiting for quota circuit breaker to trip and defer tripCand; snap=%+v", s)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Queue low, normal, and high while paused (also place a low item directly
+		// ahead in quotaDeferred via deferQuotaCandidateLocked so both quotaDeferred
+		// and pending priority ordering are exercised).
+		lowCand := fx.Cands[1]
+		lowCand.Repo = "tree-db/rusty-gopher"
+		normalCand := fx.Cands[2]
+		normalCand.Repo = "tree-db/demo"
+		highCand := fx.Cands[3]
+		highCand.Repo = "tree-db/treedb"
+
+		mgr.mu.Lock()
+		lowID := ReviewRecordID(lowCand.Repo, lowCand.PRNumber, lowCand.HeadSHA)
+		mgr.deferQuotaCandidateLocked(lowCand, lowID, config.AutoReviewModeShadow)
+		mgr.mu.Unlock()
+		if res, _ := mgr.TrySubmit(normalCand); res != SubmitQueued {
+			t.Fatalf("submit normalCand = %q, want queued", res)
+		}
+		// Duplicate submit with ForceRetryFailed exercises inQueuedForce cleanup on recovery.
+		dupNormal := normalCand
+		dupNormal.ForceRetryFailed = true
+		if res, _ := mgr.TrySubmit(dupNormal); res != SubmitDuplicate {
+			t.Fatalf("dup submit normalCand = %q, want duplicate", res)
+		}
+		if res, _ := mgr.TrySubmit(highCand); res != SubmitQueued {
+			t.Fatalf("submit highCand = %q, want queued", res)
+		}
+
+		snap := mgr.StatusSnapshot()
+		if !snap.QuotaPaused || snap.QueuedHigh != 1 || snap.QueuedNormal != 2 || snap.QueuedLow != 1 {
+			t.Fatalf("unexpected paused snapshot: %+v", snap)
+		}
+
+		// Advance clock past cooldown and wake workers:
+		// high (9854) must run FIRST as the probe, then deferred normal (9851),
+		// then pending normal (9853), then deferred low (9852) LAST.
+		clock.Advance(DefaultProviderQuotaCooldown)
+		mgr.WakeQuotaWaiters()
+
+		select {
+		case <-doneAll:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for quota recovery drain")
+		}
+
+		orderMu.Lock()
+		got := append([]int(nil), order...)
+		orderMu.Unlock()
+		want := []int{9854, 9851, 9853, 9852}
+		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] || got[3] != want[3] {
+			t.Fatalf("post-recovery priority order = %v, want %v", got, want)
+		}
+
+		mgr.mu.Lock()
+		leakedQueued := len(mgr.inQueued)
+		leakedForce := len(mgr.inQueuedForce)
+		leakedDeferred := len(mgr.quotaDeferred)
+		mgr.mu.Unlock()
+		if leakedQueued != 0 || leakedForce != 0 || leakedDeferred != 0 {
+			t.Fatalf("leaked state after quota recovery: inQueued=%d inQueuedForce=%d quotaDeferred=%d",
+				leakedQueued, leakedForce, leakedDeferred)
+		}
+	})
+}

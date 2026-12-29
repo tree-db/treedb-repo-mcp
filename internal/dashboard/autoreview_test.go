@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -583,4 +585,269 @@ func TestDashboardAutoReviewsRollupsOnlyAndEmptyModel(t *testing.T) {
 			t.Fatalf("GET %s status=%d body=%s, want 400", badPath, rec.Code, rec.Body.String())
 		}
 	}
+}
+
+func TestDashboardAutoReviewsPriorityConfigAndLiveQueueTelemetry(t *testing.T) {
+	tmp := t.TempDir()
+	rdir := filepath.Join(tmp, "repo")
+	cfg, err := config.DefaultConfig(rdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+
+	// 1. Nil priority slices serialize as empty arrays [] and effective default cap.
+	regDefaults := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl-defaults"),
+		DisableTracesDB: true,
+		AutoReview: &config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 4,
+		},
+	}
+	mdDef, err := daemon.NewMultiWithRegistry("", regDefaults, []config.NamedRepoConfig{{Name: "tree-db/demo", Config: cfg}}, "", "", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry (defaults): %v", err)
+	}
+	defer func() { _ = mdDef.Close() }()
+
+	hDef := dashboard.New(mdDef)
+	recDef := httptest.NewRecorder()
+	hDef.ServeHTTP(recDef, httptest.NewRequest(http.MethodGet, "/api/auto-reviews", nil))
+	if recDef.Code != http.StatusOK {
+		t.Fatalf("GET /api/auto-reviews (defaults) status=%d body=%s", recDef.Code, recDef.Body.String())
+	}
+	var defResp struct {
+		HighPriorityRepos         []string `json:"high_priority_repos"`
+		LowPriorityRepos          []string `json:"low_priority_repos"`
+		LowPriorityMaxConcurrency int      `json:"low_priority_max_concurrency"`
+		QueuedHigh                int      `json:"queued_high"`
+		QueuedNormal              int      `json:"queued_normal"`
+		QueuedLow                 int      `json:"queued_low"`
+		RunningLow                int      `json:"running_low"`
+	}
+	if err := json.Unmarshal(recDef.Body.Bytes(), &defResp); err != nil {
+		t.Fatalf("unmarshal defaults response: %v", err)
+	}
+	if defResp.HighPriorityRepos == nil || len(defResp.HighPriorityRepos) != 0 {
+		t.Fatalf("expected non-nil empty high_priority_repos, got %#v", defResp.HighPriorityRepos)
+	}
+	if defResp.LowPriorityRepos == nil || len(defResp.LowPriorityRepos) != 0 {
+		t.Fatalf("expected non-nil empty low_priority_repos, got %#v", defResp.LowPriorityRepos)
+	}
+	if defResp.LowPriorityMaxConcurrency != 3 {
+		t.Fatalf("expected default low_priority_max_concurrency=3 for max_concurrency=4, got %d", defResp.LowPriorityMaxConcurrency)
+	}
+
+	// 2. Explicit priority config + live running/queued counters from running Manager.
+	prioCfg := cfg
+	prioCfg.DataDir = filepath.Join(tmp, "data-prio")
+	regPrio := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl-prio"),
+		DisableTracesDB: true,
+		AllowRepoAdmin:  true,
+		AutoReview: &config.AutoReviewConfig{
+			Enabled:                   true,
+			Mode:                      config.AutoReviewModeShadow,
+			Allowlist:                 []string{"github.com/tree-db/*"},
+			HighPriorityRepos:         []string{"github.com/tree-db/treedb"},
+			LowPriorityRepos:          []string{"github.com/tree-db/rusty-gopher"},
+			MaxConcurrency:            2,
+			LowPriorityMaxConcurrency: 1,
+		},
+	}
+	mdPrio, err := daemon.NewMultiWithRegistry("", regPrio, []config.NamedRepoConfig{{Name: "tree-db/demo", Config: prioCfg}}, "", "127.0.0.1:0", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry (prio): %v", err)
+	}
+	defer func() { _ = mdPrio.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = mdPrio.Serve(ctx, http.NewServeMux())
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for mdPrio.AutoReviewManager() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for AutoReviewManager")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	hPrio := dashboard.New(mdPrio)
+	recPrio := httptest.NewRecorder()
+	hPrio.ServeHTTP(recPrio, httptest.NewRequest(http.MethodGet, "/api/auto-reviews", nil))
+	if recPrio.Code != http.StatusOK {
+		t.Fatalf("GET /api/auto-reviews (prio) status=%d body=%s", recPrio.Code, recPrio.Body.String())
+	}
+	var prioResp struct {
+		HighPriorityRepos         []string `json:"high_priority_repos"`
+		LowPriorityRepos          []string `json:"low_priority_repos"`
+		LowPriorityMaxConcurrency int      `json:"low_priority_max_concurrency"`
+		QueuedHigh                int      `json:"queued_high"`
+		QueuedNormal              int      `json:"queued_normal"`
+		QueuedLow                 int      `json:"queued_low"`
+		RunningLow                int      `json:"running_low"`
+	}
+	if err := json.Unmarshal(recPrio.Body.Bytes(), &prioResp); err != nil {
+		t.Fatalf("unmarshal prio response: %v", err)
+	}
+	if len(prioResp.HighPriorityRepos) != 1 || prioResp.HighPriorityRepos[0] != "github.com/tree-db/treedb" {
+		t.Fatalf("high_priority_repos = %#v, want [github.com/tree-db/treedb]", prioResp.HighPriorityRepos)
+	}
+	if len(prioResp.LowPriorityRepos) != 1 || prioResp.LowPriorityRepos[0] != "github.com/tree-db/rusty-gopher" {
+		t.Fatalf("low_priority_repos = %#v, want [github.com/tree-db/rusty-gopher]", prioResp.LowPriorityRepos)
+	}
+	if prioResp.LowPriorityMaxConcurrency != 1 {
+		t.Fatalf("low_priority_max_concurrency = %d, want 1", prioResp.LowPriorityMaxConcurrency)
+	}
+	if prioResp.QueuedHigh != 0 || prioResp.QueuedNormal != 0 || prioResp.QueuedLow != 0 || prioResp.RunningLow != 0 {
+		t.Fatalf("expected idle queue counters=0, got %+v", prioResp)
+	}
+
+	// 3. Verify live non-zero running_low and queued_low counters under low_priority_max_concurrency=1.
+	gitRun := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, gErr := cmd.CombinedOutput()
+		if gErr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gErr, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	originDir := filepath.Join(tmp, "origin.git")
+	workDir := filepath.Join(tmp, "work")
+	mirrorDir := filepath.Join(tmp, "rusty-mirror")
+	gitRun(tmp, "init", "--bare", originDir)
+	gitRun(tmp, "clone", originDir, workDir)
+	if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(workDir, "add", "main.go")
+	gitRun(workDir, "commit", "-m", "base")
+	baseSHA := gitRun(workDir, "rev-parse", "HEAD")
+	gitRun(workDir, "push", "origin", "HEAD:refs/heads/main")
+	if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\nfunc main() { println(1) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(workDir, "commit", "-am", "pr1")
+	head1 := gitRun(workDir, "rev-parse", "HEAD")
+	gitRun(workDir, "push", "origin", "HEAD:refs/pull/1/head")
+	if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\nfunc main() { println(2) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(workDir, "commit", "-am", "pr2")
+	head2 := gitRun(workDir, "rev-parse", "HEAD")
+	gitRun(workDir, "push", "origin", "HEAD:refs/pull/2/head")
+	gitRun(tmp, "clone", originDir, mirrorDir)
+
+	lowCfg, err := config.DefaultConfig(mirrorDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lowCfg.DataDir = filepath.Join(tmp, "data-live")
+	lowCfg.DisableGitHub = true
+	lowCfg.DisableWatch = true
+
+	regLive := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl-live"),
+		DisableTracesDB: true,
+		AutoReview: &config.AutoReviewConfig{
+			Enabled:                   true,
+			Mode:                      config.AutoReviewModeShadow,
+			Allowlist:                 []string{"github.com/tree-db/*"},
+			HighPriorityRepos:         []string{"github.com/tree-db/treedb"},
+			LowPriorityRepos:          []string{"github.com/tree-db/rusty-gopher"},
+			MaxConcurrency:            2,
+			LowPriorityMaxConcurrency: 1,
+		},
+	}
+	mdLive, err := daemon.NewMultiWithRegistry("", regLive, []config.NamedRepoConfig{{Name: "tree-db/rusty-gopher", Config: lowCfg}}, "", "127.0.0.1:0", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry (live): %v", err)
+	}
+	defer func() { _ = mdLive.Close() }()
+
+	enteredPR1 := make(chan struct{})
+	releasePR1 := make(chan struct{})
+	mdLive.SetAutoReviewTestHooks("", nil, dashboardBlockingRunner{
+		onReview: func(rCtx context.Context, req autoreview.ReviewRequest) (autoreview.ReviewOutput, error) {
+			if req.PRNumber == 1 {
+				close(enteredPR1)
+				select {
+				case <-releasePR1:
+				case <-rCtx.Done():
+					return autoreview.ReviewOutput{}, rCtx.Err()
+				}
+			}
+			return autoreview.ReviewOutput{Summary: "ok"}, nil
+		},
+	}, nil)
+
+	liveCtx, liveCancel := context.WithCancel(context.Background())
+	defer liveCancel()
+	go func() {
+		_ = mdLive.Serve(liveCtx, http.NewServeMux())
+	}()
+	deadline = time.Now().Add(5 * time.Second)
+	for mdLive.AutoReviewManager() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for live AutoReviewManager")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	mgr := mdLive.AutoReviewManager()
+	if !mgr.Submit(autoreview.PRCandidate{Repo: "tree-db/rusty-gopher", PRNumber: 1, BaseSHA: baseSHA, HeadSHA: head1}) {
+		t.Fatal("submit live PR 1 failed")
+	}
+	select {
+	case <-enteredPR1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for live PR 1 to enter runner")
+	}
+	if !mgr.Submit(autoreview.PRCandidate{Repo: "tree-db/rusty-gopher", PRNumber: 2, BaseSHA: baseSHA, HeadSHA: head2}) {
+		t.Fatal("submit live PR 2 failed")
+	}
+
+	hLive := dashboard.New(mdLive)
+	recLive := httptest.NewRecorder()
+	hLive.ServeHTTP(recLive, httptest.NewRequest(http.MethodGet, "/api/auto-reviews", nil))
+	if recLive.Code != http.StatusOK {
+		t.Fatalf("GET /api/auto-reviews (live) status=%d body=%s", recLive.Code, recLive.Body.String())
+	}
+	var liveResp struct {
+		LowPriorityMaxConcurrency int `json:"low_priority_max_concurrency"`
+		QueuedHigh                int `json:"queued_high"`
+		QueuedNormal              int `json:"queued_normal"`
+		QueuedLow                 int `json:"queued_low"`
+		RunningLow                int `json:"running_low"`
+	}
+	if err := json.Unmarshal(recLive.Body.Bytes(), &liveResp); err != nil {
+		t.Fatalf("unmarshal live response: %v", err)
+	}
+	if liveResp.LowPriorityMaxConcurrency != 1 || liveResp.RunningLow != 1 || liveResp.QueuedLow != 1 || liveResp.QueuedHigh != 0 || liveResp.QueuedNormal != 0 {
+		t.Fatalf("unexpected live priority telemetry: %+v", liveResp)
+	}
+	close(releasePR1)
+}
+
+type dashboardBlockingRunner struct {
+	onReview func(context.Context, autoreview.ReviewRequest) (autoreview.ReviewOutput, error)
+}
+
+func (r dashboardBlockingRunner) Review(ctx context.Context, req autoreview.ReviewRequest) (autoreview.ReviewOutput, error) {
+	return r.onReview(ctx, req)
 }

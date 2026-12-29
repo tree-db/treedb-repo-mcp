@@ -63,11 +63,18 @@ func writeAutoReviewError(w http.ResponseWriter, status int, msg string) {
 func (h *Handler) autoReviewSummary() map[string]any {
 	if h == nil || h.md == nil {
 		return map[string]any{
-			"enabled":              false,
-			"quota_paused":         false,
-			"quota_cooldown_until": "",
-			"counts":               autoreview.ReviewCounts{},
-			"rollups":              autoreview.ReviewSummary{ByRunnerModel: []autoreview.RunnerModelRollup{}},
+			"enabled":                      false,
+			"quota_paused":                 false,
+			"quota_cooldown_until":         "",
+			"high_priority_repos":          []string{},
+			"low_priority_repos":           []string{},
+			"low_priority_max_concurrency": (&config.AutoReviewConfig{}).EffectiveLowPriorityMaxConcurrency(),
+			"queued_high":                  0,
+			"queued_normal":                0,
+			"queued_low":                   0,
+			"running_low":                  0,
+			"counts":                       autoreview.ReviewCounts{},
+			"rollups":                      autoreview.ReviewSummary{ByRunnerModel: []autoreview.RunnerModelRollup{}},
 		}
 	}
 	cfg := h.md.AutoReviewConfig()
@@ -87,22 +94,41 @@ func (h *Handler) autoReviewSummary() map[string]any {
 			}
 		}
 	}
+	highPriorityRepos := cfg.HighPriorityRepos
+	if highPriorityRepos == nil {
+		highPriorityRepos = []string{}
+	}
+	lowPriorityRepos := cfg.LowPriorityRepos
+	if lowPriorityRepos == nil {
+		lowPriorityRepos = []string{}
+	}
+	lowMaxConc := cfg.EffectiveLowPriorityMaxConcurrency()
+	if mgr != nil && quotaSnap.LowMaxConcurrency > 0 {
+		lowMaxConc = quotaSnap.LowMaxConcurrency
+	}
 	out := map[string]any{
-		"enabled":              cfg.Enabled,
-		"running_manager":      mgr != nil,
-		"quota_paused":         quotaSnap.QuotaPaused,
-		"quota_cooldown_until": quotaSnap.QuotaCooldownUntil,
-		"mode":                 cfg.EffectiveMode(),
-		"allowlist":            cfg.Allowlist,
-		"denylist":             cfg.Denylist,
-		"runner":               cfg.EffectiveRunner(),
-		"runner_provider":      cfg.RunnerProvider,
-		"runner_model":         cfg.RunnerModel,
-		"runner_effort":        cfg.RunnerEffort,
-		"max_followup_rounds":  cfg.MaxFollowupRounds,
-		"skip_existing_before": cfg.SkipExistingBefore,
-		"counts":               summary.Counts,
-		"rollups":              summary,
+		"enabled":                      cfg.Enabled,
+		"running_manager":              mgr != nil,
+		"quota_paused":                 quotaSnap.QuotaPaused,
+		"quota_cooldown_until":         quotaSnap.QuotaCooldownUntil,
+		"mode":                         cfg.EffectiveMode(),
+		"allowlist":                    cfg.Allowlist,
+		"denylist":                     cfg.Denylist,
+		"high_priority_repos":          highPriorityRepos,
+		"low_priority_repos":           lowPriorityRepos,
+		"low_priority_max_concurrency": lowMaxConc,
+		"queued_high":                  quotaSnap.QueuedHigh,
+		"queued_normal":                quotaSnap.QueuedNormal,
+		"queued_low":                   quotaSnap.QueuedLow,
+		"running_low":                  quotaSnap.RunningLow,
+		"runner":                       cfg.EffectiveRunner(),
+		"runner_provider":              cfg.RunnerProvider,
+		"runner_model":                 cfg.RunnerModel,
+		"runner_effort":                cfg.RunnerEffort,
+		"max_followup_rounds":          cfg.MaxFollowupRounds,
+		"skip_existing_before":         cfg.SkipExistingBefore,
+		"counts":                       summary.Counts,
+		"rollups":                      summary,
 	}
 	if quotaSnap.LastQuotaError != "" {
 		out["last_quota_error"] = quotaSnap.LastQuotaError
@@ -214,26 +240,33 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			nilLimit = 0
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"enabled":              false,
-			"quota_paused":         false,
-			"quota_cooldown_until": "",
-			"mode":                 config.DefaultAutoReviewMode,
-			"allowlist":            []string{},
-			"denylist":             []string{},
-			"runner":               config.DefaultAutoReviewRunner,
-			"runner_provider":      "",
-			"runner_model":         "",
-			"runner_effort":        "",
-			"max_followup_rounds":  0,
-			"skip_existing_before": "",
-			"counts":               autoreview.ReviewCounts{},
-			"rollups":              autoreview.ReviewSummary{ByRunnerModel: []autoreview.RunnerModelRollup{}},
-			"rollups_available":    false,
-			"items":                []autoreview.ReviewRecord{},
-			"total":                0,
-			"offset":               0,
-			"limit":                nilLimit,
-			"has_more":             false,
+			"enabled":                      false,
+			"quota_paused":                 false,
+			"quota_cooldown_until":         "",
+			"mode":                         config.DefaultAutoReviewMode,
+			"allowlist":                    []string{},
+			"denylist":                     []string{},
+			"high_priority_repos":          []string{},
+			"low_priority_repos":           []string{},
+			"low_priority_max_concurrency": (&config.AutoReviewConfig{}).EffectiveLowPriorityMaxConcurrency(),
+			"queued_high":                  0,
+			"queued_normal":                0,
+			"queued_low":                   0,
+			"running_low":                  0,
+			"runner":                       config.DefaultAutoReviewRunner,
+			"runner_provider":              "",
+			"runner_model":                 "",
+			"runner_effort":                "",
+			"max_followup_rounds":          0,
+			"skip_existing_before":         "",
+			"counts":                       autoreview.ReviewCounts{},
+			"rollups":                      autoreview.ReviewSummary{ByRunnerModel: []autoreview.RunnerModelRollup{}},
+			"rollups_available":            false,
+			"items":                        []autoreview.ReviewRecord{},
+			"total":                        0,
+			"offset":                       0,
+			"limit":                        nilLimit,
+			"has_more":                     false,
 		})
 		return
 	}
@@ -343,28 +376,47 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 	if denylist == nil {
 		denylist = []string{}
 	}
+	highPriorityRepos := cfg.HighPriorityRepos
+	if highPriorityRepos == nil {
+		highPriorityRepos = []string{}
+	}
+	lowPriorityRepos := cfg.LowPriorityRepos
+	if lowPriorityRepos == nil {
+		lowPriorityRepos = []string{}
+	}
+	lowMaxConc := cfg.EffectiveLowPriorityMaxConcurrency()
+	if mgr != nil && quotaSnap.LowMaxConcurrency > 0 {
+		lowMaxConc = quotaSnap.LowMaxConcurrency
+	}
 	resp := map[string]any{
-		"enabled":              cfg.Enabled,
-		"running_manager":      mgr != nil,
-		"quota_paused":         quotaSnap.QuotaPaused,
-		"quota_cooldown_until": quotaSnap.QuotaCooldownUntil,
-		"mode":                 cfg.EffectiveMode(),
-		"allowlist":            allowlist,
-		"denylist":             denylist,
-		"runner":               cfg.EffectiveRunner(),
-		"runner_provider":      cfg.RunnerProvider,
-		"runner_model":         cfg.RunnerModel,
-		"runner_effort":        cfg.RunnerEffort,
-		"max_followup_rounds":  cfg.MaxFollowupRounds,
-		"skip_existing_before": cfg.SkipExistingBefore,
-		"counts":               summary.Counts,
-		"rollups":              summary,
-		"rollups_available":    rollupsAvailable,
-		"items":                items,
-		"total":                total,
-		"offset":               offset,
-		"limit":                limit,
-		"has_more":             hasMore,
+		"enabled":                      cfg.Enabled,
+		"running_manager":              mgr != nil,
+		"quota_paused":                 quotaSnap.QuotaPaused,
+		"quota_cooldown_until":         quotaSnap.QuotaCooldownUntil,
+		"mode":                         cfg.EffectiveMode(),
+		"allowlist":                    allowlist,
+		"denylist":                     denylist,
+		"high_priority_repos":          highPriorityRepos,
+		"low_priority_repos":           lowPriorityRepos,
+		"low_priority_max_concurrency": lowMaxConc,
+		"queued_high":                  quotaSnap.QueuedHigh,
+		"queued_normal":                quotaSnap.QueuedNormal,
+		"queued_low":                   quotaSnap.QueuedLow,
+		"running_low":                  quotaSnap.RunningLow,
+		"runner":                       cfg.EffectiveRunner(),
+		"runner_provider":              cfg.RunnerProvider,
+		"runner_model":                 cfg.RunnerModel,
+		"runner_effort":                cfg.RunnerEffort,
+		"max_followup_rounds":          cfg.MaxFollowupRounds,
+		"skip_existing_before":         cfg.SkipExistingBefore,
+		"counts":                       summary.Counts,
+		"rollups":                      summary,
+		"rollups_available":            rollupsAvailable,
+		"items":                        items,
+		"total":                        total,
+		"offset":                       offset,
+		"limit":                        limit,
+		"has_more":                     hasMore,
 	}
 	if !rollupsAvailable && rollupsError != "" {
 		resp["rollups_error"] = rollupsError
