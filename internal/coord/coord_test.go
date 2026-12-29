@@ -3139,3 +3139,223 @@ func TestListMessagesPage_DeepNonMonotonicOffsetUsesTimeIndexAndPreservesExclusi
 		t.Fatalf("deep non-monotonic page = %+v, want [nm-16 nm-17] total=24", pg)
 	}
 }
+
+func TestListMessages_RecentSliceAvoidsFullArchiveScan(t *testing.T) {
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+	ctx := context.Background()
+
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	oldBase := now.Add(-45 * 24 * time.Hour)
+	for i := 0; i < 20; i++ {
+		id := fmt.Sprintf("archive-old-%02d", i)
+		ts := oldBase.Add(time.Duration(i) * time.Second).Unix()
+		doc := fmt.Sprintf(
+			`{"id":%q,"from_agent_id":"alice","from_lower":"alice","to_agent_id":"bob","to_lower":"bob","repo":"tree-db/archive","repo_lower":"tree-db/archive","priority":"normal","subject":"old","body":"old","created_at":%d}`,
+			id, ts,
+		)
+		if _, err := svc.insertDoc(svc.msgCol, []byte(id), []byte(doc)); err != nil {
+			t.Fatalf("insertDoc %s: %v", id, err)
+		}
+	}
+	var recent []MessageRecord
+	for i := 0; i < 5; i++ {
+		ts := now.Add(-time.Duration(30-i) * time.Minute)
+		svc.SetNowFunc(func() time.Time { return ts })
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice",
+			ToAgentID:   "bob",
+			Repo:        "tree-db/recent",
+			Subject:     fmt.Sprintf("recent-%d", i),
+			Body:        "active",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage recent %d: %v", i, err)
+		}
+		recent = append(recent, rec)
+	}
+	svc.SetNowFunc(func() time.Time { return now })
+
+	archiveReads := 0
+	svc.testReadMessageErr = func(id []byte) error {
+		if strings.HasPrefix(string(id), "archive-old-") {
+			archiveReads++
+		}
+		return nil
+	}
+	defer func() { svc.testReadMessageErr = nil }()
+
+	// 1. Slice-only ListMessages(Limit=3) stops in the recent 1h window without decoding archive rows.
+	gotRecent := svc.ListMessages(ctx, MessageListOptions{Limit: 3})
+	if archiveReads != 0 {
+		t.Fatalf("ListMessages(Limit=3) decoded %d 45d-old archive rows, want 0", archiveReads)
+	}
+	if len(gotRecent) != 3 || gotRecent[0].ID != recent[4].ID || gotRecent[1].ID != recent[3].ID || gotRecent[2].ID != recent[2].ID {
+		t.Fatalf("ListMessages(Limit=3) = %+v, want newest 3 recent messages", gotRecent)
+	}
+
+	// 2. When Limit exceeds recent rows, ListMessages widens seamlessly and includes older non-expiring rows.
+	gotWide := svc.ListMessages(ctx, MessageListOptions{Limit: 8})
+	if len(gotWide) != 8 || gotWide[0].ID != recent[4].ID || gotWide[4].ID != recent[0].ID ||
+		gotWide[5].ID != "archive-old-19" || gotWide[6].ID != "archive-old-18" || gotWide[7].ID != "archive-old-17" {
+		t.Fatalf("ListMessages(Limit=8) = %+v, want 5 recent + 3 newest archive-old", gotWide)
+	}
+
+	// 3. ListMessagesPage still reports exact fleet-wide Total (25) across all non-expiring rows.
+	pg := mustListMessagesPage(t, svc, ctx, MessageListOptions{Limit: 3})
+	if pg.Total != 25 || !pg.HasMore || len(pg.Messages) != 3 || pg.Messages[0].ID != recent[4].ID {
+		t.Fatalf("ListMessagesPage(Limit=3) = %+v, want total=25 has_more=true", pg)
+	}
+}
+
+func TestListMessagesPage_TimeOrderedFallbackBoundsSelectorMemory(t *testing.T) {
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+	ctx := context.Background()
+
+	base := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	// Insert 12 legacy messages in tree-db/broad: 8 old (below SinceUnix) + 4 recent (in window).
+	for i := 0; i < 8; i++ {
+		id := fmt.Sprintf("broad-old-%02d", i)
+		ts := base.Add(time.Duration(10+i) * time.Second).Unix()
+		doc := fmt.Sprintf(
+			`{"id":%q,"from_agent_id":"alice","from_lower":"alice","to_agent_id":"bob","to_lower":"bob","repo":"tree-db/broad","repo_lower":"tree-db/broad","priority":"normal","subject":"old","body":"old","created_at":%d,"expires_at":%d}`,
+			id, ts, ts+86400*10,
+		)
+		if _, err := svc.insertDoc(svc.msgCol, []byte(id), []byte(doc)); err != nil {
+			t.Fatalf("insertDoc %s: %v", id, err)
+		}
+	}
+	for i := 0; i < 4; i++ {
+		id := fmt.Sprintf("broad-new-%02d", i)
+		ts := base.Add(time.Duration(200+i) * time.Second).Unix()
+		doc := fmt.Sprintf(
+			`{"id":%q,"from_agent_id":"alice","from_lower":"alice","to_agent_id":"bob","to_lower":"bob","repo":"tree-db/broad","repo_lower":"tree-db/broad","priority":"normal","subject":"new","body":"new","created_at":%d,"expires_at":%d}`,
+			id, ts, ts+86400*10,
+		)
+		if _, err := svc.insertDoc(svc.msgCol, []byte(id), []byte(doc)); err != nil {
+			t.Fatalf("insertDoc %s: %v", id, err)
+		}
+	}
+	// Insert unreadable rows in an unrelated repository inside the exact same SinceUnix window
+	// (including enough unrelated rows to exercise multi-chunk created_at streaming as well).
+	for i := 0; i < 4; i++ {
+		id := fmt.Sprintf("corrupt-other-%02d", i)
+		ts := base.Add(time.Duration(200+i) * time.Second).Unix()
+		doc := fmt.Sprintf(
+			`{"id":%q,"from_agent_id":"eve","from_lower":"eve","to_agent_id":"bob","to_lower":"bob","repo":"tree-db/other","repo_lower":"tree-db/other","priority":"normal","subject":"bad","body":"bad","created_at":%d,"expires_at":%d}`,
+			id, ts, ts+86400*10,
+		)
+		if _, err := svc.insertDoc(svc.msgCol, []byte(id), []byte(doc)); err != nil {
+			t.Fatalf("insertDoc %s: %v", id, err)
+		}
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(300 * time.Second) })
+
+	maxMat := 0
+	svc.testMaxIndexedCandidates = 2
+	svc.testMaxTimeOrderSelectorIDs = 3
+	svc.testOnSelectorMaterialize = func(n int) {
+		if n > maxMat {
+			maxMat = n
+		}
+	}
+	svc.testReadMessageErr = func(id []byte) error {
+		if strings.HasPrefix(string(id), "corrupt-other-") || strings.HasPrefix(string(id), "broad-old-") {
+			return fmt.Errorf("excluded row %s must not be read", string(id))
+		}
+		return nil
+	}
+	defer func() {
+		svc.testMaxIndexedCandidates = 0
+		svc.testMaxTimeOrderSelectorIDs = 0
+		svc.testOnSelectorMaterialize = nil
+		svc.testReadMessageErr = nil
+	}()
+
+	// Offset=0 and Offset=1 must both succeed strictly with materialized IDs <= 3 (not 12).
+	p0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Repo:           "tree-db/broad",
+		SinceUnix:      base.Add(200 * time.Second).Unix(),
+		IncludeExpired: true,
+		Offset:         0,
+		Limit:          2,
+	})
+	if maxMat > 3 {
+		t.Fatalf("offset=0 materialized %d IDs, want <= 3", maxMat)
+	}
+	if p0.Total != 4 || !p0.HasMore || len(p0.Messages) != 2 ||
+		p0.Messages[0].ID != "broad-new-03" || p0.Messages[1].ID != "broad-new-02" {
+		t.Fatalf("bounded chunk offset=0 = %+v, want [broad-new-03 broad-new-02] total=4", p0)
+	}
+
+	maxMat = 0
+	p1 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Repo:           "tree-db/broad",
+		SinceUnix:      base.Add(200 * time.Second).Unix(),
+		IncludeExpired: true,
+		Offset:         1,
+		Limit:          2,
+	})
+	if maxMat > 3 {
+		t.Fatalf("offset=1 materialized %d IDs, want <= 3", maxMat)
+	}
+	if p1.Total != 4 || !p1.HasMore || len(p1.Messages) != 2 ||
+		p1.Messages[0].ID != "broad-new-02" || p1.Messages[1].ID != "broad-new-01" {
+		t.Fatalf("bounded chunk offset=1 = %+v, want [broad-new-02 broad-new-01] total=4", p1)
+	}
+}
+
+func TestListMessages_BestEffortPostingErrorFallsBackToFullScan(t *testing.T) {
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+	ctx := context.Background()
+
+	base := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	var ids []string
+	for i := 0; i < 6; i++ {
+		ts := base.Add(time.Duration(i) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts })
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice",
+			ToAgentID:   "bob",
+			Repo:        "tree-db/posting-err",
+			Subject:     fmt.Sprintf("m-%d", i),
+			Body:        "body",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage %d: %v", i, err)
+		}
+		ids = append(ids, rec.ID)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(60 * time.Second) })
+
+	simErr := errors.New("simulated posting traversal error")
+	svc.testPostingCursorErr = func(index string, visits int) error {
+		if index == "repo_lower" && visits == 2 {
+			return simErr
+		}
+		return nil
+	}
+	defer func() { svc.testPostingCursorErr = nil }()
+
+	// Best-effort ListMessages MUST fall back to full scan and return all 6 readable matches
+	// instead of silently returning the 1-item prefix visited before the posting error.
+	got := svc.ListMessages(ctx, MessageListOptions{
+		Repo:           "tree-db/posting-err",
+		IncludeExpired: true,
+		Limit:          10,
+	})
+	if len(got) != 6 || got[0].ID != ids[5] || got[5].ID != ids[0] {
+		t.Fatalf("best-effort ListMessages on posting error = %+v, want all 6 messages", got)
+	}
+
+	// Strict ListMessagesPage MUST propagate the posting traversal error.
+	if _, err := svc.ListMessagesPage(ctx, MessageListOptions{
+		Repo:           "tree-db/posting-err",
+		IncludeExpired: true,
+		Limit:          10,
+	}); !errors.Is(err, simErr) {
+		t.Fatalf("strict ListMessagesPage err = %v, want %v", err, simErr)
+	}
+}

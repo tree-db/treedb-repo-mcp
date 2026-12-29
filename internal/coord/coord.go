@@ -457,8 +457,11 @@ type Service struct {
 	testOnCreatedAtRangeScan    func()
 	testOnRetainedCandidates    func(n int)
 	testOnIndexPostingVisit     func(index string)
+	testPostingCursorErr        func(index string, visits int) error
 	testOnStreamPass            func()
+	testOnSelectorMaterialize   func(n int)
 	testMaxIndexedCandidates    int
+	testMaxTimeOrderSelectorIDs int
 	testSelectionWindowCap      int
 }
 
@@ -1852,6 +1855,7 @@ var (
 	errAllCandidatesMatched    = errors.New("coord: all candidates matched")
 	errStopPostingCursor       = errors.New("coord: stop posting cursor")
 	errStopPageScan            = errors.New("coord: stop page scan")
+	errStopSelectorCap         = errors.New("coord: stop selector cap")
 	errLegacyTimeOrderFallback = errors.New("coord: legacy time-order fallback")
 )
 
@@ -1936,11 +1940,13 @@ func newIndexLookupCursor(
 	index string,
 	value any,
 	onVisit func(index string),
+	injectErr func(index string, visits int) error,
 ) *sortedIDCursor {
 	c := &sortedIDCursor{}
 	next, stop := iter.Pull(func(yield func(string) bool) {
 		var prev string
 		hasPrev := false
+		visits := 0
 		err := view.VisitIndexValueIDs(index, value, func(id []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -1948,8 +1954,14 @@ func newIndexLookupCursor(
 			if len(id) == 0 {
 				return nil
 			}
+			visits++
 			if onVisit != nil {
 				onVisit(index)
+			}
+			if injectErr != nil {
+				if iErr := injectErr(index, visits); iErr != nil {
+					return iErr
+				}
 			}
 			s := string(id)
 			if hasPrev && s == prev {
@@ -2006,6 +2018,7 @@ func newSelectorUnionCursor(
 	view *collections.CollectionReadView,
 	sel messageIndexSelector,
 	onVisit func(index string),
+	injectErr func(index string, visits int) error,
 ) (*sortedIDCursor, bool, error) {
 	subs := make([]*sortedIDCursor, 0, len(sel.lookups)+1)
 	closeAll := func() {
@@ -2022,7 +2035,7 @@ func newSelectorUnionCursor(
 		}
 	}
 	for _, lk := range sel.lookups {
-		sub := newIndexLookupCursor(ctx, view, lk.index, lk.value, onVisit)
+		sub := newIndexLookupCursor(ctx, view, lk.index, lk.value, onVisit, injectErr)
 		if sub.err != nil {
 			err := sub.err
 			sub.close()
@@ -2088,13 +2101,15 @@ func newSelectorUnionCursor(
 // streamIntersectedSelectorsOnReadView performs a single-pass, O(len(selectors))-memory
 // K-way sorted merge-intersection across all usable indexed selectors on view. Every
 // posting cursor advances strictly forward without restarts and stops immediately once
-// any cursor exhausts.
+// any cursor exhausts. Posting traversal errors are always returned (never treated as
+// normal cursor exhaustion) so strict callers propagate them and best-effort callers
+// fall back to full-scan rather than returning an incomplete prefix.
 func streamIntersectedSelectorsOnReadView(
 	ctx context.Context,
 	view *collections.CollectionReadView,
 	selectors []messageIndexSelector,
-	strictErrors bool,
 	onVisit func(index string),
+	injectErr func(index string, visits int) error,
 	emit func(id string) error,
 ) ([]string, bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -2126,12 +2141,9 @@ func streamIntersectedSelectorsOnReadView(
 	}
 
 	for _, sel := range selectors {
-		c, missing, err := newSelectorUnionCursor(ctx, view, sel, onVisit)
+		c, missing, err := newSelectorUnionCursor(ctx, view, sel, onVisit, injectErr)
 		if err != nil {
-			if strictErrors || ctx.Err() != nil {
-				return append(usedIndexes, sel.indexes...), true, err
-			}
-			continue
+			return append(usedIndexes, sel.indexes...), true, err
 		}
 		if missing {
 			continue
@@ -2160,9 +2172,7 @@ func streamIntersectedSelectorsOnReadView(
 			c.advance()
 		}
 		if c.err != nil {
-			if strictErrors || ctx.Err() != nil {
-				return usedIndexes, true, c.err
-			}
+			return usedIndexes, true, c.err
 		}
 		return usedIndexes, true, ctx.Err()
 	}
@@ -2174,10 +2184,7 @@ func streamIntersectedSelectorsOnReadView(
 		maxID := ""
 		for _, c := range cursors {
 			if c.err != nil {
-				if strictErrors || ctx.Err() != nil {
-					return usedIndexes, true, c.err
-				}
-				return usedIndexes, true, nil
+				return usedIndexes, true, c.err
 			}
 			if !c.valid {
 				return usedIndexes, true, ctx.Err()
@@ -2192,10 +2199,7 @@ func streamIntersectedSelectorsOnReadView(
 				c.advance()
 			}
 			if c.err != nil {
-				if strictErrors || ctx.Err() != nil {
-					return usedIndexes, true, c.err
-				}
-				return usedIndexes, true, nil
+				return usedIndexes, true, c.err
 			}
 			if !c.valid {
 				return usedIndexes, true, ctx.Err()
@@ -2224,10 +2228,11 @@ func streamIntersectedSelectorsOnReadView(
 // and ascending — verifying N same-second messages traverses that second's posting list
 // at most once (O(N) total instead of O(N^2) per-ID restarts).
 type createdAtSecondVerifier struct {
-	ctx     context.Context
-	view    *collections.CollectionReadView
-	lower   collections.IndexRangeBound
-	onVisit func(index string)
+	ctx       context.Context
+	view      *collections.CollectionReadView
+	lower     collections.IndexRangeBound
+	onVisit   func(index string)
+	injectErr func(index string, visits int) error
 
 	hasSec  bool
 	curSec  int64
@@ -2263,7 +2268,7 @@ func (v *createdAtSecondVerifier) check(id string) (inWindow bool, resolved bool
 		}
 		v.curSec = ts
 		v.hasSec = true
-		v.cursor = newIndexLookupCursor(v.ctx, v.view, "created_at", ts, v.onVisit)
+		v.cursor = newIndexLookupCursor(v.ctx, v.view, "created_at", ts, v.onVisit, v.injectErr)
 		if v.cursor.err != nil {
 			cErr := v.cursor.err
 			v.cursor.close()
@@ -2847,9 +2852,11 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 	selectors []messageIndexSelector,
 	hasCreatedAtIdx bool,
 	lower collections.IndexRangeBound,
+	nowUnix int64,
 	offset, limit int,
 	preserveRootID string,
 	strictErrors bool,
+	needTotal bool,
 	matches func(MessageRecord) bool,
 ) (MessageListPage, []string, bool, error) {
 	if s.msgCol == nil {
@@ -2967,10 +2974,11 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 			var legacyBatch map[string]string
 			emittedLegacy := false
 			secVerifier := &createdAtSecondVerifier{
-				ctx:     ctx,
-				view:    view,
-				lower:   lower,
-				onVisit: s.testOnIndexPostingVisit,
+				ctx:       ctx,
+				view:      view,
+				lower:     lower,
+				onVisit:   s.testOnIndexPostingVisit,
+				injectErr: s.testPostingCursorErr,
 			}
 			defer secVerifier.close()
 			flushLegacy := func() error {
@@ -2979,11 +2987,8 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 				}
 				filtered, ok, fErr := filterIDSetByCreatedAt(ctx, view, legacyBatch, lower, s.testOnCreatedAtRangeScan)
 				if fErr != nil {
-					if strictErrors || ctx.Err() != nil {
-						return fErr
-					}
 					clear(legacyBatch)
-					return nil
+					return fErr
 				}
 				if ok {
 					usedCreatedAt = true
@@ -3008,17 +3013,14 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 			}
 
 			used, handled, iErr := streamIntersectedSelectorsOnReadView(
-				ctx, view, selectors, strictErrors, s.testOnIndexPostingVisit,
+				ctx, view, selectors, s.testOnIndexPostingVisit, s.testPostingCursorErr,
 				func(id string) error {
 					if !hasCreatedAtIdx || lower.Unbounded {
 						return emit(id)
 					}
 					inWin, resolved, cErr := secVerifier.check(id)
 					if cErr != nil {
-						if strictErrors || ctx.Err() != nil {
-							return cErr
-						}
-						return nil
+						return cErr
 					}
 					if resolved {
 						usedCreatedAt = true
@@ -3068,7 +3070,7 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 		if hasCreatedAtIdx {
 			tryTimeOrdered = func(expectedNonRootTotal int, expectedHasRoot bool) (MessageListPage, bool, error) {
 				tPage, tUsed, ok, tErr := s.selectTimeOrderedPageWithSelectorsOnReadView(
-					ctx, view, selectors, lower, offset, limit, preserveRootID, strictErrors,
+					ctx, view, selectors, lower, offset, limit, preserveRootID,
 					true, expectedNonRootTotal, expectedHasRoot, readAndMatch,
 				)
 				if !ok {
@@ -3096,7 +3098,7 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 		}
 		if legacyOverflow && hasCreatedAtIdx {
 			return s.selectTimeOrderedPageWithSelectorsOnReadView(
-				ctx, view, selectors, lower, offset, limit, preserveRootID, strictErrors,
+				ctx, view, selectors, lower, offset, limit, preserveRootID,
 				false, 0, false, readAndMatch,
 			)
 		}
@@ -3107,6 +3109,19 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 	}
 
 	// 2. Unfiltered bounded O(limit) created_at index streaming on the same pinned snapshot.
+	// Slice-only callers (ListMessages, which discards Total/HasMore) walk disjoint backward
+	// recency windows so recent-message reads stop after Limit matches without scanning the
+	// entire archive, while still widening past MaxMessageTTLSec for older non-expiring rows.
+	if !needTotal && offset == 0 && limit > 0 && preserveRootID == "" {
+		page, ok, scanErr := s.scanCreatedAtRecentSliceOnReadView(
+			ctx, view, lower, nowUnix, limit, readAndMatch,
+		)
+		if !ok {
+			return MessageListPage{}, nil, false, nil
+		}
+		return page, []string{"created_at"}, true, scanErr
+	}
+
 	page, ok, scanErr := s.scanCreatedAtPageOnReadView(
 		ctx, view, lower, offset, limit, preserveRootID, nil, false, 0, false, readAndMatch,
 	)
@@ -3116,10 +3131,133 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 	return page, []string{"created_at"}, true, scanErr
 }
 
-// selectTimeOrderedPageWithSelectorsOnReadView collects the exact sorted ID set
-// matched by selectors on the pinned read view, then streams TreeDB's created_at
-// index in ascending (CreatedAt, ID) order while rejecting excluded IDs BEFORE
-// reading or decoding any document.
+// scanCreatedAtRecentSliceOnReadView serves slice-only unfiltered ListMessages calls
+// (needTotal == false, offset == 0) by probing disjoint backward time windows on the
+// pinned created_at index ([now-1h, +inf), [now-24h, now-1h), [now-7d, now-24h),
+// [now-30d, now-7d), [lower, now-30d)). It stops immediately once Limit matches are
+// collected (avoiding full-archive decoding on active fleets) while widening seamlessly
+// into older history to preserve non-expiring rows whenever fewer than Limit recent
+// matches exist.
+func (s *Service) scanCreatedAtRecentSliceOnReadView(
+	ctx context.Context,
+	view *collections.CollectionReadView,
+	lower collections.IndexRangeBound,
+	nowUnix int64,
+	limit int,
+	readAndMatch func([]byte) (MessageRecord, bool, error),
+) (MessageListPage, bool, error) {
+	if limit <= 0 {
+		return MessageListPage{Limit: limit}, true, nil
+	}
+	cutoffs := [...]int64{
+		nowUnix - 3600,
+		nowUnix - 86400,
+		nowUnix - 7*86400,
+		nowUnix - MaxMessageTTLSec,
+	}
+	var minVal int64
+	hasLower := false
+	if !lower.Unbounded {
+		if v, ok := lower.Value.(int64); ok {
+			minVal = v
+			hasLower = true
+		}
+	}
+
+	collected := make([]MessageRecord, 0, limit)
+	prevLower := int64(0)
+	for i := 0; i <= len(cutoffs) && len(collected) < limit; i++ {
+		if err := ctx.Err(); err != nil {
+			return MessageListPage{}, true, err
+		}
+		upper := collections.IndexRangeBound{Unbounded: true}
+		if i > 0 {
+			upper = collections.IndexRangeBound{Value: prevLower, Inclusive: false}
+		}
+		var wLower collections.IndexRangeBound
+		isFinal := false
+		if i < len(cutoffs) && cutoffs[i] > 0 {
+			if hasLower && cutoffs[i] <= minVal {
+				wLower = lower
+				isFinal = true
+			} else {
+				wLower = collections.IndexRangeBound{Value: cutoffs[i], Inclusive: true}
+			}
+		} else {
+			wLower = lower
+			isFinal = true
+		}
+		if !upper.Unbounded && !wLower.Unbounded {
+			if lv, ok := wLower.Value.(int64); ok {
+				if uv, ok2 := upper.Value.(int64); ok2 {
+					if lv > uv || (lv == uv && (!wLower.Inclusive || !upper.Inclusive)) {
+						break
+					}
+				}
+			}
+		}
+
+		rem := limit - len(collected)
+		ring := make([]MessageRecord, rem)
+		winCount := 0
+		if s.testOnCreatedAtRangeScan != nil {
+			s.testOnCreatedAtRangeScan()
+		}
+		scanOpts := collections.IndexRangeOptions{
+			Lower:     wLower,
+			Upper:     upper,
+			BorrowIDs: true,
+		}
+		if _, err := view.VisitIndexRangeIDs("created_at", scanOpts, func(id []byte) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			rec, ok, rErr := readAndMatch(id)
+			if rErr != nil {
+				return false, rErr
+			}
+			if ok {
+				ring[winCount%rem] = rec
+				winCount++
+			}
+			return true, nil
+		}); err != nil {
+			if errors.Is(err, collections.ErrIndexNotFound) {
+				return MessageListPage{}, false, nil
+			}
+			return MessageListPage{}, true, err
+		}
+		if err := ctx.Err(); err != nil {
+			return MessageListPage{}, true, err
+		}
+		n := min(winCount, rem)
+		for j := 0; j < n; j++ {
+			collected = append(collected, ring[(winCount-1-j)%rem])
+		}
+		if isFinal {
+			break
+		}
+		prevLower = cutoffs[i]
+	}
+
+	return MessageListPage{
+		Messages: collected,
+		Total:    len(collected),
+		Offset:   0,
+		Limit:    limit,
+		HasMore:  false,
+	}, true, nil
+}
+
+// selectTimeOrderedPageWithSelectorsOnReadView resolves a selector-filtered page
+// in ascending (CreatedAt, ID) order on the pinned read view while strictly bounding
+// materialized ID memory to maxAllowed (default defaultMaxDirectIndexedCandidates) and
+// always checking exact selector membership BEFORE reading or decoding any document:
+//   - If selector cardinality <= maxAllowed, collects exact sortedIDSet once and scans created_at.
+//   - If selector cardinality > maxAllowed, stops immediately at maxAllowed and switches to
+//     bounded-chunk created_at streaming (scanCreatedAtChunkedWithSelectorsOnReadView), which
+//     keeps at most maxAllowed time-window IDs in memory at a time and intersects each chunk
+//     against selectors before calling readAndMatch.
 func (s *Service) selectTimeOrderedPageWithSelectorsOnReadView(
 	ctx context.Context,
 	view *collections.CollectionReadView,
@@ -3127,16 +3265,24 @@ func (s *Service) selectTimeOrderedPageWithSelectorsOnReadView(
 	lower collections.IndexRangeBound,
 	offset, limit int,
 	preserveRootID string,
-	strictErrors bool,
 	expectExactTotal bool,
 	expectedNonRootTotal int,
 	expectedHasRoot bool,
 	readAndMatch func([]byte) (MessageRecord, bool, error),
 ) (MessageListPage, []string, bool, error) {
+	maxAllowed := defaultMaxDirectIndexedCandidates
+	if s.testMaxTimeOrderSelectorIDs > 0 {
+		maxAllowed = s.testMaxTimeOrderSelectorIDs
+	}
 	var allowed sortedIDSet
+	capped := false
 	used, handled, err := streamIntersectedSelectorsOnReadView(
-		ctx, view, selectors, strictErrors, s.testOnIndexPostingVisit,
+		ctx, view, selectors, s.testOnIndexPostingVisit, s.testPostingCursorErr,
 		func(id string) error {
+			if len(allowed.ends) >= maxAllowed {
+				capped = true
+				return errStopSelectorCap
+			}
 			allowed.appendSorted(id)
 			return nil
 		},
@@ -3144,8 +3290,25 @@ func (s *Service) selectTimeOrderedPageWithSelectorsOnReadView(
 	if !handled {
 		return MessageListPage{}, nil, false, nil
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, errStopSelectorCap) {
 		return MessageListPage{}, used, true, err
+	}
+	if s.testOnSelectorMaterialize != nil && len(allowed.ends) > 0 {
+		s.testOnSelectorMaterialize(len(allowed.ends))
+	}
+	if capped {
+		allowed = sortedIDSet{}
+		page, ok, scanErr := s.scanCreatedAtChunkedWithSelectorsOnReadView(
+			ctx, view, selectors, lower, offset, limit, preserveRootID, maxAllowed,
+			expectExactTotal, expectedNonRootTotal, expectedHasRoot, readAndMatch,
+		)
+		if !ok {
+			return MessageListPage{}, nil, false, nil
+		}
+		if !slices.Contains(used, "created_at") {
+			used = append(used, "created_at")
+		}
+		return page, used, true, scanErr
 	}
 	if len(allowed.ends) == 0 {
 		return MessageListPage{Offset: offset, Limit: limit}, used, true, nil
@@ -3161,6 +3324,332 @@ func (s *Service) selectTimeOrderedPageWithSelectorsOnReadView(
 		used = append(used, "created_at")
 	}
 	return page, used, true, scanErr
+}
+
+// scanCreatedAtChunkedWithSelectorsOnReadView streams the created_at range in strictly
+// bounded chunks of at most chunkCap IDs, intersecting each chunk against selectors via
+// O(1)-memory streaming before calling readAndMatch. When the time window fits in one
+// chunk (e.g., narrow SinceUnix even with huge selector cardinality), nonzero offsets
+// complete from that single chunk without a second created_at or selector pass.
+func (s *Service) scanCreatedAtChunkedWithSelectorsOnReadView(
+	ctx context.Context,
+	view *collections.CollectionReadView,
+	selectors []messageIndexSelector,
+	lower collections.IndexRangeBound,
+	offset, limit int,
+	preserveRootID string,
+	chunkCap int,
+	expectExactTotal bool,
+	expectedNonRootTotal int,
+	expectedHasRoot bool,
+	readAndMatch func([]byte) (MessageRecord, bool, error),
+) (MessageListPage, bool, error) {
+	if chunkCap <= 0 {
+		chunkCap = defaultMaxDirectIndexedCandidates
+	}
+	scanOpts := collections.IndexRangeOptions{
+		Lower:     lower,
+		Upper:     collections.IndexRangeBound{Unbounded: true},
+		BorrowIDs: true,
+	}
+	var ring []MessageRecord
+	if offset == 0 && limit > 0 {
+		ring = make([]MessageRecord, limit)
+	}
+
+	chunk := make([]string, 0, min(chunkCap, 256))
+	chunkSet := make(map[string]bool, min(chunkCap, 256))
+	var idBuf []byte
+
+	intersectChunk := func() (bool, error) {
+		if len(chunk) == 0 {
+			return true, nil
+		}
+		if s.testOnSelectorMaterialize != nil {
+			s.testOnSelectorMaterialize(len(chunk))
+		}
+		_, handled, err := streamIntersectedSelectorsOnReadView(
+			ctx, view, selectors, s.testOnIndexPostingVisit, s.testPostingCursorErr,
+			func(id string) error {
+				if _, ok := chunkSet[id]; ok {
+					chunkSet[id] = true
+				}
+				return nil
+			},
+		)
+		if !handled {
+			return false, nil
+		}
+		return true, err
+	}
+
+	var (
+		rootRec      MessageRecord
+		hasRoot      bool
+		nonRootTotal int
+		multiChunk   bool
+	)
+	processPass1Chunk := func() (bool, error) {
+		ok, err := intersectChunk()
+		if !ok || err != nil {
+			return ok, err
+		}
+		for _, id := range chunk {
+			if !chunkSet[id] {
+				continue
+			}
+			idBuf = append(idBuf[:0], id...)
+			rec, matched, rErr := readAndMatch(idBuf)
+			if rErr != nil {
+				return true, rErr
+			}
+			if !matched {
+				continue
+			}
+			if preserveRootID != "" && strings.ToLower(strings.TrimSpace(rec.ID)) == preserveRootID {
+				if hasRoot {
+					if len(ring) > 0 {
+						ring[nonRootTotal%len(ring)] = rootRec
+					}
+					nonRootTotal++
+				}
+				rootRec = rec
+				hasRoot = true
+			} else {
+				if len(ring) > 0 {
+					ring[nonRootTotal%len(ring)] = rec
+				}
+				nonRootTotal++
+			}
+		}
+		return true, nil
+	}
+
+	if s.testOnCreatedAtRangeScan != nil {
+		s.testOnCreatedAtRangeScan()
+	}
+	selectorsHandled := true
+	if _, err := view.VisitIndexRangeIDs("created_at", scanOpts, func(id []byte) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		idStr := string(id)
+		if _, exists := chunkSet[idStr]; !exists {
+			chunk = append(chunk, idStr)
+			chunkSet[idStr] = false
+		}
+		if len(chunk) >= chunkCap {
+			multiChunk = true
+			ok, pErr := processPass1Chunk()
+			chunk = chunk[:0]
+			clear(chunkSet)
+			if !ok {
+				selectorsHandled = false
+				return false, nil
+			}
+			if pErr != nil {
+				return false, pErr
+			}
+		}
+		return true, nil
+	}); err != nil {
+		if errors.Is(err, collections.ErrIndexNotFound) {
+			return MessageListPage{}, false, nil
+		}
+		return MessageListPage{}, true, err
+	}
+	if !selectorsHandled {
+		return MessageListPage{}, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return MessageListPage{}, true, err
+	}
+	// Process final partial chunk (keeping chunk/chunkSet populated if single-chunk & offset > 0).
+	keepSingleChunk := !multiChunk && offset > 0 && len(chunk) > 0
+	if len(chunk) > 0 {
+		ok, pErr := processPass1Chunk()
+		if !keepSingleChunk {
+			chunk = chunk[:0]
+			clear(chunkSet)
+		}
+		if !ok {
+			return MessageListPage{}, false, nil
+		}
+		if pErr != nil {
+			return MessageListPage{}, true, pErr
+		}
+	}
+	if expectExactTotal && (nonRootTotal != expectedNonRootTotal || hasRoot != expectedHasRoot) {
+		return MessageListPage{}, false, nil
+	}
+
+	total := nonRootTotal
+	if hasRoot {
+		total++
+	}
+	if total == 0 || offset >= total {
+		return MessageListPage{Total: total, Offset: offset, Limit: limit}, true, nil
+	}
+	if offset == 0 {
+		if limit <= 0 {
+			return MessageListPage{Total: total, Offset: 0, Limit: limit, HasMore: total > 0}, true, nil
+		}
+		pageCap := min(total, limit)
+		page := make([]MessageRecord, 0, pageCap)
+		rem := limit
+		if hasRoot {
+			page = append(page, rootRec)
+			rem--
+		}
+		n := min(nonRootTotal, rem)
+		for i := 0; i < n; i++ {
+			page = append(page, ring[(nonRootTotal-1-i)%len(ring)])
+		}
+		if err := ctx.Err(); err != nil {
+			return MessageListPage{}, true, err
+		}
+		return MessageListPage{
+			Messages: page,
+			Total:    total,
+			Offset:   0,
+			Limit:    limit,
+			HasMore:  len(page) < total,
+		}, true, nil
+	}
+
+	nonRootOffset := offset
+	if hasRoot {
+		nonRootOffset = offset - 1
+	}
+	wantEnd := nonRootTotal - nonRootOffset
+	wantStart := max(0, wantEnd-limit)
+	page := make([]MessageRecord, 0, wantEnd-wantStart)
+	seen := 0
+
+	// Single-chunk fast path: narrow time window already intersected in memory.
+	if keepSingleChunk {
+		for _, id := range chunk {
+			if !chunkSet[id] {
+				continue
+			}
+			idBuf = append(idBuf[:0], id...)
+			rec, matched, rErr := readAndMatch(idBuf)
+			if rErr != nil {
+				return MessageListPage{}, true, rErr
+			}
+			if matched && !(hasRoot && rec.ID == rootRec.ID) {
+				if seen >= wantStart && seen < wantEnd {
+					page = append(page, rec)
+				}
+				seen++
+				if seen >= wantEnd {
+					break
+				}
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return MessageListPage{}, true, err
+		}
+		slices.Reverse(page)
+		return MessageListPage{
+			Messages: page,
+			Total:    total,
+			Offset:   offset,
+			Limit:    limit,
+			HasMore:  offset+len(page) < total,
+		}, true, nil
+	}
+
+	if s.testAfterCreatedAtCountHook != nil {
+		s.testAfterCreatedAtCountHook()
+	}
+	if err := ctx.Err(); err != nil {
+		return MessageListPage{}, true, err
+	}
+	if s.testOnCreatedAtRangeScan != nil {
+		s.testOnCreatedAtRangeScan()
+	}
+	processPass2Chunk := func() (bool, error) {
+		ok, err := intersectChunk()
+		if !ok || err != nil {
+			return ok, err
+		}
+		for _, id := range chunk {
+			if !chunkSet[id] {
+				continue
+			}
+			idBuf = append(idBuf[:0], id...)
+			rec, matched, rErr := readAndMatch(idBuf)
+			if rErr != nil {
+				return true, rErr
+			}
+			if matched && !(hasRoot && rec.ID == rootRec.ID) {
+				if seen >= wantStart && seen < wantEnd {
+					page = append(page, rec)
+				}
+				seen++
+				if seen >= wantEnd {
+					return true, errStopPageScan
+				}
+			}
+		}
+		return true, nil
+	}
+	stopped := false
+	if _, err := view.VisitIndexRangeIDs("created_at", scanOpts, func(id []byte) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		idStr := string(id)
+		if _, exists := chunkSet[idStr]; !exists {
+			chunk = append(chunk, idStr)
+			chunkSet[idStr] = false
+		}
+		if len(chunk) >= chunkCap {
+			ok, pErr := processPass2Chunk()
+			chunk = chunk[:0]
+			clear(chunkSet)
+			if !ok {
+				selectorsHandled = false
+				return false, nil
+			}
+			if errors.Is(pErr, errStopPageScan) {
+				stopped = true
+				return false, nil
+			}
+			if pErr != nil {
+				return false, pErr
+			}
+		}
+		return true, nil
+	}); err != nil {
+		return MessageListPage{}, true, err
+	}
+	if !selectorsHandled {
+		return MessageListPage{}, false, nil
+	}
+	if !stopped && len(chunk) > 0 {
+		ok, pErr := processPass2Chunk()
+		chunk = chunk[:0]
+		clear(chunkSet)
+		if !ok {
+			return MessageListPage{}, false, nil
+		}
+		if pErr != nil && !errors.Is(pErr, errStopPageScan) {
+			return MessageListPage{}, true, pErr
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return MessageListPage{}, true, err
+	}
+	slices.Reverse(page)
+	return MessageListPage{
+		Messages: page,
+		Total:    total,
+		Offset:   offset,
+		Limit:    limit,
+		HasMore:  offset+len(page) < total,
+	}, true, nil
 }
 
 func (s *Service) scanCreatedAtPageOnReadView(
@@ -3327,7 +3816,7 @@ func (s *Service) scanCreatedAtPageOnReadView(
 // ListMessages returns recent messages across all agents for dashboard / owner inspection.
 // Individual unreadable records are skipped best-effort so callers retain readable matches.
 func (s *Service) ListMessages(ctx context.Context, opts MessageListOptions) []MessageRecord {
-	page, _ := s.listMessagesPage(ctx, opts, false)
+	page, _ := s.listMessagesPageWithOptions(ctx, opts, false, false)
 	return page.Messages
 }
 
@@ -3339,10 +3828,14 @@ func (s *Service) ListMessages(ctx context.Context, opts MessageListOptions) []M
 // Context cancellation, storage read, template materialization, and document
 // decode errors are propagated strictly.
 func (s *Service) ListMessagesPage(ctx context.Context, opts MessageListOptions) (MessageListPage, error) {
-	return s.listMessagesPage(ctx, opts, true)
+	return s.listMessagesPageWithOptions(ctx, opts, true, true)
 }
 
 func (s *Service) listMessagesPage(ctx context.Context, opts MessageListOptions, strictErrors bool) (MessageListPage, error) {
+	return s.listMessagesPageWithOptions(ctx, opts, strictErrors, true)
+}
+
+func (s *Service) listMessagesPageWithOptions(ctx context.Context, opts MessageListOptions, strictErrors, needTotal bool) (MessageListPage, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -3543,7 +4036,7 @@ func (s *Service) listMessagesPage(ctx context.Context, opts MessageListOptions,
 			lower = collections.IndexRangeBound{Value: opts.SinceUnix, Inclusive: true}
 		}
 		page, usedIdx, handled, err := s.queryMessagesPageOnReadViewLocked(
-			ctx, selectors, hasCreatedAtIdx, lower, offset, limit, preserveRootID, strictErrors, matches,
+			ctx, selectors, hasCreatedAtIdx, lower, nowUnix, offset, limit, preserveRootID, strictErrors, needTotal, matches,
 		)
 		if handled {
 			if len(usedIdx) > 0 {

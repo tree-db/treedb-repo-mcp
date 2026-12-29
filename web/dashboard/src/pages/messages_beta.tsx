@@ -749,23 +749,31 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
 
   const composerBusy = useRef(false);
   const here = useRef(true);
-  const prevRepoRef = useRef(state.repo || '');
+  const prevRepoRef = useRef((state.repo || '').trim());
+  const activeThreadScopeRef = useRef(activeThreadScope);
+  activeThreadScopeRef.current = activeThreadScope;
   const composerBodyRef = useRef<HTMLTextAreaElement>(null);
   const seededLockedCacheRef = useRef('');
   const discoveryCompletedTokenRef = useRef<Map<string, string>>(new Map());
   const threadReplyDraftsRef = useRef<Map<string, { body: string; priority: string; toOverride: string | null }>>(new Map());
+  const draftOwnerRef = useRef<{ baseKey: string; resolvedKey: string; epoch: number }>({ baseKey: '', resolvedKey: '', epoch: 0 });
 
   useEffect(() => () => { here.current = false; }, []);
 
   // Reconcile the active channel when the shell repository scope changes.
+  // Only invalidate discovery state when the active thread is in `unspecified` scope
+  // (the sole scope that depends on state.repo); explicit `ambiguous`, `repo`, and
+  // `empty` scopes remain fleet-wide / fixed and keep their completed discovery intact.
   useEffect(() => {
-    const nextRepo = state.repo || '';
+    const nextRepo = (state.repo || '').trim();
     if (prevRepoRef.current === nextRepo) return;
     prevRepoRef.current = nextRepo;
-    seededLockedCacheRef.current = '';
-    discoveryCompletedTokenRef.current = new Map();
-    setDiscoveryCompletedToken((prev) => (prev.size ? new Map() : prev));
-    setLockedUnscoped(null);
+    if (activeThreadScopeRef.current.kind === 'unspecified') {
+      seededLockedCacheRef.current = '';
+      discoveryCompletedTokenRef.current = new Map();
+      setDiscoveryCompletedToken((prev) => (prev.size ? new Map() : prev));
+      setLockedUnscoped(null);
+    }
     setActiveChannel((cur) => (isSpecialChannel(cur) ? cur : (nextRepo ? repoChannelId(nextRepo) : '#all')));
   }, [state.repo]);
 
@@ -1081,11 +1089,12 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     ));
   }, [pendingUnscopedLock, resolveRepo, fetchedThreadMsgs, discoveryPage0Truncated, discoveryCompletedToken, discoveryToken]);
 
-  // Separate ThreadPanel's draft identity from activeCacheKey so overview alias resolution
-  // (e.g. legacy/a -> org/a) and locking onto a discovered repo do not remount the panel
-  // and discard local reply drafts, while switching threads or repos still isolates drafts.
+  // Separate ThreadPanel's draft identity from activeCacheKey so initial overview alias
+  // resolution (e.g. legacy/a -> org/a) and locking onto a discovered repo do not remount
+  // the panel and discard local reply drafts, while moving an alias to a DIFFERENT
+  // repository owner immediately remounts and isolates drafts.
   const lockedDraftRawRepo = activeLock ? activeLock.rawRepo : pendingUnscopedLock?.rawRepo;
-  const panelDraftKey = effectiveThreadScope.kind === 'empty'
+  const basePanelDraftKey = effectiveThreadScope.kind === 'empty'
     ? `empty:\0${activeThreadKey}`
     : activeThreadScope.kind === 'repo'
       ? `raw:${threadKeyOf(activeThreadScope.repo)}\0${activeThreadKey}`
@@ -1110,6 +1119,27 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   }, [fetchThreadScope, pendingUnscopedLock, resolveRepo]);
   const resolvedScopeRepo = resolvedThreadScope.kind === 'repo' ? resolvedThreadScope.repo : '';
   const canPinActiveThread = resolvedThreadScope.kind === 'repo' || resolvedThreadScope.kind === 'empty';
+  const currentResolvedDraftOwner = resolvedThreadScope.kind === 'repo'
+    ? threadKeyOf(resolvedThreadScope.repo)
+    : resolvedThreadScope.kind === 'empty'
+      ? '__empty__'
+      : '';
+  const prevDraftOwner = draftOwnerRef.current;
+  if (prevDraftOwner.baseKey !== basePanelDraftKey) {
+    prevDraftOwner.baseKey = basePanelDraftKey;
+    prevDraftOwner.resolvedKey = currentResolvedDraftOwner;
+  } else if (currentResolvedDraftOwner && prevDraftOwner.resolvedKey && prevDraftOwner.resolvedKey !== currentResolvedDraftOwner) {
+    const sameRepoOwner = prevDraftOwner.resolvedKey !== '__empty__'
+      && currentResolvedDraftOwner !== '__empty__'
+      && threadKeyOf(resolveRepo(prevDraftOwner.resolvedKey)) === currentResolvedDraftOwner;
+    if (!sameRepoOwner) {
+      prevDraftOwner.epoch += 1;
+    }
+    prevDraftOwner.resolvedKey = currentResolvedDraftOwner;
+  } else if (currentResolvedDraftOwner && !prevDraftOwner.resolvedKey) {
+    prevDraftOwner.resolvedKey = currentResolvedDraftOwner;
+  }
+  const panelDraftKey = `${basePanelDraftKey}\0e${prevDraftOwner.epoch}`;
   const replyDraftStorageKey = resolvedThreadScope.kind === 'empty'
     ? `empty:\0${activeThreadKey}`
     : resolvedThreadScope.kind === 'repo'

@@ -1483,4 +1483,73 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   });
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft across alias revalidation');
   expect($<HTMLSelectElement>('#msgBetaReplyPriority').value).toBe('urgent');
+
+  // 12. Changing the shell repository while an explicit ambiguous legacy pin picker is open
+  // MUST preserve completed fleet-wide discovery (picker stays visible, never drops to "Thread not found").
+  at({ overview: literalOverview, repo: '', params: {} });
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([
+    { id: 'shell-ambig-id', subject: 'Ambiguous pin', channel: '#all', replyCount: 2, lastAt: NOW - 10 },
+  ]));
+  page.mount(t.frame);
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [
+      message('sa-empty', { thread_id: 'shell-ambig-id', subject: 'Empty repo thread', created_at: NOW - 20 }),
+      message('sa-lit', { thread_id: 'shell-ambig-id', repo: '#all', subject: 'Literal #all thread', created_at: NOW - 5 }),
+    ],
+    has_more: false,
+  });
+  await show(answer([]), { overview: literalOverview, repo: '', params: {} });
+  $('[data-saved-thread="shell-ambig-id"]').click();
+  await vi.waitFor(() => {
+    expect($('[data-ambiguous-repos]')).toBeTruthy();
+  });
+  // Switch shell repository scope while picker is open: picker MUST remain visible with both repos!
+  await show(answer([]), { overview: literalOverview, repo: 'org/shell', params: {} });
+  expect($('[data-ambiguous-repos]')).toBeTruthy();
+  expect($('[data-choose-repo="#all"]')).toBeTruthy();
+  expect($('[data-choose-repo="__empty__"]')).toBeTruthy();
+  expect($('#msgBetaThread').textContent).not.toContain('Thread not found');
+
+  // 13. When an alias moves from one repository owner to a DIFFERENT repository owner
+  // sharing the same thread ID, ThreadPanel MUST remount/reset so owner-one's reply draft
+  // and priority are NEVER inherited by or sent to owner-two.
+  const ownerOneOverview = {
+    repos_list: [
+      { name: 'org/owner-one', github_repo: 'org/owner-one', aliases: ['shared/alias'], lookup_keys: ['org/owner-one', 'shared/alias'] },
+      { name: 'org/owner-two', github_repo: 'org/owner-two', aliases: [], lookup_keys: ['org/owner-two'] },
+    ],
+  };
+  const ownerTwoOverview = {
+    repos_list: [
+      { name: 'org/owner-one', github_repo: 'org/owner-one', aliases: [], lookup_keys: ['org/owner-one'] },
+      { name: 'org/owner-two', github_repo: 'org/owner-two', aliases: ['shared/alias'], lookup_keys: ['org/owner-two', 'shared/alias'] },
+    ],
+  };
+  api.get.mockReset();
+  api.get
+    .mockResolvedValueOnce({
+      messages: [message('own1-msg', { thread_id: 'alias-owner-th', repo: 'org/owner-one', from_agent_id: 'agent-one', body: 'Owner One Thread', created_at: NOW - 15 })],
+      has_more: false,
+    })
+    .mockResolvedValueOnce({
+      messages: [message('own2-msg', { thread_id: 'alias-owner-th', repo: 'org/owner-two', from_agent_id: 'agent-two', body: 'Owner Two Thread', created_at: NOW - 5 })],
+      has_more: false,
+    });
+  await show(answer([]), { overview: ownerOneOverview, repo: 'shared/alias', params: { thread_id: 'alias-owner-th' } });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+  });
+  await setVal('msgBetaReplyBody', 'Secret draft for owner-one');
+  await setVal('msgBetaReplyPriority', 'urgent', 'change');
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Secret draft for owner-one');
+
+  // Re-point shared/alias from org/owner-one to org/owner-two: draft & priority MUST isolate!
+  await show(answer([]), { overview: ownerTwoOverview, repo: 'shared/alias', params: { thread_id: 'alias-owner-th' } });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Owner Two Thread');
+  });
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('');
+  expect($<HTMLSelectElement>('#msgBetaReplyPriority').value).toBe('normal');
 });
