@@ -2342,3 +2342,121 @@ func TestListMessagesPage_BroadRepoBoundedWindowSeedsFromCreatedAtFirst(t *testi
 		t.Fatalf("bounded broad repo offset=2 = %+v, want [%s] total=3", p1, recent[0].ID)
 	}
 }
+
+func TestListMessagesPage_RepoQueriesBoundRetainedCandidatesWithGrowingUnrelatedTraffic(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+
+	// Seed 6 target messages in tree-db/alpha (priority=normal) inside the window,
+	// plus 15 earlier unrelated in-window normal-priority messages so noise precedes alpha in index order.
+	addUnrelated := func(baseSec, start, count int) {
+		for i := start; i < start+count; i++ {
+			ts := base.Add(time.Duration(baseSec+i) * time.Second)
+			svc.SetNowFunc(func() time.Time { return ts })
+			if _, err := svc.SendMessage(ctx, SendMessageInput{
+				FromAgentID: "noise",
+				ToAgentID:   "bob",
+				Repo:        "tree-db/unrelated",
+				Priority:    "normal",
+				Subject:     fmt.Sprintf("noise-%d-%d", baseSec, i),
+				Body:        "noise-body",
+			}); err != nil {
+				t.Fatalf("SendMessage unrelated %d: %v", i, err)
+			}
+		}
+	}
+	addUnrelated(10, 0, 15)
+	for i := 0; i < 6; i++ {
+		ts := base.Add(time.Duration(100+i) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts })
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice",
+			ToAgentID:   "bob",
+			Repo:        "tree-db/alpha",
+			Priority:    "normal",
+			Subject:     fmt.Sprintf("alpha-%d", i),
+			Body:        "alpha-body",
+		}); err != nil {
+			t.Fatalf("SendMessage alpha %d: %v", i, err)
+		}
+	}
+
+	svc.testMaxIndexedCandidates = 3
+	maxRetained := 0
+	reads := 0
+	rangeScans := 0
+	svc.testOnRetainedCandidates = func(n int) {
+		if n > maxRetained {
+			maxRetained = n
+		}
+	}
+	svc.testReadMessageErr = func([]byte) error {
+		reads++
+		return nil
+	}
+	svc.testOnCreatedAtRangeScan = func() {
+		rangeScans++
+	}
+	defer func() {
+		svc.testMaxIndexedCandidates = 0
+		svc.testOnRetainedCandidates = nil
+		svc.testReadMessageErr = nil
+		svc.testOnCreatedAtRangeScan = nil
+	}()
+
+	measure := func(opts MessageListOptions) (int, int, int) {
+		maxRetained, reads, rangeScans = 0, 0, 0
+		pg := mustListMessagesPage(t, svc, ctx, opts)
+		if pg.Total != 6 || len(pg.Messages) != 2 || !pg.HasMore {
+			t.Fatalf("unexpected page %+v", pg)
+		}
+		return maxRetained, reads, rangeScans
+	}
+
+	since := base.Add(100 * time.Second).Unix()
+	svc.SetNowFunc(func() time.Time { return base.Add(500 * time.Second) })
+
+	// Phase 1: 30 additional unrelated in-window normal-priority messages.
+	addUnrelated(200, 0, 30)
+	bRet1, bReads1, bScans1 := measure(MessageListOptions{
+		Repo:           "tree-db/alpha",
+		SinceUnix:      since,
+		IncludeExpired: true,
+		Limit:          2,
+	})
+	uRet1, uReads1, uScans1 := measure(MessageListOptions{
+		Repo:           "tree-db/alpha",
+		Priority:       "normal",
+		IncludeExpired: true,
+		Limit:          2,
+	})
+
+	// Phase 2: grow unrelated in-window normal-priority traffic by 60 more messages.
+	addUnrelated(200, 30, 60)
+	bRet2, bReads2, bScans2 := measure(MessageListOptions{
+		Repo:           "tree-db/alpha",
+		SinceUnix:      since,
+		IncludeExpired: true,
+		Limit:          2,
+	})
+	uRet2, uReads2, uScans2 := measure(MessageListOptions{
+		Repo:           "tree-db/alpha",
+		Priority:       "normal",
+		IncludeExpired: true,
+		Limit:          2,
+	})
+
+	// Retained candidates, row reads, and fleet range scans must stay strictly bounded
+	// and invariant as unrelated traffic triples (no fleet-wide created_at or priority ID sets).
+	if bRet1 > 3 || bRet2 > 3 || bRet1 != bRet2 || bReads1 != 6 || bReads2 != 6 || bScans1 != 0 || bScans2 != 0 {
+		t.Fatalf("bounded repo growth regression: phase1=(ret=%d reads=%d scans=%d) phase2=(ret=%d reads=%d scans=%d)",
+			bRet1, bReads1, bScans1, bRet2, bReads2, bScans2)
+	}
+	if uRet1 > 3 || uRet2 > 3 || uRet1 != uRet2 || uReads1 != 6 || uReads2 != 6 || uScans1 != 0 || uScans2 != 0 {
+		t.Fatalf("unbounded repo+priority growth regression: phase1=(ret=%d reads=%d scans=%d) phase2=(ret=%d reads=%d scans=%d)",
+			uRet1, uReads1, uScans1, uRet2, uReads2, uScans2)
+	}
+}

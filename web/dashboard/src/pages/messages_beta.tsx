@@ -675,6 +675,7 @@ function ThreadPanel({
 
 type ThreadRepoScope =
   | { kind: 'unspecified' }
+  | { kind: 'ambiguous' }
   | { kind: 'empty' }
   | { kind: 'repo'; repo: string };
 
@@ -763,6 +764,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
 
   const resolvedStateRepo = displayRepoForChannel(state.repo || '', resolveRepo);
   const effectiveThreadScope: ThreadRepoScope = useMemo(() => {
+    if (activeThreadScope.kind === 'ambiguous') return { kind: 'ambiguous' };
     if (activeThreadScope.kind === 'empty') return { kind: 'empty' };
     if (activeThreadScope.kind === 'repo') {
       const clean = displayRepoForChannel(activeThreadScope.repo, resolveRepo);
@@ -771,14 +773,34 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     return resolvedStateRepo ? { kind: 'repo', repo: resolvedStateRepo } : { kind: 'unspecified' };
   }, [activeThreadScope, resolvedStateRepo, resolveRepo]);
 
-  const effectiveThreadRepo = effectiveThreadScope.kind === 'repo' ? effectiveThreadScope.repo : '';
-  const repoScopeKey = effectiveThreadScope.kind === 'repo' ? threadKeyOf(resolveRepo(effectiveThreadScope.repo)) : '';
   const activeThreadKey = threadKeyOf(activeThreadId);
-  const activeCacheKey = effectiveThreadScope.kind === 'repo'
+  const isDiscoveryScope = effectiveThreadScope.kind === 'unspecified' || effectiveThreadScope.kind === 'ambiguous';
+  const activeLock = isDiscoveryScope && lockedUnscoped?.threadKey === activeThreadKey
+    ? lockedUnscoped
+    : null;
+
+  // Once an unscoped/ambiguous thread locks onto a repository (including empty repo ''),
+  // subsequent history requests and their cache key use that locked repository scope so
+  // other repositories sharing the thread ID cannot crowd out replies.
+  const fetchThreadScope: ThreadRepoScope = useMemo(() => {
+    if (effectiveThreadScope.kind === 'repo' || effectiveThreadScope.kind === 'empty') {
+      return effectiveThreadScope;
+    }
+    if (activeLock) {
+      const clean = displayRepoForChannel(activeLock.rawRepo, resolveRepo);
+      return clean ? { kind: 'repo', repo: clean } : { kind: 'empty' };
+    }
+    return effectiveThreadScope;
+  }, [effectiveThreadScope, activeLock, resolveRepo]);
+
+  const effectiveThreadRepo = fetchThreadScope.kind === 'repo' ? fetchThreadScope.repo : '';
+  const repoScopeKey = fetchThreadScope.kind === 'repo' ? threadKeyOf(resolveRepo(fetchThreadScope.repo)) : '';
+  const discoveryCacheKey = `any:\0${activeThreadKey}`;
+  const activeCacheKey = fetchThreadScope.kind === 'repo'
     ? `repo:${repoScopeKey}\0${activeThreadKey}`
-    : effectiveThreadScope.kind === 'empty'
+    : fetchThreadScope.kind === 'empty'
       ? `empty:\0${activeThreadKey}`
-      : `any:\0${activeThreadKey}`;
+      : discoveryCacheKey;
   const stateRepoKey = threadKeyOf(resolveRepo(state.repo || ''));
 
   const mergeThreadMessages = (
@@ -834,16 +856,15 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   }, [allThreads, state.repo, stateRepoKey, resolveRepo]);
 
   // Resolve active thread strictly within its exact repository scope.
-  // For unscoped deep links:
-  // - Once resolved to a single repository (including empty repo ''), persist that selection
-  //   in `lockedUnscoped` so subsequent feed refreshes never switch the open conversation or
-  //   redirect an in-progress reply draft to a different repository.
-  // - If multiple repositories match OR history is truncated (has_more / >= 200) with no
-  //   feed match, require explicit repository selection before enabling replies or pinning.
-  const activeLock = effectiveThreadScope.kind === 'unspecified' && lockedUnscoped?.threadKey === activeThreadKey
-    ? lockedUnscoped
-    : null;
+  // - For ambiguous legacy saved pins (`kind === 'ambiguous'`), never resolve from a
+  //   shell-scoped feed alone — always wait for fleet-wide discovery.
+  // - Once an unscoped/ambiguous thread resolves to a single repository (including empty ''),
+  //   persist that selection in `lockedUnscoped` so subsequent feed refreshes and history
+  //   fetches stay strictly scoped to that repository while preserving the draft key.
+  // - If multiple repositories match OR discovery history is truncated (`has_more: true`
+  //   or missing `has_more` with 200 rows), require explicit repository selection first.
   const activeCacheTruncated = Boolean(threadTruncatedById.get(activeCacheKey));
+  const discoveryTruncated = Boolean(threadTruncatedById.get(discoveryCacheKey));
 
   const { activeThread, ambiguousUnscopedThreads, partialUnscopedHistory, pendingUnscopedLock } = useMemo<{
     activeThread: BoardThread | null;
@@ -876,40 +897,45 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     if (activeLock) {
       const lockedRepoKey = threadKeyOf(resolveRepo(activeLock.rawRepo));
       const fromFeed = threadsByRepoAndKey.get(`${lockedRepoKey}\0${activeThreadKey}`);
+      const scopedOrDiscovery = fetched ?? fetchedThreadMsgs.get(discoveryCacheKey);
       return {
-        activeThread: mergeThreadMessages(fromFeed, fetched, activeThreadKey, lockedRepoKey),
+        activeThread: mergeThreadMessages(fromFeed, scopedOrDiscovery, activeThreadKey, lockedRepoKey),
         ambiguousUnscopedThreads: [],
         partialUnscopedHistory: false,
         pendingUnscopedLock: null,
       };
     }
-    const feedMatches = allThreads.filter((t) => threadKeyOf(t.id) === activeThreadKey);
-    if (feedMatches.length > 1) {
-      return {
-        activeThread: null,
-        ambiguousUnscopedThreads: feedMatches,
-        partialUnscopedHistory: false,
-        pendingUnscopedLock: null,
-      };
+    // Only fleet-unscoped deep links (never ambiguous legacy pins) may resolve from feed rows.
+    if (effectiveThreadScope.kind === 'unspecified') {
+      const feedMatches = allThreads.filter((t) => threadKeyOf(t.id) === activeThreadKey);
+      if (feedMatches.length > 1) {
+        return {
+          activeThread: null,
+          ambiguousUnscopedThreads: feedMatches,
+          partialUnscopedHistory: false,
+          pendingUnscopedLock: null,
+        };
+      }
+      if (feedMatches.length === 1) {
+        const fromFeed = feedMatches[0];
+        const rawRepo = String(fromFeed.root.repo || '').trim();
+        const lockedRepoKey = threadKeyOf(resolveRepo(rawRepo));
+        return {
+          activeThread: mergeThreadMessages(fromFeed, fetched, activeThreadKey, lockedRepoKey),
+          ambiguousUnscopedThreads: [],
+          partialUnscopedHistory: false,
+          pendingUnscopedLock: { threadKey: activeThreadKey, rawRepo },
+        };
+      }
     }
-    if (feedMatches.length === 1) {
-      const fromFeed = feedMatches[0];
-      const rawRepo = String(fromFeed.root.repo || '').trim();
-      const lockedRepoKey = threadKeyOf(resolveRepo(rawRepo));
-      return {
-        activeThread: mergeThreadMessages(fromFeed, fetched, activeThreadKey, lockedRepoKey),
-        ambiguousUnscopedThreads: [],
-        partialUnscopedHistory: false,
-        pendingUnscopedLock: { threadKey: activeThreadKey, rawRepo },
-      };
-    }
-    if (fetched && fetched.length) {
-      const candidates = groupThreads(fetched, resolveRepo).filter((t) => threadKeyOf(t.id) === activeThreadKey);
-      if (candidates.length > 1 || (candidates.length === 1 && activeCacheTruncated)) {
+    const discoveryMsgs = fetchedThreadMsgs.get(discoveryCacheKey);
+    if (discoveryMsgs && discoveryMsgs.length) {
+      const candidates = groupThreads(discoveryMsgs, resolveRepo).filter((t) => threadKeyOf(t.id) === activeThreadKey);
+      if (candidates.length > 1 || (candidates.length === 1 && discoveryTruncated)) {
         return {
           activeThread: null,
           ambiguousUnscopedThreads: candidates,
-          partialUnscopedHistory: activeCacheTruncated,
+          partialUnscopedHistory: discoveryTruncated,
           pendingUnscopedLock: null,
         };
       }
@@ -925,7 +951,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       }
     }
     return { activeThread: null, ambiguousUnscopedThreads: [], partialUnscopedHistory: false, pendingUnscopedLock: null };
-  }, [activeThreadKey, activeCacheKey, activeCacheTruncated, activeLock, effectiveThreadScope, repoScopeKey, allThreads, threadsByRepoAndKey, fetchedThreadMsgs, resolveRepo]);
+  }, [activeThreadKey, activeCacheKey, discoveryCacheKey, discoveryTruncated, activeLock, effectiveThreadScope, repoScopeKey, allThreads, threadsByRepoAndKey, fetchedThreadMsgs, resolveRepo]);
 
   useEffect(() => {
     if (!pendingUnscopedLock) return;
@@ -937,19 +963,23 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   }, [pendingUnscopedLock]);
 
   // Separate ThreadPanel's draft identity from activeCacheKey so overview alias resolution
-  // (e.g. legacy/a -> org/a) does not remount the panel and discard local reply drafts,
-  // while switching to a different repository or thread still isolates drafts cleanly.
+  // (e.g. legacy/a -> org/a) and locking onto a discovered repo do not remount the panel
+  // and discard local reply drafts, while switching threads or repos still isolates drafts.
   const lockedDraftRawRepo = activeLock ? activeLock.rawRepo : pendingUnscopedLock?.rawRepo;
   const panelDraftKey = effectiveThreadScope.kind === 'empty'
     ? `empty:\0${activeThreadKey}`
     : activeThreadScope.kind === 'repo'
       ? `raw:${threadKeyOf(activeThreadScope.repo)}\0${activeThreadKey}`
-      : state.repo
-        ? `state:${threadKeyOf(state.repo)}\0${activeThreadKey}`
-        : lockedDraftRawRepo !== undefined
-          ? `locked:${threadKeyOf(lockedDraftRawRepo)}\0${activeThreadKey}`
-          : `any:\0${activeThreadKey}`;
-  const canPinActiveThread = Boolean(activeThread || effectiveThreadScope.kind !== 'unspecified');
+      : activeThreadScope.kind === 'ambiguous'
+        ? (lockedDraftRawRepo !== undefined
+          ? `ambig_locked:${threadKeyOf(lockedDraftRawRepo)}\0${activeThreadKey}`
+          : `ambig:\0${activeThreadKey}`)
+        : state.repo
+          ? `state:${threadKeyOf(state.repo)}\0${activeThreadKey}`
+          : lockedDraftRawRepo !== undefined
+            ? `locked:${threadKeyOf(lockedDraftRawRepo)}\0${activeThreadKey}`
+            : `any:\0${activeThreadKey}`;
+  const canPinActiveThread = fetchThreadScope.kind === 'repo' || fetchThreadScope.kind === 'empty';
 
   const isAmbiguousLegacyPin = (pinKey: string, item: PinnedThreadMeta): boolean => {
     if (pinKey.startsWith('legacy_id:\0') || typeof item.repo === 'string') return false;
@@ -1011,8 +1041,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           const oldRepo = displayRepoForChannel(old.repo || '', resolveRepo);
           const oldRepoKey = threadKeyOf(oldRepo);
           const live = threadsByRepoAndKey.get(`${oldRepoKey}\0${tidKey}`)
-            || (oldRepoKey === '' && effectiveThreadScope.kind === 'empty' && activeThread && threadKeyOf(activeThread.id) === tidKey ? activeThread : undefined)
-            || (oldRepoKey !== '' && effectiveThreadScope.kind === 'repo' && repoScopeKey === oldRepoKey && activeThread && threadKeyOf(activeThread.id) === tidKey ? activeThread : undefined);
+            || (oldRepoKey === '' && fetchThreadScope.kind === 'empty' && activeThread && threadKeyOf(activeThread.id) === tidKey ? activeThread : undefined)
+            || (oldRepoKey !== '' && fetchThreadScope.kind === 'repo' && repoScopeKey === oldRepoKey && activeThread && threadKeyOf(activeThread.id) === tidKey ? activeThread : undefined);
           if (live) {
             mergeWithLive(old, live);
           } else {
@@ -1045,8 +1075,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         const oldRepo = repoOfPin(old, resolveRepo);
         const oldRepoKey = threadKeyOf(oldRepo);
         const live = threadsByRepoAndKey.get(`${oldRepoKey}\0${tidKey}`)
-          || (oldRepoKey === '' && effectiveThreadScope.kind === 'empty' && activeThread && threadKeyOf(activeThread.id) === tidKey ? activeThread : undefined)
-          || (oldRepoKey !== '' && effectiveThreadScope.kind === 'repo' && repoScopeKey === oldRepoKey && activeThread && threadKeyOf(activeThread.id) === tidKey ? activeThread : undefined);
+          || (oldRepoKey === '' && fetchThreadScope.kind === 'empty' && activeThread && threadKeyOf(activeThread.id) === tidKey ? activeThread : undefined)
+          || (oldRepoKey !== '' && fetchThreadScope.kind === 'repo' && repoScopeKey === oldRepoKey && activeThread && threadKeyOf(activeThread.id) === tidKey ? activeThread : undefined);
         if (live) {
           mergeWithLive(old, live);
         } else {
@@ -1077,7 +1107,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       if (changed) savePinnedMap(next);
       return changed ? next : prev;
     });
-  }, [hasOverview, mountedRepos, threadsByRepoAndKey, feedThreadsById, activeThread, effectiveThreadScope, repoScopeKey, resolveRepo]);
+  }, [hasOverview, mountedRepos, threadsByRepoAndKey, feedThreadsById, activeThread, fetchThreadScope, repoScopeKey, resolveRepo]);
 
   const globalQuery = (state.search || '').trim();
   const quickQuery = inlineQuery.trim();
@@ -1104,8 +1134,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     else if (error) ui.setSearchSummary(0, null);
   });
 
-  // Always fetch thread replies scoped to the exact repository scope (repo, explicitly
-  // repositoryless via no_repo=true, or unscoped deep link) and merge with any feed fragment.
+  // Always fetch thread replies scoped to the active/locked repository scope (repo,
+  // explicitly repositoryless via no_repo=true, or fleet-wide discovery before locking).
   useEffect(() => {
     if (!activeThreadKey) {
       setThreadFetchError('');
@@ -1115,9 +1145,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     setThreadFetchBusy(true);
     setThreadFetchError('');
     const encoded = encodeURIComponent(activeThreadId);
-    const scopeParam = effectiveThreadScope.kind === 'repo'
-      ? `&repo=${encodeURIComponent(effectiveThreadScope.repo)}`
-      : effectiveThreadScope.kind === 'empty'
+    const scopeParam = fetchThreadScope.kind === 'repo'
+      ? `&repo=${encodeURIComponent(fetchThreadScope.repo)}`
+      : fetchThreadScope.kind === 'empty'
         ? '&no_repo=true'
         : '';
     const cacheKey = activeCacheKey;
@@ -1126,9 +1156,10 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         if (cancelled || !here.current) return;
         const list: BoardMessage[] = Array.isArray(res?.messages) ? res.messages : [];
         const clean = list.filter((m) => m && m.id);
+        const isTruncated = typeof res?.has_more === 'boolean' ? res.has_more : clean.length >= 200;
         setThreadTruncatedById((prev) => {
           const next = new Map(prev);
-          next.set(cacheKey, Boolean(res?.has_more) || clean.length >= 200);
+          next.set(cacheKey, isTruncated);
           return next;
         });
         setFetchedThreadMsgs((prev) => {
@@ -1145,7 +1176,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         if (!cancelled && here.current) setThreadFetchBusy(false);
       });
     return () => { cancelled = true; };
-  }, [activeThreadId, activeThreadKey, effectiveThreadScope, activeCacheKey, api, threadFetchRev]);
+  }, [activeThreadId, activeThreadKey, fetchThreadScope, activeCacheKey, api, threadFetchRev]);
 
   const canonicalPinnedKeys = useMemo(() => {
     const keys = new Set<string>();
@@ -1169,7 +1200,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       return clean ? { kind: 'repo', repo: clean } : { kind: 'empty' };
     }
     if (isAmbiguousLegacyPin(pinKey, item) || pinKey.startsWith('legacy_id:\0')) {
-      return { kind: 'unspecified' };
+      return { kind: 'ambiguous' };
     }
     const resolved = repoOfPin(item, resolveRepo);
     return resolved ? { kind: 'repo', repo: resolved } : { kind: 'empty' };
@@ -1186,10 +1217,10 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   };
 
   const togglePin = (threadId: string, meta?: PinnedThreadMeta) => {
-    if (!meta && effectiveThreadScope.kind === 'unspecified') return;
+    if (!meta && fetchThreadScope.kind !== 'repo' && fetchThreadScope.kind !== 'empty') return;
     const resolvedRepo = meta
       ? repoOfPin(meta, resolveRepo)
-      : (effectiveThreadScope.kind === 'repo' ? effectiveThreadScope.repo : '');
+      : (fetchThreadScope.kind === 'repo' ? fetchThreadScope.repo : '');
     const channel = resolvedRepo || (meta?.channel && isSpecialChannel(meta.channel) ? meta.channel : '#all');
     const pinKey = repoThreadKey(threadId, resolvedRepo, resolveRepo);
     setPinnedMap((prev) => {
@@ -1377,9 +1408,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         {visibleThreads.map((thread) => {
           const cardRepoKey = threadKeyOf(resolveRepo(thread.root.repo || ''));
           const isSelected = activeThreadId === thread.id && (
-            effectiveThreadScope.kind === 'repo'
+            fetchThreadScope.kind === 'repo'
               ? cardRepoKey === repoScopeKey
-              : effectiveThreadScope.kind === 'empty'
+              : fetchThreadScope.kind === 'empty'
                 ? cardRepoKey === ''
                 : true
           );
@@ -1471,7 +1502,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
                       type="button"
                       className="msgb-pin-open"
                       data-saved-thread={item.id}
-                      aria-current={activeThreadId && !isAmbiguousLegacyPin(pinKey, item) && repoThreadKey(activeThreadId, effectiveThreadScope.kind === 'empty' ? '' : (activeThread ? (activeThread.root.repo || '') : effectiveThreadRepo), resolveRepo) === pinCanonicalKey(item, resolveRepo) ? 'true' : undefined}
+                      aria-current={activeThreadId && !isAmbiguousLegacyPin(pinKey, item) && repoThreadKey(activeThreadId, fetchThreadScope.kind === 'empty' ? '' : (activeThread ? (activeThread.root.repo || '') : effectiveThreadRepo), resolveRepo) === pinCanonicalKey(item, resolveRepo) ? 'true' : undefined}
                       onClick={() => openThread(item.id, scopeOfPin(item, pinKey))}
                     >
                       <span className="msgb-pin-subject" title={item.subject}>{item.subject}</span>
@@ -1740,8 +1771,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             threadId={activeThreadId}
             loading={threadFetchBusy}
             error={threadFetchError}
-            truncated={Boolean(threadTruncatedById.get(activeCacheKey))}
-            pinned={canPinActiveThread && canonicalPinnedKeys.has(repoThreadKey(activeThreadId, effectiveThreadScope.kind === 'empty' ? '' : (activeThread ? (activeThread.root.repo || '') : effectiveThreadRepo), resolveRepo))}
+            truncated={activeCacheTruncated}
+            pinned={canPinActiveThread && canonicalPinnedKeys.has(repoThreadKey(activeThreadId, fetchThreadScope.kind === 'empty' ? '' : (activeThread ? (activeThread.root.repo || '') : effectiveThreadRepo), resolveRepo))}
             canPin={canPinActiveThread}
             agentMap={agentMap}
             agents={agents}

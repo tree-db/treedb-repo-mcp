@@ -1060,19 +1060,31 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('In-progress draft before overview');
   expect($<HTMLSelectElement>('#msgBetaReplyPriority').value).toBe('urgent');
 
-  // 4. Unscoped deep link with an existing repositoryless feed row stays locked to repositoryless
-  // even when fetched history also contains newer same-ID messages from a named repository.
-  let resolveMixed!: (v: unknown) => void;
-  api.get.mockImplementationOnce(() => new Promise((res) => { resolveMixed = res; }));
+  // 4. Unscoped deep link with an existing repositoryless feed row locks onto empty repo,
+  // fetches subsequent history with no_repo=true (avoiding crowding by other repos),
+  // and keeps the reply draft intact.
+  api.get.mockClear();
+  let resolveLocked!: (v: unknown) => void;
+  api.get
+    .mockResolvedValueOnce({
+      messages: [
+        message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
+        message('named-rep', { thread_id: 'shared-th', repo: 'org/other', from_agent_id: 'agent-other', body: 'Newer named repo msg', created_at: NOW - 2 }),
+      ],
+    })
+    .mockImplementationOnce(() => new Promise((res) => { resolveLocked = res; }));
   await show(answer([
     message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
   ]), { overview: undefined, repo: '', params: { thread_id: 'shared-th' } });
   await setVal('msgBetaReplyBody', 'Reply meant for empty repo');
-  resolveMixed({
+  expect(api.get).toHaveBeenCalledWith(
+    '/api/messages?thread_id=shared-th&no_repo=true&include_expired=true&preserve_root=true&limit=200',
+  );
+  resolveLocked({
     messages: [
       message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
-      message('named-rep', { thread_id: 'shared-th', repo: 'org/other', from_agent_id: 'agent-other', body: 'Newer named repo msg', created_at: NOW - 2 }),
     ],
+    has_more: false,
   });
   await tick();
   expect($('#msgBetaThread').textContent).toContain('Empty repo msg');
@@ -1081,8 +1093,8 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   api.get.mockResolvedValueOnce({
     messages: [
       message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
-      message('named-rep', { thread_id: 'shared-th', repo: 'org/other', from_agent_id: 'agent-other', body: 'Newer named repo msg', created_at: NOW - 2 }),
     ],
+    has_more: false,
   });
   api.batch.mockResolvedValueOnce(answer([
     message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
@@ -1090,6 +1102,9 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
   await tick();
   await tick();
+  expect(api.get).toHaveBeenLastCalledWith(
+    '/api/messages?thread_id=shared-th&no_repo=true&include_expired=true&preserve_root=true&limit=200',
+  );
   const lastPost = api.post.mock.calls.at(-1)?.[1] as Record<string, unknown>;
   expect(lastPost.body).toBe('Reply meant for empty repo');
   expect(lastPost.repo).toBeUndefined();
@@ -1125,8 +1140,19 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($('#msgBetaThreadReplyForm')).toBeTruthy();
   expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(false);
 
+  // 6b. Explicit has_more: false on a full 200-message page resolves immediately (not treated as partial).
+  const full200 = Array.from({ length: 200 }, (_, i) => (
+    message(`full-${i}`, { thread_id: 'exact-200', repo: 'org/a', from_agent_id: 'agent-a', body: `Row ${i}`, created_at: NOW - 200 + i })
+  ));
+  api.get.mockResolvedValue({ messages: full200, has_more: false, total: 200 });
+  await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'exact-200' } });
+  expect($('[data-ambiguous-repos]')).toBeNull();
+  expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(false);
+
   // 7. Ambiguous legacy '#all' pin stays unresolved even when BOTH a repositoryless thread
-  // and a literal '#all' repo thread with the same ID are visible in the feed.
+  // and a literal '#all' repo thread with the same ID are visible in the feed, AND opening it
+  // while a shell repository is selected still discovers fleet-wide without inheriting shell repo.
   const literalOverview = {
     repos_list: [{
       name: '#all',
@@ -1148,4 +1174,25 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect(afterBoth).toHaveLength(1);
   expect(afterBoth[0].repo).toBeUndefined();
   expect(afterBoth[0].channel).toBe('#all');
+
+  // Switch shell scope to org/shell and click the ambiguous saved pin: must fetch fleet-wide
+  // (no &repo=org%2Fshell) and present disambiguation chooser instead of auto-selecting org/shell.
+  api.get.mockClear();
+  api.get.mockResolvedValueOnce({
+    messages: [
+      message('both-empty', { thread_id: 'both-id', subject: 'Empty repo thread', created_at: NOW - 20 }),
+      message('both-lit', { thread_id: 'both-id', repo: '#all', subject: 'Literal #all thread', created_at: NOW - 5 }),
+    ],
+    has_more: false,
+  });
+  await show(answer([
+    message('both-shell', { thread_id: 'both-id', repo: 'org/shell', subject: 'Shell repo thread', created_at: NOW - 1 }),
+  ]), { overview: literalOverview, repo: 'org/shell', params: {} });
+  $('[data-saved-thread="both-id"]').click();
+  await tick();
+  expect(api.get).toHaveBeenCalledWith(
+    '/api/messages?thread_id=both-id&include_expired=true&preserve_root=true&limit=200',
+  );
+  expect($('[data-ambiguous-repos]')).toBeTruthy();
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
 });
