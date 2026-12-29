@@ -57,6 +57,7 @@ export interface BoardThread {
   all: BoardMessage[];
   replyCount: number;
   lastAt: number;
+  repo: string;
   channel: string;
   participants: string[];
   isBroadcast: boolean;
@@ -66,6 +67,7 @@ export interface BoardThread {
 export interface PinnedThreadMeta {
   id: string;
   subject: string;
+  repo?: string;
   channel: string;
   replyCount: number;
   lastAt: number;
@@ -391,6 +393,7 @@ export function groupThreads(messages: BoardMessage[], resolveRepo: (raw: string
       if (isBroadcastMessage(m)) isBroadcast = true;
     }
 
+    const resolvedRepo = displayRepoForChannel(String(root.repo || ''), resolveRepo);
     threads.push({
       id,
       root,
@@ -398,7 +401,8 @@ export function groupThreads(messages: BoardMessage[], resolveRepo: (raw: string
       all: sorted,
       replyCount: replies.length,
       lastAt,
-      channel: channelOfMessage(root, resolveRepo),
+      repo: resolvedRepo,
+      channel: resolvedRepo || (isBroadcastMessage(root) ? '#broadcasts' : '#all'),
       participants: [...participantsSet],
       isBroadcast,
       hasUrgent,
@@ -464,6 +468,7 @@ export function pinnedMetaOf(thread: BoardThread): PinnedThreadMeta {
   return {
     id: thread.id,
     subject,
+    repo: thread.repo,
     channel: thread.channel,
     replyCount: thread.replyCount,
     lastAt: thread.lastAt,
@@ -475,14 +480,57 @@ export function isSpecialChannel(channel: string | undefined): boolean {
   return clean === '#all' || clean === '#broadcasts';
 }
 
+export function repoOfPin(
+  meta: Pick<PinnedThreadMeta, 'repo' | 'channel'>,
+  resolveRepo: (raw: string) => string = (r) => r,
+): string {
+  // Explicit repo (including empty string '') keeps repository identity strictly
+  // separate from synthetic channels even if a repo or alias is named '#all' / '#broadcasts'.
+  if (typeof meta.repo === 'string') {
+    const cleanRepo = meta.repo.trim();
+    if (!cleanRepo) return '';
+    return displayRepoForChannel(cleanRepo, resolveRepo);
+  }
+  // Legacy pin without explicit repo: resolve known aliases BEFORE interpreting
+  // reserved synthetic channel names.
+  const cleanChan = String(meta.channel || '').trim();
+  if (!cleanChan) return '';
+  const resolved = String(resolveRepo(cleanChan) || '').trim();
+  if (resolved && resolved.toLowerCase() !== cleanChan.toLowerCase()) {
+    return resolved;
+  }
+  return isSpecialChannel(cleanChan) ? '' : cleanChan;
+}
+
+export function repoThreadKey(
+  id: string,
+  repo = '',
+  resolveRepo: (raw: string) => string = (r) => r,
+): string {
+  const clean = String(repo || '').trim();
+  const repoKey = clean ? threadKeyOf(resolveRepo(clean)) : '';
+  return `${repoKey}\0${threadKeyOf(id)}`;
+}
+
 export function savedThreadKey(
   id: string,
   repoOrChannel = '',
   resolveRepo: (raw: string) => string = (r) => r,
 ): string {
   const clean = String(repoOrChannel || '').trim();
-  const repo = clean && !isSpecialChannel(clean) ? threadKeyOf(resolveRepo(clean)) : '';
+  if (!clean) return `\0${threadKeyOf(id)}`;
+  const resolved = threadKeyOf(resolveRepo(clean));
+  const repo = resolved !== clean.toLowerCase()
+    ? resolved
+    : (isSpecialChannel(clean) ? '' : resolved);
   return `${repo}\0${threadKeyOf(id)}`;
+}
+
+export function pinCanonicalKey(
+  meta: Pick<PinnedThreadMeta, 'id' | 'repo' | 'channel'>,
+  resolveRepo: (raw: string) => string = (r) => r,
+): string {
+  return repoThreadKey(meta.id, repoOfPin(meta, resolveRepo), resolveRepo);
 }
 
 export function sortPinnedThreads(
@@ -617,6 +665,20 @@ export function savePinnedEntries(ids: string[], meta: Record<string, PinnedThre
 
 export function loadPinnedMap(): Map<string, PinnedThreadMeta> {
   const map = new Map<string, PinnedThreadMeta>();
+  const put = (key: string, next: PinnedThreadMeta) => {
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, next);
+      return;
+    }
+    map.set(key, {
+      ...prev,
+      ...next,
+      replyCount: Math.max(prev.replyCount, next.replyCount),
+      lastAt: Math.max(prev.lastAt, next.lastAt),
+      subject: prev.subject || next.subject,
+    });
+  };
   try {
     const raw = localStorage.getItem(PINNED_STORAGE_KEY);
     if (!raw) return map;
@@ -626,23 +688,31 @@ export function loadPinnedMap(): Map<string, PinnedThreadMeta> {
       if (typeof entry === 'string') {
         const id = entry.trim();
         if (!id) continue;
-        const key = savedThreadKey(id, '');
-        if (!map.has(key)) map.set(key, { id, subject: id, channel: '#all', replyCount: 0, lastAt: 0 });
+        // Preserve string-only legacy entries distinctly until live feed / overview resolution runs.
+        const key = `legacy_id:\0${threadKeyOf(id)}`;
+        put(key, { id, subject: id, channel: '#all', replyCount: 0, lastAt: 0 });
       } else if (entry && typeof entry === 'object' && typeof (entry as PinnedThreadMeta).id === 'string') {
         const m = entry as PinnedThreadMeta;
         const id = m.id.trim();
         if (!id) continue;
         const channel = String(m.channel || '#all');
-        const key = savedThreadKey(id, channel);
-        if (!map.has(key)) {
-          map.set(key, {
-            id,
-            subject: String(m.subject || id),
-            channel,
-            replyCount: Number.isFinite(Number(m.replyCount)) ? Number(m.replyCount) : 0,
-            lastAt: Number.isFinite(Number(m.lastAt)) ? Number(m.lastAt) : 0,
-          });
-        }
+        const hasExplicitRepo = typeof m.repo === 'string';
+        const repo = hasExplicitRepo ? m.repo!.trim() : undefined;
+        // Keep explicit repo pins and legacy channel-only pins (including '#all' vs '#broadcasts')
+        // distinct at the storage boundary so ambiguous entries are not discarded before overview
+        // aliases are loaded and resolved.
+        const key = hasExplicitRepo
+          ? `repo:${threadKeyOf(repo)}\0${threadKeyOf(id)}`
+          : `legacy_chan:${threadKeyOf(channel)}\0${threadKeyOf(id)}`;
+        const meta: PinnedThreadMeta = {
+          id,
+          subject: String(m.subject || id),
+          channel,
+          replyCount: Number.isFinite(Number(m.replyCount)) ? Number(m.replyCount) : 0,
+          lastAt: Number.isFinite(Number(m.lastAt)) ? Number(m.lastAt) : 0,
+        };
+        if (hasExplicitRepo) meta.repo = repo;
+        put(key, meta);
       }
     }
   } catch {

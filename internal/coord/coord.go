@@ -1880,25 +1880,25 @@ type messageOrderKey struct {
 	id        string
 }
 
-func filterBoundedCandidatesBySelector(
+func filterIDSetBySelector(
 	ctx context.Context,
 	view *collections.CollectionReadView,
-	cur map[string][]byte,
+	cur map[string]string,
 	sel messageIndexSelector,
-) (map[string][]byte, bool, error) {
+) (map[string]string, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
 	if len(cur) == 0 {
 		return cur, true, nil
 	}
-	keep := make(map[string][]byte, len(cur))
+	keep := make(map[string]string, len(cur))
 	matchID := func(id []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if orig, ok := cur[string(id)]; ok {
-			keep[string(orig)] = orig
+			keep[orig] = orig
 			if len(keep) == len(cur) {
 				return errAllCandidatesMatched
 			}
@@ -1934,6 +1934,93 @@ func filterBoundedCandidatesBySelector(
 	return keep, true, nil
 }
 
+func filterIDSetByCreatedAt(
+	ctx context.Context,
+	view *collections.CollectionReadView,
+	cur map[string]string,
+	lower collections.IndexRangeBound,
+) (map[string]string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if len(cur) == 0 || lower.Unbounded {
+		return cur, true, nil
+	}
+	keep := make(map[string]string, len(cur))
+	scanOpts := collections.IndexRangeOptions{
+		Lower:     lower,
+		Upper:     collections.IndexRangeBound{Unbounded: true},
+		BorrowIDs: true,
+	}
+	_, err := view.VisitIndexRangeIDs("created_at", scanOpts, func(id []byte) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if orig, ok := cur[string(id)]; ok {
+			keep[orig] = orig
+			if len(keep) == len(cur) {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+	if err != nil {
+		if errors.Is(err, collections.ErrIndexNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	return keep, true, nil
+}
+
+func collectSelectorIDSet(
+	ctx context.Context,
+	view *collections.CollectionReadView,
+	sel messageIndexSelector,
+) (map[string]string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	set := make(map[string]string, 64)
+	addID := func(id []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if len(id) == 0 {
+			return nil
+		}
+		if _, dup := set[string(id)]; dup {
+			return nil
+		}
+		k := string(id)
+		set[k] = k
+		return nil
+	}
+	for _, seed := range sel.seedIDs {
+		if err := addID(seed); err != nil {
+			return nil, false, err
+		}
+	}
+	for _, lk := range sel.lookups {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		if err := view.VisitIndexValueIDs(lk.index, lk.value, addID); err != nil {
+			if errors.Is(err, collections.ErrIndexNotFound) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	return set, true, nil
+}
+
 func streamThreadSelectorOnReadView(
 	ctx context.Context,
 	view *collections.CollectionReadView,
@@ -1942,9 +2029,6 @@ func streamThreadSelectorOnReadView(
 	preserveRootID string,
 	readAndMatch func([]byte) (MessageRecord, bool, error),
 ) (MessageListPage, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return MessageListPage{}, true, err
-	}
 	seedSeen := make(map[string]struct{}, len(sel.seedIDs))
 	visitThreadIDs := func(fn func([]byte) error) error {
 		for _, seed := range sel.seedIDs {
@@ -1979,6 +2063,42 @@ func streamThreadSelectorOnReadView(
 			}
 		}
 		return ctx.Err()
+	}
+	return streamMessageIDsOnReadView(ctx, visitThreadIDs, offset, limit, preserveRootID, readAndMatch)
+}
+
+func streamIDSetOnReadView(
+	ctx context.Context,
+	allowed map[string]string,
+	offset, limit int,
+	preserveRootID string,
+	readAndMatch func([]byte) (MessageRecord, bool, error),
+) (MessageListPage, error) {
+	var idBuf []byte
+	page, _, err := streamMessageIDsOnReadView(ctx, func(fn func([]byte) error) error {
+		for id := range allowed {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			idBuf = append(idBuf[:0], id...)
+			if err := fn(idBuf); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}, offset, limit, preserveRootID, readAndMatch)
+	return page, err
+}
+
+func streamMessageIDsOnReadView(
+	ctx context.Context,
+	visitThreadIDs func(func([]byte) error) error,
+	offset, limit int,
+	preserveRootID string,
+	readAndMatch func([]byte) (MessageRecord, bool, error),
+) (MessageListPage, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return MessageListPage{}, true, err
 	}
 
 	var (
@@ -2356,8 +2476,9 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 
 	// 1. Selective bounded secondary-index fast path (e.g. thread_lower, from_lower, repo_lower).
 	// Once a selector fits within maxCandidates, intersect every remaining applicable
-	// indexed selector on the pinned view BEFORE fetching rows so excluded rows are
-	// never read and cannot surface row-read errors.
+	// indexed selector AND the pinned created_at time window (when bounded) BEFORE
+	// fetching rows so out-of-scope or out-of-window rows are never read and cannot
+	// surface row-read errors.
 	maxCandidates := defaultMaxDirectIndexedCandidates
 	if s.testMaxIndexedCandidates > 0 {
 		maxCandidates = s.testMaxIndexedCandidates
@@ -2377,16 +2498,17 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 			continue
 		}
 		usedIndexes := append([]string(nil), sel.indexes...)
-		if len(ids) > 0 && len(selectors) > 1 {
-			cur := make(map[string][]byte, len(ids))
+		if len(ids) > 0 && (len(selectors) > 1 || (hasCreatedAtIdx && !lower.Unbounded)) {
+			cur := make(map[string]string, len(ids))
 			for _, id := range ids {
-				cur[string(id)] = id
+				k := string(id)
+				cur[k] = k
 			}
 			for j, other := range selectors {
 				if j == i {
 					continue
 				}
-				filtered, ok, fErr := filterBoundedCandidatesBySelector(ctx, view, cur, other)
+				filtered, ok, fErr := filterIDSetBySelector(ctx, view, cur, other)
 				if fErr != nil {
 					if strictErrors || ctx.Err() != nil {
 						return MessageListPage{}, append(usedIndexes, other.indexes...), true, fErr
@@ -2402,9 +2524,20 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 					break
 				}
 			}
+			if len(cur) > 0 && hasCreatedAtIdx && !lower.Unbounded {
+				filtered, ok, fErr := filterIDSetByCreatedAt(ctx, view, cur, lower)
+				if fErr != nil {
+					if strictErrors || ctx.Err() != nil {
+						return MessageListPage{}, append(usedIndexes, "created_at"), true, fErr
+					}
+				} else if ok {
+					cur = filtered
+					usedIndexes = append(usedIndexes, "created_at")
+				}
+			}
 			ids = ids[:0]
-			for _, id := range cur {
-				ids = append(ids, id)
+			for id := range cur {
+				ids = append(ids, []byte(id))
 			}
 		}
 		matched := make([]MessageRecord, 0, len(ids))
@@ -2421,13 +2554,74 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 		return page, usedIndexes, true, pErr
 	}
 
-	// 1b. Thread-scoped streaming fallback when a thread exceeds maxCandidates and
-	// no narrower selector fit, keeping cost proportional to the thread rather than
-	// scanning unrelated archive traffic via created_at.
-	if len(selectors) > 0 && len(selectors[0].indexes) == 1 && selectors[0].indexes[0] == "thread_lower" {
-		page, ok, tErr := streamThreadSelectorOnReadView(ctx, view, selectors[0], offset, limit, preserveRootID, readAndMatch)
-		if ok {
-			return page, selectors[0].indexes, true, tErr
+	// 1b. Oversized-selector pre-filtering and thread-scoped streaming fallback.
+	// - For a sole oversized thread selector with no bounded time window, stream
+	//   thread_lower directly without scanning unrelated archive traffic.
+	// - Otherwise, when selectors exist, intersect all applicable selectors via
+	//   index-only scans on the pinned view BEFORE reading any documents so
+	//   unreadable rows outside the requested repository/thread/sender never fail
+	//   the page. If an oversized thread query has no bounded time window, stream
+	//   the pre-intersected thread IDs directly; when a time window IS active,
+	//   stream created_at >= lower filtered by the allowlist so out-of-window rows
+	//   are also excluded before readAndMatch.
+	hasThreadFirst := len(selectors) > 0 && len(selectors[0].indexes) == 1 && selectors[0].indexes[0] == "thread_lower"
+	var (
+		allowed     map[string]string
+		usedIndexes []string
+	)
+	if len(selectors) > 0 {
+		if hasThreadFirst && len(selectors) == 1 && (lower.Unbounded || !hasCreatedAtIdx) {
+			page, ok, tErr := streamThreadSelectorOnReadView(ctx, view, selectors[0], offset, limit, preserveRootID, readAndMatch)
+			if ok {
+				return page, selectors[0].indexes, true, tErr
+			}
+		}
+
+		seeded := false
+		threadSeeded := false
+		for idx, sel := range selectors {
+			if !seeded {
+				set, ok, cErr := collectSelectorIDSet(ctx, view, sel)
+				if cErr != nil {
+					if strictErrors || ctx.Err() != nil {
+						return MessageListPage{}, sel.indexes, true, cErr
+					}
+					continue
+				}
+				if !ok {
+					continue
+				}
+				allowed = set
+				usedIndexes = append(usedIndexes, sel.indexes...)
+				seeded = true
+				if idx == 0 && hasThreadFirst {
+					threadSeeded = true
+				}
+				if len(allowed) == 0 {
+					return MessageListPage{Total: 0, Offset: offset, Limit: limit}, usedIndexes, true, nil
+				}
+				continue
+			}
+			filtered, ok, fErr := filterIDSetBySelector(ctx, view, allowed, sel)
+			if fErr != nil {
+				if strictErrors || ctx.Err() != nil {
+					return MessageListPage{}, append(usedIndexes, sel.indexes...), true, fErr
+				}
+				continue
+			}
+			if !ok {
+				continue
+			}
+			allowed = filtered
+			usedIndexes = append(usedIndexes, sel.indexes...)
+			if len(allowed) == 0 {
+				return MessageListPage{Total: 0, Offset: offset, Limit: limit}, usedIndexes, true, nil
+			}
+		}
+
+		if threadSeeded && (lower.Unbounded || !hasCreatedAtIdx) {
+			page, tErr := streamIDSetOnReadView(ctx, allowed, offset, limit, preserveRootID, readAndMatch)
+			return page, usedIndexes, true, tErr
 		}
 	}
 
@@ -2436,6 +2630,7 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 	}
 
 	// 2. Bounded O(limit) created_at index streaming on the same pinned snapshot.
+	usedIndexes = append(usedIndexes, "created_at")
 	scanOpts := collections.IndexRangeOptions{
 		Lower:     lower,
 		Upper:     collections.IndexRangeBound{Unbounded: true},
@@ -2451,39 +2646,51 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 		rootRec      MessageRecord
 		hasRoot      bool
 		nonRootTotal int
+		seenAllowed  int
 	)
 	if _, err := view.VisitIndexRangeIDs("created_at", scanOpts, func(id []byte) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if allowed != nil {
+			if _, ok := allowed[string(id)]; !ok {
+				return true, nil
+			}
+			seenAllowed++
+		}
 		rec, ok, rErr := readAndMatch(id)
 		if rErr != nil {
 			return false, rErr
 		}
-		if !ok {
-			return true, nil
-		}
-		if preserveRootID != "" && strings.ToLower(strings.TrimSpace(rec.ID)) == preserveRootID {
-			if hasRoot {
+		if ok {
+			if preserveRootID != "" && strings.ToLower(strings.TrimSpace(rec.ID)) == preserveRootID {
+				if hasRoot {
+					if len(ring) > 0 {
+						ring[nonRootTotal%len(ring)] = rootRec
+					}
+					nonRootTotal++
+				}
+				rootRec = rec
+				hasRoot = true
+			} else {
 				if len(ring) > 0 {
-					ring[nonRootTotal%len(ring)] = rootRec
+					ring[nonRootTotal%len(ring)] = rec
 				}
 				nonRootTotal++
 			}
-			rootRec = rec
-			hasRoot = true
-			return true, nil
 		}
-		if len(ring) > 0 {
-			ring[nonRootTotal%len(ring)] = rec
+		if allowed != nil && seenAllowed >= len(allowed) {
+			return false, nil
 		}
-		nonRootTotal++
 		return true, nil
 	}); err != nil {
 		if errors.Is(err, collections.ErrIndexNotFound) {
 			return MessageListPage{}, nil, false, nil
 		}
-		return MessageListPage{}, []string{"created_at"}, true, err
+		return MessageListPage{}, usedIndexes, true, err
 	}
 	if err := ctx.Err(); err != nil {
-		return MessageListPage{}, []string{"created_at"}, true, err
+		return MessageListPage{}, usedIndexes, true, err
 	}
 
 	total := nonRootTotal
@@ -2491,11 +2698,11 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 		total++
 	}
 	if total == 0 || offset >= total {
-		return MessageListPage{Total: total, Offset: offset, Limit: limit}, []string{"created_at"}, true, nil
+		return MessageListPage{Total: total, Offset: offset, Limit: limit}, usedIndexes, true, nil
 	}
 	if offset == 0 {
 		if limit <= 0 {
-			return MessageListPage{Total: total, Offset: 0, Limit: limit, HasMore: total > 0}, []string{"created_at"}, true, nil
+			return MessageListPage{Total: total, Offset: 0, Limit: limit, HasMore: total > 0}, usedIndexes, true, nil
 		}
 		pageCap := min(total, limit)
 		page := make([]MessageRecord, 0, pageCap)
@@ -2509,7 +2716,7 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 			page = append(page, ring[(nonRootTotal-1-i)%len(ring)])
 		}
 		if err := ctx.Err(); err != nil {
-			return MessageListPage{}, []string{"created_at"}, true, err
+			return MessageListPage{}, usedIndexes, true, err
 		}
 		return MessageListPage{
 			Messages: page,
@@ -2517,13 +2724,13 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 			Offset:   0,
 			Limit:    limit,
 			HasMore:  len(page) < total,
-		}, []string{"created_at"}, true, nil
+		}, usedIndexes, true, nil
 	}
 	if s.testAfterCreatedAtCountHook != nil {
 		s.testAfterCreatedAtCountHook()
 	}
 	if err := ctx.Err(); err != nil {
-		return MessageListPage{}, []string{"created_at"}, true, err
+		return MessageListPage{}, usedIndexes, true, err
 	}
 
 	nonRootOffset := offset
@@ -2534,27 +2741,39 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 	wantStart := max(0, wantEnd-limit)
 	page := make([]MessageRecord, 0, wantEnd-wantStart)
 	seen := 0
+	seenAllowed = 0
 	if _, err := view.VisitIndexRangeIDs("created_at", scanOpts, func(id []byte) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if allowed != nil {
+			if _, ok := allowed[string(id)]; !ok {
+				return true, nil
+			}
+			seenAllowed++
+		}
 		rec, ok, rErr := readAndMatch(id)
 		if rErr != nil {
 			return false, rErr
 		}
-		if !ok {
-			return true, nil
+		if ok && !(hasRoot && rec.ID == rootRec.ID) {
+			if seen >= wantStart && seen < wantEnd {
+				page = append(page, rec)
+			}
+			seen++
+			if seen >= wantEnd {
+				return false, nil
+			}
 		}
-		if hasRoot && rec.ID == rootRec.ID {
-			return true, nil
+		if allowed != nil && seenAllowed >= len(allowed) {
+			return false, nil
 		}
-		if seen >= wantStart && seen < wantEnd {
-			page = append(page, rec)
-		}
-		seen++
-		return seen < wantEnd, nil
+		return true, nil
 	}); err != nil {
-		return MessageListPage{}, []string{"created_at"}, true, err
+		return MessageListPage{}, usedIndexes, true, err
 	}
 	if err := ctx.Err(); err != nil {
-		return MessageListPage{}, []string{"created_at"}, true, err
+		return MessageListPage{}, usedIndexes, true, err
 	}
 	slices.Reverse(page)
 	return MessageListPage{
@@ -2563,7 +2782,7 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 		Offset:   offset,
 		Limit:    limit,
 		HasMore:  offset+len(page) < total,
-	}, []string{"created_at"}, true, nil
+	}, usedIndexes, true, nil
 }
 
 // ListMessages returns recent messages across all agents for dashboard / owner inspection.

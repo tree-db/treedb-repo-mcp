@@ -1754,7 +1754,8 @@ func TestListMessagesPage_SelectiveThreadIndexAndCapFallback(t *testing.T) {
 		t.Fatalf("large-thread p1 = %+v (cap=%d), want [r3 r2 r1] total=6 hasMore=false cap<=3", f1, cap(f1.Messages))
 	}
 
-	// 3. Broad non-thread selector exceeding maxCandidates falls back to bounded O(limit) created_at streaming.
+	// 3. Broad non-thread selector exceeding maxCandidates uses an index-only
+	// allowlist + bounded O(limit) created_at streaming so unrelated rows are never read.
 	reads = 0
 	broad0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
 		Sender:         "noise-agent",
@@ -1762,8 +1763,8 @@ func TestListMessagesPage_SelectiveThreadIndexAndCapFallback(t *testing.T) {
 		Offset:         0,
 		Limit:          3,
 	})
-	if reads != 46 {
-		t.Fatalf("broad-sender fallback offset=0 performed %d reads, want 46 (single-pass created_at ring)", reads)
+	if reads != 40 {
+		t.Fatalf("broad-sender fallback offset=0 performed %d reads, want 40 (allowlist-scoped created_at ring)", reads)
 	}
 	if broad0.Total != 40 || !broad0.HasMore || len(broad0.Messages) != 3 || cap(broad0.Messages) > 3 {
 		t.Fatalf("broad-sender fallback page = %+v (cap=%d), want total=40 hasMore=true len=3 cap<=3", broad0, cap(broad0.Messages))
@@ -1824,5 +1825,223 @@ func TestListMessagesPage_IntersectsIndexedSelectorsBeforeRowRead(t *testing.T) 
 	})
 	if pg.Total != 1 || len(pg.Messages) != 1 || pg.Messages[0].ID != mAlpha.ID {
 		t.Fatalf("intersected page = %+v, want [%s]", pg, mAlpha.ID)
+	}
+}
+
+func TestListMessagesPage_AppliesTimeWindowBeforeReadingIndexedCandidates(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+
+	sendAt := func(sec int, from, thread, subject string) MessageRecord {
+		svc.SetNowFunc(func() time.Time { return base.Add(time.Duration(sec) * time.Second) })
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: from,
+			ToAgentID:   "bob",
+			Repo:        "tree-db/alpha",
+			ThreadID:    thread,
+			Subject:     subject,
+			Body:        subject + "-body",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage %s: %v", subject, err)
+		}
+		return rec
+	}
+
+	// Unreadable row just 1 second BEFORE SinceUnix (base + 11s).
+	oldCorrupt := sendAt(10, "alice", "t-window", "too-old")
+	atBound := sendAt(11, "alice", "t-window", "exact-bound")
+	m2 := sendAt(12, "alice", "t-window", "in-window-2")
+	m3 := sendAt(13, "alice", "t-window", "in-window-3")
+	m4 := sendAt(14, "alice", "t-window", "in-window-4")
+	// Unrelated archive row inside the window to ensure unrelated rows are skipped too.
+	_ = sendAt(15, "noise", "other-thread", "noise")
+	svc.SetNowFunc(func() time.Time { return base.Add(30 * time.Second) })
+
+	simErr := errors.New("corrupt out-of-window row")
+	svc.testReadMessageErr = func(id []byte) error {
+		if string(id) == oldCorrupt.ID {
+			return simErr
+		}
+		return nil
+	}
+	defer func() {
+		svc.testReadMessageErr = nil
+		svc.testMaxIndexedCandidates = 0
+	}()
+
+	since := base.Add(11 * time.Second).Unix()
+	wantIDs := []string{m4.ID, m3.ID, m2.ID, atBound.ID}
+
+	// 1. Bounded selective sender path excludes oldCorrupt before fetch and keeps exact lower bound.
+	pgSender := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Sender:         "alice",
+		SinceUnix:      since,
+		IncludeExpired: true,
+		Limit:          10,
+	})
+	if pgSender.Total != 4 || len(pgSender.Messages) != 4 {
+		t.Fatalf("bounded sender page = %+v, want 4 in-window rows", pgSender)
+	}
+	for i, want := range wantIDs {
+		if pgSender.Messages[i].ID != want {
+			t.Fatalf("bounded sender[%d] = %s, want %s", i, pgSender.Messages[i].ID, want)
+		}
+	}
+
+	// 2. Bounded selective thread path excludes oldCorrupt before fetch and keeps exact lower bound.
+	pgThread := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		ThreadID:       "t-window",
+		SinceUnix:      since,
+		IncludeExpired: true,
+		Limit:          10,
+	})
+	if pgThread.Total != 4 || len(pgThread.Messages) != 4 || pgThread.Messages[3].ID != atBound.ID {
+		t.Fatalf("bounded thread page = %+v, want 4 in-window rows ending with %s", pgThread, atBound.ID)
+	}
+
+	// 3. Oversized-thread fallback (forced cap = 2) ALSO excludes oldCorrupt before fetch across offset=0 and offset=2.
+	svc.testMaxIndexedCandidates = 2
+	pgOver0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		ThreadID:       "t-window",
+		SinceUnix:      since,
+		IncludeExpired: true,
+		Offset:         0,
+		Limit:          2,
+	})
+	if pgOver0.Total != 4 || !pgOver0.HasMore || len(pgOver0.Messages) != 2 ||
+		pgOver0.Messages[0].ID != m4.ID || pgOver0.Messages[1].ID != m3.ID {
+		t.Fatalf("oversized thread offset=0 = %+v, want [%s %s] total=4", pgOver0, m4.ID, m3.ID)
+	}
+	pgOver1 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		ThreadID:       "t-window",
+		SinceUnix:      since,
+		IncludeExpired: true,
+		Offset:         2,
+		Limit:          2,
+	})
+	if pgOver1.Total != 4 || pgOver1.HasMore || len(pgOver1.Messages) != 2 ||
+		pgOver1.Messages[0].ID != m2.ID || pgOver1.Messages[1].ID != atBound.ID {
+		t.Fatalf("oversized thread offset=2 = %+v, want [%s %s] total=4", pgOver1, m2.ID, atBound.ID)
+	}
+}
+
+func TestListMessagesPage_ScopesBroadRepoAndOversizedThreadFallbacksBeforeRowRead(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	svc.SetRepoCanonicalizer(func(raw string) string {
+		if strings.EqualFold(strings.TrimSpace(raw), "legacy/alpha") {
+			return "tree-db/alpha"
+		}
+		return raw
+	})
+	svc.SetRepoAliasesResolver(func(raw string) []string {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "tree-db/alpha", "legacy/alpha":
+			return []string{"tree-db/alpha", "legacy/alpha"}
+		default:
+			return nil
+		}
+	})
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	send := func(sec int, repo, thread, subject string) MessageRecord {
+		svc.SetNowFunc(func() time.Time { return base.Add(time.Duration(sec) * time.Second) })
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice",
+			ToAgentID:   "bob",
+			Repo:        repo,
+			ThreadID:    thread,
+			Subject:     subject,
+			Body:        subject + "-body",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage %s: %v", subject, err)
+		}
+		return rec
+	}
+
+	// Alias-expanded repo rows (exceeding forced candidate cap = 2).
+	a1 := send(10, "legacy/alpha", "shared-thread", "alpha-old-thread")
+	a2 := send(12, "tree-db/alpha", "shared-thread", "alpha-new-thread")
+	a3 := send(13, "legacy/alpha", "other-alpha-thread", "alpha-other-1")
+	a4 := send(14, "tree-db/alpha", "other-alpha-thread", "alpha-other-2")
+	// Unrelated repository rows (both inside shared-thread and outside it) — both corrupt!
+	corruptBetaThread := send(15, "tree-db/beta", "shared-thread", "beta-corrupt-thread")
+	corruptBetaOther := send(16, "tree-db/beta", "beta-only", "beta-corrupt-other")
+	svc.SetNowFunc(func() time.Time { return base.Add(30 * time.Second) })
+
+	simErr := errors.New("corrupt unrelated repo row")
+	svc.testReadMessageErr = func(id []byte) error {
+		switch string(id) {
+		case corruptBetaThread.ID, corruptBetaOther.ID:
+			return simErr
+		}
+		return nil
+	}
+	svc.testMaxIndexedCandidates = 2
+	defer func() {
+		svc.testReadMessageErr = nil
+		svc.testMaxIndexedCandidates = 0
+	}()
+
+	// 1. Broad alias-expanded repo filter exceeding cap must skip unrelated beta rows before fetch (offset=0 and offset=2).
+	pgRepo0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Repo:           "tree-db/alpha",
+		IncludeExpired: true,
+		Offset:         0,
+		Limit:          2,
+	})
+	if pgRepo0.Total != 4 || !pgRepo0.HasMore || len(pgRepo0.Messages) != 2 ||
+		pgRepo0.Messages[0].ID != a4.ID || pgRepo0.Messages[1].ID != a3.ID {
+		t.Fatalf("broad repo offset=0 = %+v, want [%s %s] total=4", pgRepo0, a4.ID, a3.ID)
+	}
+	pgRepo1 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Repo:           "tree-db/alpha",
+		IncludeExpired: true,
+		Offset:         2,
+		Limit:          2,
+	})
+	if pgRepo1.Total != 4 || pgRepo1.HasMore || len(pgRepo1.Messages) != 2 ||
+		pgRepo1.Messages[0].ID != a2.ID || pgRepo1.Messages[1].ID != a1.ID {
+		t.Fatalf("broad repo offset=2 = %+v, want [%s %s] total=4", pgRepo1, a2.ID, a1.ID)
+	}
+
+	// 2. Oversized thread (3 rows > cap=2) + repo filter with unbounded time skips corrupt beta row in shared-thread.
+	pgThreadUnbounded := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		ThreadID:       "shared-thread",
+		Repo:           "tree-db/alpha",
+		IncludeExpired: true,
+		Offset:         0,
+		Limit:          5,
+	})
+	if pgThreadUnbounded.Total != 2 || pgThreadUnbounded.HasMore || len(pgThreadUnbounded.Messages) != 2 ||
+		pgThreadUnbounded.Messages[0].ID != a2.ID || pgThreadUnbounded.Messages[1].ID != a1.ID {
+		t.Fatalf("oversized thread+repo unbounded = %+v, want [%s %s] total=2", pgThreadUnbounded, a2.ID, a1.ID)
+	}
+
+	// 3. Oversized thread + repo filter + SinceUnix excludes both corrupt beta rows and out-of-window alpha row.
+	svc.testReadMessageErr = func(id []byte) error {
+		switch string(id) {
+		case corruptBetaThread.ID, corruptBetaOther.ID, a1.ID:
+			return simErr
+		}
+		return nil
+	}
+	pgThreadBounded := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		ThreadID:       "shared-thread",
+		Repo:           "tree-db/alpha",
+		SinceUnix:      base.Add(12 * time.Second).Unix(),
+		IncludeExpired: true,
+		Limit:          5,
+	})
+	if pgThreadBounded.Total != 1 || pgThreadBounded.HasMore || len(pgThreadBounded.Messages) != 1 ||
+		pgThreadBounded.Messages[0].ID != a2.ID {
+		t.Fatalf("oversized thread+repo bounded = %+v, want [%s] total=1", pgThreadBounded, a2.ID)
 	}
 }

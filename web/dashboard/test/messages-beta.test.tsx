@@ -813,3 +813,75 @@ test('distinguishes #-prefixed repository aliases from special channels when pin
   expect($('[data-pin-thread="hash-root"]').getAttribute('aria-pressed')).toBe('true');
   expect($('#msgBetaThread button[aria-pressed]').getAttribute('aria-pressed')).toBe('true');
 });
+
+test('resolves #all and #broadcasts repository aliases before synthetic channels across cards, openThread, and storage boundary', async () => {
+  const overview = {
+    repos_list: [{
+      name: 'org/special',
+      github_repo: 'org/special',
+      aliases: ['#all'],
+      lookup_keys: ['org/special', '#all'],
+    }],
+  };
+  const specialMsg = message('t-hash-all', {
+    repo: '#all',
+    subject: 'Alias named #all',
+    body: 'Body text',
+    created_at: NOW - 15,
+  });
+
+  // 1. Feed card and openThread resolve '#all' alias to 'org/special' before treating it as synthetic.
+  api.get.mockClear();
+  api.get.mockResolvedValue({ messages: [specialMsg] });
+  await show(answer([specialMsg]), { overview, repo: '', params: {} });
+
+  $('[data-pin-thread="t-hash-all"]').click();
+  await tick();
+  expect($('[data-pin-thread="t-hash-all"]').getAttribute('aria-pressed')).toBe('true');
+  expect($('[data-saved-thread="t-hash-all"]').textContent).toContain('org/special');
+
+  $('[data-open-thread="t-hash-all"]').click();
+  await tick();
+  expect(api.get).toHaveBeenCalledWith(
+    '/api/messages?thread_id=t-hash-all&repo=org%2Fspecial&include_expired=true&preserve_root=true&limit=200',
+  );
+  expect($('#msgBetaThread button[aria-pressed]').getAttribute('aria-pressed')).toBe('true');
+
+  // 2. Storage boundary preserves both legacy '#broadcasts' and legacy '#all' pins with the
+  // same thread ID until overview loads and resolves '#all' -> 'org/special'.
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([
+    { id: 'shared-id', subject: 'Broadcast entry', channel: '#broadcasts', replyCount: 2, lastAt: NOW - 20 },
+    { id: 'shared-id', subject: 'Alias #all entry', channel: '#all', replyCount: 5, lastAt: NOW - 10 },
+  ]));
+  page.mount(t.frame);
+  api.get.mockClear();
+
+  // First render before overview arrives: neither legacy entry is discarded.
+  await show(answer([]), { overview: undefined, repo: '', params: {} });
+  expect($$('[data-saved-thread="shared-id"]')).toHaveLength(2);
+
+  // Overview arrives with '#all' mapped to 'org/special': entries resolve into two separate pins.
+  await show(answer([]), { overview, repo: '', params: {} });
+  const savedButtons = $$('[data-saved-thread="shared-id"]');
+  expect(savedButtons).toHaveLength(2);
+  const texts = savedButtons.map((b) => b.textContent || '');
+  expect(texts.some((txt) => txt.includes('org/special') && txt.includes('5r'))).toBe(true);
+  expect(texts.some((txt) => txt.includes('#broadcasts') && txt.includes('2r'))).toBe(true);
+
+  // Clicking each saved pin fetches with its distinct repository scope.
+  api.get.mockClear();
+  const specialBtn = savedButtons.find((b) => (b.textContent || '').includes('org/special'))!;
+  const broadcastBtn = savedButtons.find((b) => (b.textContent || '').includes('#broadcasts'))!;
+  specialBtn.click();
+  await tick();
+  expect(api.get).toHaveBeenCalledWith(
+    '/api/messages?thread_id=shared-id&repo=org%2Fspecial&include_expired=true&preserve_root=true&limit=200',
+  );
+  api.get.mockClear();
+  broadcastBtn.click();
+  await tick();
+  expect(api.get).toHaveBeenCalledWith(
+    '/api/messages?thread_id=shared-id&include_expired=true&preserve_root=true&limit=200',
+  );
+});
