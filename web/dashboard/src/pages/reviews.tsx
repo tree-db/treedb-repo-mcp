@@ -1,6 +1,6 @@
 // Top-level Reviews history view with server-backed pagination, filters, and expandable detail drawer.
 import './reviews.css';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { ADMIN_DISABLED_TIP, adminAllowed, formatApiErr, githubSlug, isStandalone } from '../rules/repos-rules';
 import {
   type AutoReviewsResponse,
@@ -77,15 +77,62 @@ function pathOf(frame: Frame): string {
   });
 }
 
-async function load(frame: Frame, loading: Loading<Part<AutoReviewsResponse>>): Promise<Part<AutoReviewsResponse>> {
+type ReviewsPart = Part<AutoReviewsResponse> & {
+  facetKey?: string;
+  facetRollups?: ReviewRollup[];
+};
+
+function facetKeyOf(repoSlug: string, q: string, since: string): string {
+  return JSON.stringify([repoSlug, q.trim(), since]);
+}
+
+function facetPathOf(repoSlug: string, q: string, since: string): string {
+  const sp = new URLSearchParams({ limit: '1' });
+  if (repoSlug) sp.set('repo', repoSlug);
+  if (q.trim()) sp.set('q', q.trim());
+  if (since && since !== 'all') sp.set('since', since);
+  return `/api/auto-reviews?${sp}`;
+}
+
+async function load(frame: Frame, loading: Loading<ReviewsPart>): Promise<ReviewsPart> {
   if (isStandalone(frame)) return { path: '', data: {}, error: '' };
-  const path = pathOf(frame);
-  return readPart<AutoReviewsResponse>(
+  const f = readFilters(frame);
+  const repoSlug = slugOf(frame, f.repo);
+  const path = buildAutoReviewsPath({ ...f, repo: repoSlug });
+  const facetKey = facetKeyOf(repoSlug, f.q, f.since);
+  const prevFacet = loading.shown?.data?.facetKey === facetKey ? loading.shown.data.facetRollups : undefined;
+  const fetchMain = () => readPart<AutoReviewsResponse>(
     path,
     loading.shown?.data,
     async () => ({ data: await frame.api.get(path, { signal: loading.signal }) || {} }),
     formatApiErr,
   );
+  // Seed runner/model options from the main response when no runner/model filter is active;
+  // otherwise fetch the debounced, cancellable scope facet alongside every shell or panel refresh.
+  if (!f.runner && !f.model) {
+    const part = await fetchMain();
+    const fresh = part.error || part.data?.rollups_available === false
+      ? undefined
+      : part.data?.rollups?.by_runner_model;
+    return {
+      ...part,
+      facetKey,
+      facetRollups: Array.isArray(fresh) ? fresh : prevFacet,
+    };
+  }
+  const [part, facetRollups] = await Promise.all([
+    fetchMain(),
+    Promise.resolve(frame.api.get(facetPathOf(repoSlug, f.q, f.since), { signal: loading.signal }))
+      .then((res) => (res?.rollups_available !== false && Array.isArray(res?.rollups?.by_runner_model)
+        ? res.rollups.by_runner_model
+        : prevFacet))
+      .catch(() => prevFacet),
+  ]);
+  return {
+    ...part,
+    facetKey,
+    facetRollups,
+  };
 }
 
 function Standalone() {
@@ -111,7 +158,7 @@ function ReviewsContent({
   filters,
   onUpdate,
 }: {
-  part?: Part<AutoReviewsResponse>;
+  part?: ReviewsPart;
   admin: boolean;
   stale?: boolean;
   filters: FilterValues;
@@ -122,11 +169,6 @@ function ReviewsContent({
   const { act, again, busy } = useActs();
   const [expandedId, setExpandedId] = useState('');
   const [retryingId, setRetryingId] = useState('');
-  const [facetRev, setFacetRev] = useState(0);
-  const [facetRollups, setFacetRollups] = useState<{ key: string; rev: number; rollups: ReviewRollup[] } | null>(null);
-  const facetCacheRef = useRef<Map<string, { rev: number; rollups: ReviewRollup[] }>>(new Map());
-  const apiRef = useRef(frame.api);
-  apiRef.current = frame.api;
   const [open, setOpen] = useState(false);
   const [said, setSaid] = useState<Said | null>(null);
   const target = useRef<HTMLInputElement>(null);
@@ -160,49 +202,10 @@ function ReviewsContent({
   const data = part?.data || undefined;
   const items = data?.items || [];
   const pager = data ? reviewPagination(data, filters.offset, filters.limit) : null;
-  const hasRunnerModelFilter = Boolean(filters.runner || filters.model);
-  const facetKey = JSON.stringify([defaultSlug, filters.q.trim(), filters.since]);
-  useEffect(() => {
-    if (hasRunnerModelFilter) return;
-    if (!data || data.rollups_available === false) return;
-    const list = data.rollups?.by_runner_model;
-    if (!Array.isArray(list)) return;
-    const entry = { rev: facetRev, rollups: list };
-    facetCacheRef.current.set(facetKey, entry);
-    setFacetRollups({ key: facetKey, ...entry });
-  }, [hasRunnerModelFilter, data, facetKey, facetRev]);
-  useEffect(() => {
-    if (!hasRunnerModelFilter) return;
-    const cached = facetCacheRef.current.get(facetKey);
-    if (cached && cached.rev === facetRev) {
-      if (!facetRollups || facetRollups.key !== facetKey || facetRollups.rev !== cached.rev) {
-        setFacetRollups({ key: facetKey, ...cached });
-      }
-      return;
-    }
-    let cancelled = false;
-    const q = new URLSearchParams({ limit: '1' });
-    if (defaultSlug) q.set('repo', defaultSlug);
-    if (filters.q.trim()) q.set('q', filters.q.trim());
-    if (filters.since && filters.since !== 'all') q.set('since', filters.since);
-    Promise.resolve(apiRef.current.get(`/api/auto-reviews?${q}`))
-      .then((res) => {
-        if (cancelled) return;
-        if (res?.rollups_available === false) return;
-        const list = res?.rollups?.by_runner_model;
-        if (!Array.isArray(list)) return;
-        const entry = { rev: facetRev, rollups: list };
-        facetCacheRef.current.set(facetKey, entry);
-        setFacetRollups({ key: facetKey, ...entry });
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [hasRunnerModelFilter, defaultSlug, filters.q, filters.since, facetKey, facetRev]);
-  const cachedFacet = facetCacheRef.current.get(facetKey)?.rollups
-    || (facetRollups?.key === facetKey ? facetRollups.rollups : undefined);
-  const runnerOptionSource = hasRunnerModelFilter
-    ? (cachedFacet || (data?.rollups_available !== false ? data?.rollups?.by_runner_model : undefined))
-    : (data?.rollups_available !== false ? data?.rollups?.by_runner_model : cachedFacet);
+  const facetKey = facetKeyOf(defaultSlug, filters.q, filters.since);
+  const runnerOptionSource = part?.facetKey === facetKey && Array.isArray(part.facetRollups)
+    ? part.facetRollups
+    : (data?.rollups_available !== false ? data?.rollups?.by_runner_model : undefined);
   const runnerOptions = reviewRunnerModelOptions(runnerOptionSource, {
     runner: filters.runner,
     model: filters.model,
@@ -280,10 +283,7 @@ function ReviewsContent({
             type="button"
             className="btn btn-ghost btn-sm"
             data-action="refresh-reviews"
-            onClick={() => {
-              setFacetRev((n) => n + 1);
-              void again();
-            }}
+            onClick={() => void again()}
           >
             Refresh
           </button>
@@ -455,7 +455,7 @@ function ReviewsContent({
   );
 }
 
-function ReviewsPage({ loaded }: PageProps<Part<AutoReviewsResponse>>) {
+function ReviewsPage({ loaded }: PageProps<ReviewsPart>) {
   const frame = useFrame();
   const acts = useNewActs(async () => { await page.refresh(now); });
   if (isStandalone(frame)) return <Standalone />;
