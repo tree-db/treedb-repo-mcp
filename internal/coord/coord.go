@@ -1829,23 +1829,10 @@ func messageMatchesQuery(rec MessageRecord, queryLower string) bool {
 		strings.Contains(strings.ToLower(rec.Priority), queryLower)
 }
 
-func messageNewer(a, b MessageRecord) bool {
-	if a.CreatedAt != b.CreatedAt {
-		return a.CreatedAt > b.CreatedAt
-	}
-	return a.ID > b.ID
-}
-
-func sortMessagesNewestFirst(msgs []MessageRecord) {
-	sort.Slice(msgs, func(i, j int) bool {
-		return messageNewer(msgs[i], msgs[j])
-	})
-}
-
-// listMessagesExpiredIndexedLocked serves unfiltered or post-filtered
-// IncludeExpired queries using the created_at secondary index without
-// retaining the full message archive in memory. Caller must hold s.mu.RLock().
-func (s *Service) listMessagesExpiredIndexedLocked(
+// loadMessagesReversePageLocked reads one page from created_at-indexed message IDs
+// in reverse (newest-first) order, relying on TreeDB's native (created_at, id) key order.
+// Caller must hold s.mu.RLock().
+func (s *Service) loadMessagesReversePageLocked(
 	ids [][]byte,
 	offset, limit int,
 	hasPostFilter bool,
@@ -1855,15 +1842,8 @@ func (s *Service) listMessagesExpiredIndexedLocked(
 		return MessageListPage{}, false
 	}
 	if len(ids) == 0 {
-		return MessageListPage{
-			Messages: nil,
-			Total:    0,
-			Offset:   offset,
-			Limit:    limit,
-			HasMore:  false,
-		}, true
+		return MessageListPage{Total: 0, Offset: offset, Limit: limit}, true
 	}
-
 	reader, err := doccodec.NewReader(s.msgCol)
 	if err != nil {
 		return MessageListPage{}, false
@@ -1871,154 +1851,49 @@ func (s *Service) listMessagesExpiredIndexedLocked(
 	defer func() { _ = reader.Close() }()
 
 	var buf []byte
-	decodeAt := func(idx int) (MessageRecord, bool) {
-		raw, nextBuf, found, gErr := reader.GetIntoJSON(ids[idx], buf)
-		buf = nextBuf
-		if gErr != nil || !found || len(raw) == 0 {
-			return MessageRecord{}, false
-		}
-		var rec MessageRecord
-		if DecodeMessageRecord(raw, &rec) != nil {
-			return MessageRecord{}, false
-		}
-		return rec, true
-	}
-
-	// Fast path: truly unfiltered IncludeExpired paging decodes only the
-	// requested [offset, offset+limit) window plus any same-second boundary ties.
 	if !hasPostFilter {
 		n := len(ids)
 		if offset >= n {
-			return MessageListPage{
-				Messages: nil,
-				Total:    n,
-				Offset:   offset,
-				Limit:    limit,
-				HasMore:  false,
-			}, true
+			return MessageListPage{Total: n, Offset: offset, Limit: limit}, true
 		}
-		endRank := offset + limit
-		if endRank > n {
-			endRank = n
-		}
-		hi := n - 1 - offset
-		lo := n - endRank
-
-		if hiRec, ok := decodeAt(hi); ok {
-			hiTS := hiRec.CreatedAt
-			window := make([]MessageRecord, 0, (hi-lo+1)+4)
-			window = append(window, hiRec)
-
-			// Expand rightwards (newer-or-equal in ASC ids) to include all records
-			// tied at hiTS so (CreatedAt DESC, ID DESC) tie-breaking is exact.
-			expandedHi := hi
-			fastOK := true
-			for i := hi + 1; i < n; i++ {
-				rec, recOK := decodeAt(i)
-				if !recOK {
-					fastOK = false
-					break
-				}
-				if rec.CreatedAt != hiTS {
-					break
-				}
-				window = append(window, rec)
-				expandedHi = i
+		page := make([]MessageRecord, 0, min(n-offset, limit))
+		for i := n - 1 - offset; i >= 0 && len(page) < limit; i-- {
+			raw, nextBuf, found, gErr := reader.GetIntoJSON(ids[i], buf)
+			buf = nextBuf
+			if gErr != nil || !found || len(raw) == 0 {
+				continue
 			}
-
-			// Decode interior [lo .. hi-1] and expand leftwards across any loTS ties.
-			loTS := hiTS
-			if fastOK {
-				for i := hi - 1; i >= lo; i-- {
-					rec, recOK := decodeAt(i)
-					if !recOK {
-						fastOK = false
-						break
-					}
-					window = append(window, rec)
-					loTS = rec.CreatedAt
-				}
-			}
-			if fastOK {
-				for i := lo - 1; i >= 0; i-- {
-					rec, recOK := decodeAt(i)
-					if !recOK {
-						fastOK = false
-						break
-					}
-					if rec.CreatedAt != loTS {
-						break
-					}
-					window = append(window, rec)
-				}
-			}
-
-			if fastOK {
-				sortMessagesNewestFirst(window)
-				baseRank := n - 1 - expandedHi
-				start := offset - baseRank
-				end := start + limit
-				if end > len(window) {
-					end = len(window)
-				}
-				page := append([]MessageRecord(nil), window[start:end]...)
-				return MessageListPage{
-					Messages: page,
-					Total:    n,
-					Offset:   offset,
-					Limit:    limit,
-					HasMore:  offset+len(page) < n,
-				}, true
+			var rec MessageRecord
+			if DecodeMessageRecord(raw, &rec) == nil {
+				page = append(page, rec)
 			}
 		}
-		// If any index entry in the window was unreadable/corrupt, fall through to
-		// the streaming scan below so total and page remain exact.
+		return MessageListPage{
+			Messages: page,
+			Total:    n,
+			Offset:   offset,
+			Limit:    limit,
+			HasMore:  offset+len(page) < n,
+		}, true
 	}
 
-	// Filtered (or corrupt-entry fallback) streaming path: walk created_at DESC,
-	// buffering only a single same-second tie bucket and retaining only [offset, offset+limit).
-	var (
-		page       []MessageRecord
-		bucket     []MessageRecord
-		bucketTS   int64
-		haveBucket bool
-		total      int
-	)
-	flushBucket := func() {
-		if len(bucket) == 0 {
-			return
-		}
-		if len(bucket) > 1 {
-			sort.Slice(bucket, func(i, j int) bool {
-				return bucket[i].ID > bucket[j].ID
-			})
-		}
-		for _, m := range bucket {
-			if total >= offset && len(page) < limit {
-				page = append(page, m)
-			}
-			total++
-		}
-		bucket = bucket[:0]
-	}
-
+	var page []MessageRecord
+	total := 0
 	for i := len(ids) - 1; i >= 0; i-- {
-		rec, ok := decodeAt(i)
-		if !ok {
+		raw, nextBuf, found, gErr := reader.GetIntoJSON(ids[i], buf)
+		buf = nextBuf
+		if gErr != nil || !found || len(raw) == 0 {
 			continue
 		}
-		if !matches(rec) {
+		var rec MessageRecord
+		if DecodeMessageRecord(raw, &rec) != nil || !matches(rec) {
 			continue
 		}
-		if haveBucket && rec.CreatedAt != bucketTS {
-			flushBucket()
+		if total >= offset && len(page) < limit {
+			page = append(page, rec)
 		}
-		bucket = append(bucket, rec)
-		bucketTS = rec.CreatedAt
-		haveBucket = true
+		total++
 	}
-	flushBucket()
-
 	return MessageListPage{
 		Messages: page,
 		Total:    total,
@@ -2192,88 +2067,34 @@ func (s *Service) ListMessagesPage(_ context.Context, opts MessageListOptions) M
 		}
 	}
 
-	// Bounded-memory path for IncludeExpired without narrowing indexes:
-	// use the created_at secondary index directly (O(limit) decode when unfiltered,
-	// O(limit) retained memory when post-filtered) and never materialize the full archive.
-	if len(idSets) == 0 && opts.IncludeExpired && !(opts.PreserveRoot && threadLower != "") {
-		hasPostFilter := opts.ExcludeSessionPinned ||
-			opts.SinceUnix > 0 ||
-			agentLower != "" ||
-			senderLower != "" ||
-			participantLower != "" ||
-			opts.BroadcastOnly ||
-			len(repoKeys) > 0 ||
-			taskLower != "" ||
-			threadLower != "" ||
-			prioLower != "" ||
-			queryLower != ""
-		if !s.readOnly || collectionHasIndex(s.msgCol, "created_at") {
-			if ids, _, err := s.msgCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
-				Lower: collections.IndexRangeBound{Unbounded: true},
-				Upper: collections.IndexRangeBound{Unbounded: true},
-			}); err == nil {
-				s.stats.recordIndexed(ColAgentMessages, "created_at")
-				if page, ok := s.listMessagesExpiredIndexedLocked(ids, offset, limit, hasPostFilter, matches); ok {
-					s.mu.RUnlock()
-					return page
-				}
-			}
+	// Without narrowing indexes, page directly from TreeDB's created_at index
+	// in reverse (created_at DESC, id DESC) order to keep memory O(limit).
+	if len(idSets) == 0 && !(opts.PreserveRoot && threadLower != "") && (!s.readOnly || collectionHasIndex(s.msgCol, "created_at")) {
+		rangeOpts := collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Unbounded: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
 		}
-		// Fallback when created_at index is unavailable: filter inline during scan
-		// and retain at most offset+limit newest matches.
-		s.stats.recordFullScan()
-		keepCap := offset + limit
-		var kept []MessageRecord
-		total := 0
-		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
-			var rec MessageRecord
-			if DecodeMessageRecord(doc, &rec) != nil || !matches(rec) {
-				return nil
-			}
-			total++
-			if keepCap <= 0 {
-				return nil
-			}
-			if len(kept) < keepCap {
-				kept = append(kept, rec)
-				if len(kept) == keepCap {
-					sortMessagesNewestFirst(kept)
-				}
-				return nil
-			}
-			if messageNewer(rec, kept[len(kept)-1]) {
-				idx := sort.Search(len(kept), func(i int) bool {
-					return messageNewer(rec, kept[i])
-				})
-				copy(kept[idx+1:], kept[idx:len(kept)-1])
-				kept[idx] = rec
-			}
-			return nil
-		})
-		s.mu.RUnlock()
-		if len(kept) < keepCap {
-			sortMessagesNewestFirst(kept)
+		if !opts.IncludeExpired {
+			rangeOpts.Lower = collections.IndexRangeBound{Value: nowUnix - MaxMessageTTLSec, Inclusive: true}
 		}
-		if offset >= total || offset >= len(kept) {
-			return MessageListPage{
-				Messages: nil,
-				Total:    total,
-				Offset:   offset,
-				Limit:    limit,
-				HasMore:  false,
+		if ids, _, err := s.msgCol.FindByIndexRange("created_at", rangeOpts); err == nil {
+			s.stats.recordIndexed(ColAgentMessages, "created_at")
+			hasPostFilter := !opts.IncludeExpired ||
+				opts.ExcludeSessionPinned ||
+				opts.SinceUnix > 0 ||
+				agentLower != "" ||
+				senderLower != "" ||
+				participantLower != "" ||
+				opts.BroadcastOnly ||
+				len(repoKeys) > 0 ||
+				taskLower != "" ||
+				threadLower != "" ||
+				prioLower != "" ||
+				queryLower != ""
+			if page, ok := s.loadMessagesReversePageLocked(ids, offset, limit, hasPostFilter, matches); ok {
+				s.mu.RUnlock()
+				return page
 			}
-		}
-		end := offset + limit
-		if end > len(kept) {
-			end = len(kept)
-		}
-		page := kept[offset:end]
-		return MessageListPage{
-			Messages: page,
-			Total:    total,
-			Offset:   offset,
-			Limit:    limit,
-			HasMore:  offset+len(page) < total,
 		}
 	}
 
@@ -2281,27 +2102,7 @@ func (s *Service) ListMessagesPage(_ context.Context, opts MessageListOptions) M
 	if len(idSets) > 0 {
 		s.stats.recordIndexed(ColAgentMessages, usedIdx...)
 		candidates, _ = s.loadMessagesByIDsLocked(intersectIDSets(idSets))
-	} else if !opts.IncludeExpired {
-		// Unfiltered active list: bound by recent 30d created_at range via TreeDB index.
-		if ids, _, err := s.msgCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
-			Lower: collections.IndexRangeBound{Value: nowUnix - MaxMessageTTLSec, Inclusive: true},
-			Upper: collections.IndexRangeBound{Unbounded: true},
-		}); err == nil {
-			s.stats.recordIndexed(ColAgentMessages, "created_at")
-			candidates, _ = s.loadMessagesByIDsLocked(ids)
-		} else {
-			s.stats.recordFullScan()
-			_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
-				var rec MessageRecord
-				if DecodeMessageRecord(doc, &rec) == nil && matches(rec) {
-					candidates = append(candidates, rec)
-				}
-				return nil
-			})
-		}
 	} else {
-		// IncludeExpired with PreserveRoot && threadLower != "" on a read-only DB
-		// lacking thread_lower: filter inline so only matching thread docs are retained.
 		s.stats.recordFullScan()
 		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
 			var rec MessageRecord
@@ -2320,7 +2121,12 @@ func (s *Service) ListMessagesPage(_ context.Context, opts MessageListOptions) M
 		}
 		out = append(out, rec)
 	}
-	sortMessagesNewestFirst(out)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt > out[j].CreatedAt
+		}
+		return out[i].ID > out[j].ID
+	})
 	if opts.PreserveRoot && threadLower != "" {
 		for i := 1; i < len(out); i++ {
 			if strings.ToLower(strings.TrimSpace(out[i].ID)) == threadLower {

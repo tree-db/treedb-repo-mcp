@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1004,10 +1005,46 @@ func TestListMessagesPage_IncludeExpiredIndexedPaginationAndTieBreaking(t *testi
 			matchedExpected = append(matchedExpected, rec)
 		}
 	}
+	// Also insert same-second records with varying-length IDs ("m1", "m10", "m2")
+	// to prove TreeDB's native (created_at, id) key order matches (CreatedAt DESC, ID DESC).
+	tVary := now.Add(-40 * 24 * time.Hour).Truncate(time.Second)
+	for _, id := range []string{"m1", "m10", "m2"} {
+		rec := MessageRecord{
+			ID:           id,
+			FromAgentID:  "agent-a",
+			FromLower:    "agent-a",
+			ToAgentID:    "agent-b",
+			ToLower:      "agent-b",
+			Priority:     "normal",
+			Subject:      "vary-" + id,
+			Body:         "body-" + id + " match-token-xyz",
+			CreatedAt:    tVary.Unix(),
+			CreatedAtISO: tVary.Format(time.RFC3339),
+			ExpiresAt:    tVary.Add(7 * 24 * time.Hour).Unix(),
+			ExpiresAtISO: tVary.Add(7 * 24 * time.Hour).Format(time.RFC3339),
+		}
+		raw, err := jsoncodec.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", id, err)
+		}
+		if _, err := svc.insertDoc(svc.msgCol, []byte(rec.ID), raw); err != nil {
+			t.Fatalf("insertDoc %s: %v", id, err)
+		}
+		all = append(all, rec)
+		matchedExpected = append(matchedExpected, rec)
+	}
 	svc.SetNowFunc(func() time.Time { return now })
 
-	sortMessagesNewestFirst(all)
-	sortMessagesNewestFirst(matchedExpected)
+	sortDesc := func(msgs []MessageRecord) {
+		sort.Slice(msgs, func(i, j int) bool {
+			if msgs[i].CreatedAt != msgs[j].CreatedAt {
+				return msgs[i].CreatedAt > msgs[j].CreatedAt
+			}
+			return msgs[i].ID > msgs[j].ID
+		})
+	}
+	sortDesc(all)
+	sortDesc(matchedExpected)
 
 	statsBefore := svc.IndexStats()
 
