@@ -469,6 +469,12 @@ func (e *Engine) prepareReviewContextWithOverlay(
 		if err != nil {
 			return nil, err
 		}
+		if strings.EqualFold(mergeBaseSHA, headSHA) {
+			return nil, fmt.Errorf(
+				"review_context failed closed: requested commit %s is an ancestor of indexed commit %s; supply explicit base_ref",
+				shortReviewSHA(headSHA), shortReviewSHA(indexedSHA),
+			)
+		}
 		baseSHA = mergeBaseSHA
 	}
 

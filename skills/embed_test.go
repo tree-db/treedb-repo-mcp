@@ -53,6 +53,8 @@ func TestBundledCodeReviewSkill(t *testing.T) {
 		"get_file_context",
 		"[STALE CODE]",
 		`base_ref="<base_sha>"`,
+		`base_ref="<merge_base_sha>"`,
+		"distinct from verifying PR merge-base ancestry",
 		"PR-caused attribution & minimal-boundary guidance",
 		"untouched pre-existing subsystem debt",
 		"minimal fail-closed boundary",

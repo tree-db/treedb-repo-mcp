@@ -2748,3 +2748,93 @@ func TestReviewContext_DefaultBaseRefShallowHistoryBoundary(t *testing.T) {
 		}
 	})
 }
+
+func TestReviewContext_DefaultBaseRefRejectsStrictAncestorHead(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+
+	if err := os.WriteFile(filepath.Join(repoDir, "core.go"), []byte("package demo\n\nfunc Compute(x int) int { return x + 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "add", "core.go")
+	runGitCommit(t, repoDir, "commit", "-m", "older ancestor commit")
+	ancestorSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(repoDir, "core.go"), []byte("package demo\n\nfunc Compute(x int) int { return x + 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "later.go"), []byte("package demo\n\nfunc Later() int { return 7 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "indexed tip commit")
+	indexedSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+
+	// 1. Omitted BaseRef when Ref is a strict ancestor of indexedSHA must fail closed
+	// rather than silently returning an empty baseSHA == headSHA review.
+	if _, err := eng.PrepareReviewContext(ctx, search.ReviewContextOptions{Ref: ancestorSHA}); err == nil ||
+		!strings.Contains(err.Error(), "is an ancestor of indexed commit") ||
+		!strings.Contains(err.Error(), "base_ref") {
+		t.Fatalf("expected PrepareReviewContext(BaseRef=\"\", Ref=ancestor) to fail closed requiring base_ref, got: %v", err)
+	}
+	if _, err := eng.ReviewContext(ctx, search.ReviewContextOptions{Ref: ancestorSHA}); err == nil ||
+		!strings.Contains(err.Error(), "is an ancestor of indexed commit") ||
+		!strings.Contains(err.Error(), "base_ref") {
+		t.Fatalf("expected ReviewContext(BaseRef=\"\", Ref=ancestor) to fail closed requiring base_ref, got: %v", err)
+	}
+
+	// 2. Omitted BaseRef when Ref already equals indexedSHA preserves clean empty diff.
+	sameIndexedRes, err := eng.ReviewContext(ctx, search.ReviewContextOptions{Ref: indexedSHA})
+	if err != nil {
+		t.Fatalf("expected BaseRef=\"\", Ref=indexedSHA to return empty review cleanly, got: %v", err)
+	}
+	if len(sameIndexedRes.ChangedFiles) != 0 || sameIndexedRes.Snapshot == nil || sameIndexedRes.Snapshot.BaseCommit != indexedSHA {
+		t.Fatalf("unexpected empty review for Ref==indexedSHA: %+v", sameIndexedRes)
+	}
+
+	// 3. Explicit BaseRef == Ref on the older commit preserves clean empty diff.
+	sameExplicitRes, err := eng.ReviewContext(ctx, search.ReviewContextOptions{
+		BaseRef: ancestorSHA,
+		Ref:     ancestorSHA,
+	})
+	if err != nil {
+		t.Fatalf("expected explicit BaseRef==Ref==ancestorSHA to return empty review cleanly, got: %v", err)
+	}
+	if len(sameExplicitRes.ChangedFiles) != 0 || sameExplicitRes.Snapshot == nil ||
+		sameExplicitRes.Snapshot.BaseCommit != ancestorSHA || sameExplicitRes.Snapshot.IndexedCommit != indexedSHA {
+		t.Fatalf("unexpected explicit same-commit snapshot: %+v", sameExplicitRes.Snapshot)
+	}
+
+	// 4. Explicit BaseRef=indexedSHA, Ref=ancestorSHA reverse two-commit diff remains available.
+	reverseExplicitRes, err := eng.ReviewContext(ctx, search.ReviewContextOptions{
+		BaseRef: indexedSHA,
+		Ref:     ancestorSHA,
+	})
+	if err != nil {
+		t.Fatalf("expected explicit reverse two-commit diff to succeed, got: %v", err)
+	}
+	if len(reverseExplicitRes.ChangedFiles) != 2 {
+		t.Fatalf("expected 2 changed files in explicit indexedSHA..ancestorSHA diff, got: %+v", reverseExplicitRes.ChangedFiles)
+	}
+}

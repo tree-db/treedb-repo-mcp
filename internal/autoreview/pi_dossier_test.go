@@ -636,9 +636,11 @@ func TestPiDossier_ScopeAttributionAndFollowUpBaseRefGuidance(t *testing.T) {
 
 	augmented := augmentPiPrompt("# Review Prompt", `<treedb-review-dossier repo="o/r" base_ref="aaaa" head_ref="bbbb"></treedb-review-dossier>`)
 	for _, want := range []string{
+		`base_ref="<merge_base_sha>"`,
 		`base_ref="<base_sha>"`,
 		`ref="<head_sha>"`,
-		"match the turn-0 dossier commit pair identically",
+		"distinct from PR merge-base ancestry",
+		"match the verified commit pair identically",
 		"## PR-Caused Attribution & Minimal-Boundary Guidance",
 		"inspect base_sha to verify whether the behavior or debt already existed unchanged before the PR",
 		"Do NOT report untouched pre-existing subsystem debt or target-branch-only commits as actionable PR findings.",
