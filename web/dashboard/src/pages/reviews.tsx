@@ -1,30 +1,38 @@
 // Top-level Reviews history view with server-backed pagination, filters, and expandable detail drawer.
 import './reviews.css';
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ADMIN_DISABLED_TIP, adminAllowed, formatApiErr, githubSlug, isStandalone } from '../rules/repos-rules';
 import {
   type AutoReviewsResponse,
   buildAutoReviewsPath,
   DEFAULT_REVIEW_LIMIT,
   describeAutoReviewRunResult,
+  extractQueueCounts,
+  formatQueueMatchSummary,
+  isDeferredQueueItem,
   normalizeReviewLimit,
   normalizeReviewOffset,
   normalizeReviewSince,
+  parsePRSearchQuery,
   parseRunnerModelKey,
+  type QueueItem,
+  type QueueSnapshotResponse,
   REVIEW_STATUSES,
   REVIEW_TIME_WINDOWS,
   type ReviewItem,
+  type ReviewPriority,
   type ReviewRollup,
   reviewPagination,
   reviewRunnerModelKey,
   reviewRunnerModelOptions,
 } from '../rules/review-rules';
-import { ActsProvider, onlyOnce, useActs, useNewActs } from '../shared/act';
+import { ActsProvider, onlyOnce, useActs, useHere, useNewActs } from '../shared/act';
 import { definePage, type Frame, type Loading, type PageProps, useFrame } from '../shared/page';
 import { EmptyState, TextFilter } from '../shared/parts';
 import { Body, type Part, readPart } from '../shared/tabs';
 import { Feedback, type Said, SlideForm } from './repos/forms';
 import { ReviewPager, ReviewRollups, ReviewSetup, ReviewsTable } from './reviews/components';
+import { ActiveQueuePanel } from './reviews/queue';
 
 interface FilterValues {
   repo: string;
@@ -200,6 +208,15 @@ function Standalone() {
   );
 }
 
+const QUEUE_POLL_MS = 5_000;
+
+interface SubmittedQueueRef {
+  id: string;
+  repo: string;
+  pr: number;
+  position: number;
+}
+
 function ReviewsContent({
   part,
   admin,
@@ -218,10 +235,22 @@ function ReviewsContent({
   const frame = useFrame();
   const { ui } = frame;
   const { act, again, busy } = useActs();
+  const here = useHere();
   const [expandedId, setExpandedId] = useState('');
   const [retryingId, setRetryingId] = useState('');
   const [open, setOpen] = useState(false);
   const [said, setSaid] = useState<Said | null>(null);
+  const [lastSubmittedQueue, setLastSubmittedQueue] = useState<SubmittedQueueRef | null>(null);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [queueSnapshot, setQueueSnapshot] = useState<QueueSnapshotResponse | null>(null);
+  const [queueLoading, setQueueLoading] = useState(false);
+  const [queueError, setQueueError] = useState('');
+  const [queueBusyId, setQueueBusyId] = useState('');
+  const [autoRefreshOverride, setAutoRefreshOverride] = useState<boolean | null>(null);
+  const queueBusyRef = useRef('');
+  const queueReqSeq = useRef(0);
+  const queueInFlightRef = useRef(false);
+  const queueAbortRef = useRef<AbortController | null>(null);
   const target = useRef<HTMLInputElement>(null);
   const number = useRef<HTMLInputElement>(null);
   const defaultSlug = slugOf(frame, filters.repo);
@@ -229,6 +258,115 @@ function ReviewsContent({
   const offeredFilterRepo = useRef(filters.repo);
   const sending = busy.has('review');
   const retryInFlight = busy.has('review-retry');
+
+  const fetchQueue = useCallback(async (opts?: { background?: boolean }) => {
+    if (opts?.background && queueInFlightRef.current) return;
+    if (!opts?.background && queueAbortRef.current) {
+      queueAbortRef.current.abort();
+    }
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    queueAbortRef.current = ctrl;
+    queueInFlightRef.current = true;
+    const seq = ++queueReqSeq.current;
+    setQueueLoading(true);
+    try {
+      const res = ctrl
+        ? await frame.api.get('/api/auto-reviews/queue', { signal: ctrl.signal })
+        : await frame.api.get('/api/auto-reviews/queue');
+      if (!here.current || seq !== queueReqSeq.current) return;
+      setQueueSnapshot((res || {}) as QueueSnapshotResponse);
+      setQueueError('');
+    } catch (err) {
+      if (!here.current || seq !== queueReqSeq.current) return;
+      if (ctrl?.signal.aborted) return;
+      setQueueError(formatApiErr(err as Error));
+    } finally {
+      if (seq === queueReqSeq.current) {
+        queueInFlightRef.current = false;
+        if (queueAbortRef.current === ctrl) queueAbortRef.current = null;
+        if (here.current) setQueueLoading(false);
+      }
+    }
+  }, [frame.api, here]);
+
+  useEffect(() => () => {
+    queueAbortRef.current?.abort();
+  }, []);
+
+  const queueMutate = useCallback(async (
+    busyKey: string,
+    path: string,
+    body: object,
+    successText: string,
+    onSuccess?: () => void,
+  ) => {
+    if (queueBusyRef.current) return;
+    queueBusyRef.current = busyKey;
+    setQueueBusyId(busyKey);
+    try {
+      await frame.api.post(path, body);
+      if (!here.current) return;
+      onSuccess?.();
+      ui.emitToast(successText, 'ok');
+      await Promise.all([fetchQueue(), again()]);
+    } catch (err) {
+      if (!here.current) return;
+      const reason = formatApiErr(err as Error);
+      ui.emitToast(reason, 'danger');
+      await fetchQueue();
+    } finally {
+      if (here.current) {
+        queueBusyRef.current = '';
+        setQueueBusyId('');
+      }
+    }
+  }, [again, fetchQueue, frame.api, here, ui]);
+
+  const moveToTop = useCallback((item: { id: string; repo?: string; pr_number?: number; pr?: number }, clearSubmitted = false) => {
+    const prNum = item.pr_number ?? item.pr;
+    const label = item.repo && prNum ? `${item.repo}#${prNum}` : item.id;
+    void queueMutate(
+      item.id,
+      '/api/auto-reviews/queue/move-top',
+      { id: item.id },
+      `Moved ${label} to top of queue.`,
+      clearSubmitted ? () => setLastSubmittedQueue(null) : undefined,
+    );
+  }, [queueMutate]);
+
+  const changePriority = useCallback((item: QueueItem, priority: ReviewPriority) => {
+    void queueMutate(
+      item.id,
+      '/api/auto-reviews/queue/priority',
+      { id: item.id, priority },
+      `Updated priority for ${item.repo}#${item.pr_number} to ${priority}.`,
+    );
+  }, [queueMutate]);
+
+  const cancelQueueItem = useCallback((item: QueueItem) => {
+    void queueMutate(
+      item.id,
+      '/api/auto-reviews/queue/cancel',
+      { id: item.id },
+      `Cancelled queued review for ${item.repo}#${item.pr_number}.`,
+    );
+  }, [queueMutate]);
+
+  const pauseQueue = useCallback(() => {
+    void queueMutate('__pause__', '/api/auto-reviews/queue/pause', {}, 'Queue paused.');
+  }, [queueMutate]);
+
+  const resumeQueue = useCallback(() => {
+    void queueMutate('__resume__', '/api/auto-reviews/queue/resume', {}, 'Queue resumed.');
+  }, [queueMutate]);
+
+  const toggleQueuePanel = useCallback(() => {
+    setQueueOpen((prev) => {
+      const next = !prev;
+      if (next) void fetchQueue();
+      return next;
+    });
+  }, [fetchQueue]);
 
   const syncTargetRepo = () => {
     if (sending || !target.current || document.activeElement === target.current) return;
@@ -253,6 +391,35 @@ function ReviewsContent({
   const data = part?.data || undefined;
   const items = data?.items || [];
   const pager = data ? reviewPagination(data, filters.offset, filters.limit) : null;
+  const qCounts = extractQueueCounts(data);
+  const hasQueueActivity = qCounts.total > 0
+    || (data?.counts?.running || 0) > 0
+    || (queueSnapshot?.running?.length || 0) > 0
+    || (queueSnapshot?.queued?.length || 0) > 0;
+  const autoRefresh = autoRefreshOverride ?? hasQueueActivity;
+  const prQuery = parsePRSearchQuery(filters.q);
+  const hasServerQueueMatches = Array.isArray(data?.queue_matches);
+  const queueMatches = hasServerQueueMatches ? (data?.queue_matches || []) : [];
+  const runningPRMatch = prQuery
+    ? (queueSnapshot?.running?.find((r) => (
+      r.pr_number === prQuery.pr
+      && (!prQuery.repo || r.repo.toLowerCase() === prQuery.repo.toLowerCase())
+    )) || items.find((r) => (
+      String(r.status || '').toLowerCase() === 'running'
+      && r.pr_number === prQuery.pr
+      && (!prQuery.repo || r.repo.toLowerCase() === prQuery.repo.toLowerCase())
+    )))
+    : undefined;
+
+  useEffect(() => {
+    if (!autoRefresh || (!queueOpen && !hasQueueActivity)) return undefined;
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      void fetchQueue({ background: true });
+    }, QUEUE_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [autoRefresh, fetchQueue, hasQueueActivity, queueOpen]);
+
   const facetKey = facetKeyOf(defaultSlug, filters.q, filters.since);
   const runnerOptionSource = part?.facetKey === facetKey && Array.isArray(part.facetRollups)
     ? part.facetRollups
@@ -284,6 +451,17 @@ function ReviewsContent({
         const out = describeAutoReviewRunResult(answer, repo, pr, mode, false);
         setSaid({ tone: out.tone, text: out.text });
         ui.emitToast(out.text, out.tone);
+        const statusLow = String(answer?.status || '').trim().toLowerCase();
+        const queueId = String(answer?.id || answer?.queue_id || '').trim();
+        const pos = typeof answer?.position === 'number' && Number.isFinite(answer.position)
+          ? Math.floor(answer.position)
+          : 0;
+        if (queueId && (statusLow === 'queued' || statusLow === 'already_queued') && pos > 1) {
+          setLastSubmittedQueue({ id: queueId, repo: answer?.repo || repo, pr: answer?.pr || pr, position: pos });
+        } else {
+          setLastSubmittedQueue(null);
+        }
+        if (queueOpen) void fetchQueue();
         if (out.resetForm && unchanged()) {
           form.reset();
           if (target.current) {
@@ -293,9 +471,31 @@ function ReviewsContent({
           }
         }
       },
-      onError: (reason) => setSaid({ tone: 'danger', text: reason }),
+      onError: (reason) => {
+        setLastSubmittedQueue(null);
+        setSaid({ tone: 'danger', text: reason });
+      },
     });
   };
+
+  const renderFeedback = (id: string) => (
+    <div className="reviews-feedback-row" hidden={!said}>
+      <Feedback id={id} said={said} />
+      {lastSubmittedQueue && (
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          data-action="submit-move-top"
+          data-queue-id={lastSubmittedQueue.id}
+          disabled={!admin || Boolean(queueBusyId)}
+          title={admin ? `Move ${lastSubmittedQueue.repo}#${lastSubmittedQueue.pr} to top of queue` : ADMIN_DISABLED_TIP}
+          onClick={() => moveToTop(lastSubmittedQueue, true)}
+        >
+          Move to Top
+        </button>
+      )}
+    </div>
+  );
 
   const retryReview = (review: ReviewItem) => {
     if (!admin || retryInFlight || retryingId || !review.repo || !Number.isInteger(review.pr_number) || review.pr_number <= 0) return;
@@ -315,9 +515,21 @@ function ReviewsContent({
         const out = describeAutoReviewRunResult(answer, review.repo, review.pr_number, '', true);
         setSaid({ tone: out.tone, text: out.text });
         ui.emitToast(out.text, out.tone);
+        const statusLow = String(answer?.status || '').trim().toLowerCase();
+        const queueId = String(answer?.id || answer?.queue_id || '').trim();
+        const pos = typeof answer?.position === 'number' && Number.isFinite(answer.position)
+          ? Math.floor(answer.position)
+          : 0;
+        if (queueId && (statusLow === 'queued' || statusLow === 'already_queued') && pos > 1 && !isDeferredQueueItem(answer)) {
+          setLastSubmittedQueue({ id: queueId, repo: answer?.repo || review.repo, pr: answer?.pr || review.pr_number, position: pos });
+        } else {
+          setLastSubmittedQueue(null);
+        }
+        if (queueOpen) void fetchQueue();
       },
       onError: (reason) => {
         setRetryingId('');
+        setLastSubmittedQueue(null);
         setSaid({ tone: 'danger', text: reason });
       },
     });
@@ -335,7 +547,10 @@ function ReviewsContent({
             type="button"
             className="btn btn-ghost btn-sm"
             data-action="refresh-reviews"
-            onClick={() => void again()}
+            onClick={() => {
+              void again();
+              if (queueOpen) void fetchQueue();
+            }}
           >
             Refresh
           </button>
@@ -357,8 +572,32 @@ function ReviewsContent({
           data={data}
           activeStatus={filters.status}
           onStatus={(status) => onUpdate({ status }, true)}
+          onOpenQueue={toggleQueuePanel}
+          onResumeQueue={resumeQueue}
+          admin={admin}
+          queueOpen={queueOpen}
+          queueBusy={Boolean(queueBusyId)}
         />
       )}
+
+      <ActiveQueuePanel
+        open={queueOpen}
+        onToggleOpen={toggleQueuePanel}
+        snapshot={queueSnapshot}
+        summary={data}
+        loading={queueLoading}
+        error={queueError}
+        admin={admin}
+        busyActionId={queueBusyId}
+        autoRefresh={autoRefresh}
+        onToggleAutoRefresh={setAutoRefreshOverride}
+        onRefresh={() => void fetchQueue()}
+        onMoveTop={(item) => moveToTop(item)}
+        onSetPriority={changePriority}
+        onCancel={cancelQueueItem}
+        onPause={pauseQueue}
+        onResume={resumeQueue}
+      />
 
       <div className="reviews-filter-bar" role="search" aria-label="Filter review history">
         <TextFilter
@@ -434,7 +673,7 @@ function ReviewsContent({
         close="Close"
         onClose={() => setOpen(false)}
         onSend={runManual}
-        below={<Feedback id="reviewsTriggerMsg" said={said} />}
+        below={renderFeedback('reviewsTriggerMsg')}
       >
         <span className="badge badge-info">Manual Review</span>
         <input ref={target} id="reviewsTriggerRepo" type="text" placeholder="owner/repo" defaultValue={defaultSlug} onBlur={syncTargetRepo} required />
@@ -444,7 +683,42 @@ function ReviewsContent({
           {['shadow', 'comment', 'dry_run'].map((mode) => <option key={mode} value={mode}>{mode}</option>)}
         </select>
       </SlideForm>
-      {!open && <Feedback id="reviewsActionMsg" said={said} />}
+      {!open && renderFeedback('reviewsActionMsg')}
+
+      {Boolean(data && prQuery) && (
+        queueMatches.length > 0 ? (
+          <div className="repos-hint-banner reviews-queue-match-banner" role="status" data-queue-search-banner="matched">
+            {queueMatches.map((match) => {
+              const isTopPinned = match.position === 1 && Boolean(match.pinned_top);
+              const isDeferredRetry = isDeferredQueueItem(match);
+              return (
+                <div key={match.id} className="reviews-queue-match-row">
+                  <span>{formatQueueMatchSummary(match)}</span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    data-action="search-match-move-top"
+                    data-queue-id={match.id}
+                    disabled={!admin || isTopPinned || isDeferredRetry || Boolean(queueBusyId)}
+                    title={!admin ? ADMIN_DISABLED_TIP : (isDeferredRetry ? 'Retry-backoff entries cannot be moved to top' : (isTopPinned ? 'Already pinned at #1' : `Move ${match.repo}#${match.pr_number} to top of queue`))}
+                    onClick={() => moveToTop(match)}
+                  >
+                    Move to Top
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        ) : runningPRMatch ? (
+          <div className="repos-hint-banner reviews-queue-match-banner" role="status" data-queue-search-banner="running">
+            <span>{`${runningPRMatch.repo}#${runningPRMatch.pr_number}${runningPRMatch.head_sha ? `@${runningPRMatch.head_sha.slice(0, 8)}` : ''} is currently running.`}</span>
+          </div>
+        ) : hasServerQueueMatches ? (
+          <div className="repos-hint-banner reviews-queue-match-banner is-empty" role="status" data-queue-search-banner="none">
+            <span>Not currently queued or running.</span>
+          </div>
+        ) : null
+      )}
 
       {Boolean(part?.data) && part?.error && (
         <div className="repos-inline-error" role="alert">
