@@ -120,14 +120,18 @@ async function load(frame: Frame, loading: Loading<ReviewsPart>): Promise<Review
       facetRollups: Array.isArray(fresh) ? fresh : prevFacet,
     };
   }
-  const [part, facetRollups] = await Promise.all([
-    fetchMain(),
-    Promise.resolve(frame.api.get(facetPathOf(repoSlug, f.q, f.since), { signal: loading.signal }))
-      .then((res) => (res?.rollups_available !== false && Array.isArray(res?.rollups?.by_runner_model)
-        ? res.rollups.by_runner_model
-        : prevFacet))
-      .catch(() => prevFacet),
-  ]);
+  const facetPromise = Promise.resolve(frame.api.get(facetPathOf(repoSlug, f.q, f.since), { signal: loading.signal }))
+    .then((res) => (res?.rollups_available !== false && Array.isArray(res?.rollups?.by_runner_model)
+      ? res.rollups.by_runner_model
+      : prevFacet))
+    .catch(() => prevFacet);
+  const part = await fetchMain();
+  if (loading.signal?.aborted) {
+    return { ...part, facetKey, facetRollups: prevFacet };
+  }
+  // Publish main rows and pagination immediately instead of blocking on the optional facet scan.
+  loading.show({ ...part, facetKey, facetRollups: prevFacet });
+  const facetRollups = await facetPromise;
   return {
     ...part,
     facetKey,

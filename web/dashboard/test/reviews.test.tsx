@@ -428,4 +428,34 @@ describe('top-level Reviews page', () => {
     await page.refresh(t.frame);
     expect($$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value)).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
   });
+
+  test('publishes main rows immediately without waiting on the runner/model facet request', async () => {
+    let resolveFacet!: (v: unknown) => void;
+    api.get.mockImplementation((url: string) => {
+      if (url.includes('limit=1')) {
+        return new Promise((resolve) => { resolveFacet = resolve; });
+      }
+      return Promise.resolve({
+        items: [review('r-fast', { runner: 'pi', model: 'opus', pr_title: 'Instant row' })],
+        total: 1,
+        offset: 0,
+        limit: 50,
+        has_more: false,
+        rollups_available: true,
+        rollups: { by_runner_model: [{ runner: 'pi', model: 'opus', total: 1 }] },
+      });
+    });
+    at({ overview: { allow_repo_admin: true }, repo: '', search: '', params: { runner: 'pi', model: 'opus' } });
+    const refreshing = page.refresh(t.frame);
+    await tick();
+    expect(t.root().textContent).toContain('Instant row');
+
+    resolveFacet({
+      items: [],
+      rollups_available: true,
+      rollups: { by_runner_model: [{ runner: 'pi', model: 'opus', total: 1 }, { runner: 'codex', model: 'gpt-6', total: 3 }] },
+    });
+    await refreshing;
+    expect($$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value)).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
+  });
 });
