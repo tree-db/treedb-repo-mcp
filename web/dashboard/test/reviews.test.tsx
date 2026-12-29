@@ -464,4 +464,30 @@ describe('top-level Reviews page', () => {
     await tick();
     expect($$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value)).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
   });
+
+  test('filterReviews matches per field like Store.matches (no cross-field join hits)', () => {
+    const list = [{ repo: 'org/a', pr_number: 123, pr_title: 'Fix pagination', summary: 'ok' }];
+    expect(filterReviews(list, '#123')).toHaveLength(1);
+    expect(filterReviews(list, 'Fix pagination')).toHaveLength(1);
+    expect(filterReviews(list, '#123 Fix')).toHaveLength(0);
+  });
+
+  test('handles a fast facet rejection before main list resolves without unhandled error', async () => {
+    api.get.mockImplementation((url: string) => {
+      if (url.includes('limit=1')) {
+        return Promise.reject(new Error('facet failed early'));
+      }
+      return new Promise((resolve) => setTimeout(() => resolve({
+        items: [review('r-ok', { runner: 'pi', model: 'opus' })],
+        total: 1,
+        offset: 0,
+        limit: 50,
+        has_more: false,
+      }), 5));
+    });
+    at({ overview: { allow_repo_admin: true }, repo: '', search: '', params: { runner: 'pi', model: 'opus' } });
+    await page.refresh(t.frame);
+    await tick();
+    expect(t.root().querySelector('[data-row="r-ok"]')).toBeTruthy();
+  });
 });

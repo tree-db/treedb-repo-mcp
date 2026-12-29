@@ -136,7 +136,9 @@ async function load(frame: Frame, loading: Loading<ReviewsPart>): Promise<Review
       facetFetchedAt: prevFacetAt,
     };
   }
-  const facetPromise = Promise.resolve(frame.api.get(facetPathOf(repoSlug, f.q, f.since), { signal: loading.signal }));
+  // Attach .catch() immediately so a fast failure or abort never produces an unhandled rejection.
+  const facetPromise = Promise.resolve(frame.api.get(facetPathOf(repoSlug, f.q, f.since), { signal: loading.signal }))
+    .catch(() => null);
   const part = await fetchMain();
   const initial: ReviewsPart = {
     ...part,
@@ -147,21 +149,19 @@ async function load(frame: Frame, loading: Loading<ReviewsPart>): Promise<Review
   if (!loading.signal?.aborted) {
     // Update the dropdown after load() returns without holding open the shell refresh cycle.
     // Deferring via queueMicrotask ensures a pre-resolved facet never gets overwritten by load()'s return.
-    void facetPromise
-      .then((res) => {
-        if (loading.signal?.aborted) return;
-        if (res?.rollups_available === false || !Array.isArray(res?.rollups?.by_runner_model)) return;
-        const updated: ReviewsPart = {
-          ...part,
-          facetKey,
-          facetRollups: res.rollups.by_runner_model,
-          facetFetchedAt: Date.now(),
-        };
-        queueMicrotask(() => {
-          if (!loading.signal?.aborted) loading.show(updated);
-        });
-      })
-      .catch(() => {});
+    void facetPromise.then((res) => {
+      if (loading.signal?.aborted) return;
+      if (!res || res.rollups_available === false || !Array.isArray(res.rollups?.by_runner_model)) return;
+      const updated: ReviewsPart = {
+        ...part,
+        facetKey,
+        facetRollups: res.rollups.by_runner_model,
+        facetFetchedAt: Date.now(),
+      };
+      queueMicrotask(() => {
+        if (!loading.signal?.aborted) loading.show(updated);
+      });
+    });
   }
   return initial;
 }
