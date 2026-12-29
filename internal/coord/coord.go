@@ -11,6 +11,7 @@ import (
 	randv2 "math/rand/v2"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -131,6 +132,7 @@ type MessageListOptions struct {
 	Participant          string
 	BroadcastOnly        bool
 	Repo                 string
+	RepoEmptyOnly        bool
 	TaskRef              string
 	ThreadID             string
 	Priority             string
@@ -450,6 +452,7 @@ type Service struct {
 	testReadMessageErr          func(id []byte) error
 	testCorruptTemplatePayload  func(id []byte) bool
 	testAfterCreatedAtCountHook func()
+	testOnCreatedAtRangeScan    func()
 	testMaxIndexedCandidates    int
 }
 
@@ -1934,11 +1937,29 @@ func filterIDSetBySelector(
 	return keep, true, nil
 }
 
+func parseMessageIDCreatedAtSec(id string) (int64, bool) {
+	// Standard SendMessage IDs have format "msg_<16-hex-unix-nano>_<8-hex-rand>".
+	if !strings.HasPrefix(id, "msg_") {
+		return 0, false
+	}
+	rest := id[len("msg_"):]
+	sep := strings.IndexByte(rest, '_')
+	if sep != 16 {
+		return 0, false
+	}
+	ns, err := strconv.ParseInt(rest[:16], 16, 64)
+	if err != nil || ns <= 0 {
+		return 0, false
+	}
+	return ns / int64(time.Second), true
+}
+
 func filterIDSetByCreatedAt(
 	ctx context.Context,
 	view *collections.CollectionReadView,
 	cur map[string]string,
 	lower collections.IndexRangeBound,
+	onRangeScan func(),
 ) (map[string]string, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
@@ -1947,18 +1968,86 @@ func filterIDSetByCreatedAt(
 		return cur, true, nil
 	}
 	keep := make(map[string]string, len(cur))
+	unknown := make(map[string]string)
+
+	if minCreatedAt, ok := lower.Value.(int64); ok {
+		bySec := make(map[int64]map[string]string, len(cur))
+		for id := range cur {
+			if ts, parsed := parseMessageIDCreatedAtSec(id); parsed {
+				bucket := bySec[ts]
+				if bucket == nil {
+					bucket = make(map[string]string, 1)
+					bySec[ts] = bucket
+				}
+				bucket[id] = id
+			} else {
+				unknown[id] = id
+			}
+		}
+		for ts, bucket := range bySec {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+			inWindow := (lower.Inclusive && ts >= minCreatedAt) || (!lower.Inclusive && ts > minCreatedAt)
+			err := view.VisitIndexValueIDs("created_at", ts, func(id []byte) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if orig, found := bucket[string(id)]; found {
+					delete(bucket, orig)
+					if inWindow {
+						keep[orig] = orig
+					}
+					if len(bucket) == 0 {
+						return errAllCandidatesMatched
+					}
+				}
+				return nil
+			})
+			if err != nil && !errors.Is(err, errAllCandidatesMatched) {
+				if errors.Is(err, collections.ErrIndexNotFound) {
+					return nil, false, nil
+				}
+				return nil, false, err
+			}
+			for orig := range bucket {
+				unknown[orig] = orig
+			}
+		}
+		// Drop nonexistent seed IDs (e.g. synthetic thread IDs with no root doc)
+		// before falling back to a range scan so narrow queries stay candidate-local.
+		for id := range unknown {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+			if _, _, found, gErr := view.GetIntoWithFormat([]byte(id), nil); gErr == nil && !found {
+				delete(unknown, id)
+			}
+		}
+		if len(unknown) == 0 {
+			return keep, true, nil
+		}
+	} else {
+		unknown = cur
+	}
+
+	if onRangeScan != nil {
+		onRangeScan()
+	}
 	scanOpts := collections.IndexRangeOptions{
 		Lower:     lower,
 		Upper:     collections.IndexRangeBound{Unbounded: true},
 		BorrowIDs: true,
 	}
+	matchedUnknown := 0
 	_, err := view.VisitIndexRangeIDs("created_at", scanOpts, func(id []byte) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if orig, ok := cur[string(id)]; ok {
+		if orig, ok := unknown[string(id)]; ok {
 			keep[orig] = orig
-			if len(keep) == len(cur) {
+			matchedUnknown++
+			if matchedUnknown >= len(unknown) {
 				return false, nil
 			}
 		}
@@ -2525,7 +2614,7 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 				}
 			}
 			if len(cur) > 0 && hasCreatedAtIdx && !lower.Unbounded {
-				filtered, ok, fErr := filterIDSetByCreatedAt(ctx, view, cur, lower)
+				filtered, ok, fErr := filterIDSetByCreatedAt(ctx, view, cur, lower, s.testOnCreatedAtRangeScan)
 				if fErr != nil {
 					if strictErrors || ctx.Err() != nil {
 						return MessageListPage{}, append(usedIndexes, "created_at"), true, fErr
@@ -2619,7 +2708,21 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 			}
 		}
 
-		if threadSeeded && (lower.Unbounded || !hasCreatedAtIdx) {
+		if threadSeeded {
+			if hasCreatedAtIdx && !lower.Unbounded {
+				filtered, ok, fErr := filterIDSetByCreatedAt(ctx, view, allowed, lower, s.testOnCreatedAtRangeScan)
+				if fErr != nil {
+					if strictErrors || ctx.Err() != nil {
+						return MessageListPage{}, append(usedIndexes, "created_at"), true, fErr
+					}
+				} else if ok {
+					allowed = filtered
+					usedIndexes = append(usedIndexes, "created_at")
+					if len(allowed) == 0 {
+						return MessageListPage{Total: 0, Offset: offset, Limit: limit}, usedIndexes, true, nil
+					}
+				}
+			}
 			page, tErr := streamIDSetOnReadView(ctx, allowed, offset, limit, preserveRootID, readAndMatch)
 			return page, usedIndexes, true, tErr
 		}
@@ -2631,6 +2734,9 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 
 	// 2. Bounded O(limit) created_at index streaming on the same pinned snapshot.
 	usedIndexes = append(usedIndexes, "created_at")
+	if s.testOnCreatedAtRangeScan != nil {
+		s.testOnCreatedAtRangeScan()
+	}
 	scanOpts := collections.IndexRangeOptions{
 		Lower:     lower,
 		Upper:     collections.IndexRangeBound{Unbounded: true},
@@ -2826,6 +2932,9 @@ func (s *Service) listMessagesPage(ctx context.Context, opts MessageListOptions,
 	agentLower := strings.ToLower(strings.TrimSpace(opts.AgentID))
 	senderLower := strings.ToLower(strings.TrimSpace(opts.Sender))
 	participantLower := strings.ToLower(strings.TrimSpace(opts.Participant))
+	if opts.RepoEmptyOnly && strings.TrimSpace(opts.Repo) != "" {
+		return MessageListPage{Offset: offset, Limit: limit}, nil
+	}
 	repoKeys := s.repoMatchKeys(opts.Repo)
 	taskLower := strings.ToLower(strings.TrimSpace(opts.TaskRef))
 	threadLower := strings.ToLower(strings.TrimSpace(opts.ThreadID))
@@ -2868,6 +2977,9 @@ func (s *Service) listMessagesPage(ctx context.Context, opts MessageListOptions,
 			return false
 		}
 		if opts.BroadcastOnly && !rec.Broadcast && strings.TrimSpace(rec.ToAgentID) != "*" {
+			return false
+		}
+		if opts.RepoEmptyOnly && strings.TrimSpace(rec.Repo) != "" {
 			return false
 		}
 		if len(repoKeys) > 0 && !s.repoMatchesKeys(rec.Repo, repoKeys) {

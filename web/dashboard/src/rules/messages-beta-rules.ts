@@ -10,6 +10,11 @@ export type DensityMode = 'comfortable' | 'compact';
 export type PresenceKind = 'live_push' | 'watch' | 'offline';
 export type SenderKind = 'human' | 'agent';
 
+export type ChannelSelection =
+  | { kind: 'all' }
+  | { kind: 'broadcasts' }
+  | { kind: 'repo'; repo: string };
+
 export interface BoardMessage {
   id: string;
   from_agent_id?: string;
@@ -185,6 +190,47 @@ export function buildBetaMessagesPath(
   return '/api/messages?' + params.toString();
 }
 
+export function repoChannelId(repoKey: string): string {
+  const clean = String(repoKey || '').trim();
+  if (!clean) return '#all';
+  // Bijectively separate repository channels from synthetic '#all'/'#broadcasts' channels
+  // (and any literal 'repo:'-prefixed repo names) while preserving clean IDs for normal repos.
+  return isSpecialChannel(clean) || clean.startsWith('repo:') ? `repo:${clean}` : clean;
+}
+
+export function parseChannelSelection(channel: string | undefined): ChannelSelection {
+  const clean = String(channel || '').trim();
+  if (!clean || clean === '#all') return { kind: 'all' };
+  if (clean === '#broadcasts') return { kind: 'broadcasts' };
+  if (clean.startsWith('repo:')) {
+    const repo = clean.slice('repo:'.length);
+    return repo ? { kind: 'repo', repo } : { kind: 'all' };
+  }
+  return { kind: 'repo', repo: clean };
+}
+
+export function mountedRepoKeys(overview: any): Set<string> {
+  const keys = new Set<string>();
+  const reposList = overview?.repos_list;
+  if (!Array.isArray(reposList)) return keys;
+  for (const r of reposList) {
+    if (!r || typeof r !== 'object') continue;
+    const add = (raw: unknown) => {
+      const k = String(raw || '').trim().toLowerCase();
+      if (k) keys.add(k);
+    };
+    add(r.name);
+    add(r.github_repo);
+    if (Array.isArray(r.lookup_keys)) {
+      for (const k of r.lookup_keys) add(k);
+    }
+    if (Array.isArray(r.aliases)) {
+      for (const a of r.aliases) add(a);
+    }
+  }
+  return keys;
+}
+
 export function buildChannels(
   messages: BoardMessage[],
   scopeRepo = '',
@@ -211,7 +257,7 @@ export function buildChannels(
         existing.label = display;
       }
     } else {
-      repoBuckets.set(key, { id: key, label: display, count: delta });
+      repoBuckets.set(key, { id: repoChannelId(key), label: display, count: delta });
     }
   };
 
@@ -417,8 +463,8 @@ export function filterThreads(
   opts: ThreadFilterOpts,
   resolveRepo: (raw: string) => string = (r) => r,
 ): BoardThread[] {
-  const channel = (opts.channel || '#all').trim();
-  const channelRepoKey = channel && channel !== '#all' && channel !== '#broadcasts' ? threadKeyOf(resolveRepo(channel)) : '';
+  const sel = parseChannelSelection(opts.channel);
+  const channelRepoKey = sel.kind === 'repo' ? threadKeyOf(resolveRepo(sel.repo)) : '';
   const dm = opts.dmAgent.trim().toLowerCase();
   const sender = opts.sender.trim().toLowerCase();
   const prio = (opts.priority || 'all').trim().toLowerCase();
@@ -432,9 +478,9 @@ export function filterThreads(
         return from === dm || to === dm;
       });
       if (!involved) return false;
-    } else if (channel === '#broadcasts') {
+    } else if (sel.kind === 'broadcasts') {
       if (!t.isBroadcast) return false;
-    } else if (channel && channel !== '#all') {
+    } else if (sel.kind === 'repo') {
       const hasRepo = t.all.some((m) => {
         const rawRepo = String(m.repo || '').trim();
         return rawRepo !== '' && threadKeyOf(resolveRepo(rawRepo)) === channelRepoKey;
@@ -580,8 +626,15 @@ export function composerTargetFor(
 ): { to: string; repo: string; label: string } {
   const dm = dmAgent.trim();
   if (dm) return { to: dm, repo: scopeRepo.trim(), label: `@${dm}` };
-  if (channel === '#broadcasts') return { to: '*', repo: scopeRepo.trim(), label: '#broadcasts' };
-  if (channel && channel !== '#all') return { to: '*', repo: channel, label: `#${channel}` };
+  const sel = parseChannelSelection(channel);
+  if (sel.kind === 'broadcasts') return { to: '*', repo: scopeRepo.trim(), label: '#broadcasts' };
+  if (sel.kind === 'repo') {
+    return {
+      to: '*',
+      repo: sel.repo,
+      label: sel.repo.startsWith('#') ? sel.repo : `#${sel.repo}`,
+    };
+  }
   return { to: '*', repo: scopeRepo.trim(), label: '#all' };
 }
 

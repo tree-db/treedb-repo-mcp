@@ -1868,21 +1868,31 @@ func TestListMessagesPage_AppliesTimeWindowBeforeReadingIndexedCandidates(t *tes
 		}
 		return nil
 	}
+	rangeScans := 0
+	svc.testOnCreatedAtRangeScan = func() {
+		rangeScans++
+	}
 	defer func() {
 		svc.testReadMessageErr = nil
+		svc.testOnCreatedAtRangeScan = nil
 		svc.testMaxIndexedCandidates = 0
 	}()
 
 	since := base.Add(11 * time.Second).Unix()
 	wantIDs := []string{m4.ID, m3.ID, m2.ID, atBound.ID}
 
-	// 1. Bounded selective sender path excludes oldCorrupt before fetch and keeps exact lower bound.
+	// 1. Bounded selective sender path excludes oldCorrupt before fetch, keeps exact lower bound,
+	// and avoids fleet-wide created_at range scans (candidate-local timestamp lookup only).
+	rangeScans = 0
 	pgSender := mustListMessagesPage(t, svc, ctx, MessageListOptions{
 		Sender:         "alice",
 		SinceUnix:      since,
 		IncludeExpired: true,
 		Limit:          10,
 	})
+	if rangeScans != 0 {
+		t.Fatalf("bounded sender query performed %d fleet-wide created_at range scans, want 0", rangeScans)
+	}
 	if pgSender.Total != 4 || len(pgSender.Messages) != 4 {
 		t.Fatalf("bounded sender page = %+v, want 4 in-window rows", pgSender)
 	}
@@ -1892,19 +1902,26 @@ func TestListMessagesPage_AppliesTimeWindowBeforeReadingIndexedCandidates(t *tes
 		}
 	}
 
-	// 2. Bounded selective thread path excludes oldCorrupt before fetch and keeps exact lower bound.
+	// 2. Bounded selective thread path excludes oldCorrupt before fetch, keeps exact lower bound,
+	// and avoids fleet-wide created_at range scans even with synthetic thread ID.
+	rangeScans = 0
 	pgThread := mustListMessagesPage(t, svc, ctx, MessageListOptions{
 		ThreadID:       "t-window",
 		SinceUnix:      since,
 		IncludeExpired: true,
 		Limit:          10,
 	})
+	if rangeScans != 0 {
+		t.Fatalf("bounded thread query performed %d fleet-wide created_at range scans, want 0", rangeScans)
+	}
 	if pgThread.Total != 4 || len(pgThread.Messages) != 4 || pgThread.Messages[3].ID != atBound.ID {
 		t.Fatalf("bounded thread page = %+v, want 4 in-window rows ending with %s", pgThread, atBound.ID)
 	}
 
-	// 3. Oversized-thread fallback (forced cap = 2) ALSO excludes oldCorrupt before fetch across offset=0 and offset=2.
+	// 3. Oversized-thread fallback (forced cap = 2) ALSO excludes oldCorrupt before fetch
+	// across offset=0 and offset=2 without scanning the fleet-wide created_at index.
 	svc.testMaxIndexedCandidates = 2
+	rangeScans = 0
 	pgOver0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
 		ThreadID:       "t-window",
 		SinceUnix:      since,
@@ -1912,10 +1929,14 @@ func TestListMessagesPage_AppliesTimeWindowBeforeReadingIndexedCandidates(t *tes
 		Offset:         0,
 		Limit:          2,
 	})
+	if rangeScans != 0 {
+		t.Fatalf("oversized thread offset=0 performed %d fleet-wide created_at range scans, want 0", rangeScans)
+	}
 	if pgOver0.Total != 4 || !pgOver0.HasMore || len(pgOver0.Messages) != 2 ||
 		pgOver0.Messages[0].ID != m4.ID || pgOver0.Messages[1].ID != m3.ID {
 		t.Fatalf("oversized thread offset=0 = %+v, want [%s %s] total=4", pgOver0, m4.ID, m3.ID)
 	}
+	rangeScans = 0
 	pgOver1 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
 		ThreadID:       "t-window",
 		SinceUnix:      since,
@@ -1923,6 +1944,9 @@ func TestListMessagesPage_AppliesTimeWindowBeforeReadingIndexedCandidates(t *tes
 		Offset:         2,
 		Limit:          2,
 	})
+	if rangeScans != 0 {
+		t.Fatalf("oversized thread offset=2 performed %d fleet-wide created_at range scans, want 0", rangeScans)
+	}
 	if pgOver1.Total != 4 || pgOver1.HasMore || len(pgOver1.Messages) != 2 ||
 		pgOver1.Messages[0].ID != m2.ID || pgOver1.Messages[1].ID != atBound.ID {
 		t.Fatalf("oversized thread offset=2 = %+v, want [%s %s] total=4", pgOver1, m2.ID, atBound.ID)
@@ -2043,5 +2067,75 @@ func TestListMessagesPage_ScopesBroadRepoAndOversizedThreadFallbacksBeforeRowRea
 	if pgThreadBounded.Total != 1 || pgThreadBounded.HasMore || len(pgThreadBounded.Messages) != 1 ||
 		pgThreadBounded.Messages[0].ID != a2.ID {
 		t.Fatalf("oversized thread+repo bounded = %+v, want [%s] total=1", pgThreadBounded, a2.ID)
+	}
+}
+
+func TestListMessagesPage_RepoEmptyOnlyAppliedBeforePagination(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+
+	svc.SetNowFunc(func() time.Time { return base.Add(1 * time.Second) })
+	e1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "*",
+		ThreadID:    "release",
+		Subject:     "Empty repo 1",
+		Body:        "body 1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage e1: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(2 * time.Second) })
+	e2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "worker",
+		ToAgentID:   "owner",
+		ThreadID:    "release",
+		Subject:     "Empty repo 2",
+		Body:        "body 2",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage e2: %v", err)
+	}
+	// Newer repo-scoped replies with the same thread ID must not crowd out repositoryless rows.
+	for i := 0; i < 5; i++ {
+		ts := base.Add(time.Duration(10+i) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts })
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "worker",
+			ToAgentID:   "owner",
+			Repo:        "tree-db/alpha",
+			ThreadID:    "release",
+			Subject:     fmt.Sprintf("Repo reply %d", i),
+			Body:        "repo body",
+		}); err != nil {
+			t.Fatalf("SendMessage repo %d: %v", i, err)
+		}
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(30 * time.Second) })
+
+	pg := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		ThreadID:       "release",
+		RepoEmptyOnly:  true,
+		IncludeExpired: true,
+		Limit:          2,
+	})
+	if pg.Total != 2 || pg.HasMore || len(pg.Messages) != 2 ||
+		pg.Messages[0].ID != e2.ID || pg.Messages[1].ID != e1.ID {
+		t.Fatalf("RepoEmptyOnly page = %+v, want [%s %s] total=2", pg, e2.ID, e1.ID)
+	}
+
+	// Conflicting Repo + RepoEmptyOnly yields an empty page cleanly.
+	pgConflict := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		ThreadID:       "release",
+		Repo:           "tree-db/alpha",
+		RepoEmptyOnly:  true,
+		IncludeExpired: true,
+		Limit:          5,
+	})
+	if pgConflict.Total != 0 || len(pgConflict.Messages) != 0 {
+		t.Fatalf("conflicting Repo+RepoEmptyOnly = %+v, want empty", pgConflict)
 	}
 }

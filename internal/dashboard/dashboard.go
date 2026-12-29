@@ -3021,12 +3021,19 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 			offset = n
 		}
 	}
+	noRepo := parseTruthyQueryParam(q.Get("no_repo"))
+	repoParam := q.Get("repo")
+	if noRepo && strings.TrimSpace(repoParam) != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo and no_repo cannot both be specified"})
+		return
+	}
 	page, err := coordSvc.ListMessagesPage(r.Context(), coord.MessageListOptions{
 		AgentID:        agentID,
 		Sender:         strings.TrimSpace(q.Get("sender")),
 		Participant:    strings.TrimSpace(q.Get("participant")),
 		BroadcastOnly:  parseTruthyQueryParam(q.Get("broadcast")),
-		Repo:           q.Get("repo"),
+		Repo:           repoParam,
+		RepoEmptyOnly:  noRepo,
 		TaskRef:        q.Get("task_ref"),
 		ThreadID:       q.Get("thread_id"),
 		Priority:       q.Get("priority"),

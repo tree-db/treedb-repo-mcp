@@ -419,3 +419,59 @@ func TestMessagesAPI_ContextCancellationAndStorageErrors(t *testing.T) {
 		t.Fatalf("storage-error GET /api/messages status=%d body=%s, want 500", recErr.Code, recErr.Body.String())
 	}
 }
+
+func TestMessagesAPI_NoRepoFilterAppliedBeforePaginationAndRejectsConflict(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	svc := h.coordService()
+	base := time.Now().UTC().Truncate(time.Second)
+
+	svc.SetNowFunc(func() time.Time { return base.Add(-10 * time.Second) })
+	emptyRoot, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "*",
+		ThreadID:    "shared-release",
+		Subject:     "Fleet release",
+		Body:        "Repositoryless message",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage emptyRoot: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		ts := base.Add(time.Duration(-5+i) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts })
+		if _, err := svc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "worker",
+			ToAgentID:   "owner",
+			Repo:        "tree-db/alpha",
+			ThreadID:    "shared-release",
+			Subject:     fmt.Sprintf("Alpha release %d", i),
+			Body:        "Scoped message",
+		}); err != nil {
+			t.Fatalf("SendMessage alpha %d: %v", i, err)
+		}
+	}
+	svc.SetNowFunc(func() time.Time { return base })
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id=shared-release&no_repo=true&include_expired=true&limit=2", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET no_repo=true status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp testMessagesListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Total != 1 || resp.HasMore || len(resp.Messages) != 1 || resp.Messages[0].ID != emptyRoot.ID {
+		t.Fatalf("no_repo=true page = %+v, want [%s] total=1", resp, emptyRoot.ID)
+	}
+
+	// Conflicting repo + no_repo=true -> HTTP 400.
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, httptest.NewRequest(http.MethodGet, "/api/messages?repo=tree-db/alpha&no_repo=true", nil))
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("GET repo+no_repo=true status=%d body=%s, want 400", recBad.Code, recBad.Body.String())
+	}
+}

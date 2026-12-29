@@ -882,6 +882,98 @@ test('resolves #all and #broadcasts repository aliases before synthetic channels
   broadcastBtn.click();
   await tick();
   expect(api.get).toHaveBeenCalledWith(
-    '/api/messages?thread_id=shared-id&include_expired=true&preserve_root=true&limit=200',
+    '/api/messages?thread_id=shared-id&no_repo=true&include_expired=true&preserve_root=true&limit=200',
   );
+});
+
+test('keeps explicit empty-repo pins out of repository threads and opens them with no_repo=true under shell repo scope', async () => {
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([
+    { id: 'release', subject: 'Empty repo broadcast', repo: '', channel: '#broadcasts', replyCount: 2, lastAt: NOW - 20 },
+  ]));
+  page.mount(t.frame);
+  api.get.mockClear();
+  api.get.mockResolvedValueOnce({
+    messages: [message('rel-empty', { thread_id: 'release', from_agent_id: 'owner', body: 'Fleet broadcast body', created_at: NOW - 15 })],
+  });
+
+  // Even when the feed contains a same-ID thread in org/a AND shell repo is org/a,
+  // the explicit repo: '' pin must NOT merge into org/a and must open with no_repo=true.
+  await show(answer([
+    message('rel-a', { thread_id: 'release', repo: 'org/a', subject: 'Org A release', body: 'Wrong repo body', created_at: NOW - 5 }),
+  ]), { repo: 'org/a', params: {} });
+
+  const savedPins = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(savedPins).toHaveLength(1);
+  expect(savedPins[0]).toMatchObject({ id: 'release', repo: '', channel: '#broadcasts', subject: 'Empty repo broadcast' });
+
+  $('[data-saved-thread="release"]').click();
+  await tick();
+  expect(api.get).toHaveBeenCalledWith(
+    '/api/messages?thread_id=release&no_repo=true&include_expired=true&preserve_root=true&limit=200',
+  );
+  expect($('#msgBetaThread').textContent).toContain('Fleet broadcast body');
+  expect($('#msgBetaThread').textContent).not.toContain('Wrong repo body');
+});
+
+test('gives literal #all repository distinct channel ID, filtering, composer targeting, and preserves ambiguous legacy pins', async () => {
+  const overview = {
+    repos_list: [{
+      name: '#all',
+      github_repo: 'org/literal-hash-all',
+      aliases: [],
+      lookup_keys: ['#all', 'org/literal-hash-all'],
+    }],
+  };
+  const resolveRepo = buildRepoResolver(overview);
+  const literalMsg = message('m-lit', { repo: '#all', subject: 'Literal #all repo msg', created_at: NOW - 20 });
+  const otherMsg = message('m-other', { repo: 'org/other', subject: 'Other repo msg', created_at: NOW - 10 });
+
+  // 1. buildChannels gives the literal '#all' repo a distinct channel ID ('repo:#all').
+  const chans = buildChannels([literalMsg, otherMsg], '', resolveRepo);
+  expect(chans.map((c) => [c.id, c.kind])).toEqual([
+    ['#all', 'all'],
+    ['#broadcasts', 'broadcasts'],
+    ['org/other', 'repo'],
+    ['repo:#all', 'repo'],
+  ]);
+
+  // 2. Filtering and composer targeting distinguish 'repo:#all' from synthetic '#all'.
+  const threads = groupThreads([literalMsg, otherMsg], resolveRepo);
+  expect(filterThreads(threads, { channel: 'repo:#all', dmAgent: '', sender: '', priority: 'all', query: '' }, resolveRepo).map((x) => x.id))
+    .toEqual(['m-lit']);
+  expect(composerTargetFor('repo:#all', '', '')).toEqual({ to: '*', repo: '#all', label: '#all' });
+
+  // 3. Page integration: clicking the repo channel filters strictly to '#all' repo and sends repo:'#all' in fleet view.
+  await show(answer([literalMsg, otherMsg]), { overview, repo: '', params: {} });
+  $('[data-channel="repo:#all"]').click();
+  await tick();
+  expect($$('[data-thread-card]').map((el) => el.dataset.threadCard)).toEqual(['m-lit']);
+  await setVal('msgBetaBody', 'Message for literal #all repo');
+  api.post.mockResolvedValueOnce({ delivery_mode: 'queued' });
+  api.batch.mockResolvedValueOnce(answer([literalMsg, otherMsg]));
+  $('#msgBetaComposer').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  expect(api.post).toHaveBeenLastCalledWith('/api/messages', expect.objectContaining({
+    body: 'Message for literal #all repo',
+    repo: '#all',
+  }));
+
+  // 4. With overview loaded and the literal '#all' repo thread OUTSIDE the feed window,
+  // an ambiguous legacy pin { id: 't-ambig', channel: '#all' } (without repo) is NOT rewritten
+  // to repo:'' and stays distinct from an explicitly repositoryless pin { id: 't-ambig', repo: '', channel: '#all' }.
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([
+    { id: 't-ambig', subject: 'Legacy ambiguous pin', channel: '#all', replyCount: 4, lastAt: NOW - 10 },
+    { id: 't-ambig', subject: 'Explicit empty-repo pin', repo: '', channel: '#all', replyCount: 1, lastAt: NOW - 20 },
+  ]));
+  page.mount(t.frame);
+  await show(answer([otherMsg]), { overview, repo: '', params: {} });
+
+  const ambigBtns = $$('[data-saved-thread="t-ambig"]');
+  expect(ambigBtns).toHaveLength(2);
+  const persisted = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(persisted).toHaveLength(2);
+  expect(persisted.some((p: any) => p.subject === 'Legacy ambiguous pin' && p.repo === undefined)).toBe(true);
+  expect(persisted.some((p: any) => p.subject === 'Explicit empty-repo pin' && p.repo === '')).toBe(true);
 });
