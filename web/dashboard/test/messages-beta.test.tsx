@@ -1060,50 +1060,73 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('In-progress draft before overview');
   expect($<HTMLSelectElement>('#msgBetaReplyPriority').value).toBe('urgent');
 
-  // 4. Unscoped deep link with an existing repositoryless feed row locks onto empty repo,
-  // fetches subsequent history with no_repo=true (avoiding crowding by other repos),
-  // and keeps the reply draft intact.
-  api.get.mockClear();
-  let resolveLocked!: (v: unknown) => void;
-  api.get
-    .mockResolvedValueOnce({
-      messages: [
-        message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
-        message('named-rep', { thread_id: 'shared-th', repo: 'org/other', from_agent_id: 'agent-other', body: 'Newer named repo msg', created_at: NOW - 2 }),
-      ],
-    })
-    .mockImplementationOnce(() => new Promise((res) => { resolveLocked = res; }));
+  // 4a. Unscoped deep link with a single repositoryless feed match MUST NOT auto-lock
+  // before fleet-wide history completes: feed row renders as read-only preview while loading,
+  // and if fleet-wide history reveals another repo with the same thread ID, show the picker.
+  at({ overview: undefined, repo: '', params: {} });
+  page.unmount();
+  page.mount(t.frame);
+  api.get.mockReset();
+  api.get.mockResolvedValue({ messages: [] });
+  let resolveDiscoveryConflict!: (v: unknown) => void;
+  api.get.mockImplementationOnce(() => new Promise((res) => { resolveDiscoveryConflict = res; }));
   await show(answer([
-    message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
+    message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo preview', created_at: NOW - 30 }),
   ]), { overview: undefined, repo: '', params: { thread_id: 'shared-th' } });
-  await setVal('msgBetaReplyBody', 'Reply meant for empty repo');
+  expect($('#msgBetaThread').textContent).toContain('Empty repo preview');
+  expect($('[data-scope-pending]')).toBeTruthy();
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
+  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
+  expect(api.get).toHaveBeenCalledTimes(1);
   expect(api.get).toHaveBeenCalledWith(
-    '/api/messages?thread_id=shared-th&no_repo=true&include_expired=true&preserve_root=true&limit=200',
+    '/api/messages?thread_id=shared-th&include_expired=true&preserve_root=true&limit=200',
   );
-  resolveLocked({
+  resolveDiscoveryConflict({
     messages: [
-      message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
+      message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo preview', created_at: NOW - 30 }),
+      message('named-rep', { thread_id: 'shared-th', repo: 'org/other', from_agent_id: 'agent-other', body: 'Hidden named repo msg', created_at: NOW - 2 }),
     ],
     has_more: false,
   });
   await tick();
+  expect($('[data-ambiguous-repos]')).toBeTruthy();
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
+
+  // 4b. Once complete non-truncated fleet-wide discovery confirms a single repositoryless thread,
+  // it locks onto empty repo, enables reply/pin, sends no_repo=true on subsequent refreshes,
+  // and keeps the reply draft intact.
+  api.get.mockClear();
+  api.get.mockResolvedValueOnce({
+    messages: [
+      message('unique-empty', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
+    ],
+    has_more: false,
+  });
+  await show(answer([
+    message('unique-empty', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
+  ]), { overview: undefined, repo: '', params: { thread_id: 'unique-empty' } });
+  await tick();
+  expect(api.get).toHaveBeenCalledTimes(1);
+  expect(api.get).toHaveBeenCalledWith(
+    '/api/messages?thread_id=unique-empty&include_expired=true&preserve_root=true&limit=200',
+  );
+  await setVal('msgBetaReplyBody', 'Reply meant for empty repo');
   expect($('#msgBetaThread').textContent).toContain('Empty repo msg');
-  expect($('#msgBetaThread').textContent).not.toContain('Newer named repo msg');
   api.post.mockResolvedValueOnce({ delivery_mode: 'queued' });
   api.get.mockResolvedValueOnce({
     messages: [
-      message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
+      message('unique-empty', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
     ],
     has_more: false,
   });
   api.batch.mockResolvedValueOnce(answer([
-    message('shared-th', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
+    message('unique-empty', { from_agent_id: 'agent-empty', body: 'Empty repo msg', created_at: NOW - 30 }),
   ]));
   $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
   await tick();
   await tick();
   expect(api.get).toHaveBeenLastCalledWith(
-    '/api/messages?thread_id=shared-th&no_repo=true&include_expired=true&preserve_root=true&limit=200',
+    '/api/messages?thread_id=unique-empty&no_repo=true&include_expired=true&preserve_root=true&limit=200',
   );
   const lastPost = api.post.mock.calls.at(-1)?.[1] as Record<string, unknown>;
   expect(lastPost.body).toBe('Reply meant for empty repo');
@@ -1113,8 +1136,8 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   // thread with the same ID must NOT switch the open conversation or redirect an active draft.
   await setVal('msgBetaReplyBody', 'Draft locked across feed refresh');
   await show(answer([
-    message('named-only', { thread_id: 'shared-th', repo: 'org/other', from_agent_id: 'agent-other', body: 'Replacement named repo msg', created_at: NOW - 1 }),
-  ]), { overview: undefined, repo: '', params: { thread_id: 'shared-th' } });
+    message('named-only', { thread_id: 'unique-empty', repo: 'org/other', from_agent_id: 'agent-other', body: 'Replacement named repo msg', created_at: NOW - 1 }),
+  ]), { overview: undefined, repo: '', params: { thread_id: 'unique-empty' } });
   expect($('#msgBetaThread').textContent).toContain('Empty repo msg');
   expect($('#msgBetaThread').textContent).not.toContain('Replacement named repo msg');
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft locked across feed refresh');
@@ -1192,6 +1215,34 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   await tick();
   expect(api.get).toHaveBeenCalledWith(
     '/api/messages?thread_id=both-id&include_expired=true&preserve_root=true&limit=200',
+  );
+  expect($('[data-ambiguous-repos]')).toBeTruthy();
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
+
+  // 8. Legacy ID-only string pin stays unresolved when the fleet feed contains the same thread ID
+  // in two repositories, so opening it runs fleet-wide discovery and opens the repository picker.
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(['colliding-legacy-id']));
+  page.mount(t.frame);
+  api.get.mockClear();
+  api.get.mockResolvedValueOnce({
+    messages: [
+      message('col-a', { thread_id: 'colliding-legacy-id', repo: 'org/a', subject: 'Collision A', created_at: NOW - 10 }),
+      message('col-b', { thread_id: 'colliding-legacy-id', repo: 'org/b', subject: 'Collision B', created_at: NOW - 5 }),
+    ],
+    has_more: false,
+  });
+  await show(answer([
+    message('col-a', { thread_id: 'colliding-legacy-id', repo: 'org/a', subject: 'Collision A', created_at: NOW - 10 }),
+    message('col-b', { thread_id: 'colliding-legacy-id', repo: 'org/b', subject: 'Collision B', created_at: NOW - 5 }),
+  ]), { overview: undefined, repo: '', params: {} });
+  // Must NOT have migrated to org/a or org/b!
+  const afterCollision = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(afterCollision).toEqual(['colliding-legacy-id']);
+  $('[data-saved-thread="colliding-legacy-id"]').click();
+  await tick();
+  expect(api.get).toHaveBeenCalledWith(
+    '/api/messages?thread_id=colliding-legacy-id&include_expired=true&preserve_root=true&limit=200',
   );
   expect($('[data-ambiguous-repos]')).toBeTruthy();
   expect($('#msgBetaThreadReplyForm')).toBeNull();

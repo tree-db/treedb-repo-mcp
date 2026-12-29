@@ -2966,7 +2966,17 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	agentID := strings.TrimSpace(q.Get("agent_id"))
+	noRepo := parseTruthyQueryParam(q.Get("no_repo"))
+	repoParam := q.Get("repo")
+	if noRepo && strings.TrimSpace(repoParam) != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo and no_repo cannot both be specified"})
+		return
+	}
 	if agentID != "" && strings.EqualFold(q.Get("inbox"), "true") {
+		if noRepo {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no_repo is not supported with inbox=true"})
+			return
+		}
 		limit := 100
 		if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
 			if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 500 {
@@ -2981,7 +2991,7 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		inbox, err := coordSvc.Inbox(r.Context(), coord.InboxOptions{
 			AgentID:        agentID,
 			SessionID:      strings.TrimSpace(q.Get("session_id")),
-			Repo:           h.canonicalRepoFilter(q.Get("repo")),
+			Repo:           h.canonicalRepoFilter(repoParam),
 			TaskRef:        q.Get("task_ref"),
 			ThreadID:       q.Get("thread_id"),
 			Priority:       q.Get("priority"),
@@ -3020,12 +3030,6 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			offset = n
 		}
-	}
-	noRepo := parseTruthyQueryParam(q.Get("no_repo"))
-	repoParam := q.Get("repo")
-	if noRepo && strings.TrimSpace(repoParam) != "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo and no_repo cannot both be specified"})
-		return
 	}
 	page, err := coordSvc.ListMessagesPage(r.Context(), coord.MessageListOptions{
 		AgentID:        agentID,

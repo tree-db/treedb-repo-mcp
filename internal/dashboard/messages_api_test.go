@@ -474,4 +474,16 @@ func TestMessagesAPI_NoRepoFilterAppliedBeforePaginationAndRejectsConflict(t *te
 	if recBad.Code != http.StatusBadRequest {
 		t.Fatalf("GET repo+no_repo=true status=%d body=%s, want 400", recBad.Code, recBad.Body.String())
 	}
+
+	// Inbox mode rejects both no_repo=true and conflicting repo+no_repo=true instead of silently ignoring them.
+	recInboxNoRepo := httptest.NewRecorder()
+	h.ServeHTTP(recInboxNoRepo, httptest.NewRequest(http.MethodGet, "/api/messages?agent_id=bob&inbox=true&no_repo=true", nil))
+	if recInboxNoRepo.Code != http.StatusBadRequest {
+		t.Fatalf("GET inbox+no_repo=true status=%d body=%s, want 400", recInboxNoRepo.Code, recInboxNoRepo.Body.String())
+	}
+	recInboxConflict := httptest.NewRecorder()
+	h.ServeHTTP(recInboxConflict, httptest.NewRequest(http.MethodGet, "/api/messages?agent_id=bob&inbox=true&repo=tree-db/alpha&no_repo=true", nil))
+	if recInboxConflict.Code != http.StatusBadRequest {
+		t.Fatalf("GET inbox+repo+no_repo=true status=%d body=%s, want 400", recInboxConflict.Code, recInboxConflict.Body.String())
+	}
 }

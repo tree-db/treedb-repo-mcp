@@ -1727,8 +1727,9 @@ func TestListMessagesPage_SelectiveThreadIndexAndCapFallback(t *testing.T) {
 	}
 
 	// 2. When a thread exceeds maxCandidates and no narrower selector fits, the
-	// thread-scoped streaming fallback stays proportional to the thread (6 reads at
-	// offset=0, 6+3 reads at offset=3) without scanning the 40 unrelated archive rows.
+	// streaming K-way intersection stays proportional to the thread (6 reads at
+	// offset=0 and 6 reads at offset=3 via bounded top-K selection) without
+	// scanning the 40 unrelated archive rows.
 	svc.testMaxIndexedCandidates = 3
 	reads = 0
 	f0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
@@ -1753,8 +1754,8 @@ func TestListMessagesPage_SelectiveThreadIndexAndCapFallback(t *testing.T) {
 		Offset:         3,
 		Limit:          3,
 	})
-	if reads != 9 {
-		t.Fatalf("large-thread offset=3 performed %d reads, want 9 (6 key-scan + 3 page fetch)", reads)
+	if reads != 6 {
+		t.Fatalf("large-thread offset=3 performed %d reads, want 6 (single-pass bounded top-K selection)", reads)
 	}
 	if f1.Total != 6 || f1.HasMore || len(f1.Messages) != 3 || cap(f1.Messages) > 3 ||
 		f1.Messages[0].ID != replies[2].ID || f1.Messages[1].ID != replies[1].ID || f1.Messages[2].ID != replies[0].ID {
@@ -2458,5 +2459,345 @@ func TestListMessagesPage_RepoQueriesBoundRetainedCandidatesWithGrowingUnrelated
 	if uRet1 > 3 || uRet2 > 3 || uRet1 != uRet2 || uReads1 != 6 || uReads2 != 6 || uScans1 != 0 || uScans2 != 0 {
 		t.Fatalf("unbounded repo+priority growth regression: phase1=(ret=%d reads=%d scans=%d) phase2=(ret=%d reads=%d scans=%d)",
 			uRet1, uReads1, uScans1, uRet2, uReads2, uScans2)
+	}
+}
+
+func TestListMessagesPage_IndexedIntersectionExcludesCorruptRowsAndBoundsVisits(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+
+	// 1. Seed 5 urgent rows and 1 corrupt normal-priority row in tree-db/alpha (> cap=2).
+	var urgentIDs []string
+	for i := 0; i < 5; i++ {
+		ts := base.Add(time.Duration(100+i) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts })
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice",
+			ToAgentID:   "bob",
+			Repo:        "tree-db/alpha",
+			Priority:    "urgent",
+			Subject:     fmt.Sprintf("urgent-%d", i),
+			Body:        "urgent-body",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage urgent %d: %v", i, err)
+		}
+		urgentIDs = append(urgentIDs, rec.ID)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(110 * time.Second) })
+	corruptNormal, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice",
+		ToAgentID:   "bob",
+		Repo:        "tree-db/alpha",
+		Priority:    "normal",
+		Subject:     "corrupt-normal",
+		Body:        "must-not-read",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage corruptNormal: %v", err)
+	}
+
+	// 2. Insert a legacy non-standard ID indexed below SinceUnix in tree-db/alpha (also corrupt!).
+	oldTs := base.Add(10 * time.Second).Unix()
+	legacyOldDoc := fmt.Sprintf(
+		`{"id":"legacy-old-corrupt","from_agent_id":"alice","from_lower":"alice","to_agent_id":"bob","to_lower":"bob","repo":"tree-db/alpha","repo_lower":"tree-db/alpha","priority":"urgent","subject":"old-legacy","body":"must-not-read","created_at":%d,"expires_at":%d}`,
+		oldTs, oldTs+86400,
+	)
+	if _, err := svc.insertDoc(svc.msgCol, []byte("legacy-old-corrupt"), []byte(legacyOldDoc)); err != nil {
+		t.Fatalf("insertDoc legacy-old-corrupt: %v", err)
+	}
+
+	// 3. Seed two large disjoint postings (40 rows from charlie in tree-db/gamma,
+	// 40 rows from dave in tree-db/beta) to prove intersection visits stay linear O(|A|+|B|).
+	for i := 0; i < 40; i++ {
+		ts := base.Add(time.Duration(200+i) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts })
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "charlie",
+			ToAgentID:   "bob",
+			Repo:        "tree-db/gamma",
+			Priority:    "normal",
+			Subject:     fmt.Sprintf("charlie-%d", i),
+			Body:        "gamma-body",
+		}); err != nil {
+			t.Fatalf("SendMessage charlie %d: %v", i, err)
+		}
+		ts2 := base.Add(time.Duration(300+i) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts2 })
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "dave",
+			ToAgentID:   "bob",
+			Repo:        "tree-db/beta",
+			Priority:    "normal",
+			Subject:     fmt.Sprintf("dave-%d", i),
+			Body:        "beta-body",
+		}); err != nil {
+			t.Fatalf("SendMessage dave %d: %v", i, err)
+		}
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(500 * time.Second) })
+
+	svc.testMaxIndexedCandidates = 2
+	svc.testReadMessageErr = func(id []byte) error {
+		switch string(id) {
+		case corruptNormal.ID, "legacy-old-corrupt":
+			return errors.New("excluded row must not be read")
+		}
+		return nil
+	}
+	visits := 0
+	svc.testOnIndexPostingVisit = func(string) { visits++ }
+	defer func() {
+		svc.testMaxIndexedCandidates = 0
+		svc.testReadMessageErr = nil
+		svc.testOnIndexPostingVisit = nil
+	}()
+
+	// A. Strict urgent page excludes corruptNormal before readAndMatch.
+	pgUrgent := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Repo:           "tree-db/alpha",
+		Priority:       "urgent",
+		SinceUnix:      base.Add(100 * time.Second).Unix(),
+		IncludeExpired: true,
+		Limit:          10,
+	})
+	if pgUrgent.Total != 5 || len(pgUrgent.Messages) != 5 || pgUrgent.Messages[0].ID != urgentIDs[4] {
+		t.Fatalf("strict urgent+since page = %+v, want 5 urgent rows excluding corruptNormal & legacy-old-corrupt", pgUrgent)
+	}
+
+	// B. Strict recent repo page excludes corrupt legacy non-standard row below SinceUnix before readAndMatch.
+	svc.testReadMessageErr = func(id []byte) error {
+		if string(id) == "legacy-old-corrupt" {
+			return errors.New("out-of-window legacy row must not be read")
+		}
+		return nil
+	}
+	pgRecent := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Repo:           "tree-db/alpha",
+		SinceUnix:      base.Add(100 * time.Second).Unix(),
+		IncludeExpired: true,
+		Limit:          10,
+	})
+	if pgRecent.Total != 6 || len(pgRecent.Messages) != 6 {
+		t.Fatalf("strict recent repo page = %+v, want 6 in-window alpha rows excluding legacy-old-corrupt", pgRecent)
+	}
+
+	// C. Large disjoint sender + repo postings advance linearly O(|A|+|B|) without restarting per chunk.
+	visits = 0
+	pgDisjoint := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Sender:         "charlie",
+		Repo:           "tree-db/beta",
+		IncludeExpired: true,
+		Limit:          10,
+	})
+	if pgDisjoint.Total != 0 || len(pgDisjoint.Messages) != 0 {
+		t.Fatalf("disjoint sender+repo = %+v, want empty", pgDisjoint)
+	}
+	if visits > 80 {
+		t.Fatalf("disjoint 40x40 intersection visited %d postings, want <= 80 (linear single-pass)", visits)
+	}
+}
+
+func TestListMessagesPage_NonzeroOffsetStaysBoundedByPageSize(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+
+	svc.SetNowFunc(func() time.Time { return base.Add(1 * time.Second) })
+	root, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice",
+		ToAgentID:   "bob",
+		Repo:        "tree-db/alpha",
+		Subject:     "root",
+		Body:        "root-body",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage root: %v", err)
+	}
+	var replies []MessageRecord
+	for i := 0; i < 29; i++ {
+		ts := base.Add(time.Duration(10+i) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts })
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice",
+			ToAgentID:   "bob",
+			Repo:        "tree-db/alpha",
+			ThreadID:    root.ID,
+			Subject:     fmt.Sprintf("reply-%d", i),
+			Body:        "reply-body",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage reply %d: %v", i, err)
+		}
+		replies = append(replies, rec)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(100 * time.Second) })
+
+	maxRetained := 0
+	svc.testSelectionWindowCap = 4
+	svc.testOnRetainedCandidates = func(n int) {
+		if n > maxRetained {
+			maxRetained = n
+		}
+	}
+	defer func() {
+		svc.testSelectionWindowCap = 0
+		svc.testOnRetainedCandidates = nil
+	}()
+
+	// 1. offset=1, limit=1 retains at most 2 records (not O(30 matches)) and honors PreserveRoot.
+	maxRetained = 0
+	p1 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		ThreadID:       root.ID,
+		PreserveRoot:   true,
+		IncludeExpired: true,
+		Offset:         1,
+		Limit:          1,
+	})
+	if maxRetained > 2 {
+		t.Fatalf("offset=1 limit=1 retained %d records, want <= 2", maxRetained)
+	}
+	if p1.Total != 30 || !p1.HasMore || len(p1.Messages) != 1 || p1.Messages[0].ID != replies[28].ID {
+		t.Fatalf("offset=1 limit=1 = %+v, want [%s] total=30", p1, replies[28].ID)
+	}
+
+	// 2. Straddling window boundary (offset=3, limit=3 with windowCap=4) returns exact ordered slice.
+	maxRetained = 0
+	pStraddle := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		ThreadID:       root.ID,
+		PreserveRoot:   true,
+		IncludeExpired: true,
+		Offset:         3,
+		Limit:          3,
+	})
+	if maxRetained > 4 {
+		t.Fatalf("offset=3 limit=3 retained %d records, want <= 4", maxRetained)
+	}
+	// Global order with PreserveRoot: [root, replies[28], replies[27], replies[26], replies[25], replies[24], ...]
+	if pStraddle.Total != 30 || !pStraddle.HasMore || len(pStraddle.Messages) != 3 ||
+		pStraddle.Messages[0].ID != replies[26].ID ||
+		pStraddle.Messages[1].ID != replies[25].ID ||
+		pStraddle.Messages[2].ID != replies[24].ID {
+		t.Fatalf("straddle offset=3 limit=3 = %+v, want [%s %s %s]", pStraddle, replies[26].ID, replies[25].ID, replies[24].ID)
+	}
+
+	// 3. Deep offset=10, limit=2 without PreserveRoot stays bounded by windowCap=4.
+	maxRetained = 0
+	pDeep := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Repo:           "tree-db/alpha",
+		IncludeExpired: true,
+		Offset:         10,
+		Limit:          2,
+	})
+	if maxRetained > 4 {
+		t.Fatalf("deep offset=10 limit=2 retained %d records, want <= 4", maxRetained)
+	}
+	// Global order without PreserveRoot: replies[28] (idx 0) .. replies[18] (idx 10), replies[17] (idx 11)
+	if pDeep.Total != 30 || !pDeep.HasMore || len(pDeep.Messages) != 2 ||
+		pDeep.Messages[0].ID != replies[18].ID || pDeep.Messages[1].ID != replies[17].ID {
+		t.Fatalf("deep offset=10 limit=2 = %+v, want [%s %s] total=30", pDeep, replies[18].ID, replies[17].ID)
+	}
+}
+
+func TestListMessagesPage_ReadOnlyRepoEmptyMissingFieldKeepsLegacyVisible(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	// Simulate an interrupted migration: ALL normalized indexes INCLUDING repo_empty exist,
+	// but an existing legacy repositoryless row was written before repo_empty backfill ran.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: ColAgentMessages,
+		Indexes: []collections.IndexDefinition{
+			{Name: "repo_lower", Field: "repo_lower", ValueType: collections.IndexValueString},
+			{Name: "to_lower", Field: "to_lower", ValueType: collections.IndexValueString},
+			{Name: "from_lower", Field: "from_lower", ValueType: collections.IndexValueString},
+			{Name: "thread_lower", Field: "thread_lower", ValueType: collections.IndexValueString},
+			{Name: "repo_empty", Field: "repo_empty", ValueType: collections.IndexValueBool},
+			{Name: "created_at", Field: "created_at", ValueType: collections.IndexValueInt64},
+		},
+	}); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(ColAgentMessages)
+	if err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("mgr.OpenCollection: %v", err)
+	}
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC).Unix()
+	legacyEmptyDoc := fmt.Sprintf(
+		`{"id":"legacy-empty-1","from_agent_id":"alice","from_lower":"alice","to_agent_id":"bob","to_lower":"bob","thread_id":"release","thread_lower":"release","subject":"Legacy Empty","body":"Visible","priority":"normal","created_at":%d,"expires_at":%d}`,
+		now, now+86400,
+	)
+	namedRepoDoc := fmt.Sprintf(
+		`{"id":"named-1","from_agent_id":"alice","from_lower":"alice","to_agent_id":"bob","to_lower":"bob","repo":"tree-db/alpha","repo_lower":"tree-db/alpha","thread_id":"release","thread_lower":"release","subject":"Named","body":"Hidden","priority":"normal","created_at":%d,"expires_at":%d}`,
+		now+1, now+86400,
+	)
+	if _, err := col.Insert([]byte("legacy-empty-1"), []byte(legacyEmptyDoc)); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("Insert legacy-empty-1: %v", err)
+	}
+	if _, err := col.Insert([]byte("named-1"), []byte(namedRepoDoc)); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("Insert named-1: %v", err)
+	}
+	if err := mgr.FlushAll(); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("FlushAll: %v", err)
+	}
+	if err := backend.Checkpoint(); err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	_ = mgr.Close()
+	if err := closeFn(); err != nil {
+		t.Fatalf("closeFn: %v", err)
+	}
+
+	roOpts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	roOpts.ReadOnly = true
+	roOpts.BackgroundCheckpointInterval = -1
+	roOpts.BackgroundCheckpointIdleDuration = -1
+	roOpts.BackgroundIndexVacuumInterval = -1
+	roBackend, roCloseFn, err := treedb.OpenBackendWithCachedLeafLog(roOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog readOnly: %v", err)
+	}
+	defer func() { _ = roCloseFn() }()
+	roMgr := collections.NewCollectionManager(roBackend)
+	defer func() { _ = roMgr.Close() }()
+	roSvc, err := OpenOnManager(roMgr, nil, true)
+	if err != nil {
+		t.Fatalf("OpenOnManager readOnly: %v", err)
+	}
+	defer roSvc.Close()
+	roSvc.SetNowFunc(func() time.Time { return time.Unix(now+60, 0).UTC() })
+
+	pg := mustListMessagesPage(t, roSvc, context.Background(), MessageListOptions{
+		ThreadID:       "release",
+		RepoEmptyOnly:  true,
+		IncludeExpired: true,
+		Limit:          10,
+	})
+	if pg.Total != 1 || len(pg.Messages) != 1 || pg.Messages[0].ID != "legacy-empty-1" {
+		t.Fatalf("read-only RepoEmptyOnly with unbackfilled legacy doc = %+v, want [legacy-empty-1]", pg)
 	}
 }
