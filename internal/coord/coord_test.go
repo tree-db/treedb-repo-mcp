@@ -2599,6 +2599,43 @@ func TestListMessagesPage_IndexedIntersectionExcludesCorruptRowsAndBoundsVisits(
 	if visits > 80 {
 		t.Fatalf("disjoint 40x40 intersection visited %d postings, want <= 80 (linear single-pass)", visits)
 	}
+
+	// D. N matching messages sharing the EXACT same created_at second traverse the
+	// created_at posting list at most once (linear O(N), never quadratic N(N+1)/2).
+	sameSec := base.Add(450 * time.Second)
+	for i := 0; i < 40; i++ {
+		ts := sameSec.Add(time.Duration(i) * time.Millisecond)
+		svc.SetNowFunc(func() time.Time { return ts })
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "burst",
+			ToAgentID:   "bob",
+			Repo:        "tree-db/same-second",
+			Priority:    "normal",
+			Subject:     fmt.Sprintf("same-sec-%d", i),
+			Body:        "same-second-body",
+		}); err != nil {
+			t.Fatalf("SendMessage same-second %d: %v", i, err)
+		}
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(500 * time.Second) })
+	createdAtVisits := 0
+	svc.testOnIndexPostingVisit = func(index string) {
+		if index == "created_at" {
+			createdAtVisits++
+		}
+	}
+	pgSameSec := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Repo:           "tree-db/same-second",
+		SinceUnix:      sameSec.Unix(),
+		IncludeExpired: true,
+		Limit:          5,
+	})
+	if pgSameSec.Total != 40 || !pgSameSec.HasMore || len(pgSameSec.Messages) != 5 {
+		t.Fatalf("same-second page = %+v, want total=40 len=5 hasMore=true", pgSameSec)
+	}
+	if createdAtVisits > 40 {
+		t.Fatalf("40 same-second messages caused %d created_at posting visits, want <= 40 (no per-ID restarts)", createdAtVisits)
+	}
 }
 
 func TestListMessagesPage_NonzeroOffsetStaysBoundedByPageSize(t *testing.T) {

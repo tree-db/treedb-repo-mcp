@@ -2214,16 +2214,39 @@ func streamIntersectedSelectorsOnReadView(
 	}
 }
 
-func checkStandardIDCreatedAt(
-	ctx context.Context,
-	view *collections.CollectionReadView,
-	id string,
-	lower collections.IndexRangeBound,
-) (inWindow bool, resolved bool, err error) {
-	if err := ctx.Err(); err != nil {
+// createdAtSecondVerifier verifies standard SendMessage IDs against the created_at
+// secondary index using a single forward-only streaming cursor per timestamp second.
+// Because standard "msg_<16-lowercase-hex-ns>_<rand>" IDs arrive in strictly ascending
+// byte order from the K-way intersection, candidates sharing a second are contiguous
+// and ascending — verifying N same-second messages traverses that second's posting list
+// at most once (O(N) total instead of O(N^2) per-ID restarts).
+type createdAtSecondVerifier struct {
+	ctx     context.Context
+	view    *collections.CollectionReadView
+	lower   collections.IndexRangeBound
+	onVisit func(index string)
+
+	hasSec  bool
+	curSec  int64
+	cursor  *sortedIDCursor
+	missing bool
+}
+
+func (v *createdAtSecondVerifier) close() {
+	if v != nil && v.cursor != nil {
+		v.cursor.close()
+		v.cursor = nil
+	}
+}
+
+func (v *createdAtSecondVerifier) check(id string) (inWindow bool, resolved bool, err error) {
+	if err := v.ctx.Err(); err != nil {
 		return false, false, err
 	}
-	minCreatedAt, ok := lower.Value.(int64)
+	if v.missing {
+		return true, true, nil
+	}
+	minCreatedAt, ok := v.lower.Value.(int64)
 	if !ok {
 		return false, false, nil
 	}
@@ -2231,32 +2254,57 @@ func checkStandardIDCreatedAt(
 	if !parsed {
 		return false, false, nil
 	}
-	found := false
-	vErr := view.VisitIndexValueIDs("created_at", ts, func(cand []byte) error {
-		if err := ctx.Err(); err != nil {
-			return err
+	if !v.hasSec || ts != v.curSec || (v.cursor != nil && v.cursor.valid && v.cursor.cur > id) {
+		if v.cursor != nil {
+			v.cursor.close()
 		}
-		if string(cand) == id {
-			found = true
-			return errAllCandidatesMatched
+		v.curSec = ts
+		v.hasSec = true
+		v.cursor = newIndexLookupCursor(v.ctx, v.view, "created_at", ts, v.onVisit)
+		if v.cursor.err != nil {
+			cErr := v.cursor.err
+			v.cursor.close()
+			v.cursor = nil
+			if isIndexMissingErr(cErr) {
+				v.missing = true
+				return true, true, nil
+			}
+			return false, false, cErr
 		}
-		return nil
-	})
-	if vErr != nil && !errors.Is(vErr, errAllCandidatesMatched) {
-		if isIndexMissingErr(vErr) {
+	}
+	for v.cursor != nil && v.cursor.valid && v.cursor.cur < id {
+		v.cursor.advance()
+	}
+	if v.cursor != nil && v.cursor.err != nil {
+		cErr := v.cursor.err
+		v.cursor.close()
+		v.cursor = nil
+		if isIndexMissingErr(cErr) {
+			v.missing = true
 			return true, true, nil
 		}
-		return false, false, vErr
+		return false, false, cErr
 	}
-	if !found {
+	if v.cursor == nil || !v.cursor.valid || v.cursor.cur != id {
 		return false, false, nil
 	}
-	inWin := (lower.Inclusive && ts >= minCreatedAt) || (!lower.Inclusive && ts > minCreatedAt)
+	v.cursor.advance()
+	if v.cursor.err != nil {
+		cErr := v.cursor.err
+		v.cursor.close()
+		v.cursor = nil
+		if isIndexMissingErr(cErr) {
+			v.missing = true
+		} else {
+			return false, false, cErr
+		}
+	}
+	inWin := (v.lower.Inclusive && ts >= minCreatedAt) || (!v.lower.Inclusive && ts > minCreatedAt)
 	return inWin, true, nil
 }
 
 func parseMessageIDCreatedAtSec(id string) (int64, bool) {
-	// Standard SendMessage IDs have format "msg_<16-hex-unix-nano>_<8-hex-rand>".
+	// Standard SendMessage IDs have format "msg_<16-lowercase-hex-unix-nano>_<8-hex-rand>".
 	if !strings.HasPrefix(id, "msg_") {
 		return 0, false
 	}
@@ -2265,7 +2313,14 @@ func parseMessageIDCreatedAtSec(id string) (int64, bool) {
 	if sep != 16 {
 		return 0, false
 	}
-	ns, err := strconv.ParseInt(rest[:16], 16, 64)
+	hexPart := rest[:16]
+	for i := 0; i < 16; i++ {
+		ch := hexPart[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return 0, false
+		}
+	}
+	ns, err := strconv.ParseInt(hexPart, 16, 64)
 	if err != nil || ns <= 0 {
 		return 0, false
 	}
@@ -2753,6 +2808,13 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 		)
 		stream := func(emit func(id string) error) (bool, error) {
 			var legacyBatch map[string]string
+			secVerifier := &createdAtSecondVerifier{
+				ctx:     ctx,
+				view:    view,
+				lower:   lower,
+				onVisit: s.testOnIndexPostingVisit,
+			}
+			defer secVerifier.close()
 			flushLegacy := func() error {
 				if len(legacyBatch) == 0 {
 					return nil
@@ -2785,7 +2847,7 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 					if !hasCreatedAtIdx || lower.Unbounded {
 						return emit(id)
 					}
-					inWin, resolved, cErr := checkStandardIDCreatedAt(ctx, view, id, lower)
+					inWin, resolved, cErr := secVerifier.check(id)
 					if cErr != nil {
 						if strictErrors || ctx.Err() != nil {
 							return cErr

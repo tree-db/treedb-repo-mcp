@@ -708,6 +708,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [threadFetchBusy, setThreadFetchBusy] = useState(false);
   const [threadFetchError, setThreadFetchError] = useState('');
   const openThread = (id: string, scope: ThreadRepoScope = { kind: 'unspecified' }) => {
+    seededLockedCacheRef.current = '';
     setActiveThreadId(id);
     setActiveThreadScope(id ? scope : { kind: 'unspecified' });
     setLockedUnscoped(null);
@@ -993,7 +994,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     if (discMsgs) {
       seededLockedCacheRef.current = `${nextCacheKey}\0${threadFetchRev}`;
       setFetchedThreadMsgs((prev) => {
-        if (prev.has(nextCacheKey)) return prev;
+        if (prev.get(nextCacheKey) === discMsgs) return prev;
         const next = new Map(prev);
         next.set(nextCacheKey, discMsgs);
         return next;
