@@ -3031,6 +3031,11 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 			offset = n
 		}
 	}
+	threadID := strings.TrimSpace(q.Get("thread_id"))
+	preserveRoot := threadID != ""
+	if raw := strings.TrimSpace(q.Get("preserve_root")); raw != "" {
+		preserveRoot = parseTruthyQueryParam(raw)
+	}
 	page, err := coordSvc.ListMessagesPage(r.Context(), coord.MessageListOptions{
 		AgentID:        agentID,
 		Sender:         strings.TrimSpace(q.Get("sender")),
@@ -3039,12 +3044,12 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		Repo:           repoParam,
 		RepoEmptyOnly:  noRepo,
 		TaskRef:        q.Get("task_ref"),
-		ThreadID:       q.Get("thread_id"),
+		ThreadID:       threadID,
 		Priority:       q.Get("priority"),
 		Query:          q.Get("q"),
 		SinceUnix:      sinceUnix,
 		IncludeExpired: includeExpired,
-		PreserveRoot:   parseTruthyQueryParam(q.Get("preserve_root")),
+		PreserveRoot:   preserveRoot,
 		Offset:         offset,
 		Limit:          limit,
 	})

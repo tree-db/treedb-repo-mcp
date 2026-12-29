@@ -2723,21 +2723,82 @@ func TestListMessagesPage_NonzeroOffsetStaysBoundedByPageSize(t *testing.T) {
 		t.Fatalf("straddle offset=3 limit=3 = %+v, want [%s %s %s]", pStraddle, replies[26].ID, replies[25].ID, replies[24].ID)
 	}
 
-	// 3. Deep offset=10, limit=2 without PreserveRoot stays bounded by windowCap=4.
+	// 3. Deep offset=20, limit=2 without PreserveRoot uses the 2-pass monotonic fast path
+	// (2 passes total regardless of offset depth, NOT ceil(22/4)=6 passes) and retains <= 2 records.
+	passes := 0
+	svc.testOnStreamPass = func() { passes++ }
+	defer func() { svc.testOnStreamPass = nil }()
 	maxRetained = 0
 	pDeep := mustListMessagesPage(t, svc, ctx, MessageListOptions{
 		Repo:           "tree-db/alpha",
 		IncludeExpired: true,
-		Offset:         10,
+		Offset:         20,
 		Limit:          2,
 	})
-	if maxRetained > 4 {
-		t.Fatalf("deep offset=10 limit=2 retained %d records, want <= 4", maxRetained)
+	if passes != 2 {
+		t.Fatalf("deep monotonic offset=20 limit=2 took %d stream passes, want 2 (no per-window rescan)", passes)
 	}
-	// Global order without PreserveRoot: replies[28] (idx 0) .. replies[18] (idx 10), replies[17] (idx 11)
+	if maxRetained > 2 {
+		t.Fatalf("deep offset=20 limit=2 retained %d records, want <= 2", maxRetained)
+	}
+	// Global order without PreserveRoot: replies[28] (idx 0) .. replies[8] (idx 20), replies[7] (idx 21)
 	if pDeep.Total != 30 || !pDeep.HasMore || len(pDeep.Messages) != 2 ||
-		pDeep.Messages[0].ID != replies[18].ID || pDeep.Messages[1].ID != replies[17].ID {
-		t.Fatalf("deep offset=10 limit=2 = %+v, want [%s %s] total=30", pDeep, replies[18].ID, replies[17].ID)
+		pDeep.Messages[0].ID != replies[8].ID || pDeep.Messages[1].ID != replies[7].ID {
+		t.Fatalf("deep offset=20 limit=2 = %+v, want [%s %s] total=30", pDeep, replies[8].ID, replies[7].ID)
+	}
+
+	// 4. Legacy batch overflow (> cap real non-standard IDs with time bound) falls back ONCE
+	// to a single time-ordered created_at scan (1 range scan, never repeating per batch)
+	// while still excluding corrupt legacy rows below SinceUnix before readAndMatch.
+	legacyBase := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("legacy-old-%d", i)
+		ts := legacyBase.Add(time.Duration(10+i) * time.Second).Unix()
+		doc := fmt.Sprintf(
+			`{"id":%q,"from_agent_id":"alice","from_lower":"alice","to_agent_id":"bob","to_lower":"bob","repo":"tree-db/legacy-many","repo_lower":"tree-db/legacy-many","priority":"normal","subject":"old","body":"old","created_at":%d,"expires_at":%d}`,
+			id, ts, ts+86400*10,
+		)
+		if _, err := svc.insertDoc(svc.msgCol, []byte(id), []byte(doc)); err != nil {
+			t.Fatalf("insertDoc %s: %v", id, err)
+		}
+	}
+	for i := 0; i < 4; i++ {
+		id := fmt.Sprintf("legacy-new-%d", i)
+		ts := legacyBase.Add(time.Duration(100+i) * time.Second).Unix()
+		doc := fmt.Sprintf(
+			`{"id":%q,"from_agent_id":"alice","from_lower":"alice","to_agent_id":"bob","to_lower":"bob","repo":"tree-db/legacy-many","repo_lower":"tree-db/legacy-many","priority":"normal","subject":"new","body":"new","created_at":%d,"expires_at":%d}`,
+			id, ts, ts+86400*10,
+		)
+		if _, err := svc.insertDoc(svc.msgCol, []byte(id), []byte(doc)); err != nil {
+			t.Fatalf("insertDoc %s: %v", id, err)
+		}
+	}
+	svc.SetNowFunc(func() time.Time { return legacyBase.Add(200 * time.Second) })
+	rangeScans := 0
+	svc.testMaxIndexedCandidates = 2
+	svc.testOnCreatedAtRangeScan = func() { rangeScans++ }
+	svc.testReadMessageErr = func(id []byte) error {
+		if strings.HasPrefix(string(id), "legacy-old-") {
+			return errors.New("out-of-window legacy row must not be read")
+		}
+		return nil
+	}
+	defer func() {
+		svc.testMaxIndexedCandidates = 0
+		svc.testOnCreatedAtRangeScan = nil
+		svc.testReadMessageErr = nil
+	}()
+	pgLeg := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Repo:           "tree-db/legacy-many",
+		SinceUnix:      legacyBase.Add(100 * time.Second).Unix(),
+		IncludeExpired: true,
+		Limit:          2,
+	})
+	if rangeScans != 1 {
+		t.Fatalf("10 legacy IDs over cap=2 caused %d created_at range scans, want 1 (single time-ordered fallback)", rangeScans)
+	}
+	if pgLeg.Total != 4 || !pgLeg.HasMore || len(pgLeg.Messages) != 2 || pgLeg.Messages[0].ID != "legacy-new-3" {
+		t.Fatalf("legacy fallback page = %+v, want total=4 newest=legacy-new-3", pgLeg)
 	}
 }
 

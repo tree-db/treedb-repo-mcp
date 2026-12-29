@@ -457,6 +457,7 @@ type Service struct {
 	testOnCreatedAtRangeScan    func()
 	testOnRetainedCandidates    func(n int)
 	testOnIndexPostingVisit     func(index string)
+	testOnStreamPass            func()
 	testMaxIndexedCandidates    int
 	testSelectionWindowCap      int
 }
@@ -1848,8 +1849,10 @@ func messageMatchesQuery(rec MessageRecord, queryLower string) bool {
 const defaultMaxDirectIndexedCandidates = 512
 
 var (
-	errAllCandidatesMatched = errors.New("coord: all candidates matched")
-	errStopPostingCursor    = errors.New("coord: stop posting cursor")
+	errAllCandidatesMatched    = errors.New("coord: all candidates matched")
+	errStopPostingCursor       = errors.New("coord: stop posting cursor")
+	errStopPageScan            = errors.New("coord: stop page scan")
+	errLegacyTimeOrderFallback = errors.New("coord: legacy time-order fallback")
 )
 
 type messageIndexLookup struct {
@@ -2440,13 +2443,20 @@ func filterIDSetByCreatedAt(
 
 // selectPageFromIDStream selects page [offset : offset+limit] (ordered newest-first,
 // with preserveRootID promoted to index 0) from a repeatable ID stream using bounded
-// O(limit) memory (capped at windowCap), avoiding O(matches) key retention on nonzero offsets.
+// O(limit) memory.
+//   - At offset == 0 or when offset+limit <= windowCap, it completes in 1 single pass.
+//   - At deep offsets (offset+limit > windowCap), Pass 1 counts matches and checks whether
+//     non-root records arrive in ascending (CreatedAt, ID) order (always true for standard
+//     msg_<16-hex-ns>_<rand> IDs); when monotonic, Pass 2 seeks directly to [wantStart, wantEnd)
+//     with early stop — guaranteeing at most 2 passes total and O(limit) memory at ANY offset.
+//   - Only rare non-monotonic deep-offset streams fall back to bounded upper-bound passes.
 func selectPageFromIDStream(
 	ctx context.Context,
 	offset, limit int,
 	preserveRootID string,
 	windowCap int,
 	onRetained func(int),
+	onStreamPass func(),
 	stream func(emit func(id string) error) (bool, error),
 	readAndMatch func([]byte) (MessageRecord, bool, error),
 ) (MessageListPage, bool, error) {
@@ -2473,46 +2483,148 @@ func selectPageFromIDStream(
 		idBuf         []byte
 	)
 
-	for pass := 1; ; pass++ {
-		if err := ctx.Err(); err != nil {
-			return MessageListPage{}, true, err
+	// Pass 1: count matches, capture root, detect monotonic ascending (CreatedAt, ID) order,
+	// and directly capture the page when offset == 0 or offset+limit <= windowCap.
+	deepOffset := offset > 0 && limit > 0 && offset+limit > windowCap
+	pass1Cap := 0
+	if limit > 0 && !deepOffset {
+		pass1Cap = limit
+		if offset > 0 {
+			pass1Cap = offset + limit
 		}
-		passCap := 0
-		if limit > 0 {
-			if pass == 1 {
-				want := limit
-				if offset > 0 {
-					want = offset + limit
-				}
-				passCap = min(want, windowCap)
-			} else {
-				remNeed := (nonRootOffset + limit) - skipped
-				if remNeed <= 0 {
-					break
-				}
-				passCap = min(remNeed, windowCap)
-			}
+	}
+	var top messageMinHeap
+	if pass1Cap > 0 {
+		top = make(messageMinHeap, 0, pass1Cap)
+	}
+	var (
+		prevNonRoot    MessageRecord
+		hasPrevNonRoot bool
+		isMonotonic    = true
+	)
+	pushTop := func(h *messageMinHeap, capLim int, rec MessageRecord) {
+		if capLim <= 0 {
+			return
 		}
-		var top messageMinHeap
-		if passCap > 0 {
-			top = make(messageMinHeap, 0, passCap)
+		if len(*h) < capLim {
+			heap.Push(h, rec)
+		} else if messageIsNewer(rec, (*h)[0]) {
+			(*h)[0] = rec
+			heap.Fix(h, 0)
 		}
-		pushCandidate := func(rec MessageRecord) {
-			if passCap <= 0 {
-				return
-			}
-			if hasUpper && !messageIsNewer(upperBound, rec) {
-				return
-			}
-			if len(top) < passCap {
-				heap.Push(&top, rec)
-			} else if messageIsNewer(rec, top[0]) {
-				top[0] = rec
-				heap.Fix(&top, 0)
-			}
-		}
+	}
 
-		handled, sErr := stream(func(id string) error {
+	if onStreamPass != nil {
+		onStreamPass()
+	}
+	handled, sErr := stream(func(id string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		idBuf = append(idBuf[:0], id...)
+		rec, ok, rErr := readAndMatch(idBuf)
+		if rErr != nil {
+			return rErr
+		}
+		if !ok {
+			return nil
+		}
+		if preserveRootID != "" && strings.ToLower(strings.TrimSpace(rec.ID)) == preserveRootID {
+			if !hasRoot {
+				rootRec = rec
+				hasRoot = true
+				return nil
+			}
+			if messageIsNewer(rec, rootRec) {
+				old := rootRec
+				rootRec = rec
+				rec = old
+			}
+		}
+		if hasPrevNonRoot && !messageIsNewer(rec, prevNonRoot) {
+			isMonotonic = false
+		}
+		prevNonRoot = rec
+		hasPrevNonRoot = true
+		nonRootTotal++
+		pushTop(&top, pass1Cap, rec)
+		return nil
+	})
+	if !handled {
+		return MessageListPage{}, false, nil
+	}
+	if sErr != nil {
+		return MessageListPage{}, true, sErr
+	}
+	if err := ctx.Err(); err != nil {
+		return MessageListPage{}, true, err
+	}
+	if onRetained != nil && len(top) > 0 {
+		onRetained(len(top))
+	}
+
+	total = nonRootTotal
+	if hasRoot {
+		total++
+	}
+	if total == 0 || offset >= total {
+		return MessageListPage{Total: total, Offset: offset, Limit: limit}, true, nil
+	}
+	if limit <= 0 {
+		return MessageListPage{Total: total, Offset: offset, Limit: limit, HasMore: offset < total}, true, nil
+	}
+	if offset == 0 {
+		sort.Slice(top, func(i, j int) bool { return messageIsNewer(top[i], top[j]) })
+		page = make([]MessageRecord, 0, min(total, limit))
+		rem := limit
+		if hasRoot {
+			page = append(page, rootRec)
+			rem--
+		}
+		if rem > 0 && len(top) > 0 {
+			page = append(page, top[:min(len(top), rem)]...)
+		}
+		return MessageListPage{
+			Messages: page,
+			Total:    total,
+			Offset:   0,
+			Limit:    limit,
+			HasMore:  len(page) < total,
+		}, true, nil
+	}
+
+	nonRootOffset = offset
+	if hasRoot {
+		nonRootOffset = offset - 1
+	}
+
+	// Single-pass completion when offset+limit fit within windowCap.
+	if !deepOffset {
+		sort.Slice(top, func(i, j int) bool { return messageIsNewer(top[i], top[j]) })
+		end := min(len(top), nonRootOffset+limit)
+		if nonRootOffset < end {
+			page = slices.Clone(top[nonRootOffset:end])
+		}
+		return MessageListPage{
+			Messages: page,
+			Total:    total,
+			Offset:   offset,
+			Limit:    limit,
+			HasMore:  offset+len(page) < total,
+		}, true, nil
+	}
+
+	// Deep offset with monotonic ascending (CreatedAt, ID) stream: exactly 1 more pass
+	// (2 passes total regardless of offset depth) with early stop at wantEnd and O(limit) memory.
+	if isMonotonic {
+		wantEnd := nonRootTotal - nonRootOffset
+		wantStart := max(0, wantEnd-limit)
+		page = make([]MessageRecord, 0, wantEnd-wantStart)
+		seen := 0
+		if onStreamPass != nil {
+			onStreamPass()
+		}
+		_, sErr = stream(func(id string) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -2524,92 +2636,87 @@ func selectPageFromIDStream(
 			if !ok {
 				return nil
 			}
-			if preserveRootID != "" && strings.ToLower(strings.TrimSpace(rec.ID)) == preserveRootID {
-				if pass == 1 {
-					if !hasRoot {
-						rootRec = rec
-						hasRoot = true
-						return nil
-					}
-					if messageIsNewer(rec, rootRec) {
-						nonRootTotal++
-						pushCandidate(rootRec)
-						rootRec = rec
-						return nil
-					}
-				} else if hasRoot && rec.ID == rootRec.ID {
-					return nil
-				}
+			if hasRoot && rec.ID == rootRec.ID {
+				return nil
 			}
-			if pass == 1 {
-				nonRootTotal++
+			if seen >= wantStart && seen < wantEnd {
+				page = append(page, rec)
 			}
-			pushCandidate(rec)
+			seen++
+			if seen >= wantEnd {
+				return errStopPageScan
+			}
 			return nil
 		})
-		if !handled {
-			return MessageListPage{}, false, nil
+		if sErr != nil && !errors.Is(sErr, errStopPageScan) {
+			return MessageListPage{}, true, sErr
 		}
+		if err := ctx.Err(); err != nil {
+			return MessageListPage{}, true, err
+		}
+		if onRetained != nil && len(page) > 0 {
+			onRetained(len(page))
+		}
+		slices.Reverse(page)
+		return MessageListPage{
+			Messages: page,
+			Total:    total,
+			Offset:   offset,
+			Limit:    limit,
+			HasMore:  offset+len(page) < total,
+		}, true, nil
+	}
+
+	// Rare non-monotonic deep-offset fallback: bounded-memory upper-bound min-heap passes.
+	page = make([]MessageRecord, 0, min(total-offset, limit))
+	for skipped < nonRootOffset+limit && len(page) < limit && skipped < nonRootTotal {
+		if err := ctx.Err(); err != nil {
+			return MessageListPage{}, true, err
+		}
+		remNeed := (nonRootOffset + limit) - skipped
+		passCap := min(remNeed, windowCap)
+		passTop := make(messageMinHeap, 0, passCap)
+		if onStreamPass != nil {
+			onStreamPass()
+		}
+		_, sErr = stream(func(id string) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			idBuf = append(idBuf[:0], id...)
+			rec, ok, rErr := readAndMatch(idBuf)
+			if rErr != nil {
+				return rErr
+			}
+			if !ok || (hasRoot && rec.ID == rootRec.ID) {
+				return nil
+			}
+			if hasUpper && !messageIsNewer(upperBound, rec) {
+				return nil
+			}
+			pushTop(&passTop, passCap, rec)
+			return nil
+		})
 		if sErr != nil {
 			return MessageListPage{}, true, sErr
 		}
 		if err := ctx.Err(); err != nil {
 			return MessageListPage{}, true, err
 		}
-		if onRetained != nil && len(top) > 0 {
-			onRetained(len(top))
+		if onRetained != nil && len(passTop) > 0 {
+			onRetained(len(passTop))
 		}
-		sort.Slice(top, func(i, j int) bool { return messageIsNewer(top[i], top[j]) })
-
-		if pass == 1 {
-			total = nonRootTotal
-			if hasRoot {
-				total++
-			}
-			if total == 0 || offset >= total {
-				return MessageListPage{Total: total, Offset: offset, Limit: limit}, true, nil
-			}
-			if limit <= 0 {
-				return MessageListPage{Total: total, Offset: offset, Limit: limit, HasMore: offset < total}, true, nil
-			}
-			if offset == 0 {
-				page = make([]MessageRecord, 0, min(total, limit))
-				rem := limit
-				if hasRoot {
-					page = append(page, rootRec)
-					rem--
-				}
-				if rem > 0 && len(top) > 0 {
-					page = append(page, top[:min(len(top), rem)]...)
-				}
-				return MessageListPage{
-					Messages: page,
-					Total:    total,
-					Offset:   0,
-					Limit:    limit,
-					HasMore:  len(page) < total,
-				}, true, nil
-			}
-			nonRootOffset = offset
-			if hasRoot {
-				nonRootOffset = offset - 1
-			}
-			page = make([]MessageRecord, 0, min(total-offset, limit))
-		}
-
-		if len(top) == 0 {
+		if len(passTop) == 0 {
 			break
 		}
+		sort.Slice(passTop, func(i, j int) bool { return messageIsNewer(passTop[i], passTop[j]) })
 		overlapStart := max(0, nonRootOffset-skipped)
-		overlapEnd := min(len(top), nonRootOffset+limit-skipped)
+		overlapEnd := min(len(passTop), nonRootOffset+limit-skipped)
 		if overlapStart < overlapEnd {
-			page = append(page, top[overlapStart:overlapEnd]...)
+			page = append(page, passTop[overlapStart:overlapEnd]...)
 		}
-		skipped += len(top)
-		if len(page) >= limit || skipped >= nonRootTotal {
-			break
-		}
-		upperBound = top[len(top)-1]
+		skipped += len(passTop)
+		upperBound = passTop[len(passTop)-1]
 		hasUpper = true
 	}
 
@@ -2861,16 +2968,27 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 						}
 						return emit(id)
 					}
+					// Drop nonexistent seed IDs (e.g. synthetic thread IDs with no root doc)
+					// before counting toward the single-batch legacy cap.
+					if _, _, found, gErr := view.GetIntoWithFormat([]byte(id), nil); gErr == nil && !found {
+						return nil
+					}
 					if legacyBatch == nil {
 						legacyBatch = make(map[string]string, min(legacyCap, 16))
 					}
 					legacyBatch[id] = id
-					if len(legacyBatch) >= legacyCap {
-						return flushLegacy()
+					// Never restart fleet-wide created_at range scans per legacy batch:
+					// if real legacy IDs exceed the single-batch cap, fall back once to
+					// the time-ordered created_at scan (Path 2).
+					if len(legacyBatch) > legacyCap {
+						return errLegacyTimeOrderFallback
 					}
 					return nil
 				},
 			)
+			if errors.Is(iErr, errLegacyTimeOrderFallback) {
+				return false, nil
+			}
 			if len(usedIndexes) == 0 && len(used) > 0 {
 				usedIndexes = used
 			}
@@ -2888,7 +3006,7 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 
 		page, handled, sErr := selectPageFromIDStream(
 			ctx, offset, limit, preserveRootID, s.testSelectionWindowCap,
-			s.testOnRetainedCandidates, stream, readAndMatch,
+			s.testOnRetainedCandidates, s.testOnStreamPass, stream, readAndMatch,
 		)
 		if handled {
 			if usedCreatedAt && !slices.Contains(usedIndexes, "created_at") {

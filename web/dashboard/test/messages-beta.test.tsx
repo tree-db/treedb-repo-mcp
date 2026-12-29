@@ -580,7 +580,7 @@ test('releases automatic reply recipient after sending without overriding manual
   expect($<HTMLInputElement>('#msgBetaReplyTo').value).toBe('agent-2');
 });
 
-test('migrates legacy ID-only pin keys on refresh and removes by exact key', async () => {
+test('keeps legacy ID-only pin unresolved on partial feed refresh, migrates only after complete discovery, and removes by exact key', async () => {
   page.unmount();
   localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(['t-legacy']));
   page.mount(t.frame);
@@ -588,7 +588,21 @@ test('migrates legacy ID-only pin keys on refresh and removes by exact key', asy
     message('t-legacy', { repo: 'org/legacy', subject: 'Migrated pin', created_at: NOW - 10 }),
   ]), { repo: '', params: {} });
 
+  // Capped feed alone MUST NOT migrate the ID-only string pin to org/legacy yet.
   expect($$('[data-saved-thread="t-legacy"]')).toHaveLength(1);
+  expect(JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]')).toEqual(['t-legacy']);
+
+  // Clicking the saved pin runs complete fleet-wide discovery; once it proves only org/legacy
+  // exists, the pin migrates to org/legacy and Unpin removes it cleanly.
+  api.get.mockResolvedValueOnce({
+    messages: [message('t-legacy', { repo: 'org/legacy', subject: 'Migrated pin', created_at: NOW - 10 })],
+    has_more: false,
+  });
+  $('[data-saved-thread="t-legacy"]').click();
+  await vi.waitFor(() => {
+    const migrated = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+    expect(migrated.some((p: any) => p && p.id === 't-legacy' && p.repo === 'org/legacy')).toBe(true);
+  });
   $('[aria-label="Unpin Migrated pin"]').click();
   await tick();
   expect($$('[data-saved-thread="t-legacy"]')).toHaveLength(0);
@@ -848,11 +862,13 @@ test('resolves #all and #broadcasts repository aliases before synthetic channels
   expect($('#msgBetaThread button[aria-pressed]').getAttribute('aria-pressed')).toBe('true');
 
   // 2. Storage boundary preserves both legacy '#broadcasts' and legacy '#all' pins with the
-  // same thread ID until overview loads and resolves '#all' -> 'org/special'.
+  // same thread ID when overview maps alias '#all' -> 'org/special': '#all' stays ambiguous
+  // (never silently migrated to 'org/special' without discovery), while unclaimed '#broadcasts'
+  // resolves to repositoryless (no_repo=true).
   page.unmount();
   localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([
     { id: 'shared-id', subject: 'Broadcast entry', channel: '#broadcasts', replyCount: 2, lastAt: NOW - 20 },
-    { id: 'shared-id', subject: 'Alias #all entry', channel: '#all', replyCount: 5, lastAt: NOW - 10 },
+    { id: 'shared-id', subject: 'Legacy #all entry', channel: '#all', replyCount: 5, lastAt: NOW - 10 },
   ]));
   page.mount(t.frame);
   api.get.mockClear();
@@ -861,22 +877,24 @@ test('resolves #all and #broadcasts repository aliases before synthetic channels
   await show(answer([]), { overview: undefined, repo: '', params: {} });
   expect($$('[data-saved-thread="shared-id"]')).toHaveLength(2);
 
-  // Overview arrives with '#all' mapped to 'org/special': entries resolve into two separate pins.
+  // Overview arrives with '#all' alias -> 'org/special': legacy '#all' entry MUST stay
+  // unresolved (no repo persisted), while unclaimed '#broadcasts' resolves to repo: ''.
   await show(answer([]), { overview, repo: '', params: {} });
   const savedButtons = $$('[data-saved-thread="shared-id"]');
   expect(savedButtons).toHaveLength(2);
-  const texts = savedButtons.map((b) => b.textContent || '');
-  expect(texts.some((txt) => txt.includes('org/special') && txt.includes('5r'))).toBe(true);
-  expect(texts.some((txt) => txt.includes('#broadcasts') && txt.includes('2r'))).toBe(true);
+  const storedAfterOverview = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(storedAfterOverview.some((p: any) => p.subject === 'Legacy #all entry' && p.repo === undefined && p.channel === '#all')).toBe(true);
+  expect(storedAfterOverview.some((p: any) => p.subject === 'Broadcast entry' && p.repo === '' && p.channel === '#broadcasts')).toBe(true);
 
-  // Clicking each saved pin fetches with its distinct repository scope.
+  // Clicking the ambiguous legacy '#all' pin runs fleet-wide discovery (NOT &repo=org%2Fspecial),
+  // while clicking the resolved '#broadcasts' pin fetches with &no_repo=true.
   api.get.mockClear();
-  const specialBtn = savedButtons.find((b) => (b.textContent || '').includes('org/special'))!;
-  const broadcastBtn = savedButtons.find((b) => (b.textContent || '').includes('#broadcasts'))!;
-  specialBtn.click();
+  const ambigAllBtn = savedButtons.find((b) => (b.textContent || '').includes('Legacy #all entry'))!;
+  const broadcastBtn = savedButtons.find((b) => (b.textContent || '').includes('Broadcast entry'))!;
+  ambigAllBtn.click();
   await tick();
   expect(api.get).toHaveBeenCalledWith(
-    '/api/messages?thread_id=shared-id&repo=org%2Fspecial&include_expired=true&preserve_root=true&limit=200',
+    '/api/messages?thread_id=shared-id&include_expired=true&preserve_root=true&limit=200',
   );
   api.get.mockClear();
   broadcastBtn.click();
@@ -992,14 +1010,23 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   const afterSave = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
   expect(afterSave).toContain('unresolved-legacy-id');
 
-  // Reloading migrates the preserved string-only pin when its thread later appears in a named repo.
+  // Reloading does NOT bind the string-only pin from a partial feed alone — it migrates
+  // only once opened and proven unique by complete fleet-wide discovery.
   page.unmount();
   page.mount(t.frame);
   await show(answer([
     message('unresolved-legacy-id', { repo: 'org/b', subject: 'Later loaded thread', created_at: NOW - 5 }),
   ]), { repo: '', params: {} });
-  const migrated = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
-  expect(migrated.some((p: any) => p && p.id === 'unresolved-legacy-id' && p.repo === 'org/b')).toBe(true);
+  expect(JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]')).toContain('unresolved-legacy-id');
+  api.get.mockResolvedValueOnce({
+    messages: [message('unresolved-legacy-id', { repo: 'org/b', subject: 'Later loaded thread', created_at: NOW - 5 })],
+    has_more: false,
+  });
+  $('[data-saved-thread="unresolved-legacy-id"]').click();
+  await vi.waitFor(() => {
+    const migrated = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+    expect(migrated.some((p: any) => p && p.id === 'unresolved-legacy-id' && p.repo === 'org/b')).toBe(true);
+  });
 
   // 2. While an unscoped deep link is loading without a feed row, Pin is disabled so it cannot persist repo: ''.
   localStorage.clear();
@@ -1142,19 +1169,63 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($('#msgBetaThread').textContent).not.toContain('Replacement named repo msg');
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft locked across feed refresh');
 
-  // 6. Unscoped deep link with no feed match and a partial history page (has_more: true)
-  // containing only one repo must still require explicit repo choice before enabling replies/pin.
+  // 6a. Paginated fleet-wide discovery finds repositories BEYOND the first 200-message page:
+  // page 0 is full of org/a (has_more: true), page 1 contains an older message in org/b
+  // (has_more: false) -> picker offers BOTH org/a and org/b, and selecting org/b fetches
+  // org/b's history capped separately.
+  api.get.mockClear();
+  api.get
+    .mockResolvedValueOnce({
+      messages: Array.from({ length: 200 }, (_, i) => (
+        message(`pa-${i}`, { thread_id: 'multi-page-th', repo: 'org/a', from_agent_id: 'agent-a', body: `A ${i}`, created_at: NOW - 200 + i })
+      )),
+      has_more: true,
+      total: 201,
+    })
+    .mockResolvedValueOnce({
+      messages: [message('pb-old', { thread_id: 'multi-page-th', repo: 'org/b', from_agent_id: 'agent-b', body: 'Older repo B', created_at: NOW - 500 })],
+      has_more: false,
+      total: 201,
+    });
+  await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'multi-page-th' } });
+  await tick();
+  expect(api.get).toHaveBeenCalledWith(
+    '/api/messages?thread_id=multi-page-th&include_expired=true&preserve_root=false&limit=200&offset=200',
+  );
+  expect($('[data-ambiguous-repos]')).toBeTruthy();
+  expect($('[data-choose-repo="org/a"]')).toBeTruthy();
+  expect($('[data-choose-repo="org/b"]')).toBeTruthy();
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
   api.get.mockResolvedValueOnce({
-    messages: [message('part-1', { thread_id: 'partial-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Page 1 only', created_at: NOW - 5 })],
+    messages: [message('pb-old', { thread_id: 'multi-page-th', repo: 'org/b', from_agent_id: 'agent-b', body: 'Older repo B', created_at: NOW - 500 })],
+    has_more: false,
+    total: 1,
+  });
+  $('[data-choose-repo="org/b"]').click();
+  await tick();
+  expect(api.get).toHaveBeenLastCalledWith(
+    '/api/messages?thread_id=multi-page-th&repo=org%2Fb&include_expired=true&preserve_root=true&limit=200',
+  );
+  expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(false);
+
+  // 6b. Discovery that remains truncated after hitting the safety page cap (25 pages)
+  // still requires explicit repository confirmation before enabling replies/pin.
+  api.get.mockReset();
+  api.get.mockResolvedValue({
+    messages: [message('part-1', { thread_id: 'partial-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Still truncated', created_at: NOW - 5 })],
     has_more: true,
-    total: 250,
+    total: 9999,
   });
   await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'partial-th' } });
+  await tick();
   expect($('[data-ambiguous-repos]')).toBeTruthy();
   expect($('#msgBetaThreadReplyForm')).toBeNull();
   expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
+  api.get.mockReset();
+  api.get.mockResolvedValue({ messages: [] });
   api.get.mockResolvedValueOnce({
-    messages: [message('part-1', { thread_id: 'partial-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Page 1 only', created_at: NOW - 5 })],
+    messages: [message('part-1', { thread_id: 'partial-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Still truncated', created_at: NOW - 5 })],
     has_more: false,
     total: 1,
   });
@@ -1163,7 +1234,7 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($('#msgBetaThreadReplyForm')).toBeTruthy();
   expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(false);
 
-  // 6b. Explicit has_more: false on a full 200-message page resolves immediately (not treated as partial).
+  // 6c. Explicit has_more: false on a full 200-message page resolves immediately (not treated as partial).
   const full200 = Array.from({ length: 200 }, (_, i) => (
     message(`full-${i}`, { thread_id: 'exact-200', repo: 'org/a', from_agent_id: 'agent-a', body: `Row ${i}`, created_at: NOW - 200 + i })
   ));
@@ -1220,26 +1291,37 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($('#msgBetaThreadReplyForm')).toBeNull();
 
   // 8. Legacy ID-only string pin stays unresolved when the fleet feed contains the same thread ID
-  // in two repositories, so opening it runs fleet-wide discovery and opens the repository picker.
+  // in two repositories; pinning the repositoryless card MUST create a scoped empty-repo pin
+  // WITHOUT deleting the unresolved string pin, and clicking the string pin opens the picker.
+  at({ overview: undefined, repo: '', params: {} });
   page.unmount();
   localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(['colliding-legacy-id']));
   page.mount(t.frame);
   api.get.mockClear();
   api.get.mockResolvedValueOnce({
     messages: [
-      message('col-a', { thread_id: 'colliding-legacy-id', repo: 'org/a', subject: 'Collision A', created_at: NOW - 10 }),
+      message('col-empty', { thread_id: 'colliding-legacy-id', subject: 'Collision Empty', created_at: NOW - 10 }),
       message('col-b', { thread_id: 'colliding-legacy-id', repo: 'org/b', subject: 'Collision B', created_at: NOW - 5 }),
     ],
     has_more: false,
   });
   await show(answer([
-    message('col-a', { thread_id: 'colliding-legacy-id', repo: 'org/a', subject: 'Collision A', created_at: NOW - 10 }),
+    message('col-empty', { thread_id: 'colliding-legacy-id', subject: 'Collision Empty', created_at: NOW - 10 }),
     message('col-b', { thread_id: 'colliding-legacy-id', repo: 'org/b', subject: 'Collision B', created_at: NOW - 5 }),
   ]), { overview: undefined, repo: '', params: {} });
-  // Must NOT have migrated to org/a or org/b!
-  const afterCollision = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
-  expect(afterCollision).toEqual(['colliding-legacy-id']);
-  $('[data-saved-thread="colliding-legacy-id"]').click();
+  // Must NOT have migrated to empty or org/b!
+  expect(JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]')).toEqual(['colliding-legacy-id']);
+  // Pinning the repositoryless thread card creates an explicit repo: '' pin while keeping 'colliding-legacy-id'!
+  const emptyCardPin = $$('[data-pin-thread="colliding-legacy-id"]')[1];
+  expect(emptyCardPin.getAttribute('aria-pressed')).toBe('false');
+  emptyCardPin.click();
+  await tick();
+  const afterPinEmpty = JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]');
+  expect(afterPinEmpty).toContain('colliding-legacy-id');
+  expect(afterPinEmpty.some((p: any) => p && typeof p === 'object' && p.id === 'colliding-legacy-id' && p.repo === '')).toBe(true);
+  // Clicking the unresolved legacy string pin opens fleet-wide discovery and shows the picker.
+  const legacySavedBtn = $$('[data-saved-thread="colliding-legacy-id"]').find((el) => (el.textContent || '').includes('colliding-legacy-id'))!;
+  legacySavedBtn.click();
   await tick();
   expect(api.get).toHaveBeenCalledWith(
     '/api/messages?thread_id=colliding-legacy-id&include_expired=true&preserve_root=true&limit=200',
