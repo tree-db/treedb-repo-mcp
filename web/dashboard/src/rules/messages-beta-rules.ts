@@ -204,68 +204,99 @@ export function buildChannels(messages: BoardMessage[], scopeRepo = ''): BoardCh
   ];
 }
 
+const AMBIGUOUS = Symbol('ambiguous');
+
 export function buildRepoResolver(overview: any): (raw: string) => string {
-  const aliases = new Map<string, string>();
+  const resolved = new Map<string, string>();
   const reposList = overview?.repos_list;
   if (Array.isArray(reposList)) {
-    const rows: Array<{ canonical: string; name: string; gh: string; hasAliases: boolean; aliasKeys: string[] }> = [];
+    const rows: Array<{
+      canonical: string;
+      name: string;
+      gh: string;
+      hasLookupKeys: boolean;
+      lookupKeys: string[];
+      aliasKeys: string[];
+    }> = [];
     for (const r of reposList) {
       if (!r || typeof r !== 'object') continue;
       const name = String(r.name || '').trim().toLowerCase();
       const gh = String(r.github_repo || '').trim().toLowerCase();
       const canonical = name || gh;
       if (!canonical) continue;
-      const hasAliases = Array.isArray(r.aliases);
+      const hasLookupKeys = Array.isArray(r.lookup_keys);
+      const lookupKeys: string[] = [];
+      if (hasLookupKeys) {
+        for (const key of r.lookup_keys) {
+          const k = String(key || '').trim().toLowerCase();
+          if (k) lookupKeys.push(k);
+        }
+      }
       const aliasKeys: string[] = [];
-      if (hasAliases) {
+      if (Array.isArray(r.aliases)) {
         for (const a of r.aliases) {
           const k = String(a || '').trim().toLowerCase();
           if (k) aliasKeys.push(k);
         }
       }
-      rows.push({ canonical, name, gh, hasAliases, aliasKeys });
+      rows.push({ canonical, name, gh, hasLookupKeys, lookupKeys, aliasKeys });
     }
 
     // Pass 1: mounted primary names take top precedence (matching daemon tier 1).
     for (const row of rows) {
-      if (row.name) aliases.set(row.name, row.canonical);
+      if (row.name) resolved.set(row.name, row.canonical);
     }
 
-    // Pass 2: daemon-resolved lookup keys (aliases, owned github_repo, unambiguous suffixes).
-    const aliasOwners = new Map<string, string>();
+    // Pass 2: daemon-authoritative lookup_keys (matching MultiDaemon.RepoAliasesFor).
+    const lookupOwners = new Map<string, string | typeof AMBIGUOUS>();
     for (const row of rows) {
-      if (!row.hasAliases) continue;
+      if (!row.hasLookupKeys) continue;
+      for (const k of row.lookupKeys) {
+        if (resolved.has(k)) continue;
+        const prev = lookupOwners.get(k);
+        if (prev === undefined) lookupOwners.set(k, row.canonical);
+        else if (prev !== row.canonical) lookupOwners.set(k, AMBIGUOUS);
+      }
+    }
+    for (const [k, owner] of lookupOwners.entries()) {
+      if (owner !== AMBIGUOUS) resolved.set(k, owner);
+    }
+
+    // Pass 3: legacy/mock fixtures omitting r.lookup_keys fall back to unambiguous
+    // r.aliases, then unambiguous unclaimed r.github_repo.
+    const aliasOwners = new Map<string, string | typeof AMBIGUOUS>();
+    for (const row of rows) {
+      if (row.hasLookupKeys) continue;
       for (const k of row.aliasKeys) {
-        if (aliases.has(k)) continue;
+        if (resolved.has(k)) continue;
         const prev = aliasOwners.get(k);
         if (prev === undefined) aliasOwners.set(k, row.canonical);
-        else if (prev !== row.canonical) aliasOwners.set(k, '*');
+        else if (prev !== row.canonical) aliasOwners.set(k, AMBIGUOUS);
       }
     }
     for (const [k, owner] of aliasOwners.entries()) {
-      if (owner !== '*') aliases.set(k, owner);
+      if (owner !== AMBIGUOUS) resolved.set(k, owner);
     }
 
-    // Pass 3: legacy/mock rows omitting r.aliases may fall back to unambiguous github_repo.
-    const ghOwners = new Map<string, string>();
+    const ghOwners = new Map<string, string | typeof AMBIGUOUS>();
     for (const row of rows) {
       if (!row.gh) continue;
       const prev = ghOwners.get(row.gh);
       if (prev === undefined) ghOwners.set(row.gh, row.canonical);
-      else if (prev !== row.canonical) ghOwners.set(row.gh, '*');
+      else if (prev !== row.canonical) ghOwners.set(row.gh, AMBIGUOUS);
     }
     for (const row of rows) {
-      if (row.hasAliases || !row.gh) continue;
-      if (aliases.has(row.gh)) continue;
+      if (row.hasLookupKeys || !row.gh) continue;
+      if (resolved.has(row.gh)) continue;
       if (ghOwners.get(row.gh) === row.canonical) {
-        aliases.set(row.gh, row.canonical);
+        resolved.set(row.gh, row.canonical);
       }
     }
   }
   return (raw: string) => {
     const k = String(raw || '').trim().toLowerCase();
     if (!k) return '';
-    return aliases.get(k) || k;
+    return resolved.get(k) || k;
   };
 }
 

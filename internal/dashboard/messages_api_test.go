@@ -258,8 +258,8 @@ func TestMessagesAPI_PreserveRootOptInAndInboxBranchUntouched(t *testing.T) {
 		return false
 	}
 
-	// When thread_id is set and preserve_root is omitted -> defaults to true for
-	// backward compatibility with dashboard thread fetches (root promoted to index 0).
+	// When thread_id is set and preserve_root is omitted -> strictly opt-in (default false),
+	// so newest-first slicing displaces the root past limit=3.
 	recDef := httptest.NewRecorder()
 	h.ServeHTTP(recDef, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3", nil))
 	if recDef.Code != http.StatusOK {
@@ -269,11 +269,11 @@ func TestMessagesAPI_PreserveRootOptInAndInboxBranchUntouched(t *testing.T) {
 	if err := json.Unmarshal(recDef.Body.Bytes(), &defPres); err != nil {
 		t.Fatalf("decode default thread: %v", err)
 	}
-	if defPres.Total != 7 || len(defPres.Messages) != 3 || !defPres.HasMore || defPres.Messages[0].ID != root.ID {
-		t.Fatalf("default thread_id without preserve_root should preserve root at index 0: %+v", defPres)
+	if defPres.Total != 7 || len(defPres.Messages) != 3 || !defPres.HasMore || hasRoot(defPres.Messages) {
+		t.Fatalf("default thread_id without preserve_root should displace root (newest-first): %+v", defPres)
 	}
 
-	// Explicit preserve_root=false / 0 opts out to strict newest-first (root displaced past limit=3).
+	// Explicit preserve_root=false / 0 also displaces the root past limit=3.
 	for _, flag := range []string{"false", "0", "%20FALSE%20"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3&preserve_root="+flag, nil))

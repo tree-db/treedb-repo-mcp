@@ -418,7 +418,7 @@ test('scopes thread history cache by repository and refreshes open thread on boa
     .mockResolvedValueOnce({ messages: [message('rel-b', { thread_id: 'release', repo: 'org/b', from_agent_id: 'agent-b', body: 'Repo B release' })] });
 
   await show(answer([]), { repo: 'org/a', params: { thread_id: 'release' } });
-  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fa&include_expired=true&limit=200');
+  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fa&include_expired=true&preserve_root=true&limit=200');
   expect($('#msgBetaThread').textContent).toContain('Repo A release');
 
   // Board-local Refresh button refetches active thread history alongside feed.
@@ -429,7 +429,7 @@ test('scopes thread history cache by repository and refreshes open thread on boa
 
   // Switching repo scope fetches org/b's thread instead of reusing org/a's cache.
   await show(answer([]), { repo: 'org/b', params: { thread_id: 'release' } });
-  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fb&include_expired=true&limit=200');
+  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fb&include_expired=true&preserve_root=true&limit=200');
   expect($('#msgBetaThread').textContent).toContain('Repo B release');
   expect($('#msgBetaThread').textContent).not.toContain('Repo A');
 });
@@ -451,7 +451,7 @@ test('keeps pins separate for identical synthetic thread IDs in different reposi
 
 test('buildRepoResolver groups legacy alias roots with canonical repo replies', () => {
   const resolveRepo = buildRepoResolver({
-    repos_list: [{ name: 'treedb-alias', github_repo: 'tree-db/treedb', aliases: ['tree-db/treedb', 'treedb', 'legacy/treedb'] }],
+    repos_list: [{ name: 'treedb-alias', github_repo: 'tree-db/treedb', aliases: ['legacy/treedb'] }],
   });
   const grouped = groupThreads([
     message('root-1', { repo: 'legacy/treedb', subject: 'Canonical root', created_at: NOW - 20 }),
@@ -462,9 +462,19 @@ test('buildRepoResolver groups legacy alias roots with canonical repo replies', 
   expect(grouped[0].root.id).toBe('root-1');
 });
 
-test('buildRepoResolver matches daemon alias ownership over another repo github_repo regardless of row order', () => {
-  const repoA = { name: 'team/repo-a', github_repo: 'team/repo-a', aliases: ['repo-a', 'org/b', 'b'] };
-  const repoB = { name: 'team/repo-b', github_repo: 'org/b', aliases: ['repo-b'] };
+test('buildRepoResolver matches daemon lookup_keys ownership over another repo github_repo regardless of row order', () => {
+  const repoA = {
+    name: 'team/repo-a',
+    github_repo: 'team/repo-a',
+    aliases: ['repo-a', 'org/b', 'b'],
+    lookup_keys: ['team/repo-a', 'repo-a', 'org/b', 'b'],
+  };
+  const repoB = {
+    name: 'team/repo-b',
+    github_repo: 'org/b',
+    aliases: ['repo-b'],
+    lookup_keys: ['team/repo-b', 'repo-b'],
+  };
   for (const repos_list of [[repoA, repoB], [repoB, repoA]]) {
     const resolveRepo = buildRepoResolver({ repos_list });
     expect(resolveRepo('org/b')).toBe('team/repo-a');
@@ -481,16 +491,37 @@ test('buildRepoResolver matches daemon alias ownership over another repo github_
   }
 });
 
-test('buildRepoResolver does not misroute ambiguous 3-way github_repo collision when aliases array omits it', () => {
+test('buildRepoResolver does not misroute ambiguous 3-way github_repo collision when lookup_keys omits it', () => {
   const resolveRepo = buildRepoResolver({
     repos_list: [
-      { name: 'team/a1', aliases: ['a1'] },
-      { name: 'team/a2', aliases: ['a2'] },
-      { name: 'team/b', github_repo: 'org/b', aliases: ['b'] },
+      { name: 'team/a1', aliases: ['a1'], lookup_keys: ['team/a1', 'a1'] },
+      { name: 'team/a2', aliases: ['a2'], lookup_keys: ['team/a2', 'a2'] },
+      { name: 'team/b', github_repo: 'org/b', aliases: ['b'], lookup_keys: ['team/b', 'b'] },
     ],
   });
   expect(resolveRepo('org/b')).toBe('org/b');
   expect(resolveRepo('b')).toBe('team/b');
+});
+
+test('buildRepoResolver does not treat a repository named "*" as an ambiguity sentinel', () => {
+  const legacyResolver = buildRepoResolver({
+    repos_list: [{ name: '*', github_repo: 'org/project', aliases: ['legacy/project'] }],
+  });
+  expect(legacyResolver('*')).toBe('*');
+  expect(legacyResolver('legacy/project')).toBe('*');
+  expect(legacyResolver('org/project')).toBe('*');
+
+  const daemonResolver = buildRepoResolver({
+    repos_list: [{
+      name: '*',
+      github_repo: 'org/project',
+      aliases: ['legacy/project'],
+      lookup_keys: ['*', 'org/project', 'legacy/project'],
+    }],
+  });
+  expect(daemonResolver('*')).toBe('*');
+  expect(daemonResolver('legacy/project')).toBe('*');
+  expect(daemonResolver('org/project')).toBe('*');
 });
 
 test('opens pinned thread in its own repo without showing another repo thread while loading or empty', async () => {
@@ -513,7 +544,7 @@ test('opens pinned thread in its own repo without showing another repo thread wh
 
   $('[data-saved-thread="release"]').click();
   await tick();
-  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fb&include_expired=true&limit=200');
+  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fb&include_expired=true&preserve_root=true&limit=200');
   expect($('#msgBetaThread').textContent).not.toContain('Wrong repo body');
 
   resolveHistory({ messages: [] });
@@ -585,7 +616,12 @@ test('preserves saved pin repo when unscoped feed only contains same ID in anoth
 
 test('normalizes repository aliases before rejecting rootless thread replies', async () => {
   const overview = {
-    repos_list: [{ name: 'alias-a', github_repo: 'org/a', aliases: ['org/a', 'a', 'legacy/a'] }],
+    repos_list: [{
+      name: 'alias-a',
+      github_repo: 'org/a',
+      aliases: ['a', 'legacy/a'],
+      lookup_keys: ['alias-a', 'org/a', 'a', 'legacy/a'],
+    }],
   };
   api.get.mockResolvedValueOnce({
     messages: [

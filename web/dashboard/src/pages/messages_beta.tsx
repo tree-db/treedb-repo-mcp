@@ -860,7 +860,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     const encoded = encodeURIComponent(activeThreadId);
     const repoParam = effectiveThreadRepo ? `&repo=${encodeURIComponent(effectiveThreadRepo)}` : '';
     const cacheKey = `${repoScopeKey}\0${activeThreadKey}`;
-    Promise.resolve(api.get(`/api/messages?thread_id=${encoded}${repoParam}&include_expired=true&limit=200`))
+    Promise.resolve(api.get(`/api/messages?thread_id=${encoded}${repoParam}&include_expired=true&preserve_root=true&limit=200`))
       .then((res) => {
         if (cancelled || !here.current) return;
         const list: BoardMessage[] = Array.isArray(res?.messages) ? res.messages : [];
