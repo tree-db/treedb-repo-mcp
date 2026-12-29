@@ -122,9 +122,9 @@ test('pure rules build channels, group threads, classify presence, and sort pins
   expect(mixed[0].id).toBe('Build-CI');
   expect(mixed[0].replyCount).toBe(1);
 
-  // buildBetaMessagesPath keeps priority/search client-side so full conversations stay intact.
+  // buildBetaMessagesPath keeps priority/search client-side and skips full-archive totals.
   expect(buildBetaMessagesPath({ state: { repo: 'org/a', search: 'urgent-word', window: '24h' } }, { priority: 'urgent', includeExpired: false }))
-    .toBe('/api/messages?limit=200&repo=org%2Fa&window=24h');
+    .toBe('/api/messages?limit=200&include_total=false&repo=org%2Fa&window=24h');
 
   // Legacy string-only pin storage migrates cleanly alongside metadata entries.
   localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(['legacy-id', { id: 'saved-1', subject: 'Saved', channel: '#all', replyCount: 2, lastAt: 100 }]));
@@ -1412,24 +1412,18 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   expect($('[data-choose-repo="org/a"]')).toBeTruthy();
   expect($('[data-choose-repo="org/b"]')).toBeTruthy();
 
-  // 11. Discovery retains 1 representative per normalized RAW repo key (not aliased key)
-  // AND revalidates any automatic lock when the overview alias map changes without losing
-  // the user's draft when they confirm or stay on the same repository.
+  // 11. Single-page discovery retains raw repo keys and revalidates any automatic lock when
+  // the overview alias map changes without losing the user's draft when they confirm org/a.
   api.get.mockReset();
   api.get.mockResolvedValue({ messages: [], has_more: false });
-  api.get
-    .mockResolvedValueOnce({
-      messages: Array.from({ length: 200 }, (_, i) => (
-        message(`al-a-${i}`, { thread_id: 'alias-split-th', repo: 'org/a', from_agent_id: 'agent-a', body: `Org A ${i}`, created_at: NOW - 200 + i })
-      )),
-      has_more: true,
-      total: 201,
-    })
-    .mockResolvedValueOnce({
-      messages: [message('al-b-old', { thread_id: 'alias-split-th', repo: 'legacy/b', from_agent_id: 'agent-b', body: 'Legacy B', created_at: NOW - 700 })],
-      has_more: false,
-      total: 201,
-    });
+  api.get.mockResolvedValueOnce({
+    messages: [
+      message('al-a-1', { thread_id: 'alias-split-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Org A 1', created_at: NOW - 10 }),
+      message('al-b-old', { thread_id: 'alias-split-th', repo: 'legacy/b', from_agent_id: 'agent-b', body: 'Legacy B', created_at: NOW - 700 }),
+    ],
+    has_more: false,
+    total: 2,
+  });
   const aliasedOverview = {
     repos_list: [{
       name: 'org/a',
@@ -1473,9 +1467,9 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
 
   // Confirming org/a restores the user's draft; opening legacy/b stays isolated (empty).
   api.get.mockResolvedValueOnce({
-    messages: [message('al-a-199', { thread_id: 'alias-split-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Org A 199', created_at: NOW - 1 })],
+    messages: [message('al-a-1', { thread_id: 'alias-split-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Org A 1', created_at: NOW - 10 })],
     has_more: false,
-    total: 200,
+    total: 1,
   });
   $('[data-choose-repo="org/a"]').click();
   await vi.waitFor(() => {
@@ -1483,6 +1477,42 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   });
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft across alias revalidation');
   expect($<HTMLSelectElement>('#msgBetaReplyPriority').value).toBe('urgent');
+
+  // 11b. Multi-page discovery spanning multiple offset requests (non-atomic read views) MUST
+  // require explicit repository selection before enabling replies or migrating an unresolved
+  // legacy pin — even if every fetched page observed only a single repository and page 1
+  // ended with has_more: false!
+  at({ overview: aliasedOverview, repo: '', params: {} });
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(['multipage-pin-th']));
+  page.mount(t.frame);
+  api.get.mockReset();
+  api.get
+    .mockResolvedValueOnce({
+      messages: Array.from({ length: 200 }, (_, i) => (
+        message(`mp-a-${i}`, { thread_id: 'multipage-pin-th', repo: 'org/a', from_agent_id: 'agent-a', body: `Org A ${i}`, created_at: NOW - 200 + i })
+      )),
+      has_more: true,
+      total: 201,
+    })
+    .mockResolvedValueOnce({
+      messages: [message('mp-b-old', { thread_id: 'multipage-pin-th', repo: 'legacy/b', from_agent_id: 'agent-b', body: 'Legacy B', created_at: NOW - 700 })],
+      has_more: false,
+      total: 201,
+    });
+  await show(answer([]), { overview: aliasedOverview, repo: '', params: {} });
+  $('[data-saved-thread="multipage-pin-th"]').click();
+  await vi.waitFor(() => {
+    expect($('[data-ambiguous-repos]')).toBeTruthy();
+  });
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
+  expect($<HTMLButtonElement>('[data-thread-pin]').disabled).toBe(true);
+  // Unresolved legacy string pin must NOT have been migrated without explicit user confirmation!
+  expect(JSON.parse(localStorage.getItem(PINNED_STORAGE_KEY) || '[]')).toEqual(['multipage-pin-th']);
+  // Removing alias while picker is open STILL recovers legacy/b from retained raw samples!
+  await show(answer([]), { overview: unaliasedOverview, repo: '', params: {} });
+  expect($('[data-choose-repo="org/a"]')).toBeTruthy();
+  expect($('[data-choose-repo="legacy/b"]')).toBeTruthy();
 
   // 12. Changing the shell repository while an explicit ambiguous legacy pin picker is open
   // MUST preserve completed fleet-wide discovery (picker stays visible, never drops to "Thread not found").

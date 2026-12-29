@@ -452,6 +452,7 @@ describe('knowledge-rules, message-rules, and repos-rules', () => {
     const u1 = new URL(p1, 'http://localhost');
     assert.equal(u1.pathname, '/api/messages');
     assert.equal(u1.searchParams.get('limit'), '100');
+    assert.equal(u1.searchParams.get('include_total'), 'false');
     assert.equal(u1.searchParams.get('repo'), 'tree-db/treedb');
     assert.equal(u1.searchParams.get('window'), '24h');
     assert.equal(u1.searchParams.get('priority'), 'urgent');

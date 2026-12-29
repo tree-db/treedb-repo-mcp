@@ -184,6 +184,7 @@ export function buildBetaMessagesPath(
   const st = ctx?.state || {};
   const params = new URLSearchParams();
   params.set('limit', BETA_FETCH_LIMIT);
+  params.set('include_total', 'false');
   if (st.repo) params.set('repo', st.repo);
   if (st.window && st.window !== 'all') params.set('window', st.window);
   if (filters.includeExpired) params.set('include_expired', 'true');

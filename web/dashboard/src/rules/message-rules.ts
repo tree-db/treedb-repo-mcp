@@ -7,6 +7,7 @@ export function buildMessagesPath(ctx: any, f: any): string {
   const st = ctx?.state || {};
   const params = new URLSearchParams();
   params.set('limit', '100');
+  params.set('include_total', 'false');
   if (st.repo) params.set('repo', st.repo);
   if (f.priority && f.priority !== 'all') params.set('priority', f.priority);
   if (f.agent && f.agent.trim()) params.set('agent_id', f.agent.trim());

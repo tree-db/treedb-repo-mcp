@@ -3201,6 +3201,28 @@ func TestListMessages_RecentSliceAvoidsFullArchiveScan(t *testing.T) {
 		t.Fatalf("ListMessages(Limit=8) = %+v, want 5 recent + 3 newest archive-old", gotWide)
 	}
 
+	// 2b. ListMessagesFeed probes limit+1 matches in the recent window to set HasMore=true
+	// without decoding the 45d-old archive, and skips individual corrupt rows best-effort.
+	archiveReads = 0
+	feedPage, err := svc.ListMessagesFeed(ctx, MessageListOptions{Limit: 3})
+	if err != nil {
+		t.Fatalf("ListMessagesFeed(Limit=3): %v", err)
+	}
+	if archiveReads != 0 {
+		t.Fatalf("ListMessagesFeed(Limit=3) decoded %d 45d-old archive rows, want 0", archiveReads)
+	}
+	if !feedPage.HasMore || len(feedPage.Messages) != 3 || feedPage.Messages[0].ID != recent[4].ID {
+		t.Fatalf("ListMessagesFeed(Limit=3) = %+v, want len=3 has_more=true", feedPage)
+	}
+	// Exact-count feed (Limit=25 across 25 total rows) reports HasMore=false.
+	feedAll, err := svc.ListMessagesFeed(ctx, MessageListOptions{Limit: 25})
+	if err != nil {
+		t.Fatalf("ListMessagesFeed(Limit=25): %v", err)
+	}
+	if feedAll.HasMore || len(feedAll.Messages) != 25 {
+		t.Fatalf("ListMessagesFeed(Limit=25) = %+v, want len=25 has_more=false", feedAll)
+	}
+
 	// 3. ListMessagesPage still reports exact fleet-wide Total (25) across all non-expiring rows.
 	pg := mustListMessagesPage(t, svc, ctx, MessageListOptions{Limit: 3})
 	if pg.Total != 25 || !pg.HasMore || len(pg.Messages) != 3 || pg.Messages[0].ID != recent[4].ID {
@@ -3252,13 +3274,20 @@ func TestListMessagesPage_TimeOrderedFallbackBoundsSelectorMemory(t *testing.T) 
 	}
 	svc.SetNowFunc(func() time.Time { return base.Add(300 * time.Second) })
 
+	// 1. Narrow SinceUnix window (|T|=8 <= cap=8) with broad selector (|S|=12 > cap=8):
+	// single-window fast path caps materialized IDs <= 8, runs 1 created_at scan + 1 selector
+	// pass, and never reads broad-old-* or corrupt-other-* rows.
 	maxMat := 0
+	postingVisits := 0
 	svc.testMaxIndexedCandidates = 2
-	svc.testMaxTimeOrderSelectorIDs = 3
+	svc.testMaxTimeOrderSelectorIDs = 8
 	svc.testOnSelectorMaterialize = func(n int) {
 		if n > maxMat {
 			maxMat = n
 		}
+	}
+	svc.testOnIndexPostingVisit = func(string) {
+		postingVisits++
 	}
 	svc.testReadMessageErr = func(id []byte) error {
 		if strings.HasPrefix(string(id), "corrupt-other-") || strings.HasPrefix(string(id), "broad-old-") {
@@ -3270,10 +3299,11 @@ func TestListMessagesPage_TimeOrderedFallbackBoundsSelectorMemory(t *testing.T) 
 		svc.testMaxIndexedCandidates = 0
 		svc.testMaxTimeOrderSelectorIDs = 0
 		svc.testOnSelectorMaterialize = nil
+		svc.testOnIndexPostingVisit = nil
 		svc.testReadMessageErr = nil
 	}()
 
-	// Offset=0 and Offset=1 must both succeed strictly with materialized IDs <= 3 (not 12).
+	// Narrow window with 4 broad-new + 4 corrupt-other = 8 in-window rows (<= cap=8).
 	p0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
 		Repo:           "tree-db/broad",
 		SinceUnix:      base.Add(200 * time.Second).Unix(),
@@ -3281,12 +3311,12 @@ func TestListMessagesPage_TimeOrderedFallbackBoundsSelectorMemory(t *testing.T) 
 		Offset:         0,
 		Limit:          2,
 	})
-	if maxMat > 3 {
-		t.Fatalf("offset=0 materialized %d IDs, want <= 3", maxMat)
+	if maxMat > 8 {
+		t.Fatalf("narrow window offset=0 materialized %d IDs, want <= 8", maxMat)
 	}
 	if p0.Total != 4 || !p0.HasMore || len(p0.Messages) != 2 ||
 		p0.Messages[0].ID != "broad-new-03" || p0.Messages[1].ID != "broad-new-02" {
-		t.Fatalf("bounded chunk offset=0 = %+v, want [broad-new-03 broad-new-02] total=4", p0)
+		t.Fatalf("narrow window offset=0 = %+v, want [broad-new-03 broad-new-02] total=4", p0)
 	}
 
 	maxMat = 0
@@ -3297,12 +3327,44 @@ func TestListMessagesPage_TimeOrderedFallbackBoundsSelectorMemory(t *testing.T) 
 		Offset:         1,
 		Limit:          2,
 	})
-	if maxMat > 3 {
-		t.Fatalf("offset=1 materialized %d IDs, want <= 3", maxMat)
+	if maxMat > 8 {
+		t.Fatalf("narrow window offset=1 materialized %d IDs, want <= 8", maxMat)
 	}
 	if p1.Total != 4 || !p1.HasMore || len(p1.Messages) != 2 ||
 		p1.Messages[0].ID != "broad-new-02" || p1.Messages[1].ID != "broad-new-01" {
-		t.Fatalf("bounded chunk offset=1 = %+v, want [broad-new-02 broad-new-01] total=4", p1)
+		t.Fatalf("narrow window offset=1 = %+v, want [broad-new-02 broad-new-01] total=4", p1)
+	}
+
+	// 2. Both broad selector (|S|=12 > cap=3) AND broad time window (|T|=8 > cap=3):
+	// MUST NOT restart selector postings per timestamp chunk (linear O(|S|) visits, not
+	// O(ceil(|T|/cap) * |S|)), keeps materialized memory <= 3, and NEVER decodes corrupt-other-*.
+	svc.testMaxTimeOrderSelectorIDs = 3
+	svc.testReadMessageErr = func(id []byte) error {
+		if strings.HasPrefix(string(id), "corrupt-other-") {
+			return fmt.Errorf("unrelated repo row %s must not be read", string(id))
+		}
+		return nil
+	}
+	maxMat = 0
+	postingVisits = 0
+	pBroad := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Repo:           "tree-db/broad",
+		SinceUnix:      base.Add(200 * time.Second).Unix(),
+		IncludeExpired: true,
+		Offset:         0,
+		Limit:          2,
+	})
+	if maxMat > 3 {
+		t.Fatalf("broad-both materialized %d IDs, want <= 3", maxMat)
+	}
+	// Linear visits: initial legacyCap(<=3) + sortedIDSet cap(<=4) + direct selector pass(12) <= 24
+	// (vs quadratic chunk restarts which would replay all 12 postings per 3-row chunk).
+	if postingVisits > 24 {
+		t.Fatalf("broad-both visited %d selector postings, want <= 24 (no per-chunk selector restarts)", postingVisits)
+	}
+	if pBroad.Total != 4 || !pBroad.HasMore || len(pBroad.Messages) != 2 ||
+		pBroad.Messages[0].ID != "broad-new-03" || pBroad.Messages[1].ID != "broad-new-02" {
+		t.Fatalf("broad-both offset=0 = %+v, want [broad-new-03 broad-new-02] total=4", pBroad)
 	}
 }
 

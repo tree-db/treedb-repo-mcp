@@ -37,7 +37,7 @@ test('rows show who, what and how it was delivered', async () => {
     message('d', { from_agent_id: '', to_agent_id: '' }),
   ]), { repo: 'org/one', window: 'all' });
   expect(api.batch.mock.calls[0][0]).toEqual([
-    { id: 'messages', path: '/api/messages?limit=100&repo=org%2Fone' },
+    { id: 'messages', path: '/api/messages?limit=100&include_total=false&repo=org%2Fone' },
     { id: 'agents', path: '/api/agents?view=now&limit=300&repo=org%2Fone' },
   ]);
   const cells = $$('tbody tr').map((tr) => [...tr.children].map((td) => td.textContent));
@@ -231,11 +231,11 @@ test('filters ask the server and start at the top of the list', async () => {
   expect(rows().length).toBe(30);
   await type('msgFilterAgent', ' bob ', 'change');
   await press('#msgIncludeExpired');
-  expect(Object.fromEntries(asked().at(-1)!)).toEqual({ limit: '100', priority: 'urgent', agent_id: 'bob', window: '7d', include_expired: 'true' });
+  expect(Object.fromEntries(asked().at(-1)!)).toEqual({ limit: '100', include_total: 'false', priority: 'urgent', agent_id: 'bob', window: '7d', include_expired: 'true' });
   api.batch.mockResolvedValue(answer([]));
   await page.refresh(t.frame);
   await press('#messagesFeed .empty-state button');
-  expect(Object.fromEntries(asked().at(-1)!)).toEqual({ limit: '100', window: '7d' });
+  expect(Object.fromEntries(asked().at(-1)!)).toEqual({ limit: '100', include_total: 'false', window: '7d' });
   expect(values('msgFilterPriority', 'msgFilterAgent')).toEqual(['all', '']);
   expect(field('msgIncludeExpired').checked).toBe(false);
   expect($('#messagesFeed').textContent).toMatch(/Send a live push message above/);

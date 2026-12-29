@@ -2946,14 +2946,21 @@ func parseTruthyQueryParam(raw string) bool {
 func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	coordSvc := h.coordService()
 	if coordSvc == nil {
-		writeJSON(w, http.StatusOK, map[string]any{
+		includeTotal := true
+		if raw := strings.TrimSpace(r.URL.Query().Get("include_total")); raw != "" {
+			includeTotal = parseTruthyQueryParam(raw)
+		}
+		resp := map[string]any{
 			"messages": []any{},
 			"summary":  messageSummary{},
-			"total":    0,
 			"offset":   0,
 			"limit":    0,
 			"has_more": false,
-		})
+		}
+		if includeTotal {
+			resp["total"] = 0
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	now := time.Now().UTC()
@@ -3036,7 +3043,11 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	if raw := strings.TrimSpace(q.Get("preserve_root")); raw != "" {
 		preserveRoot = parseTruthyQueryParam(raw)
 	}
-	page, err := coordSvc.ListMessagesPage(r.Context(), coord.MessageListOptions{
+	includeTotal := true
+	if raw := strings.TrimSpace(q.Get("include_total")); raw != "" {
+		includeTotal = parseTruthyQueryParam(raw)
+	}
+	listOpts := coord.MessageListOptions{
 		AgentID:        agentID,
 		Sender:         strings.TrimSpace(q.Get("sender")),
 		Participant:    strings.TrimSpace(q.Get("participant")),
@@ -3052,7 +3063,16 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		PreserveRoot:   preserveRoot,
 		Offset:         offset,
 		Limit:          limit,
-	})
+	}
+	var (
+		page coord.MessageListPage
+		err  error
+	)
+	if includeTotal {
+		page, err = coordSvc.ListMessagesPage(r.Context(), listOpts)
+	} else {
+		page, err = coordSvc.ListMessagesFeed(r.Context(), listOpts)
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):
@@ -3068,14 +3088,17 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	if msgs == nil {
 		msgs = []coord.MessageRecord{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"messages": msgs,
 		"summary":  summarizeMessages(msgs),
-		"total":    page.Total,
 		"offset":   page.Offset,
 		"limit":    page.Limit,
 		"has_more": page.HasMore,
-	})
+	}
+	if includeTotal {
+		resp["total"] = page.Total
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) handleSendMessage(w http.ResponseWriter, r *http.Request) {

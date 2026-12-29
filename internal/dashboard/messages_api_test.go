@@ -13,6 +13,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
@@ -485,5 +486,103 @@ func TestMessagesAPI_NoRepoFilterAppliedBeforePaginationAndRejectsConflict(t *te
 	h.ServeHTTP(recInboxConflict, httptest.NewRequest(http.MethodGet, "/api/messages?agent_id=bob&inbox=true&repo=tree-db/alpha&no_repo=true", nil))
 	if recInboxConflict.Code != http.StatusBadRequest {
 		t.Fatalf("GET inbox+repo+no_repo=true status=%d body=%s, want 400", recInboxConflict.Code, recInboxConflict.Body.String())
+	}
+}
+
+func TestMessagesAPI_IncludeTotalFalseBestEffortFeedAndArchiveCorruption(t *testing.T) {
+	st, err := store.Open(config.Config{DataDir: filepath.Join(t.TempDir(), "mem")}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Insert an unreadable/corrupt old row (45d ago) directly into ColAgentMessages.
+	msgCol, err := st.Manager().OpenCollection(coord.ColAgentMessages)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	oldBadTS := now.Add(-45 * 24 * time.Hour).Unix()
+	if _, err := doccodec.InsertJSON(msgCol, []byte("corrupt-old-row"), []byte(fmt.Sprintf(`{"id":"corrupt-old-row","created_at":%d,"ack_count":"not-an-int"}`, oldBadTS))); err != nil {
+		t.Fatalf("InsertJSON corrupt-old-row: %v", err)
+	}
+
+	// Send 3 fresh readable messages.
+	var sent []coord.MessageRecord
+	for i := 0; i < 3; i++ {
+		ts := now.Add(-time.Duration(10-i) * time.Minute)
+		coordSvc.SetNowFunc(func() time.Time { return ts })
+		rec, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "alice",
+			ToAgentID:   "bob",
+			Repo:        "tree-db/feed",
+			Subject:     fmt.Sprintf("fresh-%d", i),
+			Body:        "readable",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage %d: %v", i, err)
+		}
+		sent = append(sent, rec)
+	}
+	coordSvc.SetNowFunc(func() time.Time { return now })
+	h := NewStandalone(nil, coordSvc)
+
+	// 1. Feed request (include_total=false, limit=2) MUST return HTTP 200 with 2 newest
+	// readable rows, has_more=true, and omit total — unaffected by corrupt-old-row!
+	recFeed := httptest.NewRecorder()
+	h.ServeHTTP(recFeed, httptest.NewRequest(http.MethodGet, "/api/messages?limit=2&include_total=false", nil))
+	if recFeed.Code != http.StatusOK {
+		t.Fatalf("GET include_total=false&limit=2 status=%d body=%s, want 200", recFeed.Code, recFeed.Body.String())
+	}
+	var rawFeed map[string]any
+	if err := json.Unmarshal(recFeed.Body.Bytes(), &rawFeed); err != nil {
+		t.Fatalf("decode rawFeed: %v", err)
+	}
+	if _, hasTotal := rawFeed["total"]; hasTotal {
+		t.Fatalf("include_total=false must omit total, got %#v", rawFeed["total"])
+	}
+	var feedResp testMessagesListResponse
+	if err := json.Unmarshal(recFeed.Body.Bytes(), &feedResp); err != nil {
+		t.Fatalf("decode feedResp: %v", err)
+	}
+	if !feedResp.HasMore || len(feedResp.Messages) != 2 || feedResp.Messages[0].ID != sent[2].ID || feedResp.Messages[1].ID != sent[1].ID {
+		t.Fatalf("feed limit=2 = %+v, want [%s %s] has_more=true", feedResp, sent[2].ID, sent[1].ID)
+	}
+
+	// 2. Feed request scanning across the corrupt row (limit=10, include_total=false) STILL
+	// returns HTTP 200 with all 3 readable messages and has_more=false!
+	recFeedAll := httptest.NewRecorder()
+	h.ServeHTTP(recFeedAll, httptest.NewRequest(http.MethodGet, "/api/messages?limit=10&include_total=false", nil))
+	if recFeedAll.Code != http.StatusOK {
+		t.Fatalf("GET include_total=false&limit=10 status=%d body=%s, want 200", recFeedAll.Code, recFeedAll.Body.String())
+	}
+	var feedAll testMessagesListResponse
+	if err := json.Unmarshal(recFeedAll.Body.Bytes(), &feedAll); err != nil {
+		t.Fatalf("decode feedAll: %v", err)
+	}
+	if feedAll.HasMore || len(feedAll.Messages) != 3 {
+		t.Fatalf("feed limit=10 = %+v, want 3 readable messages has_more=false", feedAll)
+	}
+
+	// 3. Exact pagination request (include_total=true / default) stays strict and reports HTTP 500 on corrupt-old-row.
+	recStrict := httptest.NewRecorder()
+	h.ServeHTTP(recStrict, httptest.NewRequest(http.MethodGet, "/api/messages?limit=10", nil))
+	if recStrict.Code != http.StatusInternalServerError {
+		t.Fatalf("strict GET /api/messages with corrupt row status=%d body=%s, want 500", recStrict.Code, recStrict.Body.String())
+	}
+
+	// 4. Store-level failure (closed underlying store) STILL returns HTTP 500 even with include_total=false.
+	_ = st.Close()
+	recClosed := httptest.NewRecorder()
+	h.ServeHTTP(recClosed, httptest.NewRequest(http.MethodGet, "/api/messages?limit=10&include_total=false", nil))
+	if recClosed.Code != http.StatusInternalServerError {
+		t.Fatalf("closed store GET include_total=false status=%d body=%s, want 500", recClosed.Code, recClosed.Body.String())
 	}
 }

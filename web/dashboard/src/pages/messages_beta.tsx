@@ -1400,7 +1400,10 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       }
       if (cancelled || !here.current) return;
       const combined = extraSamples.length ? [...clean0, ...extraSamples] : clean0;
-      const discoveryStillTruncated = hasMore || (typeof res0?.has_more !== 'boolean' && clean0.length >= 200);
+      // Each paginated offset request opens a fresh server read view, so a reply in a
+      // second repository can land in an already-read prefix between requests. Require
+      // explicit repository confirmation whenever discovery spans multiple offset requests.
+      const discoveryStillTruncated = pagesFetched > 1 || hasMore || (typeof res0?.has_more !== 'boolean' && clean0.length >= 200);
       setDiscoveryPage0Truncated((prev) => {
         const next = new Map(prev);
         next.set(cacheKey, page0HasMore);
