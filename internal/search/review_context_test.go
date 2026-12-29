@@ -2395,29 +2395,33 @@ func TestReviewContext_DefaultBaseRefShallowHistoryBoundary(t *testing.T) {
 		runGitCommit(t, origDir, "commit", "-m", "mergeBase")
 		mergeBaseSHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
 
-		// PR branch off mergeBaseSHA
+		// PR branch off mergeBaseSHA with multiple commits so streaming rev-list walks a multi-commit chain.
 		runGitCommit(t, origDir, "checkout", "-b", "pr", mergeBaseSHA)
-		if err := os.WriteFile(filepath.Join(origDir, "core.go"), []byte("package demo\n\nfunc Compute(x int) int { return x + 2 }\n"), 0o644); err != nil {
-			t.Fatal(err)
+		for step := 2; step <= 6; step++ {
+			if err := os.WriteFile(filepath.Join(origDir, "core.go"), []byte(fmt.Sprintf("package demo\n\nfunc Compute(x int) int { return x + %d }\n", step)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGitCommit(t, origDir, "add", "core.go")
+			runGitCommit(t, origDir, "commit", "-m", fmt.Sprintf("pr step %d", step))
 		}
-		runGitCommit(t, origDir, "add", "core.go")
-		runGitCommit(t, origDir, "commit", "-m", "pr head")
 		headSHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
 
-		// Advance main with unrelated file
+		// Advance main with multiple unrelated commits
 		runGitCommit(t, origDir, "checkout", "main")
-		if err := os.WriteFile(filepath.Join(origDir, "unrelated_main.go"), []byte("package demo\n\nfunc MainOnly() int { return 9 }\n"), 0o644); err != nil {
-			t.Fatal(err)
+		for step := 1; step <= 4; step++ {
+			if err := os.WriteFile(filepath.Join(origDir, "unrelated_main.go"), []byte(fmt.Sprintf("package demo\n\nfunc MainOnly() int { return %d }\n", step)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGitCommit(t, origDir, "add", "unrelated_main.go")
+			runGitCommit(t, origDir, "commit", "-m", fmt.Sprintf("main advance %d", step))
 		}
-		runGitCommit(t, origDir, "add", "unrelated_main.go")
-		runGitCommit(t, origDir, "commit", "-m", "main advance")
 		indexedSHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
 
-		// Shallow clone at depth=2 so mergeBaseSHA itself is the shallow root,
-		// with zero shallow boundaries in (mergeBaseSHA..indexedSHA) U (mergeBaseSHA..headSHA).
+		// Shallow clone at depth=6 so mergeBaseSHA itself is the shallow root,
+		// with zero shallow boundaries across the 9 commits in (mergeBaseSHA..indexedSHA) U (mergeBaseSHA..headSHA).
 		shallowDir := filepath.Join(tmp, "shallow-linear")
-		runGitCommit(t, tmp, "-c", "protocol.file.allow=always", "clone", "--depth=2", "--branch", "main", "file://"+origDir, shallowDir)
-		runGitCommit(t, shallowDir, "-c", "protocol.file.allow=always", "fetch", "--depth=2", "origin", "pr:refs/heads/pr")
+		runGitCommit(t, tmp, "-c", "protocol.file.allow=always", "clone", "--depth=6", "--branch", "main", "file://"+origDir, shallowDir)
+		runGitCommit(t, shallowDir, "-c", "protocol.file.allow=always", "fetch", "--depth=6", "origin", "pr:refs/heads/pr")
 
 		if got := runGitCommit(t, shallowDir, "rev-parse", "--is-shallow-repository"); got != "true" {
 			t.Fatalf("expected shallow repository, got %q", got)

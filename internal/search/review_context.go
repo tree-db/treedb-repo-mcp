@@ -1944,6 +1944,9 @@ func (l *limitedReviewStdout) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	if int64(l.buf.Len())+int64(len(p)) > l.limit {
+		if rem := int(l.limit) - l.buf.Len(); rem > 0 {
+			_, _ = l.buf.Write(p[:rem])
+		}
 		l.exceeded = true
 		if l.cancel != nil {
 			l.cancel()
@@ -1970,6 +1973,9 @@ func gitRunStdoutScrubbedLimit(ctx context.Context, repoDir string, stdin io.Rea
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if stdout.exceeded {
+		if maxBytes < 1<<20 {
+			return nil, fmt.Errorf("git stdout exceeds %d bytes safety limit", maxBytes)
+		}
 		return nil, fmt.Errorf("unified patch exceeds %d MiB safety limit", maxBytes>>20)
 	}
 	if err != nil {
@@ -2277,7 +2283,7 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 			)
 		}
 
-		out, mbErr := gitRunStdoutScrubbed(ctx, repoDir, nil, "merge-base", "--all", indexedSHA, headSHA)
+		out, mbErr := gitRunStdoutScrubbedLimit(ctx, repoDir, nil, 4096, "merge-base", "--all", indexedSHA, headSHA)
 		if mbErr != nil && ctx != nil && ctx.Err() != nil {
 			return "", ctx.Err()
 		}
@@ -2330,7 +2336,14 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 			return mergeBase, nil
 		}
 
-		revListOut, rlErr := gitRunStdoutScrubbed(ctx, repoDir, nil, "rev-list", mergeBase+".."+indexedSHA, mergeBase+".."+headSHA, "--")
+		hitBoundary, rlErr := gitRevListIntersectsShallowScrubbed(
+			ctx,
+			repoDir,
+			mergeBase,
+			indexedSHA,
+			headSHA,
+			snapBefore.shallow.shallowSet,
+		)
 		if rlErr != nil && ctx != nil && ctx.Err() != nil {
 			return "", ctx.Err()
 		}
@@ -2348,23 +2361,11 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA), rlErr,
 			)
 		}
-		for _, line := range strings.Split(strings.TrimSpace(string(revListOut)), "\n") {
-			sha := strings.ToLower(strings.TrimSpace(line))
-			if sha == "" {
-				continue
-			}
-			if !isValidCommitSHAHex(sha) {
-				return "", fmt.Errorf(
-					"review_context failed closed: shallow history makes merge base between %s and %s uncertain; deepen checkout or supply explicit base_ref",
-					shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
-				)
-			}
-			if _, grafted := snapBefore.shallow.shallowSet[sha]; grafted {
-				return "", fmt.Errorf(
-					"review_context failed closed: shallow history makes merge base between %s and %s uncertain; deepen checkout or supply explicit base_ref",
-					shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
-				)
-			}
+		if hitBoundary {
+			return "", fmt.Errorf(
+				"review_context failed closed: shallow history makes merge base between %s and %s uncertain; deepen checkout or supply explicit base_ref",
+				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+			)
 		}
 		return mergeBase, nil
 	}
@@ -2373,6 +2374,111 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 		"review_context failed closed: shallow history changed concurrently while resolving merge base between %s and %s; retry or supply explicit base_ref",
 		shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
 	)
+}
+
+func scanRevListForShallowBoundary(r io.Reader, shallowSet map[string]struct{}) (hitBoundary bool, seen int, err error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 256), 1024)
+	var lowerBuf [64]byte
+	for scanner.Scan() {
+		rawLine := bytes.TrimSuffix(scanner.Bytes(), []byte{'\r'})
+		n := len(rawLine)
+		if n != 40 && n != 64 {
+			return false, seen, fmt.Errorf("malformed rev-list commit SHA %q", truncateUTF8RunesWithEllipsis(string(rawLine), 40))
+		}
+		for i := 0; i < n; i++ {
+			c := rawLine[i]
+			switch {
+			case (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'):
+				lowerBuf[i] = c
+			case c >= 'A' && c <= 'F':
+				lowerBuf[i] = c + ('a' - 'A')
+			default:
+				return false, seen, fmt.Errorf("malformed rev-list commit SHA %q", truncateUTF8RunesWithEllipsis(string(rawLine), 40))
+			}
+		}
+		seen++
+		if _, grafted := shallowSet[string(lowerBuf[:n])]; grafted {
+			return true, seen, nil
+		}
+	}
+	if scanErr := scanner.Err(); scanErr != nil {
+		return false, seen, scanErr
+	}
+	return false, seen, nil
+}
+
+func gitRevListIntersectsShallowScrubbed(
+	ctx context.Context,
+	repoDir, mergeBase, indexedSHA, headSHA string,
+	shallowSet map[string]struct{},
+) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(
+		runCtx,
+		"git",
+		"--no-replace-objects",
+		"-C", repoDir,
+		"rev-list",
+		mergeBase+".."+indexedSHA,
+		mergeBase+".."+headSHA,
+		"--",
+	)
+	cmd.Env = scrubbedGitEnv()
+	stderr := &limitedReviewStdout{limit: 4096}
+	cmd.Stderr = stderr
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return false, err
+	}
+	if err := cmd.Start(); err != nil {
+		return false, err
+	}
+
+	hitBoundary, seen, scanErr := scanRevListForShallowBoundary(stdoutPipe, shallowSet)
+	if hitBoundary || scanErr != nil {
+		runErr := runCtx.Err()
+		cancel()
+		_, _ = io.Copy(io.Discard, stdoutPipe)
+		_ = cmd.Wait()
+		if scanErr != nil {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if errors.Is(runErr, context.DeadlineExceeded) {
+				return false, runErr
+			}
+			return false, scanErr
+		}
+		return true, nil
+	}
+
+	waitErr := cmd.Wait()
+	if waitErr != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		msg := strings.TrimSpace(stderr.buf.String())
+		if msg != "" {
+			return false, fmt.Errorf("%w: %s", waitErr, msg)
+		}
+		return false, waitErr
+	}
+	if runErr := runCtx.Err(); runErr != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return false, runErr
+	}
+	if seen == 0 {
+		return false, errors.New("incomplete empty rev-list walk")
+	}
+	return false, nil
 }
 
 func gitRepoSubdirPrefixScrubbed(ctx context.Context, repoDir string) (string, error) {
