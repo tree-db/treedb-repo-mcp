@@ -2019,6 +2019,12 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 		if ctx != nil && ctx.Err() != nil {
 			return "", ctx.Err()
 		}
+		if shallowOut, sErr := gitRunStdoutScrubbed(ctx, repoDir, nil, "rev-parse", "--is-shallow-repository"); sErr == nil && strings.TrimSpace(string(shallowOut)) == "true" {
+			return "", fmt.Errorf(
+				"review_context failed closed: review requires one merge base between %s and %s (shallow history may hide common ancestors; deepen checkout or supply explicit base_ref)",
+				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+			)
+		}
 		return "", fmt.Errorf(
 			"review_context failed closed: review requires one merge base between %s and %s",
 			shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
@@ -2036,7 +2042,116 @@ func gitResolveUniqueMergeBaseScrubbed(ctx context.Context, repoDir, indexedSHA,
 			shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
 		)
 	}
-	return strings.ToLower(bases[0]), nil
+	mergeBase := strings.ToLower(bases[0])
+	if err := verifyShallowMergeBaseCertainScrubbed(ctx, repoDir, mergeBase, indexedSHA, headSHA); err != nil {
+		return "", err
+	}
+	return mergeBase, nil
+}
+
+// verifyShallowMergeBaseCertainScrubbed fails closed when a shallow graft boundary
+// is reachable in (mergeBase..indexedSHA) U (mergeBase..headSHA), because truncated
+// parents outside ancestors(mergeBase) can hide a second incomparable merge base
+// (e.g. one side of a criss-cross merge). Shallow boundaries strictly at or behind
+// mergeBase only truncate ancestors dominated by mergeBase and remain valid. When
+// mergeBase equals indexedSHA or headSHA, one commit already dominates every common
+// ancestor in the full unshallowed DAG regardless of shallow boundaries elsewhere.
+func verifyShallowMergeBaseCertainScrubbed(ctx context.Context, repoDir, mergeBase, indexedSHA, headSHA string) error {
+	if strings.EqualFold(mergeBase, indexedSHA) || strings.EqualFold(mergeBase, headSHA) {
+		return nil
+	}
+	shallowOut, err := gitRunStdoutScrubbed(ctx, repoDir, nil, "rev-parse", "--is-shallow-repository")
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("review_context failed closed: check shallow repository state: %w", err)
+	}
+	switch strings.TrimSpace(string(shallowOut)) {
+	case "false":
+		return nil
+	case "true":
+	default:
+		return fmt.Errorf(
+			"review_context failed closed: unexpected shallow repository state %q",
+			strings.TrimSpace(string(shallowOut)),
+		)
+	}
+
+	pathOut, err := gitRunStdoutScrubbed(ctx, repoDir, nil, "rev-parse", "--git-path", "shallow")
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("review_context failed closed: resolve git shallow file: %w", err)
+	}
+	shallowPath := strings.TrimSpace(string(pathOut))
+	if shallowPath == "" {
+		return fmt.Errorf(
+			"review_context failed closed: shallow history makes merge base between %s and %s uncertain; deepen checkout or supply explicit base_ref",
+			shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+		)
+	}
+	if !filepath.IsAbs(shallowPath) {
+		shallowPath = filepath.Join(repoDir, shallowPath)
+	}
+	rawShallow, err := os.ReadFile(shallowPath)
+	if err != nil {
+		return fmt.Errorf(
+			"review_context failed closed: shallow history makes merge base between %s and %s uncertain (read shallow boundaries: %w); deepen checkout or supply explicit base_ref",
+			shortReviewSHA(indexedSHA), shortReviewSHA(headSHA), err,
+		)
+	}
+	shallowSet := make(map[string]struct{})
+	for _, line := range strings.Split(strings.TrimSpace(string(rawShallow)), "\n") {
+		sha := strings.TrimSpace(line)
+		if sha == "" {
+			continue
+		}
+		if !isValidCommitSHAHex(sha) {
+			return fmt.Errorf(
+				"review_context failed closed: shallow history makes merge base between %s and %s uncertain; deepen checkout or supply explicit base_ref",
+				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+			)
+		}
+		shallowSet[strings.ToLower(sha)] = struct{}{}
+	}
+	if len(shallowSet) == 0 {
+		return fmt.Errorf(
+			"review_context failed closed: shallow history makes merge base between %s and %s uncertain; deepen checkout or supply explicit base_ref",
+			shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+		)
+	}
+
+	revListOut, err := gitRunStdoutScrubbed(ctx, repoDir, nil, "rev-list", mergeBase+".."+indexedSHA, mergeBase+".."+headSHA, "--")
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf(
+			"review_context failed closed: shallow history makes merge base between %s and %s uncertain (%w); deepen checkout or supply explicit base_ref",
+			shortReviewSHA(indexedSHA), shortReviewSHA(headSHA), err,
+		)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(revListOut)), "\n") {
+		sha := strings.ToLower(strings.TrimSpace(line))
+		if sha == "" {
+			continue
+		}
+		if !isValidCommitSHAHex(sha) {
+			return fmt.Errorf(
+				"review_context failed closed: shallow history makes merge base between %s and %s uncertain; deepen checkout or supply explicit base_ref",
+				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+			)
+		}
+		if _, grafted := shallowSet[sha]; grafted {
+			return fmt.Errorf(
+				"review_context failed closed: shallow history makes merge base between %s and %s uncertain; deepen checkout or supply explicit base_ref",
+				shortReviewSHA(indexedSHA), shortReviewSHA(headSHA),
+			)
+		}
+	}
+	return nil
 }
 
 func gitRepoSubdirPrefixScrubbed(ctx context.Context, repoDir string) (string, error) {
