@@ -19,6 +19,20 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
+// writeFakePiScript writes an executable test script via a short-lived /bin/sh
+// child so the Go test process never opens the script's inode for writing.
+// This eliminates Linux ETXTBSY ("text file busy", golang/go#22315) when
+// sibling t.Parallel() tests concurrently fork/exec while this test creates
+// fake-pi scripts.
+func writeFakePiScript(t *testing.T, path, script string) {
+	t.Helper()
+	cmd := exec.Command("/bin/sh", "-c", `umask 077 && cat > "$1" && chmod 0755 "$1"`, "_", path)
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("write fake script %s: %v (%s)", path, err, bytes.TrimSpace(out))
+	}
+}
+
 func TestPiHarness_IsolatedAgentDir_AuthSymlink_AndFlags(t *testing.T) {
 	realHome := t.TempDir()
 	realAgentDir := filepath.Join(realHome, ".pi", "agent")
@@ -270,9 +284,7 @@ cat <<'EOF'
 {"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","durationMs":1250,"content":[{"type":"text","text":"{\"summary\":\"Pi review clean.\",\"findings\":[]}"}],"usage":{"input":1000,"output":50,"cacheRead":200,"cacheWrite":100,"reasoning":25},"stopReason":"stop"}}
 EOF
 `, stdinPath, inspectPath)
-	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake-pi: %v", err)
-	}
+	writeFakePiScript(t, fakePi, script)
 
 	r := &CLIRunner{
 		Runner:     config.AutoReviewRunnerPi,
@@ -482,9 +494,7 @@ cat <<'EOF'
 EOF
 exit 1
 `
-	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake-pi-err: %v", err)
-	}
+	writeFakePiScript(t, fakePi, script)
 
 	r := &CLIRunner{
 		Runner:   config.AutoReviewRunnerPi,
@@ -608,9 +618,7 @@ EOF
     ;;
 esac
 `, counterFile, counterFile, counterFile, logFile)
-	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake-pi-followup: %v", err)
-	}
+	writeFakePiScript(t, fakePi, script)
 
 	// Pass MaxFollowupRounds=3 to prove Stage 3 NEVER runs (capped to confirm + cross_file).
 	r := &CLIRunner{
@@ -677,9 +685,7 @@ case "$n" in
     ;;
 esac
 `, counter2, counter2, counter2)
-	if err := os.WriteFile(fakePiEarly, []byte(earlyScript), 0o755); err != nil {
-		t.Fatalf("write fake-pi-early: %v", err)
-	}
+	writeFakePiScript(t, fakePiEarly, earlyScript)
 	rEarly := &CLIRunner{
 		Runner:            config.AutoReviewRunnerPi,
 		Bin:               fakePiEarly,
@@ -724,9 +730,7 @@ case "$n" in
     ;;
 esac
 `, counterEmpty, counterEmpty, counterEmpty, logEmpty)
-	if err := os.WriteFile(fakePiEmptyConfirm, []byte(emptyConfirmScript), 0o755); err != nil {
-		t.Fatalf("write fake-pi-empty-confirm: %v", err)
-	}
+	writeFakePiScript(t, fakePiEmptyConfirm, emptyConfirmScript)
 	rEmptyConfirm := &CLIRunner{
 		Runner:            config.AutoReviewRunnerPi,
 		Bin:               fakePiEmptyConfirm,
@@ -776,9 +780,7 @@ case "$n" in
     ;;
 esac
 `, counter3, counter3, counter3, ready3)
-	if err := os.WriteFile(fakePiHangFU, []byte(hangScript), 0o755); err != nil {
-		t.Fatalf("write fake-pi-hang-fu: %v", err)
-	}
+	writeFakePiScript(t, fakePiHangFU, hangScript)
 	rHang := &CLIRunner{
 		Runner:            config.AutoReviewRunnerPi,
 		Bin:               fakePiHangFU,
@@ -829,9 +831,7 @@ case "$n" in
     ;;
 esac
 `, counter4, counter4, counter4, ready4)
-	if err := os.WriteFile(fakePiFUMCPFail, []byte(fuFailScript), 0o755); err != nil {
-		t.Fatalf("write fake-pi-fu-mcp-fail: %v", err)
-	}
+	writeFakePiScript(t, fakePiFUMCPFail, fuFailScript)
 	rFUFail := &CLIRunner{
 		Runner:            config.AutoReviewRunnerPi,
 		Bin:               fakePiFUMCPFail,
@@ -876,9 +876,7 @@ esac
 		bin := filepath.Join(tmp, "fake-pi-"+tc.name)
 		sc := fmt.Sprintf("#!/bin/sh\nn=0\n[ -f %q ] && n=$(cat %q)\nn=$((n+1))\necho $n > %q\ncat >/dev/null\nif [ $n -eq 1 ]; then\ncat <<'EOF'\n%s\nEOF\nelse\ncat <<'EOF'\n%s\nEOF\nfi\n",
 			cnt, cnt, cnt, tc.round1, tc.round2)
-		if err := os.WriteFile(bin, []byte(sc), 0o755); err != nil {
-			t.Fatalf("write %s: %v", tc.name, err)
-		}
+		writeFakePiScript(t, bin, sc)
 		rr := &CLIRunner{Runner: config.AutoReviewRunnerPi, Bin: bin, MaxFollowupRounds: 1, RealHome: realHome, Timeout: 5 * time.Second}
 		gotOut, err := rr.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 49})
 		if err != nil {
@@ -914,9 +912,7 @@ case "$n" in
     ;;
 esac
 `, counter5, counter5, counter5, ready5)
-	if err := os.WriteFile(fakePiFUUnclassified, []byte(fuUnclassScript), 0o755); err != nil {
-		t.Fatalf("write fake-pi-fu-unclassified: %v", err)
-	}
+	writeFakePiScript(t, fakePiFUUnclassified, fuUnclassScript)
 	rFUUnclass := &CLIRunner{
 		Runner:            config.AutoReviewRunnerPi,
 		Bin:               fakePiFUUnclassified,
@@ -959,9 +955,7 @@ cat <<'EOF'
 EOF
 sleep 5
 `
-	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake-pi-slow: %v", err)
-	}
+	writeFakePiScript(t, fakePi, script)
 	r := &CLIRunner{
 		Runner:   config.AutoReviewRunnerPi,
 		Bin:      fakePi,
@@ -1001,9 +995,7 @@ EOF
 cat %q
 sleep 5
 `, overflowDataPath)
-	if err := os.WriteFile(fakePiOverflow, []byte(overflowScript), 0o755); err != nil {
-		t.Fatalf("write fake-pi-overflow: %v", err)
-	}
+	writeFakePiScript(t, fakePiOverflow, overflowScript)
 	rOverflow := &CLIRunner{
 		Runner:   config.AutoReviewRunnerPi,
 		Bin:      fakePiOverflow,
@@ -1997,9 +1989,7 @@ case "$n" in
     ;;
 esac
 `, cntFile, cntFile, cntFile)
-		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
-			t.Fatalf("write fake-pi: %v", err)
-		}
+		writeFakePiScript(t, fakePi, script)
 
 		traceID := traces.DeriveTraceID("autoreview:tree-db/demo#1093@retry-ok")
 		r := &CLIRunner{
@@ -2061,9 +2051,7 @@ else
   exit 1
 fi
 `, cntFile, cntFile, cntFile)
-		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
-			t.Fatalf("write fake-pi: %v", err)
-		}
+		writeFakePiScript(t, fakePi, script)
 
 		var logMu sync.Mutex
 		var logs []string
@@ -2130,9 +2118,7 @@ case "$n" in
     ;;
 esac
 `, cntFile, cntFile, cntFile)
-		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
-			t.Fatalf("write fake-pi: %v", err)
-		}
+		writeFakePiScript(t, fakePi, script)
 
 		r := &CLIRunner{
 			Runner:             config.AutoReviewRunnerPi,
@@ -2171,9 +2157,7 @@ cat >/dev/null
 echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"Codex error: This content was flagged for possible cybersecurity risk."}}'
 exit 1
 `
-		if err := os.WriteFile(fakeStage0, []byte(s0Script), 0o755); err != nil {
-			t.Fatalf("write fakeStage0: %v", err)
-		}
+		writeFakePiScript(t, fakeStage0, s0Script)
 		rS0 := &CLIRunner{
 			Runner:             config.AutoReviewRunnerPi,
 			Bin:                fakeStage0,
@@ -2202,9 +2186,7 @@ else
   echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"review_confirmed\":true}"}]}}'
 fi
 `, cntMCP, cntMCP, cntMCP)
-		if err := os.WriteFile(fakeMCP, []byte(mcpScript), 0o755); err != nil {
-			t.Fatalf("write fakeMCP: %v", err)
-		}
+		writeFakePiScript(t, fakeMCP, mcpScript)
 		rMCP := &CLIRunner{
 			Runner:             config.AutoReviewRunnerPi,
 			Bin:                fakeMCP,
@@ -2241,9 +2223,7 @@ case "$n" in
     ;;
 esac
 `, cntEmptyRetry, cntEmptyRetry, cntEmptyRetry)
-		if err := os.WriteFile(fakeEmptyRetry, []byte(emptyRetryScript), 0o755); err != nil {
-			t.Fatalf("write fakeEmptyRetry: %v", err)
-		}
+		writeFakePiScript(t, fakeEmptyRetry, emptyRetryScript)
 		rEmptyRetry := &CLIRunner{
 			Runner:             config.AutoReviewRunnerPi,
 			Bin:                fakeEmptyRetry,
@@ -2268,16 +2248,12 @@ echo '{"type":"tool_execution_start","toolCallId":"t2","toolName":"mcp__treedb__
 echo '{"type":"tool_execution_end","toolCallId":"t2","toolName":"mcp__treedb__get_file_context","isError":true,"result":{"content":[{"type":"text","text":"unclassified tool failure on content_filter symbol"}]}}'
 echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"MCP tools were unavailable.\",\"findings\":[]}"}]}}'
 `
-		if err := os.WriteFile(fakeMixedMCP, []byte(mixedMCPScript), 0o755); err != nil {
-			t.Fatalf("write fakeMixedMCP: %v", err)
-		}
+		writeFakePiScript(t, fakeMixedMCP, mixedMCPScript)
 		cntMixed := filepath.Join(sub, "calls-mixed.txt")
 		fakeMixedWrapper := filepath.Join(sub, "fake-pi-mixed-wrapper")
 		mixedWrapScript := fmt.Sprintf("#!/bin/sh\nn=0\n[ -f %q ] && n=$(cat %q)\nn=$((n+1))\necho \"$n\" > %q\nif [ \"$n\" -eq 1 ]; then\ncat >/dev/null\necho '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"summary\\\":\\\"Stage 0.\\\",\\\"findings\\\":[{\\\"path\\\":\\\"added.go\\\",\\\"line\\\":3,\\\"severity\\\":\\\"high\\\",\\\"title\\\":\\\"Bug\\\",\\\"body\\\":\\\"desc\\\"}]}\"}]}}'\nelse\nexec %q\nfi\n",
 			cntMixed, cntMixed, cntMixed, fakeMixedMCP)
-		if err := os.WriteFile(fakeMixedWrapper, []byte(mixedWrapScript), 0o755); err != nil {
-			t.Fatalf("write fakeMixedWrapper: %v", err)
-		}
+		writeFakePiScript(t, fakeMixedWrapper, mixedWrapScript)
 		rMixed := &CLIRunner{
 			Runner:             config.AutoReviewRunnerPi,
 			Bin:                fakeMixedWrapper,
@@ -2308,9 +2284,7 @@ else
   exit 1
 fi
 `, cntLong, cntLong, cntLong, longPrefix)
-		if err := os.WriteFile(fakeLongRefusal, []byte(longScript), 0o755); err != nil {
-			t.Fatalf("write fakeLongRefusal: %v", err)
-		}
+		writeFakePiScript(t, fakeLongRefusal, longScript)
 		rLong := &CLIRunner{
 			Runner:             config.AutoReviewRunnerPi,
 			Bin:                fakeLongRefusal,
@@ -2358,9 +2332,7 @@ case "$n" in
     ;;
 esac
 `, cntOutageThenRefusal, cntOutageThenRefusal, cntOutageThenRefusal)
-		if err := os.WriteFile(fakeOutageThenRefusal, []byte(outageRefusalScript), 0o755); err != nil {
-			t.Fatalf("write fakeOutageThenRefusal: %v", err)
-		}
+		writeFakePiScript(t, fakeOutageThenRefusal, outageRefusalScript)
 		rOutageRefusal := &CLIRunner{
 			Runner:             config.AutoReviewRunnerPi,
 			Bin:                fakeOutageThenRefusal,
@@ -2396,9 +2368,7 @@ case "$n" in
     ;;
 esac
 `, cntPendingThenEmpty, cntPendingThenEmpty, cntPendingThenEmpty)
-		if err := os.WriteFile(fakePendingThenEmpty, []byte(pendingEmptyScript), 0o755); err != nil {
-			t.Fatalf("write fakePendingThenEmpty: %v", err)
-		}
+		writeFakePiScript(t, fakePendingThenEmpty, pendingEmptyScript)
 		rPendingEmpty := &CLIRunner{
 			Runner:             config.AutoReviewRunnerPi,
 			Bin:                fakePendingThenEmpty,
@@ -2782,9 +2752,7 @@ echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"mcp__treedb__
 echo '{"type":"tool_execution_end","toolCallId":"t1","toolName":"mcp__treedb__review_context","isError":true,"result":{"content":[{"type":"text","text":"review_context: views require full base_ref and ref commit SHAs (missing base_ref)"}]}}'
 echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Stage 0.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"high\",\"title\":\"Bug\",\"body\":\"desc\"}]}"}]}}'
 `
-		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
-			t.Fatalf("write fakePi: %v", err)
-		}
+		writeFakePiScript(t, fakePi, script)
 		r := &CLIRunner{
 			Runner:             config.AutoReviewRunnerPi,
 			Bin:                fakePi,
@@ -2828,9 +2796,7 @@ else
   echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","usage":{"input":80,"output":15},"content":[{"type":"text","text":"{\"remove\":[{\"id\":\"f1\",\"reason\":\"false positive\"}],\"review_confirmed\":true,\"summary\":\"Confirmed 1 real defect.\"}"}]}}'
 fi
 `, cntFile, cntFile, cntFile)
-		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
-			t.Fatalf("write fakePi: %v", err)
-		}
+		writeFakePiScript(t, fakePi, script)
 		var logMu sync.Mutex
 		var logs []string
 		r := &CLIRunner{
@@ -2894,9 +2860,7 @@ else
   echo '{"type":"message_end","message":{"role":"assistant","model":"gpt-5.4","stopReason":"stop","content":[{"type":"text","text":"Unable to query review_context view without base_ref."}]}}'
 fi
 `, cntFile, cntFile, cntFile)
-		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
-			t.Fatalf("write fakePi: %v", err)
-		}
+		writeFakePiScript(t, fakePi, script)
 		var logMu sync.Mutex
 		var logs []string
 		r := &CLIRunner{
@@ -2967,9 +2931,7 @@ case "$n" in
     ;;
 esac
 `, cntFile, cntFile, cntFile)
-		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
-			t.Fatalf("write fakePi: %v", err)
-		}
+		writeFakePiScript(t, fakePi, script)
 		r := &CLIRunner{
 			Runner:             config.AutoReviewRunnerPi,
 			Bin:                fakePi,
@@ -3021,9 +2983,7 @@ else
   echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"review_confirmed\":true}"}]}}'
 fi
 `, cntFile, cntFile, cntFile)
-		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
-			t.Fatalf("write fakePi: %v", err)
-		}
+		writeFakePiScript(t, fakePi, script)
 		r := &CLIRunner{
 			Runner:             config.AutoReviewRunnerPi,
 			Bin:                fakePi,
@@ -3087,9 +3047,7 @@ else
   %s
 fi
 `, cntFile, cntFile, cntFile, tc.round1Body)
-			if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
-				t.Fatalf("write fakePi: %v", err)
-			}
+			writeFakePiScript(t, fakePi, script)
 			r := &CLIRunner{
 				Runner:             config.AutoReviewRunnerPi,
 				Bin:                fakePi,
@@ -3136,9 +3094,7 @@ else
   sleep 5
 fi
 `, cntFile, cntFile, cntFile)
-		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
-			t.Fatalf("write fakePi: %v", err)
-		}
+		writeFakePiScript(t, fakePi, script)
 		r := &CLIRunner{
 			Runner:             config.AutoReviewRunnerPi,
 			Bin:                fakePi,
