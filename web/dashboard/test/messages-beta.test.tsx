@@ -2398,3 +2398,49 @@ test('tracks in-flight composer send across migration, exposes colliding compose
   expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Alias draft text');
   expect($('[data-conflicting-composer-draft]')).toBeNull();
 });
+
+test('incomplete discovery with partial candidates offers all mounted repos, fleet, and Retry', async () => {
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [message('partial-1', { thread_id: 'partial-th', repo: 'org/found-one', from_agent_id: 'agent-a', body: 'Partial hit', created_at: NOW - 10 })],
+    repo_samples: [message('partial-1', { thread_id: 'partial-th', repo: 'org/found-one', from_agent_id: 'agent-a', body: 'Partial hit', created_at: NOW - 10 })],
+    repo_discovery_complete: false,
+    has_more: true,
+  });
+  await show(
+    answer([message('f-1', { repo: 'org/found-one', body: 'list item', created_at: NOW - 20 })]),
+    {
+      overview: {
+        repos_list: [
+          { name: 'org/found-one', github_repo: 'org/found-one', lookup_keys: ['org/found-one'] },
+          { name: 'org/missed-repo', github_repo: 'org/missed-repo', lookup_keys: ['org/missed-repo'] },
+        ],
+      },
+      repo: '',
+      params: { thread_id: 'partial-th' },
+    },
+  );
+  await vi.waitFor(() => {
+    const picker = $('[data-ambiguous-repos]');
+    expect(picker).toBeTruthy();
+    // Found candidate appears once (deduplicated against repoChoices).
+    expect($$('[data-ambiguous-repos] [data-choose-repo="org/found-one"]')).toHaveLength(1);
+    // Unseen mounted repository and fleet scope are also offered explicitly.
+    expect($('[data-ambiguous-repos] [data-choose-repo="org/missed-repo"]')).toBeTruthy();
+    expect($('[data-ambiguous-repos] [data-choose-repo="__empty__"]')).toBeTruthy();
+    // Retry button is present in the incomplete picker.
+    expect($$('[data-ambiguous-repos] button').some((b) => (b.textContent || '').trim() === 'Retry')).toBe(true);
+    // Replies remain unavailable until the user explicitly chooses a scope.
+    expect($('#msgBetaReplyBody')).toBeNull();
+  });
+
+  // Choosing the missed mounted repo opens that scope directly.
+  api.get.mockResolvedValueOnce({
+    messages: [message('missed-1', { thread_id: 'partial-th', repo: 'org/missed-repo', from_agent_id: 'agent-m', body: 'Found in missed repo', created_at: NOW - 5 })],
+    has_more: false,
+  });
+  $('[data-ambiguous-repos] [data-choose-repo="org/missed-repo"]').click();
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Found in missed repo');
+  });
+});

@@ -1194,8 +1194,9 @@ func (s *Service) scanMessageDocsLocked(
 	if s.msgCol == nil {
 		return false, nil
 	}
+	singleSnapshot := maxRows > 0
 	pageSize := 4096
-	if maxRows > 0 && pageSize > maxRows+1 {
+	if singleSnapshot {
 		pageSize = maxRows + 1
 	}
 	var err error
@@ -1250,6 +1251,12 @@ func (s *Service) scanMessageDocsLocked(
 				}
 				if sErr != nil {
 					return sErr
+				}
+				if singleSnapshot {
+					if more {
+						truncated = true
+					}
+					return nil
 				}
 				if !more || len(lastID) == 0 {
 					return nil
@@ -3257,6 +3264,28 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 	// pass without restarts, excluded rows are never passed to readAndMatch, and
 	// retained memory stays strictly bounded by O(limit).
 	if len(selectors) > 0 {
+		// For first-page no-total feeds (ListMessages / ListMessagesFeed) that do not
+		// preserve a root, probe narrow backward created_at windows with a small document
+		// read budget BEFORE entering the selector counting pass so busy repositories
+		// return O(limit) recent matches instead of decoding their full history. Sparse
+		// repositories or overflowing bursts fall back immediately to the selector path.
+		if !needTotal && offset == 0 && limit > 0 && preserveRootID == "" && hasCreatedAtIdx {
+			target := limit
+			if checkHasMore {
+				target = limit + 1
+			}
+			maxRecentReads := min(max(target*8, 256), 512)
+			rPage, rOK, rErr := s.scanCreatedAtRecentSliceOnReadView(
+				ctx, view, lower, upper, beforeCreatedAt, beforeID, nowUnix, limit, checkHasMore, maxRecentReads, readAndMatch,
+			)
+			if rErr != nil {
+				return MessageListPage{}, []string{"created_at"}, true, rErr
+			}
+			if rOK {
+				return rPage, []string{"created_at"}, true, nil
+			}
+		}
+
 		// For narrow bounded [lower, upper] windows (<= 1h) paired with selectors,
 		// try a single row-capped created_at scan first so broad selectors do not open
 		// posting cursors across unrelated historical seconds. For open-ended recent
@@ -3611,7 +3640,7 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 	// past MaxMessageTTLSec for older non-expiring rows.
 	if !needTotal && offset == 0 && limit > 0 && preserveRootID == "" {
 		page, ok, scanErr := s.scanCreatedAtRecentSliceOnReadView(
-			ctx, view, lower, upper, beforeCreatedAt, beforeID, nowUnix, limit, checkHasMore, readAndMatch,
+			ctx, view, lower, upper, beforeCreatedAt, beforeID, nowUnix, limit, checkHasMore, 0, readAndMatch,
 		)
 		if !ok {
 			return MessageListPage{}, nil, false, nil
@@ -3643,6 +3672,7 @@ func (s *Service) scanCreatedAtRecentSliceOnReadView(
 	nowUnix int64,
 	limit int,
 	checkHasMore bool,
+	maxRecentReads int,
 	readAndMatch func([]byte) (MessageRecord, bool, error),
 ) (MessageListPage, bool, error) {
 	if limit <= 0 {
@@ -3652,6 +3682,7 @@ func (s *Service) scanCreatedAtRecentSliceOnReadView(
 	if checkHasMore {
 		target = limit + 1
 	}
+	docsRead := 0
 	anchor := nowUnix
 	if !upperBound.Unbounded {
 		if uv, ok := upperBound.Value.(int64); ok && uv > 0 && uv < anchor {
@@ -3746,6 +3777,10 @@ func (s *Service) scanCreatedAtRecentSliceOnReadView(
 					winIDs = append(winIDs, string(id))
 					return true, nil
 				}
+				if maxRecentReads > 0 {
+					overflowed = true
+					return false, nil
+				}
 				overflowed = true
 				ring = make([]MessageRecord, rem)
 				for _, prevID := range winIDs {
@@ -3779,11 +3814,18 @@ func (s *Service) scanCreatedAtRecentSliceOnReadView(
 		if err := ctx.Err(); err != nil {
 			return MessageListPage{}, true, err
 		}
+		if overflowed && maxRecentReads > 0 {
+			return MessageListPage{}, false, nil
+		}
 		if !overflowed {
 			for j := len(winIDs) - 1; j >= 0 && len(collected) < target; j-- {
 				if err := ctx.Err(); err != nil {
 					return MessageListPage{}, true, err
 				}
+				if maxRecentReads > 0 && docsRead >= maxRecentReads {
+					return MessageListPage{}, false, nil
+				}
+				docsRead++
 				idBuf = append(idBuf[:0], winIDs[j]...)
 				rec, ok, rErr := readAndMatch(idBuf)
 				if rErr != nil {

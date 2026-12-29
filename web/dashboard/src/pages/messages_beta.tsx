@@ -614,34 +614,65 @@ function ThreadPanel({
                   <button type="button" className="btn btn-ghost btn-sm" onClick={onRetry}>Retry</button>
                 </div>
               )}
-              {showRepoPicker && (
-                <div className="msgb-notice" data-ambiguous-repos="" role="status">
-                  <p>
-                    {confirmOrphanedPin
-                      ? `The original repository for saved thread ${threadId} is no longer mounted. Confirm a repository to rebind and open it:`
-                      : ambiguousThreads.length > 1
-                        ? `Multiple repositories match thread ${threadId}. Choose a repository to view and reply:`
-                        : `History for thread ${threadId} is incomplete or spans multiple pages; confirm a repository scope before replying:`}
-                  </p>
-                  <div className="msgb-actions-row">
-                    {ambiguousThreads.map((cand) => {
-                      const label = cand.repo || 'No repository (fleet)';
-                      const scope: ThreadRepoScope = cand.repo ? { kind: 'repo', repo: cand.repo } : { kind: 'empty' };
-                      return (
+              {showRepoPicker && (() => {
+                const seenCandidateRepos = new Set(ambiguousThreads.map((cand) => cand.repo || ''));
+                const extraRepos = partialUnscopedHistory
+                  ? Array.from(new Set(repoChoices.filter((repo) => repo && !seenCandidateRepos.has(repo))))
+                  : [];
+                const showFleetFallback = partialUnscopedHistory && !seenCandidateRepos.has('');
+                return (
+                  <div className="msgb-notice" data-ambiguous-repos="" role="status">
+                    <p>
+                      {confirmOrphanedPin
+                        ? `The original repository for saved thread ${threadId} is no longer mounted. Confirm a repository to rebind and open it:`
+                        : ambiguousThreads.length > 1
+                          ? `Multiple repositories match thread ${threadId}. Choose a repository to view and reply:`
+                          : `History for thread ${threadId} is incomplete or spans multiple pages; confirm a repository scope before replying:`}
+                    </p>
+                    <div className="msgb-actions-row">
+                      {partialUnscopedHistory && !error && (
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={onRetry}>Retry</button>
+                      )}
+                      {ambiguousThreads.map((cand) => {
+                        const label = cand.repo || 'No repository (fleet)';
+                        const scope: ThreadRepoScope = cand.repo ? { kind: 'repo', repo: cand.repo } : { kind: 'empty' };
+                        return (
+                          <button
+                            key={`${threadKeyOf(cand.repo)}\0${threadKeyOf(cand.id)}`}
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            data-choose-repo={cand.repo || '__empty__'}
+                            onClick={() => onSelectThreadScope?.(scope)}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                      {extraRepos.map((repo) => (
                         <button
-                          key={`${threadKeyOf(cand.repo)}\0${threadKeyOf(cand.id)}`}
+                          key={repo}
                           type="button"
                           className="btn btn-sm btn-ghost"
-                          data-choose-repo={cand.repo || '__empty__'}
-                          onClick={() => onSelectThreadScope?.(scope)}
+                          data-choose-repo={repo}
+                          onClick={() => onSelectThreadScope?.({ kind: 'repo', repo })}
                         >
-                          {label}
+                          {repo}
                         </button>
-                      );
-                    })}
+                      ))}
+                      {showFleetFallback && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          data-choose-repo="__empty__"
+                          onClick={() => onSelectThreadScope?.({ kind: 'empty' })}
+                        >
+                          No repository (fleet)
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
               {!loading && !error && !thread && ambiguousThreads.length === 0 && partialUnscopedHistory && (
                 <div className="msgb-notice" data-discovery-incomplete="" role="status">
                   <p>

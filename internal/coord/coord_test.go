@@ -4625,3 +4625,222 @@ func TestListMessagesPage_NarrowBoundedWindowSkipsHistoricalPostingCursors(t *te
 		t.Fatalf("open-ended short window page = %+v, want [%s] total=1", pgOpen, target.ID)
 	}
 }
+
+func TestListMessagesFeed_RepoScopedRecentSliceSkipsFullHistory(t *testing.T) {
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+	ctx := context.Background()
+
+	base := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	now := base.Add(10 * 24 * time.Hour)
+
+	// 80 historical messages for busy-repo (many days before now).
+	for i := 0; i < 80; i++ {
+		svc.SetNowFunc(func() time.Time { return base.Add(time.Duration(i*3600) * time.Second) })
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice", ToAgentID: "bob", Repo: "tree-db/busy-repo", Body: fmt.Sprintf("old-%d", i),
+		}); err != nil {
+			t.Fatalf("SendMessage busy old %d: %v", i, err)
+		}
+	}
+	// 5 old messages for sparse-repo (days before now).
+	for i := 0; i < 5; i++ {
+		svc.SetNowFunc(func() time.Time { return base.Add(time.Duration(i*60) * time.Second) })
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice", ToAgentID: "bob", Repo: "tree-db/sparse-repo", Body: fmt.Sprintf("sparse-%d", i),
+		}); err != nil {
+			t.Fatalf("SendMessage sparse %d: %v", i, err)
+		}
+	}
+	// 300 unrelated recent messages within the last 10 minutes (exceeds maxRecentReads=256).
+	for i := 0; i < 300; i++ {
+		svc.SetNowFunc(func() time.Time { return now.Add(-time.Duration(600-i) * time.Second) })
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "carol", ToAgentID: "dave", Repo: "tree-db/noise", Body: fmt.Sprintf("noise-%d", i),
+		}); err != nil {
+			t.Fatalf("SendMessage noise %d: %v", i, err)
+		}
+	}
+	// 4 newest messages for busy-repo in the last 4 seconds.
+	var wantBusy []string
+	for i := 0; i < 4; i++ {
+		svc.SetNowFunc(func() time.Time { return now.Add(-time.Duration(4-i) * time.Second) })
+		m, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice", ToAgentID: "bob", Repo: "tree-db/busy-repo", Body: fmt.Sprintf("new-%d", i),
+		})
+		if err != nil {
+			t.Fatalf("SendMessage busy new %d: %v", i, err)
+		}
+		wantBusy = append(wantBusy, m.ID)
+	}
+	svc.SetNowFunc(func() time.Time { return now })
+
+	reads := 0
+	svc.testReadMessageErr = func([]byte) error {
+		reads++
+		return nil
+	}
+	defer func() { svc.testReadMessageErr = nil }()
+
+	pgBusy, err := svc.ListMessagesFeed(ctx, MessageListOptions{
+		Repo:           "tree-db/busy-repo",
+		IncludeExpired: true,
+		Limit:          3,
+	})
+	if err != nil {
+		t.Fatalf("ListMessagesFeed busy-repo: %v", err)
+	}
+	if !pgBusy.HasMore || len(pgBusy.Messages) != 3 ||
+		pgBusy.Messages[0].ID != wantBusy[3] ||
+		pgBusy.Messages[1].ID != wantBusy[2] ||
+		pgBusy.Messages[2].ID != wantBusy[1] {
+		t.Fatalf("busy-repo feed = %+v, want [%s %s %s] has_more=true", pgBusy, wantBusy[3], wantBusy[2], wantBusy[1])
+	}
+	if reads > 10 {
+		t.Fatalf("busy-repo feed read %d docs, want <= 10 (must skip 80-row history)", reads)
+	}
+
+	// Sparse repo hits maxRecentReads on unrelated recent noise and falls back cleanly.
+	reads = 0
+	pgSparse, err := svc.ListMessagesFeed(ctx, MessageListOptions{
+		Repo:           "tree-db/sparse-repo",
+		IncludeExpired: true,
+		Limit:          3,
+	})
+	if err != nil {
+		t.Fatalf("ListMessagesFeed sparse-repo: %v", err)
+	}
+	if !pgSparse.HasMore || len(pgSparse.Messages) != 3 {
+		t.Fatalf("sparse-repo feed = %+v, want len=3 has_more=true", pgSparse)
+	}
+	pgSparseAll, err := svc.ListMessagesFeed(ctx, MessageListOptions{
+		Repo:           "tree-db/sparse-repo",
+		IncludeExpired: true,
+		Limit:          10,
+	})
+	if err != nil {
+		t.Fatalf("ListMessagesFeed sparse-repo all: %v", err)
+	}
+	if pgSparseAll.HasMore || len(pgSparseAll.Messages) != 5 {
+		t.Fatalf("sparse-repo feed all = %+v, want len=5 has_more=false", pgSparseAll)
+	}
+}
+
+func TestDiscoverThreadMessages_FallbackSingleSnapshotAcrossBatchBoundary(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	be, closeBe, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = closeBe() }()
+
+	mgr := collections.NewCollectionManager(be)
+	defer func() { _ = mgr.Close() }()
+	svc1, err := OpenOnManager(mgr, nil, false)
+	if err != nil {
+		t.Fatalf("OpenOnManager svc1: %v", err)
+	}
+	defer svc1.Close()
+
+	// Seed >4096 rows (crossing the legacy 4096-row batch boundary) with deterministic IDs.
+	const totalRows = 4110
+	base := time.Date(2026, 12, 29, 20, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	for i := 0; i < totalRows; i++ {
+		id := fmt.Sprintf("m-%05d", i+1)
+		rec := MessageRecord{
+			ID:          id,
+			FromAgentID: "alice",
+			FromLower:   "alice",
+			ToAgentID:   "bob",
+			ToLower:     "bob",
+			Repo:        "tree-db/snap",
+			RepoLower:   "tree-db/snap",
+			ThreadID:    "noise-thread",
+			ThreadLower: "noise-thread",
+			Body:        "noise",
+			CreatedAt:   base.Unix(),
+			ExpiresAt:   base.Unix() + 86400,
+		}
+		raw, mErr := jsoncodec.Marshal(rec)
+		if mErr != nil {
+			t.Fatalf("marshal noise %d: %v", i, mErr)
+		}
+		if _, pErr := doccodec.InsertJSON(svc1.msgCol, []byte(id), raw); pErr != nil {
+			t.Fatalf("InsertJSON noise %d: %v", i, pErr)
+		}
+	}
+
+	// Open a second handle sharing the same manager so writes bypass svc1.mu.
+	svc2, err := OpenOnManager(mgr, nil, false)
+	if err != nil {
+		t.Fatalf("OpenOnManager svc2: %v", err)
+	}
+	defer svc2.Close()
+
+	svc1.SetNowFunc(func() time.Time { return base.Add(time.Minute) })
+	svc1.SetThreadDiscoveryCapsForTest(totalRows+50, 64)
+	svc1.recipientIDKeysBackfillIncomplete.Store(true)
+
+	// At row 4096 (where a multi-batch scan would acquire a new snapshot), write BOTH:
+	//  - "m-00000" (strictly behind cursor) — must NOT cause inconsistency
+	//  - "m-99999" (strictly ahead of cursor) — must NOT appear in svc1's single snapshot!
+	seenRows := 0
+	injected := false
+	svc1.testOnFallbackRawRow = func() {
+		seenRows++
+		if seenRows == 4096 && !injected {
+			injected = true
+			for _, injID := range []string{"m-00000", "m-99999"} {
+				rec := MessageRecord{
+					ID:          injID,
+					FromAgentID: "alice",
+					FromLower:   "alice",
+					ToAgentID:   "bob",
+					ToLower:     "bob",
+					Repo:        "tree-db/snap",
+					RepoLower:   "tree-db/snap",
+					ThreadID:    "late-thread",
+					ThreadLower: "late-thread",
+					Body:        "late write",
+					CreatedAt:   base.Unix(),
+					ExpiresAt:   base.Unix() + 86400,
+				}
+				raw, mErr := jsoncodec.Marshal(rec)
+				if mErr != nil {
+					t.Errorf("marshal late %s: %v", injID, mErr)
+					return
+				}
+				if _, pErr := doccodec.InsertJSON(svc2.msgCol, []byte(injID), raw); pErr != nil {
+					t.Errorf("InsertJSON late %s: %v", injID, pErr)
+				}
+			}
+		}
+	}
+	defer func() { svc1.testOnFallbackRawRow = nil }()
+
+	disc, err := svc1.DiscoverThreadMessages(ctx, MessageListOptions{
+		ThreadID:       "late-thread",
+		IncludeExpired: true,
+		Limit:          10,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverThreadMessages: %v", err)
+	}
+	if !injected {
+		t.Fatalf("expected concurrent write injection at raw row 4096, saw %d rows", seenRows)
+	}
+	if seenRows != totalRows {
+		t.Fatalf("single-snapshot fallback saw %d rows, want %d (must not observe post-snapshot write m-99999)", seenRows, totalRows)
+	}
+	if disc.RepoDiscoveryComplete == nil || !*disc.RepoDiscoveryComplete {
+		t.Fatalf("expected RepoDiscoveryComplete=true on single snapshot, got %v", disc.RepoDiscoveryComplete)
+	}
+	if len(disc.Messages) != 0 {
+		t.Fatalf("expected 0 messages from pre-write snapshot, got %+v", disc.Messages)
+	}
+}
