@@ -432,3 +432,18 @@ test('scopes thread history cache by repository and refreshes open thread on boa
   expect($('#msgBetaThread').textContent).toContain('Repo B release');
   expect($('#msgBetaThread').textContent).not.toContain('Repo A');
 });
+
+test('keeps pins separate for identical synthetic thread IDs in different repositories', async () => {
+  await show(answer([
+    message('rel-a', { thread_id: 'release', repo: 'org/a', subject: 'Release A', created_at: NOW - 20 }),
+    message('rel-b', { thread_id: 'release', repo: 'org/b', subject: 'Release B', created_at: NOW - 10 }),
+  ]), { repo: '', params: {} });
+
+  const pinButtons = $$('[data-pin-thread="release"]');
+  expect(pinButtons).toHaveLength(2);
+  pinButtons[0].click();
+  await tick();
+  pinButtons[1].click();
+  await tick();
+  expect($$('[data-saved-thread="release"]')).toHaveLength(2);
+});

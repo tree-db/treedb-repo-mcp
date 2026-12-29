@@ -40,19 +40,19 @@ import {
   groupThreads,
   isBroadcastMessage,
   loadDensity,
-  loadPinnedEntries,
+  loadPinnedMap,
   pinnedMetaOf,
   type PinnedThreadMeta,
   presenceDotClass,
   presenceLabel,
   presenceOf,
   replyRecipientFor,
+  savedThreadKey,
   saveDensity,
-  savePinnedEntries,
+  savePinnedMap,
   senderKind,
   senderMonogram,
   sortAgentsByPresence,
-  sortPinnedThreads,
   threadKeyOf,
 } from '../rules/messages-beta-rules';
 import { renderRich } from '../rules/rich-text';
@@ -622,9 +622,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [activeThreadId, setActiveThreadId] = useState(() => pendingOpenThread ?? '');
   const [activeThreadRepo, setActiveThreadRepo] = useState('');
   const [density, setDensity] = useState<DensityMode>(() => loadDensity());
-  const [initialPins] = useState(() => loadPinnedEntries());
-  const [pinnedIds, setPinnedIds] = useState<string[]>(initialPins.ids);
-  const [pinnedMeta, setPinnedMeta] = useState<Record<string, PinnedThreadMeta>>(initialPins.meta);
+  const [pinnedMap, setPinnedMap] = useState<Map<string, PinnedThreadMeta>>(() => loadPinnedMap());
   const [fetchedThreadMsgs, setFetchedThreadMsgs] = useState<Map<string, BoardMessage[]>>(() => new Map());
   const [threadTruncatedById, setThreadTruncatedById] = useState<Map<string, boolean>>(() => new Map());
   const [threadFetchRev, setThreadFetchRev] = useState(0);
@@ -658,6 +656,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   useEffect(() => {
     if (pendingOpenThread !== null) {
       setActiveThreadId(pendingOpenThread);
+      setActiveThreadRepo(state.repo || '');
       pendingOpenThread = null;
     }
     if (pendingDmAgent !== null) {
@@ -735,35 +734,42 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   }, [allThreads, state.repo, threadsByRepoAndKey, fetchedThreadMsgs, repoScopeKey]);
 
   const refreshActiveThread = () => setThreadFetchRev((n) => n + 1);
-  // Keep saved-thread metadata fresh (and persisted) using merged feed + fetched history,
+  // Keep saved-thread metadata fresh (and persisted) using repo+thread keyed merged data,
   // never overwriting richer metadata with a partial feed snapshot.
   useEffect(() => {
-    setPinnedMeta((prev) => {
+    setPinnedMap((prev) => {
+      if (prev.size === 0) return prev;
       let changed = false;
-      const next = { ...prev };
-      for (const id of pinnedIds) {
-        const live = mergedThreadsById.get(threadKeyOf(id));
+      const next = new Map(prev);
+      for (const [pinKey, old] of prev.entries()) {
+        const live = threadsByRepoAndKey.get(pinKey) || (
+          (old.channel === '#all' || old.channel === '#broadcasts')
+            ? mergedThreadsById.get(threadKeyOf(old.id))
+            : (repoScopeKey === threadKeyOf(old.channel) ? mergedThreadsById.get(threadKeyOf(old.id)) : undefined)
+        );
         if (!live) continue;
         const meta = pinnedMetaOf(live);
-        const hasActualRoot = live.all.some((m) => threadKeyOf(m.id) === threadKeyOf(id));
-        const old = Object.prototype.hasOwnProperty.call(prev, id) ? prev[id] : undefined;
-        const mergedMeta = old
-          ? {
-              ...meta,
-              replyCount: Math.max(old.replyCount, meta.replyCount),
-              lastAt: Math.max(old.lastAt, meta.lastAt),
-              subject: (hasActualRoot && meta.subject) ? meta.subject : (old.subject || meta.subject),
-            }
-          : meta;
-        if (!old || old.lastAt !== mergedMeta.lastAt || old.replyCount !== mergedMeta.replyCount || old.subject !== mergedMeta.subject) {
-          next[id] = mergedMeta;
+        const hasActualRoot = live.all.some((m) => threadKeyOf(m.id) === threadKeyOf(old.id));
+        const mergedMeta: PinnedThreadMeta = {
+          ...meta,
+          replyCount: Math.max(old.replyCount, meta.replyCount),
+          lastAt: Math.max(old.lastAt, meta.lastAt),
+          subject: (hasActualRoot && meta.subject) ? meta.subject : (old.subject || meta.subject),
+        };
+        if (
+          old.lastAt !== mergedMeta.lastAt
+          || old.replyCount !== mergedMeta.replyCount
+          || old.subject !== mergedMeta.subject
+          || old.channel !== mergedMeta.channel
+        ) {
+          next.set(pinKey, mergedMeta);
           changed = true;
         }
       }
-      if (changed) savePinnedEntries(pinnedIds, next);
+      if (changed) savePinnedMap(next);
       return changed ? next : prev;
     });
-  }, [pinnedIds, mergedThreadsById]);
+  }, [threadsByRepoAndKey, mergedThreadsById, repoScopeKey]);
 
   const globalQuery = (state.search || '').trim();
   const quickQuery = inlineQuery.trim();
@@ -840,22 +846,25 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   }, [activeThreadId, activeThreadKey, effectiveThreadRepo, repoScopeKey, api, threadFetchRev]);
 
   const savedThreads = useMemo(
-    () => sortPinnedThreads(pinnedIds, mergedThreadsById, pinnedMeta),
-    [pinnedIds, mergedThreadsById, pinnedMeta],
+    () => [...pinnedMap.entries()]
+      .map(([key, item]) => ({ key, item }))
+      .sort((a, b) => (b.item.lastAt - a.item.lastAt) || a.item.id.localeCompare(b.item.id) || a.key.localeCompare(b.key)),
+    [pinnedMap],
   );
 
   const togglePin = (threadId: string, meta?: PinnedThreadMeta) => {
-    const key = threadKeyOf(threadId);
-    const nextMeta = meta ? { ...pinnedMeta, [threadId]: meta } : pinnedMeta;
-    setPinnedIds((prev) => {
-      const exists = prev.some((id) => threadKeyOf(id) === key);
-      const next = exists ? prev.filter((id) => threadKeyOf(id) !== key) : [threadId, ...prev];
-      savePinnedEntries(next, nextMeta);
+    const channel = meta?.channel || effectiveThreadRepo || '#all';
+    const pinKey = savedThreadKey(threadId, channel);
+    setPinnedMap((prev) => {
+      const next = new Map(prev);
+      if (next.has(pinKey)) {
+        next.delete(pinKey);
+      } else {
+        next.set(pinKey, meta || { id: threadId, subject: threadId, channel, replyCount: 0, lastAt: 0 });
+      }
+      savePinnedMap(next);
       return next;
     });
-    if (meta) {
-      setPinnedMeta(nextMeta);
-    }
   };
 
   const changeDensity = (mode: DensityMode) => {
@@ -1011,7 +1020,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             thread={thread}
             agentMap={agentMap}
             selected={activeThreadId === thread.id && (!activeThreadRepo || threadKeyOf(thread.root.repo || '') === threadKeyOf(activeThreadRepo))}
-            pinned={pinnedIds.includes(thread.id)}
+            pinned={pinnedMap.has(savedThreadKey(thread.id, thread.root.repo || thread.channel))}
             density={density}
             onOpenThread={(t) => openThread(t.id, t.root.repo || '')}
             onTogglePin={(t) => togglePin(t.id, pinnedMetaOf(t))}
@@ -1077,13 +1086,13 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
               <p className="msgb-rail-empty">Pin any thread to keep it handy here.</p>
             ) : (
               <ul className="msgb-rail-list" role="list">
-                {savedThreads.map((item) => (
-                  <li key={item.id} className="msgb-pin-row">
+                {savedThreads.map(({ key: pinKey, item }) => (
+                  <li key={pinKey} className="msgb-pin-row">
                     <button
                       type="button"
                       className="msgb-pin-open"
                       data-saved-thread={item.id}
-                      aria-current={activeThreadId === item.id ? 'true' : undefined}
+                      aria-current={activeThreadId === item.id && savedThreadKey(activeThreadId, activeThreadRepo || state.repo || '') === pinKey ? 'true' : undefined}
                       onClick={() => openThread(item.id, item.channel)}
                     >
                       <span className="msgb-pin-subject" title={item.subject}>{item.subject}</span>
@@ -1096,7 +1105,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
                       type="button"
                       className="msgb-pin-remove"
                       aria-label={`Unpin ${item.subject}`}
-                      onClick={() => togglePin(item.id)}
+                      onClick={() => togglePin(item.id, item)}
                     >
                       ×
                     </button>
@@ -1351,7 +1360,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             loading={threadFetchBusy}
             error={threadFetchError}
             truncated={Boolean(threadTruncatedById.get(activeCacheKey))}
-            pinned={pinnedIds.some((id) => threadKeyOf(id) === activeThreadKey)}
+            pinned={pinnedMap.has(savedThreadKey(activeThreadId, activeThread?.root.repo || effectiveThreadRepo))}
             agentMap={agentMap}
             agents={agents}
             onClose={() => openThread('', '')}

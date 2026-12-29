@@ -327,6 +327,12 @@ export function pinnedMetaOf(thread: BoardThread): PinnedThreadMeta {
   };
 }
 
+export function savedThreadKey(id: string, repoOrChannel = ''): string {
+  const clean = String(repoOrChannel || '').trim();
+  const repo = clean && !clean.startsWith('#') ? threadKeyOf(clean) : '';
+  return `${repo}\0${threadKeyOf(id)}`;
+}
+
 export function sortPinnedThreads(
   pinnedIds: string[],
   threadsById: Map<string, BoardThread>,
@@ -411,21 +417,22 @@ export function loadPinnedEntries(): { ids: string[]; meta: Record<string, Pinne
     for (const entry of parsed) {
       if (typeof entry === 'string') {
         const id = entry.trim();
-        const key = threadKeyOf(id);
+        const key = savedThreadKey(id, '');
         if (!id || seen.has(key)) continue;
         seen.add(key);
         ids.push(id);
       } else if (entry && typeof entry === 'object' && typeof (entry as PinnedThreadMeta).id === 'string') {
         const m = entry as PinnedThreadMeta;
         const id = m.id.trim();
-        const key = threadKeyOf(id);
+        const channel = String(m.channel || '#all');
+        const key = savedThreadKey(id, channel);
         if (!id || seen.has(key)) continue;
         seen.add(key);
         ids.push(id);
         meta[id] = {
           id,
           subject: String(m.subject || id),
-          channel: String(m.channel || '#all'),
+          channel,
           replyCount: Number.isFinite(Number(m.replyCount)) ? Number(m.replyCount) : 0,
           lastAt: Number.isFinite(Number(m.lastAt)) ? Number(m.lastAt) : 0,
         };
@@ -451,6 +458,50 @@ export function savePinnedEntries(ids: string[], meta: Record<string, PinnedThre
       out.push(metaByKey.get(key) || { id, subject: id, channel: '#all', replyCount: 0, lastAt: 0 });
     }
     localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(out));
+  } catch {
+    // Ignore storage errors (private mode / quota).
+  }
+}
+
+export function loadPinnedMap(): Map<string, PinnedThreadMeta> {
+  const map = new Map<string, PinnedThreadMeta>();
+  try {
+    const raw = localStorage.getItem(PINNED_STORAGE_KEY);
+    if (!raw) return map;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return map;
+    for (const entry of parsed) {
+      if (typeof entry === 'string') {
+        const id = entry.trim();
+        if (!id) continue;
+        const key = savedThreadKey(id, '');
+        if (!map.has(key)) map.set(key, { id, subject: id, channel: '#all', replyCount: 0, lastAt: 0 });
+      } else if (entry && typeof entry === 'object' && typeof (entry as PinnedThreadMeta).id === 'string') {
+        const m = entry as PinnedThreadMeta;
+        const id = m.id.trim();
+        if (!id) continue;
+        const channel = String(m.channel || '#all');
+        const key = savedThreadKey(id, channel);
+        if (!map.has(key)) {
+          map.set(key, {
+            id,
+            subject: String(m.subject || id),
+            channel,
+            replyCount: Number.isFinite(Number(m.replyCount)) ? Number(m.replyCount) : 0,
+            lastAt: Number.isFinite(Number(m.lastAt)) ? Number(m.lastAt) : 0,
+          });
+        }
+      }
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return map;
+}
+
+export function savePinnedMap(map: Map<string, PinnedThreadMeta>): void {
+  try {
+    localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([...map.values()]));
   } catch {
     // Ignore storage errors (private mode / quota).
   }
