@@ -1130,3 +1130,82 @@ func TestListMessagesPage_IncludeExpiredIndexedPaginationAndTieBreaking(t *testi
 			statsBefore.PerIndexHits[ColAgentMessages+".created_at"], statsAfter.PerIndexHits[ColAgentMessages+".created_at"])
 	}
 }
+
+func TestListMessagesPage_SkipsMalformedRecordsAtBothEnds(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+
+	// Insert corrupt/unreadable records bookending valid messages (oldest and newest)
+	// directly in msgCol with valid created_at values so they appear at both ends
+	// of the created_at index range.
+	oldestBadTS := now.Add(-60 * 24 * time.Hour).Unix()
+	if _, err := svc.insertDoc(svc.msgCol, []byte("msg_bad_oldest"), []byte(fmt.Sprintf(`{"id":"msg_bad_oldest","created_at":%d,"ack_count":"not-an-int"}`, oldestBadTS))); err != nil {
+		t.Fatalf("insert oldest corrupt doc: %v", err)
+	}
+
+	svc.SetNowFunc(func() time.Time { return now.Add(-45 * 24 * time.Hour) })
+	m1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice",
+		ToAgentID:   "bob",
+		Subject:     "valid-1",
+		Body:        "older valid message",
+		TTLSec:      7 * 86400,
+	})
+	if err != nil {
+		t.Fatalf("SendMessage m1: %v", err)
+	}
+
+	svc.SetNowFunc(func() time.Time { return now.Add(-2 * time.Hour) })
+	m2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice",
+		ToAgentID:   "bob",
+		Subject:     "valid-2",
+		Body:        "newer valid message",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage m2: %v", err)
+	}
+
+	newestBadTS := now.Add(-time.Minute).Unix()
+	if _, err := svc.insertDoc(svc.msgCol, []byte("msg_bad_newest"), []byte(fmt.Sprintf(`{"id":"msg_bad_newest","created_at":%d,"ack_count":"not-an-int"}`, newestBadTS))); err != nil {
+		t.Fatalf("insert newest corrupt doc: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return now })
+
+	// Walk IncludeExpired=true with Limit=1 across offsets:
+	// offset=0 -> [m2] (total=2, hasMore=true), offset=1 -> [m1] (total=2, hasMore=false),
+	// offset=2 -> nil (total=2, hasMore=false). No duplicates, no stuck hasMore!
+	p0 := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Offset: 0, Limit: 1})
+	if p0.Total != 2 || len(p0.Messages) != 1 || p0.Messages[0].ID != m2.ID || !p0.HasMore {
+		t.Fatalf("offset=0 = %+v, want [%s] total=2 hasMore=true", p0, m2.ID)
+	}
+	p1 := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Offset: 1, Limit: 1})
+	if p1.Total != 2 || len(p1.Messages) != 1 || p1.Messages[0].ID != m1.ID || p1.HasMore {
+		t.Fatalf("offset=1 = %+v, want [%s] total=2 hasMore=false", p1, m1.ID)
+	}
+	p2 := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Offset: 2, Limit: 1})
+	if p2.Total != 2 || len(p2.Messages) != 0 || p2.HasMore {
+		t.Fatalf("offset=2 = %+v, want empty total=2 hasMore=false", p2)
+	}
+
+	// Also verify loadMessagesReversePageLocked directly when missing IDs bookend valid IDs.
+	svc.mu.RLock()
+	direct, ok := svc.loadMessagesReversePageLocked(
+		[][]byte{[]byte("missing_oldest"), []byte(m1.ID), []byte(m2.ID), []byte("missing_newest")},
+		0, 1, func(MessageRecord) bool { return true },
+	)
+	direct2, ok2 := svc.loadMessagesReversePageLocked(
+		[][]byte{[]byte("missing_oldest"), []byte(m1.ID), []byte(m2.ID), []byte("missing_newest")},
+		1, 1, func(MessageRecord) bool { return true },
+	)
+	svc.mu.RUnlock()
+	if !ok || direct.Total != 2 || len(direct.Messages) != 1 || direct.Messages[0].ID != m2.ID || !direct.HasMore {
+		t.Fatalf("direct offset=0 = %+v ok=%v", direct, ok)
+	}
+	if !ok2 || direct2.Total != 2 || len(direct2.Messages) != 1 || direct2.Messages[0].ID != m1.ID || direct2.HasMore {
+		t.Fatalf("direct offset=1 = %+v ok=%v", direct2, ok2)
+	}
+}

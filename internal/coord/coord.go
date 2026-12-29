@@ -1835,7 +1835,6 @@ func messageMatchesQuery(rec MessageRecord, queryLower string) bool {
 func (s *Service) loadMessagesReversePageLocked(
 	ids [][]byte,
 	offset, limit int,
-	hasPostFilter bool,
 	matches func(MessageRecord) bool,
 ) (MessageListPage, bool) {
 	if s.msgCol == nil {
@@ -1850,35 +1849,11 @@ func (s *Service) loadMessagesReversePageLocked(
 	}
 	defer func() { _ = reader.Close() }()
 
-	var buf []byte
-	if !hasPostFilter {
-		n := len(ids)
-		if offset >= n {
-			return MessageListPage{Total: n, Offset: offset, Limit: limit}, true
-		}
-		page := make([]MessageRecord, 0, min(n-offset, limit))
-		for i := n - 1 - offset; i >= 0 && len(page) < limit; i-- {
-			raw, nextBuf, found, gErr := reader.GetIntoJSON(ids[i], buf)
-			buf = nextBuf
-			if gErr != nil || !found || len(raw) == 0 {
-				continue
-			}
-			var rec MessageRecord
-			if DecodeMessageRecord(raw, &rec) == nil {
-				page = append(page, rec)
-			}
-		}
-		return MessageListPage{
-			Messages: page,
-			Total:    n,
-			Offset:   offset,
-			Limit:    limit,
-			HasMore:  offset+len(page) < n,
-		}, true
-	}
-
-	var page []MessageRecord
-	total := 0
+	var (
+		buf   []byte
+		page  []MessageRecord
+		total int
+	)
 	for i := len(ids) - 1; i >= 0; i-- {
 		raw, nextBuf, found, gErr := reader.GetIntoJSON(ids[i], buf)
 		buf = nextBuf
@@ -2079,19 +2054,7 @@ func (s *Service) ListMessagesPage(_ context.Context, opts MessageListOptions) M
 		}
 		if ids, _, err := s.msgCol.FindByIndexRange("created_at", rangeOpts); err == nil {
 			s.stats.recordIndexed(ColAgentMessages, "created_at")
-			hasPostFilter := !opts.IncludeExpired ||
-				opts.ExcludeSessionPinned ||
-				opts.SinceUnix > 0 ||
-				agentLower != "" ||
-				senderLower != "" ||
-				participantLower != "" ||
-				opts.BroadcastOnly ||
-				len(repoKeys) > 0 ||
-				taskLower != "" ||
-				threadLower != "" ||
-				prioLower != "" ||
-				queryLower != ""
-			if page, ok := s.loadMessagesReversePageLocked(ids, offset, limit, hasPostFilter, matches); ok {
+			if page, ok := s.loadMessagesReversePageLocked(ids, offset, limit, matches); ok {
 				s.mu.RUnlock()
 				return page
 			}
