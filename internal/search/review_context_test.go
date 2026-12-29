@@ -2468,4 +2468,140 @@ func TestReviewContext_DefaultBaseRefShallowHistoryBoundary(t *testing.T) {
 			t.Fatalf("expected depth=1 shallow repo with hidden common ancestor to fail closed with shallow guidance, got: %v", err)
 		}
 	})
+
+	t.Run("ConcurrentUnshallowAfterMergeBaseRetriesAndRejectsSecondBase", func(t *testing.T) {
+		tmp := t.TempDir()
+		origDir := filepath.Join(tmp, "origin-race")
+		if err := os.MkdirAll(origDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, origDir, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(origDir, "root.go"), []byte("package demo\n\nfunc Root() int { return 0 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, origDir, "add", ".")
+		runGitCommit(t, origDir, "commit", "-m", "root")
+		rootSHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
+
+		runGitCommit(t, origDir, "checkout", "-b", "side-a", rootSHA)
+		if err := os.WriteFile(filepath.Join(origDir, "a.go"), []byte("package demo\n\nfunc BaseA() int { return 1 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, origDir, "add", "a.go")
+		runGitCommit(t, origDir, "commit", "-m", "baseA")
+		baseASHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
+
+		runGitCommit(t, origDir, "checkout", "-b", "side-b", rootSHA)
+		if err := os.WriteFile(filepath.Join(origDir, "b.go"), []byte("package demo\n\nfunc BaseB() int { return 2 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, origDir, "add", "b.go")
+		runGitCommit(t, origDir, "commit", "-m", "baseB")
+		baseBSHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
+
+		if err := os.WriteFile(filepath.Join(origDir, "mid_b.go"), []byte("package demo\n\nfunc MidB() int { return 3 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, origDir, "add", "mid_b.go")
+		runGitCommit(t, origDir, "commit", "-m", "midB")
+		midBSHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
+
+		runGitCommit(t, origDir, "checkout", "main")
+		runGitCommit(t, origDir, "reset", "--hard", baseASHA)
+		runGitCommit(t, origDir, "merge", "--no-ff", "-m", "indexed merge(baseA, midB)", midBSHA)
+		indexedSHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
+
+		runGitCommit(t, origDir, "checkout", "-b", "pr", baseASHA)
+		runGitCommit(t, origDir, "merge", "--no-ff", "-m", "head merge(baseA, baseB)", baseBSHA)
+		if err := os.WriteFile(filepath.Join(origDir, "pr_only.go"), []byte("package demo\n\nfunc PROnly() int { return 4 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, origDir, "add", "pr_only.go")
+		runGitCommit(t, origDir, "commit", "--amend", "--no-edit")
+		headSHA := runGitCommit(t, origDir, "rev-parse", "HEAD")
+		runGitCommit(t, origDir, "checkout", "main")
+
+		shallowDir := filepath.Join(tmp, "shallow-race")
+		runGitCommit(t, tmp, "-c", "protocol.file.allow=always", "clone", "--depth=2", "--branch", "main", "file://"+origDir, shallowDir)
+		runGitCommit(t, shallowDir, "-c", "protocol.file.allow=always", "fetch", "--depth=2", "origin", "pr:refs/heads/pr")
+
+		cfg, err := config.DefaultConfig(shallowDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(tmp, "data-shallow-race")
+		cfg.DisableGitHub = true
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo: %v", err)
+		}
+		eng := search.NewEngine(st)
+
+		// On attempt 1, git merge-base --all sees only baseA in the truncated graph;
+		// before shallow validation inspects .git/shallow, unshallow the checkout so
+		// .git/shallow disappears and full history now exposes BOTH {baseA, baseB}.
+		hookCalls := 0
+		restore := search.SetAfterMergeBaseHookForTest(func() {
+			hookCalls++
+			if hookCalls == 1 {
+				runGitCommit(t, shallowDir, "-c", "protocol.file.allow=always", "fetch", "--unshallow", "origin")
+			}
+		})
+		t.Cleanup(restore)
+
+		if _, err := eng.PrepareReviewContext(ctx, search.ReviewContextOptions{Ref: headSHA}); err == nil ||
+			!strings.Contains(err.Error(), "review requires one merge base") {
+			t.Fatalf("expected concurrent unshallow to retry merge-base and reject 2 criss-cross bases, got: %v", err)
+		}
+		restore()
+		if hookCalls != 2 {
+			t.Fatalf("expected exactly 2 merge-base attempts across concurrent unshallow (1 shallow + 1 unshallowed), got %d", hookCalls)
+		}
+
+		// Explicit BaseRef continues to succeed on the unshallowed checkout.
+		if explicitRes, err := eng.ReviewContext(ctx, search.ReviewContextOptions{
+			BaseRef: baseASHA,
+			Ref:     headSHA,
+		}); err != nil || explicitRes.Snapshot == nil || explicitRes.Snapshot.BaseCommit != baseASHA || explicitRes.Snapshot.IndexedCommit != indexedSHA {
+			t.Fatalf("expected explicit BaseRef to succeed after unshallow, res=%+v err=%v", explicitRes.Snapshot, err)
+		}
+
+		// Verify continuous concurrent shallow-file churn fails closed cleanly after bounded retries.
+		shallowPath := strings.TrimSpace(runGitCommit(t, shallowDir, "rev-parse", "--git-path", "shallow"))
+		if !filepath.IsAbs(shallowPath) {
+			shallowPath = filepath.Join(shallowDir, shallowPath)
+		}
+		t.Cleanup(func() { _ = os.Remove(shallowPath) })
+		churnCalls := 0
+		restoreChurn := search.SetAfterMergeBaseHookForTest(func() {
+			churnCalls++
+			tmpPath := fmt.Sprintf("%s.tmp.%d", shallowPath, churnCalls)
+			// Alternate atomically replaced .git/shallow contents on every attempt.
+			sha := rootSHA
+			if churnCalls%2 == 0 {
+				sha = baseASHA
+			}
+			if wErr := os.WriteFile(tmpPath, []byte(sha+"\n"), 0o644); wErr != nil {
+				t.Errorf("write temp shallow: %v", wErr)
+				return
+			}
+			if rErr := os.Rename(tmpPath, shallowPath); rErr != nil {
+				t.Errorf("rename temp shallow: %v", rErr)
+			}
+		})
+		t.Cleanup(restoreChurn)
+
+		if _, err := eng.PrepareReviewContext(ctx, search.ReviewContextOptions{Ref: headSHA}); err == nil ||
+			!strings.Contains(err.Error(), "shallow history changed concurrently") {
+			t.Fatalf("expected bounded retry exhaustion on continuous shallow churn to fail closed, got: %v", err)
+		}
+		restoreChurn()
+		if churnCalls != 4 {
+			t.Fatalf("expected bounded 4 shallow-sync attempts, got %d", churnCalls)
+		}
+	})
 }

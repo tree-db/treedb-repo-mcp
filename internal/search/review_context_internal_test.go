@@ -4,6 +4,21 @@ import (
 	"testing"
 )
 
+// SetAfterMergeBaseHookForTest installs a test-only callback invoked immediately
+// after git merge-base --all returns in gitResolveUniqueMergeBaseScrubbed, and
+// returns a cleanup function restoring the previous hook.
+func SetAfterMergeBaseHookForTest(fn func()) func() {
+	var ptr *func()
+	if fn != nil {
+		f := fn
+		ptr = &f
+	}
+	prev := testAfterMergeBaseHook.Swap(ptr)
+	return func() {
+		testAfterMergeBaseHook.Store(prev)
+	}
+}
+
 func TestReviewContext_UnshadowedCallFunDirectCalls(t *testing.T) {
 	const src = `package demo
 
