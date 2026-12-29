@@ -1188,10 +1188,15 @@ func (f compiledListFilter) matches(rec ReviewRecord) bool {
 			strings.Contains(strings.ToLower(rec.PRTitle), q) ||
 			strings.Contains(strings.ToLower(rec.HeadSHA), q) ||
 			strings.Contains(strings.ToLower(rec.BaseSHA), q) ||
+			strings.Contains(strings.ToLower(rec.Mode), q) ||
+			strings.Contains(strings.ToLower(rec.Status), q) ||
 			strings.Contains(strings.ToLower(rec.Summary), q) ||
 			strings.Contains(strings.ToLower(rec.Error), q) ||
 			strings.Contains(strings.ToLower(rec.Runner), q) ||
-			strings.Contains(strings.ToLower(rec.Model), q)
+			strings.Contains(strings.ToLower(rec.Provider), q) ||
+			strings.Contains(strings.ToLower(rec.Model), q) ||
+			strings.Contains(strings.ToLower(rec.Effort), q) ||
+			strings.Contains(strings.ToLower(rec.TraceID), q)
 		if !matched {
 			return false
 		}

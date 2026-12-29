@@ -12,10 +12,11 @@ export function Link({ view, to = {}, ...rest }: { view: string; to?: Place } & 
   const window = to.window || state.window;
   if (repo) query.set('repo', repo);
   if (window) query.set('window', window);
+  if (to.search !== undefined && to.search) query.set('q', to.search);
   const go = (ev: MouseEvent) => {
     if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
     ev.preventDefault();
-    ui.navigate(view, { subview: subview || '', anchor, params, window: to.window, repo: to.repo });
+    ui.navigate(view, { subview: subview || '', anchor, params, window: to.window, repo: to.repo, ...(to.search !== undefined ? { search: to.search } : {}) });
   };
   return <a {...rest} href={`?${query}`} onClick={go} />;
 }

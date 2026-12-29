@@ -1,8 +1,8 @@
-export const VALID_VIEWS = ['home', 'agents', 'runs', 'compute', 'messages', 'knowledge', 'repos', 'telemetry', 'issues', 'settings'] as const;
+export const VALID_VIEWS = ['home', 'agents', 'runs', 'compute', 'messages', 'knowledge', 'repos', 'reviews', 'telemetry', 'issues', 'settings'] as const;
 export type ViewId = (typeof VALID_VIEWS)[number];
 export type NavId = ViewId | 'traces';
 
-export const STANDALONE_HIDDEN_VIEWS = new Set<string>(['home', 'repos', 'telemetry', 'issues', 'settings']);
+export const STANDALONE_HIDDEN_VIEWS = new Set<string>(['home', 'repos', 'reviews', 'telemetry', 'issues', 'settings']);
 
 const VIEW_HEADINGS: Record<string, string> = {
   home: 'Overview',
@@ -15,6 +15,7 @@ const VIEW_HEADINGS: Record<string, string> = {
   messages: 'Messages',
   knowledge: 'Knowledge',
   repos: 'Repos',
+  reviews: 'Reviews',
   telemetry: 'Telemetry',
 };
 
@@ -56,6 +57,7 @@ export interface DashboardStore {
   setRepo(repo: string): DashboardState;
   setWindow(win: string): DashboardState;
   setSearch(q: string): DashboardState;
+  resetScope(): DashboardState;
   toggleAutoRefresh(): DashboardState;
   setOverview(overview: any): DashboardState;
   subscribe(fn: StoreListener): () => void;
@@ -275,8 +277,15 @@ export function createStore(initial: Partial<DashboardState> = {}): DashboardSto
     return update({ subview: (subview || '').trim().toLowerCase(), anchor: '' });
   }
 
+  function clearReviewsOffset(): Record<string, string> | undefined {
+    if (state.view !== 'reviews' || !state.params.offset) return undefined;
+    const { offset: _offset, ...rest } = state.params;
+    return rest;
+  }
+
   function setRepo(repo: string): DashboardState {
-    return update({ repo: (repo || '').trim() });
+    const nextParams = clearReviewsOffset();
+    return update({ repo: (repo || '').trim(), ...(nextParams ? { params: nextParams } : {}) });
   }
 
   function setWindow(win: string): DashboardState {
@@ -285,7 +294,13 @@ export function createStore(initial: Partial<DashboardState> = {}): DashboardSto
   }
 
   function setSearch(q: string): DashboardState {
-    return update({ search: String(q ?? '') });
+    const nextParams = clearReviewsOffset();
+    return update({ search: String(q ?? ''), ...(nextParams ? { params: nextParams } : {}) });
+  }
+
+  function resetScope(): DashboardState {
+    const nextParams = clearReviewsOffset();
+    return update({ repo: '', window: '24h', search: '', ...(nextParams ? { params: nextParams } : {}) });
   }
 
   function toggleAutoRefresh(): DashboardState {
@@ -324,6 +339,7 @@ export function createStore(initial: Partial<DashboardState> = {}): DashboardSto
     setRepo,
     setWindow,
     setSearch,
+    resetScope,
     toggleAutoRefresh,
     setOverview,
     subscribe,

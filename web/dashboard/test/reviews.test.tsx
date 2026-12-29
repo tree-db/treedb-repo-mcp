@@ -1,0 +1,493 @@
+import { beforeEach, describe, expect, test, vi } from 'vitest';
+import page from '../src/pages/reviews';
+import {
+  buildAutoReviewsPath,
+  filterReviews,
+  normalizeReviewLimit,
+  normalizeReviewOffset,
+  normalizeReviewSince,
+  parseRunnerModelKey,
+  reviewPagination,
+  reviewRunnerModelKey,
+  reviewRunnerModelOptions,
+  reviewStatusTone,
+  safeHttpUrl,
+} from '../src/rules/review-rules';
+import { createStore } from '../src/shell/state';
+import { inFrame, tick } from './tools';
+
+const t = inFrame(page as any);
+const { $, $$, api, at, texts, ui } = t;
+const now = Date.now();
+const iso = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+
+const show = async (data: unknown = {}, change: Record<string, unknown> = {}) => {
+  if (data instanceof Error) api.get.mockRejectedValue(data);
+  else api.get.mockResolvedValue(data);
+  at(change);
+  await page.refresh(t.frame);
+};
+
+let clock = 0;
+beforeEach(() => {
+  vi.spyOn(performance, 'now').mockImplementation(() => clock);
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
+});
+
+const press = async (node: HTMLElement) => {
+  clock += 1000;
+  node.click();
+  await tick();
+};
+
+const review = (id: string, more = {}) => ({
+  id,
+  repo: 'tree-db/treedb',
+  pr_number: 42,
+  status: 'completed',
+  ...more,
+});
+
+describe('review-rules helpers', () => {
+  test('buildAutoReviewsPath omits defaults and empty values', () => {
+    expect(buildAutoReviewsPath({})).toBe('/api/auto-reviews?limit=50');
+    expect(buildAutoReviewsPath({
+      repo: ' org/repo ',
+      status: 'failed',
+      q: 'timeout',
+      since: '7d',
+      runner: 'pi',
+      model: 'gpt-5',
+      offset: 100,
+      limit: 100,
+    })).toBe('/api/auto-reviews?limit=100&offset=100&repo=org%2Frepo&status=failed&q=timeout&since=7d&runner=pi&model=gpt-5');
+    expect(buildAutoReviewsPath({ since: 'all', offset: 0, limit: 999 })).toBe('/api/auto-reviews?limit=50');
+  });
+
+  test('normalize helpers clamp invalid inputs', () => {
+    expect([normalizeReviewLimit(50), normalizeReviewLimit(100), normalizeReviewLimit(200), normalizeReviewLimit(12)]).toEqual([50, 100, 200, 50]);
+    expect([normalizeReviewOffset(-5), normalizeReviewOffset('abc'), normalizeReviewOffset(50.9)]).toEqual([0, 0, 50]);
+    expect([normalizeReviewSince('24h'), normalizeReviewSince('7d'), normalizeReviewSince('30d'), normalizeReviewSince('bogus')]).toEqual(['24h', '7d', '30d', 'all']);
+  });
+
+  test('reviewPagination falls back gracefully when backend omits total/has_more', () => {
+    expect(reviewPagination({ items: [review('1'), review('2')] }, 0, 50)).toEqual({
+      total: 2, offset: 0, limit: 50, hasMore: false, start: 1, end: 2, label: '1–2 of 2',
+    });
+    expect(reviewPagination({ items: [review('1')], total: 120, offset: 50, limit: 50, has_more: true }, 0, 50)).toEqual({
+      total: 120, offset: 50, limit: 50, hasMore: true, start: 51, end: 51, label: '51–51 of 120',
+    });
+    expect(reviewPagination({ items: [] }, 0, 50)).toEqual({
+      total: 0, offset: 0, limit: 50, hasMore: false, start: 0, end: 0, label: '0 of 0',
+    });
+  });
+
+  test('runner/model key helpers and filterReviews include summary', () => {
+    const key = reviewRunnerModelKey('pi', 'claude-opus');
+    expect(parseRunnerModelKey(key)).toEqual({ runner: 'pi', model: 'claude-opus' });
+    expect(parseRunnerModelKey('')).toEqual({ runner: '', model: '' });
+    const opts = reviewRunnerModelOptions(
+      [{ runner: 'pi', model: 'm1' }, { runner: 'pi', model: 'm1' }, { runner: 'codex', model: 'm2' }],
+      { runner: 'custom', model: 'm3' },
+    );
+    expect(opts.map((o) => o.label)).toEqual(['pi / m1', 'codex / m2', 'custom / m3']);
+
+    expect(reviewStatusTone('completed')).toBe('ok');
+    expect(reviewStatusTone('failed')).toBe('danger');
+    expect(reviewStatusTone('shadow')).toBe('warn');
+    expect(reviewStatusTone('running')).toBe('info');
+    expect(filterReviews([review('a', { summary: 'Found race condition' }), review('b')], 'race').map((r) => r.id)).toEqual(['a']);
+  });
+});
+
+describe('top-level Reviews page', () => {
+  test('renders status chips, quota banner, rollups, pager, and syncs filter params', async () => {
+    await show({
+      enabled: true,
+      running_manager: true,
+      quota_paused: true,
+      quota_cooldown_until: iso(-10),
+      mode: 'shadow',
+      runner: 'pi',
+      runner_provider: 'anthropic',
+      runner_model: 'opus',
+      runner_effort: 'high',
+      max_followup_rounds: 2,
+      counts: { total: 120, running: 1, completed: 100, shadow: 5, dry_run: 2, skipped: 4, failed: 8, total_findings: 33 },
+      rollups: { by_runner_model: [{ runner: 'pi', model: 'opus', total: 120, succeeded: 100, failed: 8, success_rate: 0.925, unique_prs: 50, findings_per_pr: 0.66, total_findings: 33 }] },
+      items: [review('r1', { pr_title: 'Fix race', head_sha: 'abcdef123456', status: 'failed' })],
+      total: 120,
+      offset: 50,
+      limit: 50,
+      has_more: true,
+    }, { repo: '', search: '', params: { offset: '50' } });
+
+    expect($('.reviews-quota-banner').textContent).toContain('quota paused');
+    expect($('[data-status-chip="failed"]').textContent).toBe('Failed8');
+    expect(t.root().querySelector('[data-status-chip="skipped"]')).toBeNull();
+    expect($('[data-status-chip="all"]').getAttribute('aria-pressed')).toBe('true');
+    expect($('[data-review-range]').textContent).toBe('51–51 of 120');
+    expect($$('[data-action="reviews-prev"]')[0].hasAttribute('disabled')).toBe(false);
+    expect($$('[data-action="reviews-next"]')[0].hasAttribute('disabled')).toBe(false);
+
+    await press($('[data-status-chip="failed"]'));
+    expect(ui.navigate).toHaveBeenLastCalledWith('reviews', { repo: '', search: '', params: { status: 'failed' } });
+
+    const runnerSelect = $<HTMLSelectElement>('#reviewsRunnerFilter');
+    runnerSelect.value = reviewRunnerModelKey('pi', 'opus');
+    runnerSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+    expect(ui.navigate).toHaveBeenLastCalledWith('reviews', { repo: '', search: '', params: { runner: 'pi', model: 'opus' } });
+
+    const sinceSelect = $<HTMLSelectElement>('#reviewsSinceFilter');
+    sinceSelect.value = '7d';
+    sinceSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+    expect(ui.navigate).toHaveBeenLastCalledWith('reviews', { repo: '', search: '', params: { since: '7d' } });
+
+    const pageSize = $<HTMLSelectElement>('#reviewsPageSize');
+    pageSize.value = '100';
+    pageSize.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+    expect(ui.navigate).toHaveBeenLastCalledWith('reviews', { repo: '', search: '', params: { limit: '100' } });
+
+    await press($('[data-action="reviews-next"]'));
+    expect(ui.navigate).toHaveBeenLastCalledWith('reviews', { repo: '', search: '', params: { offset: '100' } });
+
+    await press($('[data-action="reviews-prev"]'));
+    expect(ui.navigate).toHaveBeenLastCalledWith('reviews', { repo: '', search: '', params: {} });
+
+    await show({ items: [], total: 0 }, { repo: 'org/a', search: 'foo', params: { status: 'failed', since: '7d' } });
+    await press($('[data-action="clear-review-filters"]'));
+    expect(ui.navigate).toHaveBeenLastCalledWith('reviews', { repo: '', search: '', params: {} });
+  });
+
+  test('expands row detail drawer with full error, summary, tokens, links, and force retry', async () => {
+    const trace = '0123456789abcdef0123';
+    await show({
+      enabled: true,
+      items: [review('r1', {
+        pr_title: 'Promote reviews view',
+        head_sha: '1234567890abcdef',
+        trace_id: trace,
+        mode: 'comment',
+        status: 'failed',
+        error: 'Rate limit exceeded: retry later',
+        summary: 'Reviewed 4 changed files before hitting limit.',
+        retry_count: 2,
+        retry_after: 1798500000,
+        pr_url: 'https://ghe.example.com/tree-db/treedb/pull/42',
+        runner: 'pi',
+        provider: 'anthropic',
+        model: 'opus',
+        effort: 'high',
+        turns: 5,
+        tool_calls: 12,
+        followup_rounds: 1,
+        input_tokens: 12000,
+        output_tokens: 3000,
+        cache_read_tokens: 45000,
+        reasoning_tokens: 1500,
+        duration_ms: 42000,
+        updated_at_iso: iso(4),
+      })],
+      total: 1,
+      offset: 0,
+      limit: 50,
+      has_more: false,
+    }, { overview: { allow_repo_admin: true }, params: {} });
+
+    const toggle = $<HTMLButtonElement>('[data-action="toggle-review-detail"][data-review-id="r1"]');
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    await press(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+
+    const detail = $('#review-detail-r1');
+    expect(detail.textContent).toContain('Rate limit exceeded: retry later');
+    expect(detail.textContent).toContain('Reviewed 4 changed files before hitting limit.');
+    expect(detail.textContent).toContain('2 retries');
+    expect(detail.textContent).toContain('retry after ');
+    expect(detail.textContent).not.toContain('1798500000');
+    const prLink = $<HTMLAnchorElement>('.review-detail-links a');
+    expect(prLink.getAttribute('href')).toBe('https://ghe.example.com/tree-db/treedb/pull/42');
+    expect(detail.textContent).toContain('12.0k');
+    expect(detail.textContent).toContain('3.0k');
+    expect(detail.textContent).toContain('45.0k');
+    expect(detail.textContent).toContain('1.5k');
+    expect(detail.textContent).toContain('Open Trace 01234567');
+
+    api.post.mockResolvedValueOnce({ status: 'queued', repo: 'tree-db/treedb', pr: 42 });
+    await press($('[data-action="retry-review"][data-review-id="r1"]'));
+    expect(api.post).toHaveBeenCalledWith('/api/auto-reviews/run', { repo: 'tree-db/treedb', pr: 42, force: true });
+    expect(ui.emitToast).toHaveBeenCalledWith('Review re-run queued (queued) for tree-db/treedb#42 (default).', 'ok');
+    expect(t.root().innerHTML).not.toContain('onclick=');
+  });
+
+  test('reports existing record without claiming a new run was queued', async () => {
+    await show({ items: [review('r1', { status: 'failed' })], total: 1 }, { overview: { allow_repo_admin: true }, params: {} });
+    await press($('[data-action="toggle-review-detail"][data-review-id="r1"]'));
+    api.post.mockResolvedValueOnce({ status: 'failed', repo: 'tree-db/treedb', pr: 42, mode: 'comment' });
+    await press($('[data-action="retry-review"][data-review-id="r1"]'));
+    expect(ui.emitToast).toHaveBeenCalledWith('Existing review returned (failed) for tree-db/treedb#42 (comment); no new run was queued.', 'warn');
+  });
+
+  test('hides Force Retry on completed reviews', async () => {
+    await show({ items: [review('r1', { status: 'completed' })], total: 1 }, { overview: { allow_repo_admin: true }, params: {} });
+    await press($('[data-action="toggle-review-detail"][data-review-id="r1"]'));
+    expect(t.root().querySelector('[data-action="retry-review"]')).toBeNull();
+  });
+
+  test('disables trigger and retry actions when allow_repo_admin is false', async () => {
+    await show({ enabled: true, items: [review('r1', { status: 'failed' })], total: 1 }, { overview: { allow_repo_admin: false }, params: {} });
+    expect($<HTMLButtonElement>('[data-action="toggle-trigger-review"]').disabled).toBe(true);
+    await press($('[data-action="toggle-review-detail"][data-review-id="r1"]'));
+    const retryBtn = $<HTMLButtonElement>('[data-action="retry-review"][data-review-id="r1"]');
+    expect(retryBtn.disabled).toBe(true);
+    expect(retryBtn.title).toContain('allow_repo_admin = true');
+  });
+
+  test('shows unavailable state for rollup counts when rollups_available is false', async () => {
+    await show({
+      rollups_available: false,
+      rollups_error: 'rollup decode failed',
+      counts: { total: 0, completed: 0, failed: 0 },
+      items: [review('r1', { status: 'completed' })],
+      total: 1,
+      offset: 0,
+      limit: 50,
+      has_more: false,
+    }, { overview: { allow_repo_admin: true }, params: {} });
+
+    expect(t.root().textContent).toContain('Review rollup counts unavailable.');
+    expect(t.root().textContent).toContain('rollup decode failed');
+    const allChip = $('[data-status-chip="all"]');
+    expect(allChip.textContent).toContain('—');
+    expect(allChip.textContent).not.toContain('0');
+  });
+
+  test('preserves draft repository after a PR number is entered when filter changes', async () => {
+    await show({ items: [review('r1')], total: 1 }, { overview: { allow_repo_admin: true }, repo: 'tree-db/treedb', params: {} });
+    await press($('[data-action="toggle-trigger-review"]'));
+    const repoInput = $<HTMLInputElement>('#reviewsTriggerRepo');
+    const prInput = $<HTMLInputElement>('#reviewsTriggerPR');
+    expect(repoInput.value).toBe('tree-db/treedb');
+    prInput.value = '42';
+    prInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+    await show({ items: [review('r1')], total: 1 }, { overview: { allow_repo_admin: true }, repo: 'tree-db/other', params: {} });
+    expect(repoInput.value).toBe('tree-db/treedb');
+
+    // Clearing the PR draft resumes following the active repository filter when repo wasn't manually edited.
+    prInput.value = '';
+    prInput.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(repoInput.value).toBe('tree-db/other');
+  });
+
+  test('allows late overview alias resolution for the same filter even with a PR number', async () => {
+    await show({ items: [review('r1')], total: 1 }, { overview: { allow_repo_admin: true }, repo: 'treedb', params: {} });
+    await press($('[data-action="toggle-trigger-review"]'));
+    const repoInput = $<HTMLInputElement>('#reviewsTriggerRepo');
+    const prInput = $<HTMLInputElement>('#reviewsTriggerPR');
+    const modeSelect = $<HTMLSelectElement>('#reviewsTriggerMode');
+    expect(modeSelect.getAttribute('aria-label')).toBe('Review mode');
+    expect(repoInput.value).toBe('treedb');
+    prInput.value = '99';
+    prInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+    await show({ items: [review('r1')], total: 1 }, {
+      overview: { allow_repo_admin: true, asked_repo: 'treedb', active_repo: 'tree-db/treedb' },
+      repo: 'treedb',
+      params: {},
+    });
+    expect(repoInput.value).toBe('tree-db/treedb');
+  });
+
+  test('emits only one error toast when retry fails', async () => {
+    await show({ items: [review('r1', { status: 'failed' })], total: 1 }, { overview: { allow_repo_admin: true }, params: {} });
+    await press($('[data-action="toggle-review-detail"][data-review-id="r1"]'));
+    ui.emitToast.mockClear();
+    api.post.mockRejectedValueOnce(new Error('HTTP 503: retry later'));
+    await press($('[data-action="retry-review"][data-review-id="r1"]'));
+    expect(ui.emitToast).toHaveBeenCalledTimes(1);
+    expect(ui.emitToast).toHaveBeenCalledWith('HTTP 503: retry later', 'danger');
+  });
+
+  test('disables pager controls while a filtered response is stale', async () => {
+    await show({
+      items: [review('r1')],
+      total: 200,
+      offset: 100,
+      limit: 50,
+      has_more: true,
+    }, { overview: { allow_repo_admin: true }, params: { offset: '100' } });
+    expect($<HTMLButtonElement>('[data-action="reviews-prev"]').disabled).toBe(false);
+    expect($<HTMLButtonElement>('[data-action="reviews-next"]').disabled).toBe(false);
+
+    // Start a new filter load that stays pending so stale data remains rendered.
+    api.get.mockImplementationOnce(() => new Promise(() => {}));
+    at({
+      overview: { allow_repo_admin: true },
+      params: { status: 'failed' },
+    });
+    void page.refresh(t.frame);
+    await tick();
+    expect($<HTMLButtonElement>('[data-action="reviews-prev"]').disabled).toBe(true);
+    expect($<HTMLButtonElement>('[data-action="reviews-next"]').disabled).toBe(true);
+    expect($<HTMLSelectElement>('#reviewsPageSize').disabled).toBe(true);
+  });
+
+  test('skips API requests in standalone memory-serve mode', async () => {
+    api.get.mockClear();
+    await show({}, { overview: { mode: 'memory-serve' } });
+    expect(texts('h2')).toEqual(['Reviews']);
+    expect(api.get).not.toHaveBeenCalled();
+  });
+
+  test('cancels retry when user declines confirmation', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValueOnce(false);
+    await show({ items: [review('r1', { status: 'failed' })], total: 1 }, { overview: { allow_repo_admin: true }, params: {} });
+    await press($('[data-action="toggle-review-detail"][data-review-id="r1"]'));
+    api.post.mockClear();
+    await press($('[data-action="retry-review"][data-review-id="r1"]'));
+    expect(api.post).not.toHaveBeenCalled();
+  });
+
+  test('safeHttpUrl allows only http/https and resetScope clears reviews offset', () => {
+    expect(safeHttpUrl('https://ghe.example.com/org/repo/pull/7')).toBe('https://ghe.example.com/org/repo/pull/7');
+    expect(safeHttpUrl('javascript:alert(1)')).toBe('');
+    expect(safeHttpUrl('not a url')).toBe('');
+
+    const store = createStore({ view: 'reviews', repo: 'org/repo', search: 'timeout', params: { offset: '100', status: 'failed' } });
+    store.resetScope();
+    expect(store.getState().repo).toBe('');
+    expect(store.getState().search).toBe('');
+    expect(store.getState().params.offset).toBeUndefined();
+    expect(store.getState().params.status).toBe('failed');
+  });
+
+  test('keeps other runner/model options available when one pair is selected', async () => {
+    api.get.mockImplementation(async (url: string) => {
+      if (url.includes('limit=1')) {
+        return {
+          items: [],
+          rollups: {
+            by_runner_model: [
+              { runner: 'pi', model: 'opus', total: 10 },
+              { runner: 'codex', model: 'gpt-6', total: 5 },
+            ],
+          },
+        };
+      }
+      return {
+        items: [review('r1', { runner: 'pi', model: 'opus' })],
+        total: 1,
+        offset: 0,
+        limit: 50,
+        has_more: false,
+        rollups: { by_runner_model: [{ runner: 'pi', model: 'opus', total: 1 }] },
+      };
+    });
+    at({ overview: { allow_repo_admin: true }, repo: '', search: '', params: { runner: 'pi', model: 'opus' } });
+    await page.refresh(t.frame);
+    await tick();
+    await tick();
+    const opts = $$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value);
+    expect(opts).toContain(reviewRunnerModelKey('pi', 'opus'));
+    expect(opts).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
+
+    // Switching status via dropdown includes skipped and skipped_already_posted.
+    const statusSelect = $<HTMLSelectElement>('#reviewsStatusFilter');
+    const statusOpts = [...statusSelect.options].map((o) => o.value);
+    expect(statusOpts).toContain('skipped');
+    expect(statusOpts).toContain('skipped_already_posted');
+
+    // Immediate refresh within the 60s TTL reuses cached options without a second facet scan.
+    api.get.mockClear();
+    await page.refresh(t.frame);
+    const optsAfter = $$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value);
+    expect(optsAfter).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
+    expect(api.get.mock.calls.filter(([u]) => String(u).includes('limit=1'))).toHaveLength(0);
+  });
+
+  test('preserves cached runner/model options when facet response has rollups_available: false', async () => {
+    let failFacet = false;
+    let fakeNow = 1_700_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    api.get.mockImplementation(async (url: string) => {
+      if (url.includes('limit=1')) {
+        return failFacet
+          ? { items: [], rollups_available: false, rollups: { by_runner_model: [] } }
+          : { items: [], rollups_available: true, rollups: { by_runner_model: [{ runner: 'pi', model: 'opus', total: 4 }, { runner: 'codex', model: 'gpt-6', total: 2 }] } };
+      }
+      return { items: [review('r1', { runner: 'pi', model: 'opus' })], total: 1, offset: 0, limit: 50, has_more: false, rollups_available: true, rollups: { by_runner_model: [{ runner: 'pi', model: 'opus', total: 1 }] } };
+    });
+    at({ overview: { allow_repo_admin: true }, repo: '', search: '', params: { runner: 'pi', model: 'opus' } });
+    await page.refresh(t.frame);
+    await tick();
+    expect($$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value)).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
+
+    // After the TTL expires, re-running with rollups_available: false must NOT wipe previous options for this scope.
+    fakeNow += 61_000;
+    failFacet = true;
+    await page.refresh(t.frame);
+    await tick();
+    expect($$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value)).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
+    vi.restoreAllMocks();
+  });
+
+  test('publishes main rows immediately without waiting on the runner/model facet request', async () => {
+    let resolveFacet!: (v: unknown) => void;
+    api.get.mockImplementation((url: string) => {
+      if (url.includes('limit=1')) {
+        return new Promise((resolve) => { resolveFacet = resolve; });
+      }
+      return Promise.resolve({
+        items: [review('r-fast', { runner: 'pi', model: 'opus', pr_title: 'Instant row' })],
+        total: 1,
+        offset: 0,
+        limit: 50,
+        has_more: false,
+        rollups_available: true,
+        rollups: { by_runner_model: [{ runner: 'pi', model: 'opus', total: 1 }] },
+      });
+    });
+    at({ overview: { allow_repo_admin: true }, repo: '', search: '', params: { runner: 'pi', model: 'opus' } });
+    // Main refresh resolves immediately while the optional facet request is still in flight.
+    await page.refresh(t.frame);
+    expect(t.root().textContent).toContain('Instant row');
+
+    resolveFacet({
+      items: [],
+      rollups_available: true,
+      rollups: { by_runner_model: [{ runner: 'pi', model: 'opus', total: 1 }, { runner: 'codex', model: 'gpt-6', total: 3 }] },
+    });
+    await tick();
+    expect($$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value)).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
+  });
+
+  test('filterReviews matches per field like Store.matches (no cross-field join hits)', () => {
+    const list = [{ repo: 'org/a', pr_number: 123, pr_title: 'Fix pagination', summary: 'ok' }];
+    expect(filterReviews(list, '#123')).toHaveLength(1);
+    expect(filterReviews(list, 'Fix pagination')).toHaveLength(1);
+    expect(filterReviews(list, '#123 Fix')).toHaveLength(0);
+  });
+
+  test('handles a fast facet rejection before main list resolves without unhandled error', async () => {
+    api.get.mockImplementation((url: string) => {
+      if (url.includes('limit=1')) {
+        return Promise.reject(new Error('facet failed early'));
+      }
+      return new Promise((resolve) => setTimeout(() => resolve({
+        items: [review('r-ok', { runner: 'pi', model: 'opus' })],
+        total: 1,
+        offset: 0,
+        limit: 50,
+        has_more: false,
+      }), 5));
+    });
+    at({ overview: { allow_repo_admin: true }, repo: '', search: '', params: { runner: 'pi', model: 'opus' } });
+    await page.refresh(t.frame);
+    await tick();
+    expect(t.root().querySelector('[data-row="r-ok"]')).toBeTruthy();
+  });
+});

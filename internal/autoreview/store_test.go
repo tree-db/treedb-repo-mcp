@@ -1194,7 +1194,11 @@ func TestStore_ListPagePaginationAndFilters(t *testing.T) {
 		baseSHA  string
 		title    string
 		runner   string
+		provider string
 		model    string
+		effort   string
+		mode     string
+		traceID  string
 		status   string
 		summary  string
 		errMsg   string
@@ -1238,7 +1242,7 @@ func TestStore_ListPagePaginationAndFilters(t *testing.T) {
 			repo: "tree-db/alpha", pr: 55,
 			headSHA: "eeee5555" + strings.Repeat("0", 32),
 			baseSHA: "ffff5555" + strings.Repeat("0", 32),
-			title:   "Remove legacy slab", runner: "codex", model: "gpt-5",
+			title:   "Remove legacy slab", runner: "codex", provider: "openai", model: "gpt-5", effort: "high", mode: "comment", traceID: "trace-55-abcdef",
 			status: autoreview.StatusDryRun, summary: "Verified removal",
 			created: t0.Add(5 * time.Minute),
 		},
@@ -1246,19 +1250,27 @@ func TestStore_ListPagePaginationAndFilters(t *testing.T) {
 
 	ids := make([]string, len(seeds))
 	for i, sd := range seeds {
+		mode := sd.mode
+		if mode == "" {
+			mode = "shadow"
+		}
 		out, err := st.TryClaim(sd.repo, sd.pr, sd.headSHA, autoreview.ClaimOptions{
-			BaseSHA: sd.baseSHA,
-			PRTitle: sd.title,
-			Mode:    "shadow",
-			Runner:  sd.runner,
-			Model:   sd.model,
-			Now:     sd.created,
+			BaseSHA:  sd.baseSHA,
+			PRTitle:  sd.title,
+			Mode:     mode,
+			Runner:   sd.runner,
+			Provider: sd.provider,
+			Model:    sd.model,
+			Effort:   sd.effort,
+			TraceID:  sd.traceID,
+			Now:      sd.created,
 		})
 		if err != nil || !out.Claimed {
 			t.Fatalf("seed %d TryClaim: claimed=%v err=%v", i, out.Claimed, err)
 		}
 		if _, err := st.MarkResult(out.Record.ID, autoreview.ResultUpdate{
 			Status:        sd.status,
+			TraceID:       sd.traceID,
 			FindingsCount: sd.findings,
 			Summary:       sd.summary,
 			Error:         sd.errMsg,
@@ -1338,6 +1350,11 @@ func TestStore_ListPagePaginationAndFilters(t *testing.T) {
 		{"quota exhausted", ids[2]},
 		{"codex", ids[4]},
 		{"gpt-5", ids[4]},
+		{"openai", ids[4]},
+		{"high", ids[4]},
+		{"comment", ids[4]},
+		{"dry_run", ids[4]},
+		{"trace-55-abcdef", ids[4]},
 	}
 	for _, tc := range queryCases {
 		got, tot, err := st.ListPage(autoreview.ListFilter{Query: tc.q})

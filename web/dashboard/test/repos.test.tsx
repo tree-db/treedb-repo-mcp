@@ -396,6 +396,12 @@ test('the filters of the reviews', async () => {
   page.mount(t.frame);
   await show({ items: [] });
   expect(paths().at(-1)).toBe('/api/auto-reviews?limit=50&repo=org%2Fa');
+  page.onSearch(at({ search: 'timeout' }));
+  const fullHistoryLink = $$('a').find((a) => a.textContent === 'Full history') as HTMLAnchorElement;
+  expect(fullHistoryLink.getAttribute('href')).toContain('view=reviews');
+  expect(fullHistoryLink.getAttribute('href')).toContain('q=timeout');
+  fullHistoryLink.click();
+  expect(ui.navigate).toHaveBeenLastCalledWith('reviews', expect.objectContaining({ search: 'timeout' }));
 });
 
 test('a review is asked for', async () => {

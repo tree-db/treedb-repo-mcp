@@ -1,7 +1,7 @@
 // Rules of the Repos page.
+export { SAFE_TRACE_ID, filterReviews, reviewStatusTone } from './review-rules';
 
 export const SAFE_REPO_SLUG = /^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i;
-export const SAFE_TRACE_ID = /^[0-9a-f]{16,64}$/i;
 export const ADMIN_DISABLED_TIP = 'Requires allow_repo_admin = true in repos.toml';
 
 export const SUBVIEWS = [
@@ -85,15 +85,6 @@ export function syncLabel(r: any): { text: string; tone?: string } {
   return { text: 'up to date' };
 }
 
-export function reviewStatusTone(status: unknown): string {
-  const s = String(status || '').toLowerCase();
-  if (s === 'completed') return 'ok';
-  if (s === 'running' || s === 'queued' || s === 'already_queued') return 'info';
-  if (s === 'shadow' || s === 'dry_run') return 'warn';
-  if (s === 'failed' || s === 'error') return 'danger';
-  return 'neutral';
-}
-
 export function filterRepos(repos: any[], search: unknown): any[] {
   const q = String(search || '').trim().toLowerCase();
   if (!q) return repos;
@@ -108,28 +99,6 @@ export function filterRepos(repos: any[], search: unknown): any[] {
       ...(Array.isArray(r.aliases) ? r.aliases : []),
     ].filter(Boolean).join(' ').toLowerCase();
     return haystack.includes(q);
-  });
-}
-
-export function filterReviews(items: any[], search: unknown): any[] {
-  const q = String(search || '').trim().toLowerCase();
-  if (!q) return items;
-  return items.filter((r) => {
-    const hay = [
-      r.repo,
-      r.pr_number ? `#${r.pr_number}` : '',
-      r.pr_title,
-      r.head_sha,
-      r.mode,
-      r.status,
-      r.runner,
-      r.provider,
-      r.model,
-      r.effort,
-      r.trace_id,
-      r.error,
-    ].filter(Boolean).join(' ').toLowerCase();
-    return hay.includes(q);
   });
 }
 
