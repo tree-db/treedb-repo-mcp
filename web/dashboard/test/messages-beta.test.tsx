@@ -787,3 +787,29 @@ test('keeps stable canonical channel IDs across message ordering, repo-chip clic
     expect(saved[0].textContent).toContain('10r');
   }
 });
+
+test('distinguishes #-prefixed repository aliases from special channels when pinning', async () => {
+  const overview = {
+    repos_list: [{
+      name: 'org/project',
+      github_repo: 'org/project',
+      aliases: ['#legacy'],
+      lookup_keys: ['org/project', '#legacy'],
+    }],
+  };
+  const hashAliasRoot = message('hash-root', {
+    repo: '#legacy',
+    subject: 'Hash alias thread',
+    body: 'Body',
+    created_at: NOW - 15,
+  });
+  api.get.mockResolvedValueOnce({ messages: [hashAliasRoot] });
+  await show(answer([hashAliasRoot]), { overview, repo: '', params: { thread_id: 'hash-root' } });
+
+  const pinBtn = $('[data-pin-thread="hash-root"]');
+  expect(pinBtn.getAttribute('aria-pressed')).toBe('false');
+  pinBtn.click();
+  await tick();
+  expect($('[data-pin-thread="hash-root"]').getAttribute('aria-pressed')).toBe('true');
+  expect($('#msgBetaThread button[aria-pressed]').getAttribute('aria-pressed')).toBe('true');
+});

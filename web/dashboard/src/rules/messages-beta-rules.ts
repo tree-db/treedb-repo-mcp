@@ -470,13 +470,18 @@ export function pinnedMetaOf(thread: BoardThread): PinnedThreadMeta {
   };
 }
 
+export function isSpecialChannel(channel: string | undefined): boolean {
+  const clean = String(channel || '').trim();
+  return clean === '#all' || clean === '#broadcasts';
+}
+
 export function savedThreadKey(
   id: string,
   repoOrChannel = '',
   resolveRepo: (raw: string) => string = (r) => r,
 ): string {
   const clean = String(repoOrChannel || '').trim();
-  const repo = clean && !clean.startsWith('#') ? threadKeyOf(resolveRepo(clean)) : '';
+  const repo = clean && !isSpecialChannel(clean) ? threadKeyOf(resolveRepo(clean)) : '';
   return `${repo}\0${threadKeyOf(id)}`;
 }
 

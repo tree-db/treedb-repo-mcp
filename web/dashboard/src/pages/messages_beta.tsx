@@ -41,6 +41,7 @@ import {
   filterThreads,
   groupThreads,
   isBroadcastMessage,
+  isSpecialChannel,
   loadDensity,
   loadPinnedMap,
   pinnedMetaOf,
@@ -652,7 +653,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [threadFetchError, setThreadFetchError] = useState('');
   const openThread = (id: string, repo = '') => {
     setActiveThreadId(id);
-    setActiveThreadRepo(repo.startsWith('#') ? '' : repo.trim());
+    setActiveThreadRepo(isSpecialChannel(repo) ? '' : repo.trim());
   };
   const [draftsByKey, setDraftsByKey] = useState<Record<string, DraftState>>({});
   const [composerExpanded, setComposerExpanded] = useState(false);
@@ -671,7 +672,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     const nextRepo = state.repo || '';
     if (prevRepoRef.current === nextRepo) return;
     prevRepoRef.current = nextRepo;
-    setActiveChannel((cur) => (cur.startsWith('#') ? cur : (nextRepo || '#all')));
+    setActiveChannel((cur) => (isSpecialChannel(cur) ? cur : (nextRepo || '#all')));
   }, [state.repo]);
 
   // Follow deep-link params when refreshed, distinguishing "no change" (null) from explicit clear ('').
@@ -777,11 +778,11 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           replyCount: Math.max(existing.replyCount, meta.replyCount),
           lastAt: Math.max(existing.lastAt, meta.lastAt),
           subject: existing.subject || meta.subject,
-          channel: (!meta.channel.startsWith('#') ? meta.channel : existing.channel) || meta.channel,
+          channel: (!isSpecialChannel(meta.channel) ? meta.channel : existing.channel) || meta.channel,
         });
       };
       for (const [pinKey, old] of prev.entries()) {
-        const oldRepoKey = old.channel && !old.channel.startsWith('#') ? threadKeyOf(resolveRepo(old.channel)) : '';
+        const oldRepoKey = old.channel && !isSpecialChannel(old.channel) ? threadKeyOf(resolveRepo(old.channel)) : '';
         const canonicalOldKey = `${oldRepoKey}\0${threadKeyOf(old.id)}`;
         const fallback = (old.channel === '#all' || old.channel === '#broadcasts')
           ? mergedThreadsById.get(threadKeyOf(old.id))
@@ -790,7 +791,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           || (oldRepoKey ? threadsByRepoAndKey.get(canonicalOldKey) : undefined)
           || (fallback && (!oldRepoKey || threadKeyOf(resolveRepo(fallback.root.repo || '')) === oldRepoKey) ? fallback : undefined);
         if (!live) {
-          if (old.channel && !old.channel.startsWith('#')) {
+          if (old.channel && !isSpecialChannel(old.channel)) {
             const canonChannel = displayRepoForChannel(old.channel, resolveRepo) || old.channel;
             const targetKey = savedThreadKey(old.id, canonChannel, resolveRepo);
             mergeIntoNext(targetKey, { ...old, channel: canonChannel });
@@ -807,8 +808,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           lastAt: Math.max(old.lastAt, meta.lastAt),
           subject: (hasActualRoot && meta.subject) ? meta.subject : (old.subject || meta.subject),
         };
-        const isLegacyKey = old.channel === '#all' || old.channel === '#broadcasts' || pinKey === savedThreadKey(old.id, '') || pinKey === threadKeyOf(old.id);
-        const resolvedRepo = mergedMeta.channel && !mergedMeta.channel.startsWith('#')
+        const isLegacyKey = isSpecialChannel(old.channel) || pinKey === savedThreadKey(old.id, '') || pinKey === threadKeyOf(old.id);
+        const resolvedRepo = mergedMeta.channel && !isSpecialChannel(mergedMeta.channel)
           ? mergedMeta.channel
           : String(live.root.repo || '').trim();
         const targetKey = resolvedRepo
@@ -938,7 +939,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
 
   const togglePin = (threadId: string, meta?: PinnedThreadMeta) => {
     const rawChannel = meta?.channel || effectiveThreadRepo || '#all';
-    const channel = rawChannel.startsWith('#') ? rawChannel : (displayRepoForChannel(rawChannel, resolveRepo) || rawChannel);
+    const channel = isSpecialChannel(rawChannel) ? rawChannel : (displayRepoForChannel(rawChannel, resolveRepo) || rawChannel);
     const pinKey = savedThreadKey(threadId, channel, resolveRepo);
     setPinnedMap((prev) => {
       const next = new Map(prev);
@@ -1149,7 +1150,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             <ul className="msgb-rail-list" role="list">
               {channels.map((ch) => {
                 const active = !dmAgent && (
-                  ch.id.startsWith('#') || activeChannel.startsWith('#')
+                  isSpecialChannel(ch.id) || isSpecialChannel(activeChannel)
                     ? activeChannel === ch.id
                     : threadKeyOf(resolveRepo(activeChannel)) === threadKeyOf(resolveRepo(ch.id))
                 );
