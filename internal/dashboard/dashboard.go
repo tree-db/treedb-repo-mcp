@@ -3077,8 +3077,10 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		preserveRoot = parseTruthyQueryParam(raw)
 	}
 	includeTotal := true
+	strictIncludeTotal := false
 	if raw := strings.TrimSpace(q.Get("include_total")); raw != "" {
 		includeTotal = parseTruthyQueryParam(raw)
+		strictIncludeTotal = includeTotal
 	}
 	listOpts := coord.MessageListOptions{
 		AgentID:         agentID,
@@ -3120,8 +3122,10 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	)
 	if discoverRepos {
 		page, err = coordSvc.DiscoverThreadMessages(r.Context(), listOpts)
-	} else if includeTotal {
+	} else if strictIncludeTotal {
 		page, err = coordSvc.ListMessagesPage(r.Context(), listOpts)
+	} else if includeTotal {
+		page, err = coordSvc.ListMessagesPageBestEffort(r.Context(), listOpts)
 	} else {
 		page, err = coordSvc.ListMessagesFeed(r.Context(), listOpts)
 	}

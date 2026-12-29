@@ -4499,9 +4499,8 @@ func TestListMessagesPage_LegacyOverflowFallbackRetainsBoundsPreDecode(t *testin
 		svc.testReadMessageErr = nil
 	}()
 
-	// 1. When both legacyOverflow and time-order caps decline on a small nonstandard set
-	// (<= legacyCap), the single-pass filterIDSetByCreatedAt flush retains timestamp bounds
-	// pre-decode with zero rescan loops.
+	// 1. Strict exact-total cursor query exceeding single-pass legacy filter budget fails closed
+	// with ErrDeepOffsetBudgetExceeded (no rescan loop, no corrupt out-of-window decode).
 	svc.testMaxIndexedCandidates = 2
 	svc.testMaxTimeOrderSelectorIDs = 2
 	if _, err := svc.ListMessagesPage(ctx, MessageListOptions{
@@ -4511,6 +4510,31 @@ func TestListMessagesPage_LegacyOverflowFallbackRetainsBoundsPreDecode(t *testin
 		Limit:           2,
 	}); !errors.Is(err, ErrDeepOffsetBudgetExceeded) {
 		t.Fatalf("exceeding single-pass legacy filter budget err = %v, want ErrDeepOffsetBudgetExceeded (no rescan loop)", err)
+	}
+
+	// 1b. Best-effort cursor replay (default omitted include_total) on the SAME oversized
+	// legacy history streams unresolved legacy IDs in O(limit) memory with zero rescan loops
+	// and zero budget errors so advertised cursors remain usable at any history size.
+	svc.testReadMessageErr = nil
+	pgBestEffort, err := svc.ListMessagesPageBestEffort(ctx, MessageListOptions{
+		Repo:            "tree-db/legov",
+		IncludeExpired:  true,
+		BeforeCreatedAt: cutoff,
+		Limit:           2,
+	})
+	if err != nil {
+		t.Fatalf("best-effort legacy-overflow cursor replay failed: %v", err)
+	}
+	if pgBestEffort.Total != 6 || !pgBestEffort.HasMore || len(pgBestEffort.Messages) != 2 ||
+		pgBestEffort.Messages[0].ID != "leg-ov-05" || pgBestEffort.Messages[1].ID != "leg-ov-04" {
+		t.Fatalf("best-effort legacy-overflow cursor page = %+v, want [leg-ov-05 leg-ov-04] total=6", pgBestEffort)
+	}
+	svc.testReadMessageErr = func(id []byte) error {
+		switch string(id) {
+		case "leg-ov-06", "leg-ov-07":
+			return fmt.Errorf("injected error: newer legacy row %s must be pruned pre-decode in legacy-overflow fallback", string(id))
+		}
+		return nil
 	}
 
 	// 2. When nonstandard legacy IDs fit within legacyCap, the single flush prunes leg-ov-06/07 pre-decode.

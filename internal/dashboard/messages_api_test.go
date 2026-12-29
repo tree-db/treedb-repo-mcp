@@ -572,11 +572,17 @@ func TestMessagesAPI_IncludeTotalFalseBestEffortFeedAndArchiveCorruption(t *test
 		t.Fatalf("feed limit=10 = %+v, want 3 readable messages has_more=false", feedAll)
 	}
 
-	// 3. Exact pagination request (include_total=true / default) stays strict and reports HTTP 500 on corrupt-old-row.
+	// 3. Explicit strict exact pagination request (include_total=true) reports HTTP 500 on corrupt-old-row,
+	// while omitted include_total stays backward-compatible best-effort.
+	recOmitted := httptest.NewRecorder()
+	h.ServeHTTP(recOmitted, httptest.NewRequest(http.MethodGet, "/api/messages?limit=10", nil))
+	if recOmitted.Code != http.StatusOK {
+		t.Fatalf("omitted include_total GET /api/messages with corrupt row status=%d body=%s, want 200", recOmitted.Code, recOmitted.Body.String())
+	}
 	recStrict := httptest.NewRecorder()
-	h.ServeHTTP(recStrict, httptest.NewRequest(http.MethodGet, "/api/messages?limit=10", nil))
+	h.ServeHTTP(recStrict, httptest.NewRequest(http.MethodGet, "/api/messages?limit=10&include_total=true", nil))
 	if recStrict.Code != http.StatusInternalServerError {
-		t.Fatalf("strict GET /api/messages with corrupt row status=%d body=%s, want 500", recStrict.Code, recStrict.Body.String())
+		t.Fatalf("strict GET /api/messages?include_total=true with corrupt row status=%d body=%s, want 500", recStrict.Code, recStrict.Body.String())
 	}
 
 	// 4. Indexed scan error MUST reach the dashboard handler as HTTP 500 even when
@@ -880,5 +886,51 @@ func TestMessagesAPI_DiscoverReposSingleRequestAndValidation(t *testing.T) {
 	}
 	if p1.HasMore || !reflect.DeepEqual(walkedLimit2, wantThreadOrder) {
 		t.Fatalf("limit=2 root-preserving cursor walked %v (p1.HasMore=%v), want %v (false)", walkedLimit2, p1.HasMore, wantThreadOrder)
+	}
+}
+
+func TestMessagesAPI_OmittedIncludeTotalIsBestEffortWhileExplicitTrueIsStrict(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	coordSvc := h.coordService()
+	now := time.Date(2026, 12, 29, 23, 0, 0, 0, time.UTC)
+	coordSvc.SetNowFunc(func() time.Time { return now })
+	good, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "alice", ToAgentID: "bob", Repo: "org/compat", Body: "good message",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage good: %v", err)
+	}
+	coordSvc.SetCorruptTemplatePayloadForTest(func(id []byte) bool {
+		return string(id) != good.ID
+	})
+	defer coordSvc.SetCorruptTemplatePayloadForTest(nil)
+	if _, err := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "alice", ToAgentID: "bob", Repo: "org/compat", Body: "corrupt message",
+	}); err != nil {
+		t.Fatalf("SendMessage corrupt: %v", err)
+	}
+
+	// 1. Omitted include_total returns 200 with readable message + exact total over readable rows.
+	recDefault := httptest.NewRecorder()
+	h.ServeHTTP(recDefault, httptest.NewRequest(http.MethodGet, "/api/messages?repo=org/compat&include_expired=true&limit=10", nil))
+	if recDefault.Code != http.StatusOK {
+		t.Fatalf("omitted include_total status=%d body=%s, want 200", recDefault.Code, recDefault.Body.String())
+	}
+	var defBody testMessagesListResponse
+	if err := json.Unmarshal(recDefault.Body.Bytes(), &defBody); err != nil {
+		t.Fatalf("decode default body: %v", err)
+	}
+	if defBody.Total != 1 || len(defBody.Messages) != 1 || defBody.Messages[0].ID != good.ID {
+		t.Fatalf("omitted include_total body=%+v, want [%s] total=1", defBody, good.ID)
+	}
+
+	// 2. Explicit include_total=true is strict and surfaces the corrupt record error (HTTP 500).
+	recStrict := httptest.NewRecorder()
+	h.ServeHTTP(recStrict, httptest.NewRequest(http.MethodGet, "/api/messages?repo=org/compat&include_expired=true&include_total=true&limit=10", nil))
+	if recStrict.Code != http.StatusInternalServerError {
+		t.Fatalf("explicit include_total=true status=%d body=%s, want 500", recStrict.Code, recStrict.Body.String())
 	}
 }

@@ -711,6 +711,17 @@ func (s *Service) SetIndexPostingErrorHookForTest(fn func(index string, visits i
 	s.testPostingCursorErr = fn
 }
 
+// SetCorruptTemplatePayloadForTest injects deterministic TemplateV1 payload
+// corruption for matching message IDs (intended for tests only).
+func (s *Service) SetCorruptTemplatePayloadForTest(fn func(id []byte) bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.testCorruptTemplatePayload = fn
+}
+
 // SetThreadDiscoveryCapsForTest overrides the row-scan and distinct-repo caps used
 // by DiscoverThreadMessages (intended for deterministic cap-exhaustion tests).
 func (s *Service) SetThreadDiscoveryCapsForTest(maxScanRows, maxRepos int) {
@@ -3485,9 +3496,12 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 				return page, used, true, err
 			}
 			// Both selector cardinality and time-window cardinality exceeded maxAllowed:
-			// stream selectors directly in O(limit) memory while STILL retaining index-side
-			// timestamp and keyset-cursor filtering before invoking readAndMatch so out-of-window
-			// corrupt rows cannot fail the request.
+			// stream selectors directly in O(limit) memory while retaining index-side
+			// timestamp and keyset-cursor filtering via secVerifier. For strict
+			// record-decode callers with an explicit upper bound, cap nonstandard legacy
+			// IDs to a single bounded flush (never restarting range scans per batch);
+			// best-effort callers stream unresolved legacy IDs directly so emitted
+			// cursors remain usable at any history size.
 			directUsed := []string(nil)
 			directStream := func(emit func(id string) error) (bool, bool, error) {
 				secVerifier := &createdAtSecondVerifier{
@@ -3549,9 +3563,10 @@ func (s *Service) queryMessagesPageOnReadViewLocked(
 							}
 							return emit(id)
 						}
-						if upper.Unbounded {
-							// Open-ended SinceUnix-only fallback: stream directly in O(limit) memory
-							// with zero timestamp range rescans (matches(rec) enforces SinceUnix).
+						if upper.Unbounded || !strictRecordDecode {
+							// Open-ended or best-effort fallback: stream unresolved legacy IDs
+							// directly in O(limit) memory with zero timestamp range rescans
+							// (matches(rec) enforces bounds and unreadable records skip cleanly).
 							return emit(id)
 						}
 						if nonStdBatch == nil {
@@ -4289,6 +4304,14 @@ func (s *Service) ListMessagesFeed(ctx context.Context, opts MessageListOptions)
 // decode errors are propagated strictly.
 func (s *Service) ListMessagesPage(ctx context.Context, opts MessageListOptions) (MessageListPage, error) {
 	return s.listMessagesPageWithOptions(ctx, opts, true, true, true, false)
+}
+
+// ListMessagesPageBestEffort returns an exact-total paginated slice while
+// skipping individual unreadable/corrupt records so legacy callers omitting
+// include_total preserve backward-compatible resilience alongside totals.
+// Store-level failures and context cancellation still propagate as errors.
+func (s *Service) ListMessagesPageBestEffort(ctx context.Context, opts MessageListOptions) (MessageListPage, error) {
+	return s.listMessagesPageWithOptions(ctx, opts, false, true, true, false)
 }
 
 func (s *Service) listMessagesPage(ctx context.Context, opts MessageListOptions, strictErrors bool) (MessageListPage, error) {

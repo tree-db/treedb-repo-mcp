@@ -2229,3 +2229,88 @@ test('preserves pin confirmation pre-overview, isolates drafts on close, restore
   await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft while closed before overview');
 });
+
+test('incomplete discovery picker, open orphaned pin reconfirmation, draft conflicts, and composer alias hydration', async () => {
+  // 33. Empty incomplete discovery offers explicit repository picker buttons directly.
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [],
+    repo_samples: [],
+    repo_discovery_complete: false,
+    has_more: true,
+  });
+  await show(
+    answer([message('rc-1', { repo: 'org/pick-me', body: 'hi', created_at: NOW - 10 })]),
+    { overview: { repos_list: [{ name: 'org/pick-me', github_repo: 'org/pick-me', lookup_keys: ['org/pick-me'] }] }, repo: '', params: { thread_id: 'empty-cap-picker' } },
+  );
+  await vi.waitFor(() => {
+    expect($('[data-discovery-incomplete]')).toBeTruthy();
+    expect($('[data-discovery-incomplete] [data-choose-repo="org/pick-me"]')).toBeTruthy();
+    expect($('[data-discovery-incomplete] [data-choose-repo="__empty__"]')).toBeTruthy();
+  });
+  api.get.mockResolvedValueOnce({
+    messages: [message('picked-1', { thread_id: 'empty-cap-picker', repo: 'org/pick-me', from_agent_id: 'agent-p', body: 'Found after narrowing', created_at: NOW - 5 })],
+    has_more: false,
+  });
+  $('[data-discovery-incomplete] [data-choose-repo="org/pick-me"]').click();
+  await vi.waitFor(() => {
+    expect($('#msgBetaThread').textContent).toContain('Found after narrowing');
+  });
+
+  // 34. Already-open confirmed saved pin whose canonical owner disappears and is claimed
+  // as an alias by another repo requires reconfirmation (disables replies) before opening.
+  const origOv = {
+    repos_list: [
+      { name: 'org/orig-open', github_repo: 'org/orig-open', lookup_keys: ['org/orig-open'] },
+    ],
+  };
+  const takeoverOv = {
+    repos_list: [
+      { name: 'org/new-owner', github_repo: 'org/new-owner', aliases: ['org/orig-open'], lookup_keys: ['org/new-owner', 'org/orig-open'] },
+    ],
+  };
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([
+    { id: 'open-orphan-th', subject: 'Open Confirmed Pin', repo: 'org/orig-open', repoConfirmed: true, channel: 'org/orig-open', replyCount: 1, lastAt: NOW - 10 },
+  ]));
+  page.mount(t.frame);
+  api.get.mockReset();
+  api.get.mockResolvedValue({
+    messages: [message('oo-1', { thread_id: 'open-orphan-th', repo: 'org/orig-open', from_agent_id: 'agent-o', body: 'Original owner body', created_at: NOW - 10 })],
+    repo_samples: [message('oo-1', { thread_id: 'open-orphan-th', repo: 'org/new-owner', from_agent_id: 'agent-n', body: 'Replacement body', created_at: NOW - 5 })],
+    repo_discovery_complete: true,
+    has_more: false,
+  });
+  await show(answer([]), { overview: origOv, repo: '', params: {} });
+  $('[data-saved-thread="open-orphan-th"]').click();
+  await vi.waitFor(() => expect($('#msgBetaThreadReplyForm')).toBeTruthy());
+  await show(answer([]), { overview: takeoverOv, repo: '', params: {} });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThreadReplyForm')).toBeNull();
+    expect($('[data-ambiguous-repos]')).toBeTruthy();
+  });
+
+  // 35. New-message composer draft and selected alias channel reconcile seamlessly on initial
+  // overview hydration without losing the draft.
+  page.unmount();
+  at({ overview: undefined, repo: '', params: {} });
+  page.mount(t.frame);
+  await show(
+    answer([message('ca-1', { repo: 'legacy/chan-alias', from_agent_id: 'agent-a', body: 'Hello alias', created_at: NOW - 10 })]),
+    { overview: undefined, repo: '', params: {} },
+  );
+  const aliasChanBtn = $$('[data-channel]').find((b) => (b.textContent || '').includes('legacy/chan-alias'));
+  expect(aliasChanBtn).toBeTruthy();
+  aliasChanBtn!.click();
+  await tick();
+  await setVal('msgBetaBody', 'Draft on alias channel before overview');
+  await show(
+    answer([message('ca-1', { repo: 'legacy/chan-alias', from_agent_id: 'agent-a', body: 'Hello alias', created_at: NOW - 10 })]),
+    {
+      overview: { repos_list: [{ name: 'org/canon-chan', github_repo: 'org/canon-chan', aliases: ['legacy/chan-alias'], lookup_keys: ['org/canon-chan', 'legacy/chan-alias'] }] },
+      repo: '',
+      params: {},
+    },
+  );
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Draft on alias channel before overview');
+});
