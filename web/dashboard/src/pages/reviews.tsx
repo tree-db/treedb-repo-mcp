@@ -77,9 +77,12 @@ function pathOf(frame: Frame): string {
   });
 }
 
+const FACET_CACHE_TTL_MS = 60_000;
+
 type ReviewsPart = Part<AutoReviewsResponse> & {
   facetKey?: string;
   facetRollups?: ReviewRollup[];
+  facetFetchedAt?: number;
 };
 
 function facetKeyOf(repoSlug: string, q: string, since: string): string {
@@ -101,6 +104,7 @@ async function load(frame: Frame, loading: Loading<ReviewsPart>): Promise<Review
   const path = buildAutoReviewsPath({ ...f, repo: repoSlug });
   const facetKey = facetKeyOf(repoSlug, f.q, f.since);
   const prevFacet = loading.shown?.data?.facetKey === facetKey ? loading.shown.data.facetRollups : undefined;
+  const prevFacetAt = loading.shown?.data?.facetKey === facetKey ? (loading.shown.data.facetFetchedAt || 0) : 0;
   const fetchMain = () => readPart<AutoReviewsResponse>(
     path,
     loading.shown?.data,
@@ -108,34 +112,47 @@ async function load(frame: Frame, loading: Loading<ReviewsPart>): Promise<Review
     formatApiErr,
   );
   // Seed runner/model options from the main response when no runner/model filter is active;
-  // otherwise fetch the debounced, cancellable scope facet alongside every shell or panel refresh.
+  // otherwise reuse same-scope options for a bounded TTL and refresh off the critical path.
   if (!f.runner && !f.model) {
     const part = await fetchMain();
     const fresh = part.error || part.data?.rollups_available === false
       ? undefined
       : part.data?.rollups?.by_runner_model;
+    const hasFresh = Array.isArray(fresh);
     return {
       ...part,
       facetKey,
-      facetRollups: Array.isArray(fresh) ? fresh : prevFacet,
+      facetRollups: hasFresh ? fresh : prevFacet,
+      facetFetchedAt: hasFresh ? Date.now() : prevFacetAt,
+    };
+  }
+  const facetIsFresh = Boolean(prevFacet && prevFacetAt > 0 && Date.now() - prevFacetAt < FACET_CACHE_TTL_MS);
+  if (facetIsFresh) {
+    const part = await fetchMain();
+    return {
+      ...part,
+      facetKey,
+      facetRollups: prevFacet,
+      facetFetchedAt: prevFacetAt,
     };
   }
   const facetPromise = Promise.resolve(frame.api.get(facetPathOf(repoSlug, f.q, f.since), { signal: loading.signal }))
     .then((res) => (res?.rollups_available !== false && Array.isArray(res?.rollups?.by_runner_model)
-      ? res.rollups.by_runner_model
-      : prevFacet))
-    .catch(() => prevFacet);
+      ? { rollups: res.rollups.by_runner_model, fetchedAt: Date.now() }
+      : { rollups: prevFacet, fetchedAt: prevFacetAt }))
+    .catch(() => ({ rollups: prevFacet, fetchedAt: prevFacetAt }));
   const part = await fetchMain();
   if (loading.signal?.aborted) {
-    return { ...part, facetKey, facetRollups: prevFacet };
+    return { ...part, facetKey, facetRollups: prevFacet, facetFetchedAt: prevFacetAt };
   }
   // Publish main rows and pagination immediately instead of blocking on the optional facet scan.
-  loading.show({ ...part, facetKey, facetRollups: prevFacet });
-  const facetRollups = await facetPromise;
+  loading.show({ ...part, facetKey, facetRollups: prevFacet, facetFetchedAt: prevFacetAt });
+  const facet = await facetPromise;
   return {
     ...part,
     facetKey,
-    facetRollups,
+    facetRollups: facet.rollups,
+    facetFetchedAt: facet.fetchedAt,
   };
 }
 

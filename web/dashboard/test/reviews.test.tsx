@@ -401,16 +401,18 @@ describe('top-level Reviews page', () => {
     expect(statusOpts).toContain('skipped');
     expect(statusOpts).toContain('skipped_already_posted');
 
-    // Refreshing revalidates the facet through load() and preserves last good options.
+    // Immediate refresh within the 60s TTL reuses cached options without a second facet scan.
     api.get.mockClear();
     await page.refresh(t.frame);
     const optsAfter = $$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value);
     expect(optsAfter).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
-    expect(api.get.mock.calls.filter(([u]) => String(u).includes('limit=1'))).toHaveLength(1);
+    expect(api.get.mock.calls.filter(([u]) => String(u).includes('limit=1'))).toHaveLength(0);
   });
 
   test('preserves cached runner/model options when facet response has rollups_available: false', async () => {
     let failFacet = false;
+    let fakeNow = 1_700_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
     api.get.mockImplementation(async (url: string) => {
       if (url.includes('limit=1')) {
         return failFacet
@@ -423,10 +425,12 @@ describe('top-level Reviews page', () => {
     await page.refresh(t.frame);
     expect($$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value)).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
 
-    // Re-running with rollups_available: false must NOT wipe previous options for this scope.
+    // After the TTL expires, re-running with rollups_available: false must NOT wipe previous options for this scope.
+    fakeNow += 61_000;
     failFacet = true;
     await page.refresh(t.frame);
     expect($$('#reviewsRunnerFilter option').map((o) => (o as HTMLOptionElement).value)).toContain(reviewRunnerModelKey('codex', 'gpt-6'));
+    vi.restoreAllMocks();
   });
 
   test('publishes main rows immediately without waiting on the runner/model facet request', async () => {

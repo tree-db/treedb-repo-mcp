@@ -153,19 +153,17 @@ export function reviewStatusTone(status: unknown): string {
 export function filterReviews(items: any[], search: unknown): any[] {
   const q = String(search || '').trim().toLowerCase();
   if (!q) return items;
+  // Match the exact field set searched server-side by autoreview.Store.matches.
   return items.filter((r) => {
     const hay = [
       r.repo,
+      r.pr_number ? String(r.pr_number) : '',
       r.pr_number ? `#${r.pr_number}` : '',
       r.pr_title,
       r.head_sha,
-      r.mode,
-      r.status,
+      r.base_sha,
       r.runner,
-      r.provider,
       r.model,
-      r.effort,
-      r.trace_id,
       r.error,
       r.summary,
     ].filter(Boolean).join(' ').toLowerCase();

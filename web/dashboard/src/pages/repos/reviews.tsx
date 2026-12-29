@@ -108,7 +108,15 @@ export function ReviewPanel({
       <div className="panel-head">
         <div className="repos-head-left">
           <h2 className="panel-title">Auto Reviews</h2>
-          <Link className="btn btn-ghost btn-sm" view="reviews" to={{ repo: filter.repo || state.repo || '', params: filter.status ? { status: filter.status } : {} }}>
+          <Link
+            className="btn btn-ghost btn-sm"
+            view="reviews"
+            to={{
+              repo: filter.repo || state.repo || '',
+              search: state.search || '',
+              params: filter.status ? { status: filter.status } : {},
+            }}
+          >
             Full history
           </Link>
         </div>
