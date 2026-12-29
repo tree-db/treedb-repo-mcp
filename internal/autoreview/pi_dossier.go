@@ -32,7 +32,7 @@ const (
 // when CLIRunner.SkillPrompt is overridden with skills.CodeReviewSkillMD) to
 // minimize serial 1-tool-per-turn execution without overfitting to any PR.
 const piExecutionEfficiencyPrompt = `## Execution Efficiency (Parallel & Batched Tool Calls)
-- **Use the turn-0 dossier when its base matches the review scope:** A <treedb-review-dossier> verifies its echoed (base_ref, head_ref) commit pair, which is distinct from PR merge-base ancestry. For explicit two-commit comparisons—or PR reviews where trusted harness metadata (## Pull Request Metadata (Trusted)) or a merge-base check already established base_ref as the PR merge base—do NOT re-call review_context for delivered views at offset 0 and do NOT re-read already-delivered spans. For PR reviews without verified merge-base ancestry, verify the PR merge base first; if it differs from the dossier's base_ref, discard the diverged dossier views and restart outline/hunks/evidence with base_ref="<merge_base_sha>" and ref="<head_sha>".
+- **Use the turn-0 dossier when its base matches the review scope:** A <treedb-review-dossier> verifies its echoed (base_ref, head_ref) commit pair, which is distinct from PR merge-base ancestry. For explicit two-commit comparisons—or PR reviews where trusted harness metadata (## Pull Request Metadata (Trusted)) or a merge-base check already established base_ref as the PR merge base—do NOT re-call review_context for delivered views at offset 0 and do NOT re-read already-delivered spans. For PR reviews without verified merge-base ancestry, establish <merge_base_sha> first (if probing via unpaged review_context omitting base_ref, accept snapshot.base_commit only when snapshot.drift=false, snapshot.verified_commit matches <head_sha>, and the effective indexed SHA—snapshot.indexed_commit, or snapshot.base_commit when omitted—matches the trusted PR target SHA; otherwise compute <merge_base_sha> from the trusted PR target and head SHAs and pass it explicitly); if <merge_base_sha> differs from the dossier's base_ref, discard the diverged dossier views and restart outline/hunks/evidence at offset 0 with base_ref="<merge_base_sha>" and ref="<head_sha>".
 - **Pin both SHAs on follow-up review_context calls:** Whenever calling review_context (for continuation pages, additional views, or legacy fallback), always pass the verified base SHA (base_ref="<merge_base_sha>" for PR reviews, or base_ref="<base_sha>" for explicit two-commit comparisons) alongside ref="<head_sha>" so follow-up pages match the verified commit pair identically.
 - **Batch independent lookups in one turn:** Avoid issuing 1 tool call per turn. Issue independent get_file_context, code_graph, find_symbol, search_code, and phrase_search calls together in parallel in the same turn, or combine heterogeneous read-only lookups in a single batch_query call.
 - **Pack multi-span reads:** Merge overlapping or nearby line ranges (within ~20 lines) and pack multiple spans into one get_file_context(paths=[...]) call (up to 16 spans) rather than stepping through files serially.
@@ -612,10 +612,10 @@ func formatPiReviewDossier(
 	buildIntro := func(views []string) string {
 		skipClause := ""
 		if len(views) > 0 {
-			skipClause = "Do NOT re-call review_context(view=" + strings.Join(views, "/") + ") at offset 0 (you may still fetch omitted or paginated views)."
+			skipClause = "For this verified (base_ref, head_ref) pair, do NOT re-call review_context(view=" + strings.Join(views, "/") + ") at offset 0 (restart at offset 0 only if PR merge-base verification establishes a different base_ref; otherwise fetch only omitted/paginated views)."
 		}
-		return "TreeDB deterministically pre-gathered verified review data below. " + skipClause +
-			" Start immediately by analyzing candidate defects, batching only missing source/caller reads in parallel via get_file_context(paths=[...]) or batch_query, and stop immediately once every changed hunk is verified."
+		return "TreeDB pre-gathered commit-verified review data below. " + skipClause +
+			" Batch missing reads via get_file_context(paths=[...]) or batch_query and stop once changed hunks are verified."
 	}
 	header := `<treedb-review-dossier repo="` + html.EscapeString(repo) + `" base_ref="` + baseSHA + `" head_ref="` + headSHA + `">`
 	footer := "</treedb-review-dossier>"

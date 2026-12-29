@@ -4195,6 +4195,8 @@ test("issue #569: default mode, old server lacking view='evidence', and SKILL.md
   assert.match(rootSkill, /base_ref="<base_sha>"/);
   assert.match(rootSkill, /base_ref="<merge_base_sha>"/);
   assert.match(rootSkill, /distinct from verifying PR merge-base ancestry/);
+  assert.match(rootSkill, /snapshot\.indexed_commit/);
+  assert.match(rootSkill, /trusted PR target SHA/);
   assert.match(rootSkill, /PR-caused attribution & minimal-boundary guidance/);
   assert.doesNotMatch(rootSkill, /\bbatch_query\b/);
   assert.doesNotMatch(rootSkill, /\bvacuum_online\b/i);

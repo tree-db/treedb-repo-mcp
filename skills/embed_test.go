@@ -55,6 +55,8 @@ func TestBundledCodeReviewSkill(t *testing.T) {
 		`base_ref="<base_sha>"`,
 		`base_ref="<merge_base_sha>"`,
 		"distinct from verifying PR merge-base ancestry",
+		"snapshot.indexed_commit",
+		"trusted PR target SHA",
 		"PR-caused attribution & minimal-boundary guidance",
 		"untouched pre-existing subsystem debt",
 		"minimal fail-closed boundary",

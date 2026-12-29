@@ -96,6 +96,7 @@ test("pregatherReviewDossier fetches outline/hunks/evidence in parallel, verifie
   });
 
   assert.ok(dossier && dossier.includes("<treedb-review-dossier"));
+  assert.ok(dossier.includes("restart at offset 0 only if PR merge-base verification establishes a different base_ref"));
   assert.ok(dossier.includes("<outline>") && dossier.includes("<hunks-page-1>") && dossier.includes("<evidence-page-1>"));
   // Duplicate span from vacuum_online.go:10-12 should be stripped from <evidence-page-1> while caller.go is kept.
   const evBlock = dossier.slice(dossier.indexOf("<evidence-page-1>"), dossier.indexOf("</evidence-page-1>"));

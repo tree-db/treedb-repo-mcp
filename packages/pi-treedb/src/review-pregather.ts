@@ -268,9 +268,9 @@ export async function pregatherReviewDossier(
 
   const buildIntro = (views: string[]): string => {
     const skipClause = views.length > 0
-      ? `Do NOT re-call review_context(view=${views.join("/")}) at offset 0 (you may still fetch omitted or paginated views).`
+      ? `For this verified (base_ref, head_ref) pair, do NOT re-call review_context(view=${views.join("/")}) at offset 0 (restart at offset 0 only if PR merge-base verification establishes a different base_ref; otherwise fetch only omitted/paginated views).`
       : "";
-    return `TreeDB deterministically pre-gathered verified review data below (delivered lines are already credited in review coverage). ${skipClause} Start immediately by analyzing candidate defects, batching only missing source reads via get_file_context(paths=[...]), and stop immediately once every changed hunk is verified.`;
+    return `TreeDB pre-gathered commit-verified review data below (delivered head lines are credited in review coverage). ${skipClause} Batch missing source reads via get_file_context(paths=[...]) and stop once changed hunks are verified.`;
   };
   const header = `<treedb-review-dossier repo="${target.repo}" base_ref="${target.baseRef}" head_ref="${target.headRef}">`;
   const footer = "</treedb-review-dossier>";
