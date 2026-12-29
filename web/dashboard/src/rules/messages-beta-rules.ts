@@ -110,7 +110,7 @@ export function isBroadcastMessage(msg: Partial<BoardMessage>): boolean {
   return Boolean(msg.broadcast || msg.to_agent_id === '*');
 }
 
-function displayRepoForChannel(raw: string, resolveRepo: (raw: string) => string): string {
+export function displayRepoForChannel(raw: string, resolveRepo: (raw: string) => string): string {
   const clean = String(raw || '').trim();
   if (!clean) return '';
   const resolved = String(resolveRepo(clean) || '').trim();
@@ -466,9 +466,13 @@ export function pinnedMetaOf(thread: BoardThread): PinnedThreadMeta {
   };
 }
 
-export function savedThreadKey(id: string, repoOrChannel = ''): string {
+export function savedThreadKey(
+  id: string,
+  repoOrChannel = '',
+  resolveRepo: (raw: string) => string = (r) => r,
+): string {
   const clean = String(repoOrChannel || '').trim();
-  const repo = clean && !clean.startsWith('#') ? threadKeyOf(clean) : '';
+  const repo = clean && !clean.startsWith('#') ? threadKeyOf(resolveRepo(clean)) : '';
   return `${repo}\0${threadKeyOf(id)}`;
 }
 

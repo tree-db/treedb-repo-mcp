@@ -687,3 +687,53 @@ test('resolves repository aliases in channel construction and channel filtering'
   expect($('#msgBetaFeed').textContent).toContain('Alias-only thread');
   expect($('#msgBetaFeed').textContent).not.toContain('Other repo');
 });
+
+test('canonicalizes pin state and pre-existing alias-keyed pins for alias-backed threads', async () => {
+  const overview = {
+    repos_list: [{
+      name: 'tree-db/treedb-strategy',
+      github_repo: 'tree-db/treedb-strategy',
+      aliases: ['snissn/treedb-strategy'],
+      lookup_keys: ['tree-db/treedb-strategy', 'snissn/treedb-strategy'],
+    }],
+  };
+  const aliasRoot = message('alias-pin-1', {
+    repo: 'snissn/treedb-strategy',
+    subject: 'Alias pinned thread',
+    body: 'Body text',
+    created_at: NOW - 20,
+  });
+
+  // 1. Pinning an alias-backed thread marks both feed row and open thread panel as pinned.
+  api.get.mockResolvedValueOnce({ messages: [aliasRoot] });
+  await show(answer([aliasRoot]), { overview, repo: '', params: { thread_id: 'alias-pin-1' } });
+  const feedPinBtn = $('[data-pin-thread="alias-pin-1"]');
+  expect(feedPinBtn.getAttribute('aria-pressed')).toBe('false');
+  feedPinBtn.click();
+  await tick();
+  expect($('[data-pin-thread="alias-pin-1"]').getAttribute('aria-pressed')).toBe('true');
+  const threadPinBtn = $('#msgBetaThread button[aria-pressed]');
+  expect(threadPinBtn).toBeTruthy();
+  expect(threadPinBtn.getAttribute('aria-pressed')).toBe('true');
+  expect($('[data-saved-thread="alias-pin-1"]').textContent).toContain('tree-db/treedb-strategy');
+
+  // Unpinning from the feed clears it cleanly.
+  $('[data-pin-thread="alias-pin-1"]').click();
+  await tick();
+  expect($('[data-pin-thread="alias-pin-1"]').getAttribute('aria-pressed')).toBe('false');
+  expect($$('[data-saved-thread="alias-pin-1"]')).toHaveLength(0);
+
+  // 2. Pre-existing alias-keyed pin in localStorage is recognized and canonicalized even outside feed.
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([{
+    id: 'alias-old-1',
+    subject: 'Pre-existing alias pin',
+    channel: 'snissn/treedb-strategy',
+    replyCount: 3,
+    lastAt: NOW - 10,
+  }]));
+  page.mount(t.frame);
+  await show(answer([aliasRoot]), { overview, repo: '', params: {} });
+  expect($('[data-saved-thread="alias-old-1"]').textContent).toContain('tree-db/treedb-strategy');
+  expect($('[data-saved-thread="alias-old-1"]').textContent).not.toContain('snissn/treedb-strategy');
+});
