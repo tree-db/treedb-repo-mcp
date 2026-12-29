@@ -27,9 +27,16 @@ var summarizeAutoReviews = func(st *autoreview.Store, filter autoreview.ListFilt
 	return st.Summarize(filter)
 }
 
-func parseAutoReviewBoolParam(raw string) (bool, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "false", "0":
+func parseAutoReviewBoolQuery(q url.Values, key string) (bool, bool) {
+	if !q.Has(key) {
+		return false, true
+	}
+	vals := q[key]
+	if len(vals) != 1 {
+		return false, false
+	}
+	switch strings.ToLower(strings.TrimSpace(vals[0])) {
+	case "false", "0":
 		return false, true
 	case "true", "1":
 		return true, true
@@ -152,12 +159,12 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 	modelFilter := strings.TrimSpace(q.Get("model"))
 	queryFilter := strings.TrimSpace(q.Get("q"))
 
-	rollupsOnly, ok := parseAutoReviewBoolParam(q.Get("rollups_only"))
+	rollupsOnly, ok := parseAutoReviewBoolQuery(q, "rollups_only")
 	if !ok {
 		writeAutoReviewError(w, http.StatusBadRequest, "rollups_only must be a boolean (true, false, 1, or 0)")
 		return
 	}
-	emptyModel, ok := parseAutoReviewBoolParam(q.Get("empty_model"))
+	emptyModel, ok := parseAutoReviewBoolQuery(q, "empty_model")
 	if !ok {
 		writeAutoReviewError(w, http.StatusBadRequest, "empty_model must be a boolean (true, false, 1, or 0)")
 		return

@@ -255,14 +255,17 @@ export function reviewRunnerModelOptions(
     else label = `${r} (all models)`;
     out.push({ value, runner: r, model: m, emptyModel: isEmptyModel, label });
   };
+  let hasBlankModel = false;
   for (const g of rollups || []) {
     const hasModel = Boolean(String(g.model || '').trim());
+    if (!hasModel) hasBlankModel = true;
     add(g.runner, g.model, !hasModel);
   }
   for (const g of rollups || []) {
     const r = String(g.runner || '').trim();
     if (r) add(r, '', false);
   }
+  if (hasBlankModel) add('', '', true);
   if (current?.runner?.trim() || current?.model?.trim() || current?.emptyModel) {
     add(current.runner, current.model, Boolean(current.emptyModel));
   }

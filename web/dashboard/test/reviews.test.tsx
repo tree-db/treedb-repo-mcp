@@ -128,6 +128,23 @@ describe('review-rules helpers', () => {
       { value: 'pi', runner: 'pi', model: '', emptyModel: false, label: 'pi (all models)' },
     ]);
 
+    // Named-runner blank-model rollups without a blank-runner rollup still offer one deduplicated
+    // 'All runners / (no model)' option so ?empty_model=1 without runner is selectable.
+    const namedBlankModelOpts = reviewRunnerModelOptions([
+      { runner: 'pi', model: 'opus' },
+      { runner: 'pi', model: '' },
+      { runner: 'codex-alpha', model: '' },
+    ]);
+    expect(namedBlankModelOpts).toEqual([
+      { value: 'pi::opus', runner: 'pi', model: 'opus', emptyModel: false, label: 'pi / opus' },
+      { value: 'pi::', runner: 'pi', model: '', emptyModel: true, label: 'pi / (no model)' },
+      { value: 'codex-alpha::', runner: 'codex-alpha', model: '', emptyModel: true, label: 'codex-alpha / (no model)' },
+      { value: 'pi', runner: 'pi', model: '', emptyModel: false, label: 'pi (all models)' },
+      { value: 'codex-alpha', runner: 'codex-alpha', model: '', emptyModel: false, label: 'codex-alpha (all models)' },
+      { value: '::', runner: '', model: '', emptyModel: true, label: 'All runners / (no model)' },
+    ]);
+    expect(namedBlankModelOpts.filter((o) => o.value === '::')).toHaveLength(1);
+
     const missingEmptyOpts = reviewRunnerModelOptions(
       [{ runner: 'pi', model: 'm1' }],
       { runner: '', model: '', emptyModel: true },

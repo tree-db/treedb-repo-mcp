@@ -446,12 +446,18 @@ func TestDashboardAutoReviewsRollupsOnlyHonorsPRSHAStatusFilters(t *testing.T) {
 		t.Fatalf("ordinary list counts must stay independent of status filter: %+v", normal.Counts)
 	}
 
-	// Malformed query strings alongside valid params must fail closed with HTTP 400
-	// rather than silently dropping the malformed filter via r.URL.Query().
+	// Malformed, explicitly empty, whitespace-only, or duplicate boolean query params must fail closed
+	// with HTTP 400 rather than silently defaulting to false.
 	for _, rawQuery := range []string{
 		"repo=tree-db/alpha&empty_model=%ZZ",
 		"repo=tree-db/alpha&rollups_only=%ZZ",
 		"repo=tree-db/alpha;empty_model=1",
+		"empty_model=",
+		"empty_model=%20",
+		"rollups_only=",
+		"rollups_only=%20",
+		"empty_model=1&empty_model=0",
+		"rollups_only=true&rollups_only=false",
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/api/auto-reviews", nil)
 		req.URL.RawQuery = rawQuery
@@ -461,7 +467,7 @@ func TestDashboardAutoReviewsRollupsOnlyHonorsPRSHAStatusFilters(t *testing.T) {
 			t.Fatalf("GET /api/auto-reviews?%s status=%d body=%s, want 400", rawQuery, rec.Code, rec.Body.String())
 		}
 		if listCalls != 1 {
-			t.Fatalf("malformed query %q must not invoke listAutoReviewsPage (calls=%d)", rawQuery, listCalls)
+			t.Fatalf("malformed/invalid boolean query %q must not invoke listAutoReviewsPage (calls=%d)", rawQuery, listCalls)
 		}
 
 		reqNil := httptest.NewRequest(http.MethodGet, "/api/auto-reviews", nil)
@@ -471,5 +477,10 @@ func TestDashboardAutoReviewsRollupsOnlyHonorsPRSHAStatusFilters(t *testing.T) {
 		if recNil.Code != http.StatusBadRequest {
 			t.Fatalf("nil-daemon GET /api/auto-reviews?%s status=%d body=%s, want 400", rawQuery, recNil.Code, recNil.Body.String())
 		}
+	}
+
+	// Explicit blank model= still filters empty models (0 matches here since seeded records have non-empty models).
+	if r := get("/api/auto-reviews?model="); r.Total != 0 || len(r.Items) != 0 {
+		t.Fatalf("GET /api/auto-reviews?model= unexpected: %+v", r)
 	}
 }
