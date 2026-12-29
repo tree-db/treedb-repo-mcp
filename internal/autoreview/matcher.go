@@ -68,6 +68,63 @@ func MatchAllowlist(repo string, allowlist, denylist []string) bool {
 	return false
 }
 
+// ReviewPriority classifies repository scheduling priority for auto-review workers.
+type ReviewPriority string
+
+const (
+	ReviewPriorityHigh   ReviewPriority = "high"
+	ReviewPriorityNormal ReviewPriority = "normal"
+	ReviewPriorityLow    ReviewPriority = "low"
+)
+
+// ResolveRepoPriority resolves repo against highPatterns and lowPatterns using
+// normalized "owner/repo" glob matching. Exact repo patterns beat wildcard
+// patterns; at equal specificity low beats high (matching denylist > allowlist
+// semantics). Non-two-segment targets default to ReviewPriorityNormal, and
+// malformed patterns in either list are ignored safely.
+func ResolveRepoPriority(repo string, highPatterns, lowPatterns []string) ReviewPriority {
+	target := NormalizeRepoPattern(repo)
+	if !isTwoSegmentRepo(target) {
+		return ReviewPriorityNormal
+	}
+	lowExact, lowGlob := matchPriorityPatterns(target, lowPatterns)
+	highExact, highGlob := matchPriorityPatterns(target, highPatterns)
+	switch {
+	case lowExact:
+		return ReviewPriorityLow
+	case highExact:
+		return ReviewPriorityHigh
+	case lowGlob:
+		return ReviewPriorityLow
+	case highGlob:
+		return ReviewPriorityHigh
+	default:
+		return ReviewPriorityNormal
+	}
+}
+
+func matchPriorityPatterns(target string, patterns []string) (exactMatch, globMatch bool) {
+	for _, pat := range patterns {
+		if strings.TrimSpace(pat) == "" {
+			continue
+		}
+		norm := NormalizeRepoPattern(pat)
+		if !isTwoSegmentRepo(norm) {
+			continue
+		}
+		ok, err := path.Match(norm, target)
+		if err != nil || !ok {
+			continue
+		}
+		if hasUnescapedGlobMeta(norm) {
+			globMatch = true
+		} else {
+			exactMatch = true
+		}
+	}
+	return exactMatch, globMatch
+}
+
 func isTwoSegmentRepo(norm string) bool {
 	owner, repo, ok := strings.Cut(norm, "/")
 	return ok && owner != "" && repo != "" && !strings.Contains(repo, "/")

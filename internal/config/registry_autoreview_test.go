@@ -583,3 +583,132 @@ max_followup_rounds = 2
 		t.Fatal("expected Configured() = true when max_followup_rounds is set")
 	}
 }
+
+func TestAutoReviewConfig_RepoPriorityTiers(t *testing.T) {
+	// Defaults and EffectiveLowPriorityMaxConcurrency clamping.
+	var nilCfg *AutoReviewConfig
+	if got := nilCfg.EffectiveLowPriorityMaxConcurrency(); got != 1 {
+		t.Fatalf("nil.EffectiveLowPriorityMaxConcurrency() = %d, want 1", got)
+	}
+	effCases := []struct {
+		name string
+		cfg  AutoReviewConfig
+		want int
+	}{
+		{name: "default maxC=2 unset low", cfg: AutoReviewConfig{}, want: 1},
+		{name: "maxC=1 unset low never deadlocks", cfg: AutoReviewConfig{MaxConcurrency: 1}, want: 1},
+		{name: "maxC=2 unset low reserves 1", cfg: AutoReviewConfig{MaxConcurrency: 2}, want: 1},
+		{name: "maxC=4 unset low reserves 1", cfg: AutoReviewConfig{MaxConcurrency: 4}, want: 3},
+		{name: "maxC=4 explicit low=1", cfg: AutoReviewConfig{MaxConcurrency: 4, LowPriorityMaxConcurrency: 1}, want: 1},
+		{name: "maxC=4 explicit low=2", cfg: AutoReviewConfig{MaxConcurrency: 4, LowPriorityMaxConcurrency: 2}, want: 2},
+		{name: "maxC=2 explicit low>maxC clamped", cfg: AutoReviewConfig{MaxConcurrency: 2, LowPriorityMaxConcurrency: 5}, want: 2},
+		{name: "maxC=1 explicit low>maxC clamped", cfg: AutoReviewConfig{MaxConcurrency: 1, LowPriorityMaxConcurrency: 3}, want: 1},
+	}
+	for _, tc := range effCases {
+		if got := tc.cfg.EffectiveLowPriorityMaxConcurrency(); got != tc.want {
+			t.Fatalf("%s: EffectiveLowPriorityMaxConcurrency() = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+
+	// Configured() reflects each new field individually.
+	if !(&AutoReviewConfig{HighPriorityRepos: []string{"tree-db/treedb"}}).Configured() {
+		t.Fatal("Configured() = false for high_priority_repos, want true")
+	}
+	if !(&AutoReviewConfig{LowPriorityRepos: []string{"tree-db/rusty-gopher"}}).Configured() {
+		t.Fatal("Configured() = false for low_priority_repos, want true")
+	}
+	if !(&AutoReviewConfig{LowPriorityMaxConcurrency: 1}).Configured() {
+		t.Fatal("Configured() = false for low_priority_max_concurrency, want true")
+	}
+
+	// TOML and JSON round-trip.
+	tomlSrc := `
+[auto_review]
+enabled = true
+mode = "shadow"
+allowlist = ["github.com/tree-db/*"]
+high_priority_repos = ["github.com/tree-db/treedb", "tree-db/treedb-repo-mcp"]
+low_priority_repos = ["github.com/tree-db/rusty-gopher", "tree-db/archive-*"]
+max_concurrency = 3
+low_priority_max_concurrency = 1
+`
+	reg, err := ParseRegistryTOML(tomlSrc)
+	if err != nil {
+		t.Fatalf("ParseRegistryTOML: %v", err)
+	}
+	ar := reg.AutoReview
+	if ar == nil {
+		t.Fatal("expected AutoReview != nil")
+	}
+	if err := ar.Validate(); err != nil {
+		t.Fatalf("Validate() unexpected error: %v", err)
+	}
+	wantHigh := []string{"github.com/tree-db/treedb", "tree-db/treedb-repo-mcp"}
+	wantLow := []string{"github.com/tree-db/rusty-gopher", "tree-db/archive-*"}
+	if !reflect.DeepEqual(ar.HighPriorityRepos, wantHigh) {
+		t.Fatalf("HighPriorityRepos = %#v, want %#v", ar.HighPriorityRepos, wantHigh)
+	}
+	if !reflect.DeepEqual(ar.LowPriorityRepos, wantLow) {
+		t.Fatalf("LowPriorityRepos = %#v, want %#v", ar.LowPriorityRepos, wantLow)
+	}
+	if ar.LowPriorityMaxConcurrency != 1 {
+		t.Fatalf("LowPriorityMaxConcurrency = %d, want 1", ar.LowPriorityMaxConcurrency)
+	}
+
+	formatted := FormatRegistryTOML(reg)
+	reparsed, err := ParseRegistryTOML(formatted)
+	if err != nil {
+		t.Fatalf("re-parse TOML: %v", err)
+	}
+	if !reflect.DeepEqual(reparsed.AutoReview, ar) {
+		t.Fatalf("TOML round-trip mismatch:\n got: %#v\nwant: %#v", reparsed.AutoReview, ar)
+	}
+
+	jsonPath := filepath.Join(t.TempDir(), "repos.json")
+	if err := SaveRegistry(jsonPath, reg); err != nil {
+		t.Fatalf("SaveRegistry JSON: %v", err)
+	}
+	loadedJSON, err := LoadRegistry(jsonPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry JSON: %v", err)
+	}
+	if !reflect.DeepEqual(loadedJSON.AutoReview, ar) {
+		t.Fatalf("JSON round-trip mismatch:\n got: %#v\nwant: %#v", loadedJSON.AutoReview, ar)
+	}
+
+	// Fail-closed validation errors.
+	invalidCases := []struct {
+		name string
+		cfg  AutoReviewConfig
+	}{
+		{name: "negative low_priority_max_concurrency", cfg: AutoReviewConfig{LowPriorityMaxConcurrency: -1}},
+		{name: "malformed high_priority_repos glob", cfg: AutoReviewConfig{HighPriorityRepos: []string{"tree-db/[bad"}}},
+		{name: "high_priority_repos missing slash", cfg: AutoReviewConfig{HighPriorityRepos: []string{"tree-db"}}},
+		{name: "high_priority_repos empty normalized", cfg: AutoReviewConfig{HighPriorityRepos: []string{"https://github.com/"}}},
+		{name: "malformed low_priority_repos glob", cfg: AutoReviewConfig{LowPriorityRepos: []string{"tree-db/[bad"}}},
+		{name: "low_priority_repos missing slash", cfg: AutoReviewConfig{LowPriorityRepos: []string{"tree-db"}}},
+		{name: "low_priority_repos 3 segments", cfg: AutoReviewConfig{LowPriorityRepos: []string{"tree-db/a/b"}}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.Validate(); err == nil {
+				t.Fatalf("Validate(%+v) succeeded, want error", tc.cfg)
+			}
+		})
+	}
+
+	// Type errors in TOML/JSON fail closed.
+	if _, err := ParseRegistryTOML("[auto_review]\nlow_priority_max_concurrency = \"one\"\n"); err == nil {
+		t.Fatal("expected error for non-integer low_priority_max_concurrency in TOML")
+	}
+	if _, err := ParseRegistryTOML("[auto_review]\nhigh_priority_repos = \"tree-db/treedb\"\n"); err == nil {
+		t.Fatal("expected error for non-array high_priority_repos in TOML")
+	}
+	var out RegistryConfig
+	if err := decodeRegistryConfigJSON([]byte(`{"auto_review":{"low_priority_max_concurrency":"one"}}`), &out); err == nil {
+		t.Fatal("expected error for non-integer low_priority_max_concurrency in JSON")
+	}
+	if err := decodeRegistryConfigJSON([]byte(`{"auto_review":{"low_priority_repos":"tree-db/rusty-gopher"}}`), &out); err == nil {
+		t.Fatal("expected error for non-array low_priority_repos in JSON")
+	}
+}

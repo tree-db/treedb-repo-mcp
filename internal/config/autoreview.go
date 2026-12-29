@@ -49,33 +49,36 @@ const (
 // AutoReviewConfig configures the optional allowlisted GitHub PR auto-review
 // subsystem in repos.toml ([auto_review]) or repos.json ("auto_review").
 type AutoReviewConfig struct {
-	Enabled               bool     `json:"enabled,omitempty"`
-	Mode                  string   `json:"mode,omitempty"`
-	PipelineMode          string   `json:"pipeline_mode,omitempty"`
-	Allowlist             []string `json:"allowlist,omitempty"`
-	Denylist              []string `json:"denylist,omitempty"`
-	PollInterval          string   `json:"poll_interval,omitempty"`
-	MaxConcurrency        int      `json:"max_concurrency,omitempty"`
-	Timeout               string   `json:"timeout,omitempty"`
-	SkipDrafts            *bool    `json:"skip_drafts,omitempty"`
-	SkipBots              *bool    `json:"skip_bots,omitempty"`
-	SkipExistingBefore    string   `json:"skip_existing_before,omitempty"`
-	MinSeverity           string   `json:"min_severity,omitempty"`
-	Runner                string   `json:"runner,omitempty"`
-	RunnerBin             string   `json:"runner_bin,omitempty"`
-	RunnerPrefixArgs      []string `json:"runner_prefix_args,omitempty"`
-	RunnerProvider        string   `json:"runner_provider,omitempty"`
-	RunnerModel           string   `json:"runner_model,omitempty"`
-	RunnerEffort          string   `json:"runner_effort,omitempty"`
-	RunnerExtension       string   `json:"runner_extension,omitempty"`
-	RunnerArgs            []string `json:"runner_args,omitempty"`
-	MaxFollowupRounds     int      `json:"max_followup_rounds,omitempty"`
-	MCPProfile            string   `json:"mcp_profile,omitempty"`
-	OrgDiscovery          *bool    `json:"org_discovery,omitempty"`
-	StaticAnalysisEnabled bool     `json:"static_analysis_enabled,omitempty"`
-	StaticAnalysisTimeout string   `json:"static_analysis_timeout,omitempty"`
-	StaticAnalysisSandbox string   `json:"static_analysis_sandbox,omitempty"`
-	WebhookSecretEnv      string   `json:"webhook_secret_env,omitempty"`
+	Enabled                   bool     `json:"enabled,omitempty"`
+	Mode                      string   `json:"mode,omitempty"`
+	PipelineMode              string   `json:"pipeline_mode,omitempty"`
+	Allowlist                 []string `json:"allowlist,omitempty"`
+	Denylist                  []string `json:"denylist,omitempty"`
+	HighPriorityRepos         []string `json:"high_priority_repos,omitempty"`
+	LowPriorityRepos          []string `json:"low_priority_repos,omitempty"`
+	PollInterval              string   `json:"poll_interval,omitempty"`
+	MaxConcurrency            int      `json:"max_concurrency,omitempty"`
+	LowPriorityMaxConcurrency int      `json:"low_priority_max_concurrency,omitempty"`
+	Timeout                   string   `json:"timeout,omitempty"`
+	SkipDrafts                *bool    `json:"skip_drafts,omitempty"`
+	SkipBots                  *bool    `json:"skip_bots,omitempty"`
+	SkipExistingBefore        string   `json:"skip_existing_before,omitempty"`
+	MinSeverity               string   `json:"min_severity,omitempty"`
+	Runner                    string   `json:"runner,omitempty"`
+	RunnerBin                 string   `json:"runner_bin,omitempty"`
+	RunnerPrefixArgs          []string `json:"runner_prefix_args,omitempty"`
+	RunnerProvider            string   `json:"runner_provider,omitempty"`
+	RunnerModel               string   `json:"runner_model,omitempty"`
+	RunnerEffort              string   `json:"runner_effort,omitempty"`
+	RunnerExtension           string   `json:"runner_extension,omitempty"`
+	RunnerArgs                []string `json:"runner_args,omitempty"`
+	MaxFollowupRounds         int      `json:"max_followup_rounds,omitempty"`
+	MCPProfile                string   `json:"mcp_profile,omitempty"`
+	OrgDiscovery              *bool    `json:"org_discovery,omitempty"`
+	StaticAnalysisEnabled     bool     `json:"static_analysis_enabled,omitempty"`
+	StaticAnalysisTimeout     string   `json:"static_analysis_timeout,omitempty"`
+	StaticAnalysisSandbox     string   `json:"static_analysis_sandbox,omitempty"`
+	WebhookSecretEnv          string   `json:"webhook_secret_env,omitempty"`
 }
 
 // Configured reports whether any [auto_review] field is populated.
@@ -88,8 +91,11 @@ func (a *AutoReviewConfig) Configured() bool {
 		strings.TrimSpace(a.PipelineMode) != "" ||
 		len(a.Allowlist) > 0 ||
 		len(a.Denylist) > 0 ||
+		len(a.HighPriorityRepos) > 0 ||
+		len(a.LowPriorityRepos) > 0 ||
 		strings.TrimSpace(a.PollInterval) != "" ||
 		a.MaxConcurrency != 0 ||
+		a.LowPriorityMaxConcurrency != 0 ||
 		strings.TrimSpace(a.Timeout) != "" ||
 		a.SkipDrafts != nil ||
 		a.SkipBots != nil ||
@@ -161,6 +167,22 @@ func (a *AutoReviewConfig) EffectiveMaxConcurrency() int {
 		return DefaultAutoReviewMaxConcurrency
 	}
 	return a.MaxConcurrency
+}
+
+// EffectiveLowPriorityMaxConcurrency returns the max concurrent worker count
+// allowed for low-priority repositories. When explicitly set (> 0), it is
+// clamped to [1, EffectiveMaxConcurrency()]. When unset (0), multi-worker
+// configurations reserve at least 1 slot for high/normal repos (maxC - 1)
+// while single-worker setups return 1 to avoid deadlocking low-priority repos.
+func (a *AutoReviewConfig) EffectiveLowPriorityMaxConcurrency() int {
+	maxC := a.EffectiveMaxConcurrency()
+	if maxC <= 1 {
+		return 1
+	}
+	if a != nil && a.LowPriorityMaxConcurrency > 0 {
+		return min(a.LowPriorityMaxConcurrency, maxC)
+	}
+	return maxC - 1
 }
 
 // EffectiveTimeout returns the per-PR review execution timeout (default 8m).
@@ -334,6 +356,9 @@ func (a *AutoReviewConfig) Validate() error {
 	if a.MaxConcurrency < 0 {
 		return fmt.Errorf("max_concurrency must be >= 0, got %d", a.MaxConcurrency)
 	}
+	if a.LowPriorityMaxConcurrency < 0 {
+		return fmt.Errorf("low_priority_max_concurrency must be >= 0, got %d", a.LowPriorityMaxConcurrency)
+	}
 	if _, _, err := a.EffectiveSkipExistingBefore(); err != nil {
 		return err
 	}
@@ -356,6 +381,24 @@ func (a *AutoReviewConfig) Validate() error {
 		norm := normalizeAutoReviewPattern(pat)
 		if err := validateRepoGlobPattern(norm); err != nil {
 			return fmt.Errorf("invalid denylist[%d] pattern %q: %w", i, pat, err)
+		}
+	}
+	for i, pat := range a.HighPriorityRepos {
+		if strings.TrimSpace(pat) == "" {
+			continue
+		}
+		norm := normalizeAutoReviewPattern(pat)
+		if err := validateRepoGlobPattern(norm); err != nil {
+			return fmt.Errorf("invalid high_priority_repos[%d] pattern %q: %w", i, pat, err)
+		}
+	}
+	for i, pat := range a.LowPriorityRepos {
+		if strings.TrimSpace(pat) == "" {
+			continue
+		}
+		norm := normalizeAutoReviewPattern(pat)
+		if err := validateRepoGlobPattern(norm); err != nil {
+			return fmt.Errorf("invalid low_priority_repos[%d] pattern %q: %w", i, pat, err)
 		}
 	}
 	if a.Enabled && validAllow == 0 {
@@ -467,10 +510,16 @@ func decodeAutoReviewConfigJSON(data []byte) (*AutoReviewConfig, error) {
 			a.Allowlist, fErr = jsoncodec.StringSlice(val, dt, &scratch)
 		case "denylist":
 			a.Denylist, fErr = jsoncodec.StringSlice(val, dt, &scratch)
+		case "high_priority_repos":
+			a.HighPriorityRepos, fErr = jsoncodec.StringSlice(val, dt, &scratch)
+		case "low_priority_repos":
+			a.LowPriorityRepos, fErr = jsoncodec.StringSlice(val, dt, &scratch)
 		case "poll_interval":
 			a.PollInterval, fErr = jsoncodec.String(val, dt, &scratch)
 		case "max_concurrency":
 			a.MaxConcurrency, fErr = jsoncodec.Int(val, dt)
+		case "low_priority_max_concurrency":
+			a.LowPriorityMaxConcurrency, fErr = jsoncodec.Int(val, dt)
 		case "timeout":
 			a.Timeout, fErr = jsoncodec.String(val, dt, &scratch)
 		case "skip_drafts":
@@ -554,6 +603,18 @@ func setAutoReviewTOMLKey(a *AutoReviewConfig, key, valRaw string) error {
 			return fmt.Errorf("auto_review.denylist: %w", err)
 		}
 		a.Denylist = v
+	case "high_priority_repos":
+		v, err := parseTOMLStringArray(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.high_priority_repos: %w", err)
+		}
+		a.HighPriorityRepos = v
+	case "low_priority_repos":
+		v, err := parseTOMLStringArray(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.low_priority_repos: %w", err)
+		}
+		a.LowPriorityRepos = v
 	case "poll_interval":
 		v, err := parseTOMLString(valRaw)
 		if err != nil {
@@ -566,6 +627,12 @@ func setAutoReviewTOMLKey(a *AutoReviewConfig, key, valRaw string) error {
 			return fmt.Errorf("auto_review.max_concurrency: %w", err)
 		}
 		a.MaxConcurrency = int(v)
+	case "low_priority_max_concurrency":
+		v, err := parseTOMLInt64(valRaw)
+		if err != nil {
+			return fmt.Errorf("auto_review.low_priority_max_concurrency: %w", err)
+		}
+		a.LowPriorityMaxConcurrency = int(v)
 	case "timeout":
 		v, err := parseTOMLString(valRaw)
 		if err != nil {
@@ -712,11 +779,20 @@ func writeAutoReviewTOML(b *strings.Builder, a AutoReviewConfig) {
 	if len(a.Denylist) > 0 {
 		fmt.Fprintf(b, "denylist = %s\n", formatTOMLOrderedStringArray(a.Denylist))
 	}
+	if len(a.HighPriorityRepos) > 0 {
+		fmt.Fprintf(b, "high_priority_repos = %s\n", formatTOMLOrderedStringArray(a.HighPriorityRepos))
+	}
+	if len(a.LowPriorityRepos) > 0 {
+		fmt.Fprintf(b, "low_priority_repos = %s\n", formatTOMLOrderedStringArray(a.LowPriorityRepos))
+	}
 	if strings.TrimSpace(a.PollInterval) != "" {
 		fmt.Fprintf(b, "poll_interval = %s\n", strconv.Quote(a.PollInterval))
 	}
 	if a.MaxConcurrency != 0 {
 		fmt.Fprintf(b, "max_concurrency = %d\n", a.MaxConcurrency)
+	}
+	if a.LowPriorityMaxConcurrency != 0 {
+		fmt.Fprintf(b, "low_priority_max_concurrency = %d\n", a.LowPriorityMaxConcurrency)
 	}
 	if strings.TrimSpace(a.Timeout) != "" {
 		fmt.Fprintf(b, "timeout = %s\n", strconv.Quote(a.Timeout))

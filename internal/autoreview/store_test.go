@@ -116,6 +116,103 @@ func TestExtractAllowlistOrgs(t *testing.T) {
 	}
 }
 
+func TestResolveRepoPriority(t *testing.T) {
+	cases := []struct {
+		name string
+		repo string
+		high []string
+		low  []string
+		want autoreview.ReviewPriority
+	}{
+		{
+			name: "default normal when lists empty",
+			repo: "tree-db/treedb",
+			want: autoreview.ReviewPriorityNormal,
+		},
+		{
+			name: "exact high with URL/case/git normalization",
+			repo: "https://github.com/Tree-DB/TreeDB.git/",
+			high: []string{"github.com/tree-db/treedb"},
+			want: autoreview.ReviewPriorityHigh,
+		},
+		{
+			name: "exact low with SSH normalization",
+			repo: "git@github.com:Tree-DB/Rusty-Gopher.git",
+			low:  []string{"https://github.com/tree-db/rusty-gopher"},
+			want: autoreview.ReviewPriorityLow,
+		},
+		{
+			name: "exact low overrides glob high",
+			repo: "tree-db/rusty-gopher",
+			high: []string{"github.com/tree-db/*"},
+			low:  []string{"github.com/tree-db/rusty-gopher"},
+			want: autoreview.ReviewPriorityLow,
+		},
+		{
+			name: "exact high overrides glob low",
+			repo: "tree-db/treedb",
+			high: []string{"tree-db/treedb"},
+			low:  []string{"tree-db/*"},
+			want: autoreview.ReviewPriorityHigh,
+		},
+		{
+			name: "glob low matches other org repo when high is exact",
+			repo: "tree-db/rusty-gopher",
+			high: []string{"tree-db/treedb"},
+			low:  []string{"tree-db/*"},
+			want: autoreview.ReviewPriorityLow,
+		},
+		{
+			name: "exact tie breaks to low",
+			repo: "tree-db/treedb",
+			high: []string{"tree-db/treedb"},
+			low:  []string{"https://github.com/tree-db/treedb.git"},
+			want: autoreview.ReviewPriorityLow,
+		},
+		{
+			name: "glob tie breaks to low",
+			repo: "tree-db/treedb",
+			high: []string{"tree-db/*"},
+			low:  []string{"github.com/tree-db/*"},
+			want: autoreview.ReviewPriorityLow,
+		},
+		{
+			name: "invalid target defaults to normal",
+			repo: "tree-db/a/b",
+			high: []string{"tree-db/*"},
+			low:  []string{"tree-db/*"},
+			want: autoreview.ReviewPriorityNormal,
+		},
+		{
+			name: "empty target defaults to normal",
+			repo: "   ",
+			high: []string{"*/*"},
+			want: autoreview.ReviewPriorityNormal,
+		},
+		{
+			name: "malformed patterns in high and low safely ignored",
+			repo: "tree-db/treedb",
+			high: []string{"tree-db/[unclosed", "tree-db", "https://github.com/", "tree-db/a/b"},
+			low:  []string{"tree-db/[unclosed", "tree-db", "https://github.com/", "tree-db/a/b"},
+			want: autoreview.ReviewPriorityNormal,
+		},
+		{
+			name: "valid pattern alongside malformed pattern still matches",
+			repo: "tree-db/treedb",
+			high: []string{"tree-db/[unclosed", "tree-db/treedb"},
+			low:  []string{"tree-db/[bad"},
+			want: autoreview.ReviewPriorityHigh,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := autoreview.ResolveRepoPriority(tc.repo, tc.high, tc.low); got != tc.want {
+				t.Fatalf("ResolveRepoPriority(%q, %v, %v) = %q, want %q", tc.repo, tc.high, tc.low, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestStore_TryClaimConcurrentSingleWinnerAndStaleReclaim(t *testing.T) {
 	st, err := autoreview.Open(t.TempDir())
 	if err != nil {
