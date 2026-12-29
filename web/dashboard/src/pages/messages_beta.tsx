@@ -987,6 +987,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   // entries instead of discarding either draft. Subsequent overview changes never
   // migrate entries because hydratedOverviewRef.current is already true and every
   // entry records hadOverview:true.
+  const hydratedCollisionKeys = new Set<string>();
   if (!hydratedOverviewRef.current && hasOverview) {
     hydratedOverviewRef.current = true;
     const migrated = new Map<string, ReplyDraftEntry>();
@@ -1016,6 +1017,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         // repository mounted later under that alias name cannot load or overwrite it.
         const owner = item.entry.confirmedOwner || '';
         migrated.set(`collision:${owner}\0${item.fromKey}`, item.entry);
+        hydratedCollisionKeys.add(item.fromKey);
       }
     }
     threadReplyDraftsRef.current = migrated;
@@ -1524,6 +1526,11 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           threadReplyDraftsRef.current.delete(fromDraftKey);
           prevDraftOwner.epoch += 1;
         }
+      } else if (hydratedCollisionKeys.has(fromDraftKey)) {
+        // Global initial hydration already quarantined this colliding alias draft;
+        // still advance the panel epoch so the mounted alias panel remounts to the
+        // canonical draft instead of overwriting it with stale local text.
+        prevDraftOwner.epoch += 1;
       }
     } else {
       prevDraftOwner.epoch += 1;

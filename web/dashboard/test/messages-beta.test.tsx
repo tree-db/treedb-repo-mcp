@@ -2656,4 +2656,60 @@ test('quarantines colliding reply drafts from new alias owners and ties composer
   await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
   expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('');
   expect($('[data-conflicting-draft]')).toBeNull();
+
+  // 3. When the alias panel itself is open during initial overview hydration and collides
+  // with an existing canonical draft, the panel remounts to show the canonical draft so
+  // subsequent edits never overwrite it with the alias panel's stale local text.
+  page.unmount();
+  at({ overview: undefined, repo: '', params: {} });
+  page.mount(t.frame);
+  api.get.mockReset();
+  api.get.mockImplementation(async (_url: string, opts?: Record<string, unknown>) => {
+    const q = (opts?.query || opts || {}) as Record<string, string>;
+    if (q.repo === 'legacy/rm-alias') {
+      return {
+        messages: [message('rm-1', { thread_id: 'remount-th', repo: 'legacy/rm-alias', from_agent_id: 'agent-a', body: 'Alias msg', created_at: NOW - 15 })],
+        repo_samples: [],
+        repo_discovery_complete: true,
+        has_more: false,
+      };
+    }
+    return {
+      messages: [message('rm-2', { thread_id: 'remount-th', repo: 'org/rm-canon', from_agent_id: 'agent-b', body: 'Canon msg', created_at: NOW - 10 })],
+      repo_samples: [],
+      repo_discovery_complete: true,
+      has_more: false,
+    };
+  });
+  await show(
+    answer([message('rm-2', { thread_id: 'remount-th', repo: 'org/rm-canon', from_agent_id: 'agent-b', body: 'Canon msg', created_at: NOW - 10 })]),
+    { overview: undefined, repo: 'org/rm-canon', params: { thread_id: 'remount-th' } },
+  );
+  await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
+  await setVal('msgBetaReplyBody', 'Canonical draft kept on remount');
+  $('[data-close-thread]').click();
+  await tick();
+  await show(
+    answer([message('rm-1', { thread_id: 'remount-th', repo: 'legacy/rm-alias', from_agent_id: 'agent-a', body: 'Alias msg', created_at: NOW - 15 })]),
+    { overview: undefined, repo: 'legacy/rm-alias', params: { thread_id: 'remount-th' } },
+  );
+  await vi.waitFor(() => expect($('[data-open-thread="remount-th"]')).toBeTruthy());
+  $('[data-open-thread="remount-th"]').click();
+  await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
+  await setVal('msgBetaReplyBody', 'Alias draft open during hydration');
+
+  // Hydrate overview while alias panel is still mounted -> MUST remount to canonical draft!
+  const ovRm = {
+    repos_list: [
+      { name: 'org/rm-canon', github_repo: 'org/rm-canon', aliases: ['legacy/rm-alias'], lookup_keys: ['org/rm-canon', 'legacy/rm-alias'] },
+    ],
+  };
+  await show(
+    answer([message('rm-1', { thread_id: 'remount-th', repo: 'legacy/rm-alias', from_agent_id: 'agent-a', body: 'Alias msg', created_at: NOW - 15 })]),
+    { overview: ovRm, repo: 'legacy/rm-alias', params: { thread_id: 'remount-th' } },
+  );
+  await vi.waitFor(() => {
+    expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Canonical draft kept on remount');
+    expect($('[data-conflicting-draft]')?.textContent).toContain('Alias draft open during hydration');
+  });
 });
