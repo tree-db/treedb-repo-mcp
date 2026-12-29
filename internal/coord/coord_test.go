@@ -946,3 +946,150 @@ func TestListMessagesPage_IncludeExpiredBeyondMaxMessageTTL(t *testing.T) {
 		t.Fatalf("IncludeExpired=true with SinceUnix got %+v, want [%s] (old=%s)", bounded, recentMsg.ID, fmt.Sprintf("%+v", oldMsg))
 	}
 }
+
+func TestListMessagesPage_IncludeExpiredIndexedPaginationAndTieBreaking(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+
+	// Seed 12 messages spanning >45 days ago through now, including same-second tie
+	// groups of sizes 4 and 3 so page boundaries cut directly through ties.
+	tOld45 := now.Add(-45 * 24 * time.Hour)
+	tOld35 := now.Add(-35 * 24 * time.Hour)
+	tRecent := now.Add(-2 * time.Hour)
+	schedule := []struct {
+		ts    time.Time
+		query bool
+		label string
+	}{
+		{tOld45, true, "old45-a"},
+		{tOld45, false, "old45-b"},
+		{tOld45, true, "old45-c"},
+		{tOld35, false, "old35-a"},
+		{tOld35, true, "old35-b"},
+		{tOld35, true, "old35-c"},
+		{tOld35, false, "old35-d"},
+		{tRecent.Add(-10 * time.Second), false, "recent-prev"},
+		{tRecent, true, "recent-a"},
+		{tRecent, false, "recent-b"},
+		{tRecent, true, "recent-c"},
+		{now.Add(-time.Minute), false, "newest"},
+	}
+
+	all := make([]MessageRecord, 0, len(schedule))
+	matchedExpected := make([]MessageRecord, 0, 6)
+	for i, item := range schedule {
+		// Advance nanoseconds slightly inside same-second groups so IDs are distinct
+		// while sharing identical CreatedAt Unix seconds.
+		ts := item.ts.Add(time.Duration(i) * time.Millisecond)
+		svc.SetNowFunc(func() time.Time { return ts })
+		body := "body-" + item.label
+		if item.query {
+			body += " match-token-xyz"
+		}
+		rec, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "agent-a",
+			ToAgentID:   "agent-b",
+			Subject:     item.label,
+			Body:        body,
+			TTLSec:      7 * 86400,
+		})
+		if err != nil {
+			t.Fatalf("SendMessage %d (%s): %v", i, item.label, err)
+		}
+		all = append(all, rec)
+		if item.query {
+			matchedExpected = append(matchedExpected, rec)
+		}
+	}
+	svc.SetNowFunc(func() time.Time { return now })
+
+	sortMessagesNewestFirst(all)
+	sortMessagesNewestFirst(matchedExpected)
+
+	statsBefore := svc.IndexStats()
+
+	// 1. Unfiltered IncludeExpired paging across limit=1, 2, 3, 5 matches full sort identically.
+	for _, pageSize := range []int{1, 2, 3, 5} {
+		var collected []string
+		for off := 0; ; {
+			pg := svc.ListMessagesPage(ctx, MessageListOptions{
+				IncludeExpired: true,
+				Offset:         off,
+				Limit:          pageSize,
+			})
+			if pg.Total != len(all) || pg.Offset != off || pg.Limit != pageSize {
+				t.Fatalf("unfiltered limit=%d off=%d metadata=%+v want total=%d", pageSize, off, pg, len(all))
+			}
+			for _, m := range pg.Messages {
+				collected = append(collected, m.ID)
+			}
+			wantMore := off+len(pg.Messages) < len(all)
+			if pg.HasMore != wantMore {
+				t.Fatalf("unfiltered limit=%d off=%d hasMore=%v want %v", pageSize, off, pg.HasMore, wantMore)
+			}
+			if !pg.HasMore {
+				break
+			}
+			off += len(pg.Messages)
+		}
+		if len(collected) != len(all) {
+			t.Fatalf("unfiltered limit=%d collected %d want %d", pageSize, len(collected), len(all))
+		}
+		for i := range all {
+			if collected[i] != all[i].ID {
+				t.Fatalf("unfiltered limit=%d idx=%d got %s want %s", pageSize, i, collected[i], all[i].ID)
+			}
+		}
+	}
+
+	// Past-end offset on unfiltered IncludeExpired returns empty page with exact Total.
+	past := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Offset: len(all) + 3, Limit: 2})
+	if past.Messages != nil || past.Total != len(all) || past.HasMore {
+		t.Fatalf("unfiltered past-end = %+v, want nil messages & total=%d", past, len(all))
+	}
+
+	// 2. Post-filtered Query + IncludeExpired streams bounded pages matching full sort identically.
+	for _, pageSize := range []int{1, 2, 4} {
+		var collected []string
+		for off := 0; ; {
+			pg := svc.ListMessagesPage(ctx, MessageListOptions{
+				IncludeExpired: true,
+				Query:          "match-token-xyz",
+				Offset:         off,
+				Limit:          pageSize,
+			})
+			if pg.Total != len(matchedExpected) || pg.Offset != off || pg.Limit != pageSize {
+				t.Fatalf("filtered limit=%d off=%d metadata=%+v want total=%d", pageSize, off, pg, len(matchedExpected))
+			}
+			for _, m := range pg.Messages {
+				collected = append(collected, m.ID)
+			}
+			if !pg.HasMore {
+				break
+			}
+			off += len(pg.Messages)
+		}
+		if len(collected) != len(matchedExpected) {
+			t.Fatalf("filtered limit=%d collected %d want %d", pageSize, len(collected), len(matchedExpected))
+		}
+		for i := range matchedExpected {
+			if collected[i] != matchedExpected[i].ID {
+				t.Fatalf("filtered limit=%d idx=%d got %s want %s", pageSize, i, collected[i], matchedExpected[i].ID)
+			}
+		}
+	}
+
+	// Confirm all unfiltered & query IncludeExpired calls used the created_at index (zero full scans).
+	statsAfter := svc.IndexStats()
+	if statsAfter.FullScanQueries != statsBefore.FullScanQueries {
+		t.Fatalf("expected zero full scans for indexed IncludeExpired paging, delta=%d",
+			statsAfter.FullScanQueries-statsBefore.FullScanQueries)
+	}
+	if statsAfter.PerIndexHits[ColAgentMessages+".created_at"] <= statsBefore.PerIndexHits[ColAgentMessages+".created_at"] {
+		t.Fatalf("expected created_at index hits to increase, before=%d after=%d",
+			statsBefore.PerIndexHits[ColAgentMessages+".created_at"], statsAfter.PerIndexHits[ColAgentMessages+".created_at"])
+	}
+}

@@ -255,18 +255,35 @@ func TestMessagesAPI_PreserveRootOptInAndInboxBranchUntouched(t *testing.T) {
 		return false
 	}
 
-	// Without preserve_root -> strict newest-first, root displaced past limit=3.
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET default thread status=%d body=%s", rec.Code, rec.Body.String())
+	// When thread_id is set and preserve_root is omitted -> defaults to true for
+	// backward compatibility with dashboard thread fetches (root promoted to index 0).
+	recDef := httptest.NewRecorder()
+	h.ServeHTTP(recDef, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3", nil))
+	if recDef.Code != http.StatusOK {
+		t.Fatalf("GET default thread status=%d body=%s", recDef.Code, recDef.Body.String())
 	}
-	var noPres testMessagesListResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &noPres); err != nil {
+	var defPres testMessagesListResponse
+	if err := json.Unmarshal(recDef.Body.Bytes(), &defPres); err != nil {
 		t.Fatalf("decode default thread: %v", err)
 	}
-	if noPres.Total != 7 || len(noPres.Messages) != 3 || !noPres.HasMore || hasRoot(noPres.Messages) {
-		t.Fatalf("default thread should displace root: %+v", noPres)
+	if defPres.Total != 7 || len(defPres.Messages) != 3 || !defPres.HasMore || defPres.Messages[0].ID != root.ID {
+		t.Fatalf("default thread_id without preserve_root should preserve root at index 0: %+v", defPres)
+	}
+
+	// Explicit preserve_root=false / 0 opts out to strict newest-first (root displaced past limit=3).
+	for _, flag := range []string{"false", "0", "%20FALSE%20"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3&preserve_root="+flag, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET preserve_root=%s status=%d body=%s", flag, rec.Code, rec.Body.String())
+		}
+		var noPres testMessagesListResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &noPres); err != nil {
+			t.Fatalf("decode preserve_root=%s: %v", flag, err)
+		}
+		if noPres.Total != 7 || len(noPres.Messages) != 3 || !noPres.HasMore || hasRoot(noPres.Messages) {
+			t.Fatalf("preserve_root=%s should displace root: %+v", flag, noPres)
+		}
 	}
 
 	// With preserve_root=true (and =1) at offset=0 -> root is promoted to index 0,

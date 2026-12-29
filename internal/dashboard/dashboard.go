@@ -3021,6 +3021,14 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 			offset = n
 		}
 	}
+	threadID := q.Get("thread_id")
+	rawPreserveRoot := strings.TrimSpace(q.Get("preserve_root"))
+	preserveRoot := parseTruthyQueryParam(rawPreserveRoot)
+	if rawPreserveRoot == "" && strings.TrimSpace(threadID) != "" {
+		// Preserve backward compatibility for thread-filtered dashboard fetches
+		// that omit preserve_root; callers may still pass preserve_root=false.
+		preserveRoot = true
+	}
 	page := coordSvc.ListMessagesPage(r.Context(), coord.MessageListOptions{
 		AgentID:        agentID,
 		Sender:         strings.TrimSpace(q.Get("sender")),
@@ -3028,12 +3036,12 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		BroadcastOnly:  parseTruthyQueryParam(q.Get("broadcast")),
 		Repo:           q.Get("repo"),
 		TaskRef:        q.Get("task_ref"),
-		ThreadID:       q.Get("thread_id"),
+		ThreadID:       threadID,
 		Priority:       q.Get("priority"),
 		Query:          q.Get("q"),
 		SinceUnix:      sinceUnix,
 		IncludeExpired: includeExpired,
-		PreserveRoot:   parseTruthyQueryParam(q.Get("preserve_root")),
+		PreserveRoot:   preserveRoot,
 		Offset:         offset,
 		Limit:          limit,
 	})

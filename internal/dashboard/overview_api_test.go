@@ -1225,3 +1225,110 @@ func TestOverviewAPI_RepoAliasesUnambiguous(t *testing.T) {
 		t.Fatalf("expected team/global to omit aliases key via omitempty, got %#v", rawTeamGlobal)
 	}
 }
+
+func TestOverviewAPI_RepoAliasesDoNotCollideWithOtherRepoIdentities(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		aFirst bool
+	}{
+		{name: "alias_owner_first", aFirst: true},
+		{name: "github_owner_first", aFirst: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			noGH := true
+			noWatch := true
+
+			makeRepo := func(dirName string) string {
+				dir := filepath.Join(tmp, dirName)
+				initOverviewTestGitRepo(t, dir)
+				return dir
+			}
+
+			repoA := config.RepoEntry{
+				Name:       "team/repo-a",
+				GitHubRepo: "team/repo-a",
+				Aliases:    []string{"org/b", "legacy-a"},
+				Path:       makeRepo("repo-a"),
+				DataDir:    filepath.Join(tmp, "data", "repo-a"),
+				Pinned:     true,
+			}
+			repoB := config.RepoEntry{
+				Name:       "team/repo-b",
+				GitHubRepo: "org/b",
+				Path:       makeRepo("repo-b"),
+				DataDir:    filepath.Join(tmp, "data", "repo-b"),
+				Pinned:     true,
+			}
+			repos := []config.RepoEntry{repoA, repoB}
+			if !tc.aFirst {
+				repos = []config.RepoEntry{repoB, repoA}
+			}
+
+			regPath := filepath.Join(tmp, "repos.toml")
+			reg := config.RegistryConfig{
+				DefaultRepo:    "team/repo-a",
+				ControlDBDir:   filepath.Join(tmp, "control-db"),
+				AllowRepoAdmin: true,
+				RepoIdleTTL:    "14d",
+				Defaults:       config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+				Repos:          repos,
+			}
+			if err := config.SaveRegistry(regPath, reg); err != nil {
+				t.Fatal(err)
+			}
+			resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = md.Close() }()
+
+			h := New(md)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/overview?fresh=1", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/overview status=%d body=%s", rec.Code, rec.Body.String())
+			}
+
+			var parsed overviewResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+				t.Fatalf("decode overviewResponse: %v", err)
+			}
+			byName := make(map[string]overviewRepoItem, len(parsed.ReposList))
+			for _, item := range parsed.ReposList {
+				byName[item.Name] = item
+			}
+
+			gotA, ok := byName["team/repo-a"]
+			if !ok {
+				t.Fatalf("missing team/repo-a in repos_list: %#v", byName)
+			}
+			gotB, ok := byName["team/repo-b"]
+			if !ok {
+				t.Fatalf("missing team/repo-b in repos_list: %#v", byName)
+			}
+			if gotB.GitHubRepo != "org/b" {
+				t.Fatalf("team/repo-b github_repo=%q, want org/b", gotB.GitHubRepo)
+			}
+			for _, a := range gotA.Aliases {
+				if strings.EqualFold(a, "org/b") {
+					t.Fatalf("team/repo-a must not export alias %q owned as github_repo by team/repo-b; aliases=%q", a, gotA.Aliases)
+				}
+			}
+			foundLegacyA := false
+			for _, a := range gotA.Aliases {
+				if a == "legacy-a" {
+					foundLegacyA = true
+					break
+				}
+			}
+			if !foundLegacyA {
+				t.Fatalf("expected team/repo-a to retain non-colliding alias legacy-a, got %q", gotA.Aliases)
+			}
+		})
+	}
+}

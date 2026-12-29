@@ -1829,6 +1829,205 @@ func messageMatchesQuery(rec MessageRecord, queryLower string) bool {
 		strings.Contains(strings.ToLower(rec.Priority), queryLower)
 }
 
+func messageNewer(a, b MessageRecord) bool {
+	if a.CreatedAt != b.CreatedAt {
+		return a.CreatedAt > b.CreatedAt
+	}
+	return a.ID > b.ID
+}
+
+func sortMessagesNewestFirst(msgs []MessageRecord) {
+	sort.Slice(msgs, func(i, j int) bool {
+		return messageNewer(msgs[i], msgs[j])
+	})
+}
+
+// listMessagesExpiredIndexedLocked serves unfiltered or post-filtered
+// IncludeExpired queries using the created_at secondary index without
+// retaining the full message archive in memory. Caller must hold s.mu.RLock().
+func (s *Service) listMessagesExpiredIndexedLocked(
+	ids [][]byte,
+	offset, limit int,
+	hasPostFilter bool,
+	matches func(MessageRecord) bool,
+) (MessageListPage, bool) {
+	if s.msgCol == nil {
+		return MessageListPage{}, false
+	}
+	if len(ids) == 0 {
+		return MessageListPage{
+			Messages: nil,
+			Total:    0,
+			Offset:   offset,
+			Limit:    limit,
+			HasMore:  false,
+		}, true
+	}
+
+	reader, err := doccodec.NewReader(s.msgCol)
+	if err != nil {
+		return MessageListPage{}, false
+	}
+	defer func() { _ = reader.Close() }()
+
+	var buf []byte
+	decodeAt := func(idx int) (MessageRecord, bool) {
+		raw, nextBuf, found, gErr := reader.GetIntoJSON(ids[idx], buf)
+		buf = nextBuf
+		if gErr != nil || !found || len(raw) == 0 {
+			return MessageRecord{}, false
+		}
+		var rec MessageRecord
+		if DecodeMessageRecord(raw, &rec) != nil {
+			return MessageRecord{}, false
+		}
+		return rec, true
+	}
+
+	// Fast path: truly unfiltered IncludeExpired paging decodes only the
+	// requested [offset, offset+limit) window plus any same-second boundary ties.
+	if !hasPostFilter {
+		n := len(ids)
+		if offset >= n {
+			return MessageListPage{
+				Messages: nil,
+				Total:    n,
+				Offset:   offset,
+				Limit:    limit,
+				HasMore:  false,
+			}, true
+		}
+		endRank := offset + limit
+		if endRank > n {
+			endRank = n
+		}
+		hi := n - 1 - offset
+		lo := n - endRank
+
+		if hiRec, ok := decodeAt(hi); ok {
+			hiTS := hiRec.CreatedAt
+			window := make([]MessageRecord, 0, (hi-lo+1)+4)
+			window = append(window, hiRec)
+
+			// Expand rightwards (newer-or-equal in ASC ids) to include all records
+			// tied at hiTS so (CreatedAt DESC, ID DESC) tie-breaking is exact.
+			expandedHi := hi
+			fastOK := true
+			for i := hi + 1; i < n; i++ {
+				rec, recOK := decodeAt(i)
+				if !recOK {
+					fastOK = false
+					break
+				}
+				if rec.CreatedAt != hiTS {
+					break
+				}
+				window = append(window, rec)
+				expandedHi = i
+			}
+
+			// Decode interior [lo .. hi-1] and expand leftwards across any loTS ties.
+			loTS := hiTS
+			if fastOK {
+				for i := hi - 1; i >= lo; i-- {
+					rec, recOK := decodeAt(i)
+					if !recOK {
+						fastOK = false
+						break
+					}
+					window = append(window, rec)
+					loTS = rec.CreatedAt
+				}
+			}
+			if fastOK {
+				for i := lo - 1; i >= 0; i-- {
+					rec, recOK := decodeAt(i)
+					if !recOK {
+						fastOK = false
+						break
+					}
+					if rec.CreatedAt != loTS {
+						break
+					}
+					window = append(window, rec)
+				}
+			}
+
+			if fastOK {
+				sortMessagesNewestFirst(window)
+				baseRank := n - 1 - expandedHi
+				start := offset - baseRank
+				end := start + limit
+				if end > len(window) {
+					end = len(window)
+				}
+				page := append([]MessageRecord(nil), window[start:end]...)
+				return MessageListPage{
+					Messages: page,
+					Total:    n,
+					Offset:   offset,
+					Limit:    limit,
+					HasMore:  offset+len(page) < n,
+				}, true
+			}
+		}
+		// If any index entry in the window was unreadable/corrupt, fall through to
+		// the streaming scan below so total and page remain exact.
+	}
+
+	// Filtered (or corrupt-entry fallback) streaming path: walk created_at DESC,
+	// buffering only a single same-second tie bucket and retaining only [offset, offset+limit).
+	var (
+		page       []MessageRecord
+		bucket     []MessageRecord
+		bucketTS   int64
+		haveBucket bool
+		total      int
+	)
+	flushBucket := func() {
+		if len(bucket) == 0 {
+			return
+		}
+		if len(bucket) > 1 {
+			sort.Slice(bucket, func(i, j int) bool {
+				return bucket[i].ID > bucket[j].ID
+			})
+		}
+		for _, m := range bucket {
+			if total >= offset && len(page) < limit {
+				page = append(page, m)
+			}
+			total++
+		}
+		bucket = bucket[:0]
+	}
+
+	for i := len(ids) - 1; i >= 0; i-- {
+		rec, ok := decodeAt(i)
+		if !ok {
+			continue
+		}
+		if !matches(rec) {
+			continue
+		}
+		if haveBucket && rec.CreatedAt != bucketTS {
+			flushBucket()
+		}
+		bucket = append(bucket, rec)
+		bucketTS = rec.CreatedAt
+		haveBucket = true
+	}
+	flushBucket()
+
+	return MessageListPage{
+		Messages: page,
+		Total:    total,
+		Offset:   offset,
+		Limit:    limit,
+		HasMore:  offset+len(page) < total,
+	}, true
+}
+
 // ListMessages returns recent messages across all agents for dashboard / owner inspection.
 func (s *Service) ListMessages(ctx context.Context, opts MessageListOptions) []MessageRecord {
 	return s.ListMessagesPage(ctx, opts).Messages
@@ -1869,6 +2068,57 @@ func (s *Service) ListMessagesPage(_ context.Context, opts MessageListOptions) M
 		return MessageListPage{}
 	}
 	nowUnix := s.now().Unix()
+
+	matches := func(rec MessageRecord) bool {
+		if opts.ExcludeSessionPinned && strings.TrimSpace(rec.ToSessionID) != "" {
+			return false
+		}
+		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
+			return false
+		}
+		if opts.SinceUnix > 0 && rec.CreatedAt < opts.SinceUnix {
+			return false
+		}
+		if agentLower != "" &&
+			strings.ToLower(strings.TrimSpace(rec.FromAgentID)) != agentLower &&
+			strings.ToLower(strings.TrimSpace(rec.ToAgentID)) != agentLower &&
+			!rec.Broadcast && strings.TrimSpace(rec.ToAgentID) != "*" {
+			return false
+		}
+		if senderLower != "" && strings.ToLower(strings.TrimSpace(rec.FromAgentID)) != senderLower {
+			return false
+		}
+		if participantLower != "" &&
+			strings.ToLower(strings.TrimSpace(rec.FromAgentID)) != participantLower &&
+			strings.ToLower(strings.TrimSpace(rec.ToAgentID)) != participantLower {
+			return false
+		}
+		if opts.BroadcastOnly && !rec.Broadcast && strings.TrimSpace(rec.ToAgentID) != "*" {
+			return false
+		}
+		if len(repoKeys) > 0 && !s.repoMatchesKeys(rec.Repo, repoKeys) {
+			return false
+		}
+		if taskLower != "" && strings.ToLower(rec.TaskRef) != taskLower {
+			return false
+		}
+		if threadLower != "" {
+			recThread := strings.ToLower(strings.TrimSpace(rec.ThreadID))
+			if recThread == "" {
+				recThread = strings.ToLower(strings.TrimSpace(rec.ID))
+			}
+			if recThread != threadLower {
+				return false
+			}
+		}
+		if prioLower != "" && strings.ToLower(rec.Priority) != prioLower {
+			return false
+		}
+		if queryLower != "" && !messageMatchesQuery(rec, queryLower) {
+			return false
+		}
+		return true
+	}
 
 	// Build candidate ID sets using normalized TreeDB secondary indexes (intersection).
 	var idSets [][][]byte
@@ -1942,6 +2192,91 @@ func (s *Service) ListMessagesPage(_ context.Context, opts MessageListOptions) M
 		}
 	}
 
+	// Bounded-memory path for IncludeExpired without narrowing indexes:
+	// use the created_at secondary index directly (O(limit) decode when unfiltered,
+	// O(limit) retained memory when post-filtered) and never materialize the full archive.
+	if len(idSets) == 0 && opts.IncludeExpired && !(opts.PreserveRoot && threadLower != "") {
+		hasPostFilter := opts.ExcludeSessionPinned ||
+			opts.SinceUnix > 0 ||
+			agentLower != "" ||
+			senderLower != "" ||
+			participantLower != "" ||
+			opts.BroadcastOnly ||
+			len(repoKeys) > 0 ||
+			taskLower != "" ||
+			threadLower != "" ||
+			prioLower != "" ||
+			queryLower != ""
+		if !s.readOnly || collectionHasIndex(s.msgCol, "created_at") {
+			if ids, _, err := s.msgCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+				Lower: collections.IndexRangeBound{Unbounded: true},
+				Upper: collections.IndexRangeBound{Unbounded: true},
+			}); err == nil {
+				s.stats.recordIndexed(ColAgentMessages, "created_at")
+				if page, ok := s.listMessagesExpiredIndexedLocked(ids, offset, limit, hasPostFilter, matches); ok {
+					s.mu.RUnlock()
+					return page
+				}
+			}
+		}
+		// Fallback when created_at index is unavailable: filter inline during scan
+		// and retain at most offset+limit newest matches.
+		s.stats.recordFullScan()
+		keepCap := offset + limit
+		var kept []MessageRecord
+		total := 0
+		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
+			var rec MessageRecord
+			if DecodeMessageRecord(doc, &rec) != nil || !matches(rec) {
+				return nil
+			}
+			total++
+			if keepCap <= 0 {
+				return nil
+			}
+			if len(kept) < keepCap {
+				kept = append(kept, rec)
+				if len(kept) == keepCap {
+					sortMessagesNewestFirst(kept)
+				}
+				return nil
+			}
+			if messageNewer(rec, kept[len(kept)-1]) {
+				idx := sort.Search(len(kept), func(i int) bool {
+					return messageNewer(rec, kept[i])
+				})
+				copy(kept[idx+1:], kept[idx:len(kept)-1])
+				kept[idx] = rec
+			}
+			return nil
+		})
+		s.mu.RUnlock()
+		if len(kept) < keepCap {
+			sortMessagesNewestFirst(kept)
+		}
+		if offset >= total || offset >= len(kept) {
+			return MessageListPage{
+				Messages: nil,
+				Total:    total,
+				Offset:   offset,
+				Limit:    limit,
+				HasMore:  false,
+			}
+		}
+		end := offset + limit
+		if end > len(kept) {
+			end = len(kept)
+		}
+		page := kept[offset:end]
+		return MessageListPage{
+			Messages: page,
+			Total:    total,
+			Offset:   offset,
+			Limit:    limit,
+			HasMore:  offset+len(page) < total,
+		}
+	}
+
 	var candidates []MessageRecord
 	if len(idSets) > 0 {
 		s.stats.recordIndexed(ColAgentMessages, usedIdx...)
@@ -1958,19 +2293,19 @@ func (s *Service) ListMessagesPage(_ context.Context, opts MessageListOptions) M
 			s.stats.recordFullScan()
 			_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
 				var rec MessageRecord
-				if DecodeMessageRecord(doc, &rec) == nil {
+				if DecodeMessageRecord(doc, &rec) == nil && matches(rec) {
 					candidates = append(candidates, rec)
 				}
 				return nil
 			})
 		}
 	} else {
-		// IncludeExpired with no narrowing index (SinceUnix == 0 or created_at unavailable):
-		// scan all docs so messages older than MaxMessageTTLSec remain searchable.
+		// IncludeExpired with PreserveRoot && threadLower != "" on a read-only DB
+		// lacking thread_lower: filter inline so only matching thread docs are retained.
 		s.stats.recordFullScan()
 		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
 			var rec MessageRecord
-			if DecodeMessageRecord(doc, &rec) == nil {
+			if DecodeMessageRecord(doc, &rec) == nil && matches(rec) {
 				candidates = append(candidates, rec)
 			}
 			return nil
@@ -1980,61 +2315,12 @@ func (s *Service) ListMessagesPage(_ context.Context, opts MessageListOptions) M
 
 	var out []MessageRecord
 	for _, rec := range candidates {
-		if opts.ExcludeSessionPinned && strings.TrimSpace(rec.ToSessionID) != "" {
-			continue
-		}
-		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
-			continue
-		}
-		if opts.SinceUnix > 0 && rec.CreatedAt < opts.SinceUnix {
-			continue
-		}
-		if agentLower != "" &&
-			strings.ToLower(strings.TrimSpace(rec.FromAgentID)) != agentLower &&
-			strings.ToLower(strings.TrimSpace(rec.ToAgentID)) != agentLower &&
-			!rec.Broadcast && strings.TrimSpace(rec.ToAgentID) != "*" {
-			continue
-		}
-		if senderLower != "" && strings.ToLower(strings.TrimSpace(rec.FromAgentID)) != senderLower {
-			continue
-		}
-		if participantLower != "" &&
-			strings.ToLower(strings.TrimSpace(rec.FromAgentID)) != participantLower &&
-			strings.ToLower(strings.TrimSpace(rec.ToAgentID)) != participantLower {
-			continue
-		}
-		if opts.BroadcastOnly && !rec.Broadcast && strings.TrimSpace(rec.ToAgentID) != "*" {
-			continue
-		}
-		if len(repoKeys) > 0 && !s.repoMatchesKeys(rec.Repo, repoKeys) {
-			continue
-		}
-		if taskLower != "" && strings.ToLower(rec.TaskRef) != taskLower {
-			continue
-		}
-		if threadLower != "" {
-			recThread := strings.ToLower(strings.TrimSpace(rec.ThreadID))
-			if recThread == "" {
-				recThread = strings.ToLower(strings.TrimSpace(rec.ID))
-			}
-			if recThread != threadLower {
-				continue
-			}
-		}
-		if prioLower != "" && strings.ToLower(rec.Priority) != prioLower {
-			continue
-		}
-		if queryLower != "" && !messageMatchesQuery(rec, queryLower) {
+		if !matches(rec) {
 			continue
 		}
 		out = append(out, rec)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].CreatedAt != out[j].CreatedAt {
-			return out[i].CreatedAt > out[j].CreatedAt
-		}
-		return out[i].ID > out[j].ID
-	})
+	sortMessagesNewestFirst(out)
 	if opts.PreserveRoot && threadLower != "" {
 		for i := 1; i < len(out); i++ {
 			if strings.ToLower(strings.TrimSpace(out[i].ID)) == threadLower {
