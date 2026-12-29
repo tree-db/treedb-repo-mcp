@@ -170,6 +170,10 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if q.Has("model") && modelFilter == "" {
+		if q.Has("empty_model") && !emptyModel {
+			writeAutoReviewError(w, http.StatusBadRequest, "invalid model filter: blank model conflicts with empty_model=false")
+			return
+		}
 		emptyModel = true
 	}
 	if modelFilter != "" && emptyModel {

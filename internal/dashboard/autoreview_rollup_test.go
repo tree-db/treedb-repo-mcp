@@ -446,8 +446,8 @@ func TestDashboardAutoReviewsRollupsOnlyHonorsPRSHAStatusFilters(t *testing.T) {
 		t.Fatalf("ordinary list counts must stay independent of status filter: %+v", normal.Counts)
 	}
 
-	// Malformed, explicitly empty, whitespace-only, or duplicate boolean query params must fail closed
-	// with HTTP 400 rather than silently defaulting to false.
+	// Malformed, explicitly empty, whitespace-only, duplicate, or contradictory boolean/model query
+	// params must fail closed with HTTP 400 rather than silently defaulting or overriding.
 	for _, rawQuery := range []string{
 		"repo=tree-db/alpha&empty_model=%ZZ",
 		"repo=tree-db/alpha&rollups_only=%ZZ",
@@ -458,6 +458,9 @@ func TestDashboardAutoReviewsRollupsOnlyHonorsPRSHAStatusFilters(t *testing.T) {
 		"rollups_only=%20",
 		"empty_model=1&empty_model=0",
 		"rollups_only=true&rollups_only=false",
+		"model=&empty_model=0",
+		"model=&empty_model=false",
+		"model=gpt-6.2-sol&empty_model=1",
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/api/auto-reviews", nil)
 		req.URL.RawQuery = rawQuery
@@ -479,8 +482,10 @@ func TestDashboardAutoReviewsRollupsOnlyHonorsPRSHAStatusFilters(t *testing.T) {
 		}
 	}
 
-	// Explicit blank model= still filters empty models (0 matches here since seeded records have non-empty models).
-	if r := get("/api/auto-reviews?model="); r.Total != 0 || len(r.Items) != 0 {
-		t.Fatalf("GET /api/auto-reviews?model= unexpected: %+v", r)
+	// Bare model= and model=&empty_model=1 still filter empty models (0 matches here since seeded records have non-empty models).
+	for _, p := range []string{"/api/auto-reviews?model=", "/api/auto-reviews?model=&empty_model=1"} {
+		if r := get(p); r.Total != 0 || len(r.Items) != 0 {
+			t.Fatalf("GET %s unexpected: %+v", p, r)
+		}
 	}
 }
