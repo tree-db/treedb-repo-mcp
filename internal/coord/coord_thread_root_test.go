@@ -90,11 +90,14 @@ func TestListMessagesThreadIDPreservesRootWhenCapped(t *testing.T) {
 	}
 
 	// Default PreserveRoot=false preserves strict newest-first slicing (root displaced past 200).
-	defaultPage := svc.ListMessagesPage(ctx, MessageListOptions{
+	defaultPage, err := svc.ListMessagesPage(ctx, MessageListOptions{
 		ThreadID:       root.ID,
 		IncludeExpired: true,
 		Limit:          200,
 	})
+	if err != nil {
+		t.Fatalf("ListMessagesPage default: %v", err)
+	}
 	if len(defaultPage.Messages) != 200 || defaultPage.Total != 206 || defaultPage.Offset != 0 || defaultPage.Limit != 200 || !defaultPage.HasMore {
 		t.Fatalf("unexpected default capped page: len=%d total=%d offset=%d limit=%d hasMore=%v",
 			len(defaultPage.Messages), defaultPage.Total, defaultPage.Offset, defaultPage.Limit, defaultPage.HasMore)
@@ -109,12 +112,15 @@ func TestListMessagesThreadIDPreservesRootWhenCapped(t *testing.T) {
 		t.Fatalf("expected ListMessages default PreserveRoot=false to displace root %s", root.ID)
 	}
 	// Page 2 naturally returns the remaining 6 messages including the root at the end.
-	page2 := svc.ListMessagesPage(ctx, MessageListOptions{
+	page2, err := svc.ListMessagesPage(ctx, MessageListOptions{
 		ThreadID:       root.ID,
 		IncludeExpired: true,
 		Offset:         200,
 		Limit:          200,
 	})
+	if err != nil {
+		t.Fatalf("ListMessagesPage page2: %v", err)
+	}
 	if len(page2.Messages) != 6 || page2.Total != 206 || page2.Offset != 200 || page2.Limit != 200 || page2.HasMore {
 		t.Fatalf("unexpected page2: len=%d total=%d offset=%d limit=%d hasMore=%v",
 			len(page2.Messages), page2.Total, page2.Offset, page2.Limit, page2.HasMore)
@@ -125,12 +131,15 @@ func TestListMessagesThreadIDPreservesRootWhenCapped(t *testing.T) {
 
 	// Opt-in PreserveRoot=true with Offset=0 promotes the root to index 0 and keeps
 	// multi-page traversal lossless (no dropped replies and no duplicated root).
-	preserved := svc.ListMessagesPage(ctx, MessageListOptions{
+	preserved, err := svc.ListMessagesPage(ctx, MessageListOptions{
 		ThreadID:       root.ID,
 		IncludeExpired: true,
 		PreserveRoot:   true,
 		Limit:          200,
 	})
+	if err != nil {
+		t.Fatalf("ListMessagesPage preserved: %v", err)
+	}
 	if len(preserved.Messages) != 200 || preserved.Total != 206 || preserved.Offset != 0 || preserved.Limit != 200 || !preserved.HasMore {
 		t.Fatalf("unexpected preserved page: len=%d total=%d offset=%d limit=%d hasMore=%v",
 			len(preserved.Messages), preserved.Total, preserved.Offset, preserved.Limit, preserved.HasMore)
@@ -139,13 +148,16 @@ func TestListMessagesThreadIDPreservesRootWhenCapped(t *testing.T) {
 		t.Fatalf("expected root %s at index 0 when PreserveRoot=true, got id=%s subject=%q",
 			root.ID, preserved.Messages[0].ID, preserved.Messages[0].Subject)
 	}
-	preservedPage2 := svc.ListMessagesPage(ctx, MessageListOptions{
+	preservedPage2, err := svc.ListMessagesPage(ctx, MessageListOptions{
 		ThreadID:       root.ID,
 		IncludeExpired: true,
 		PreserveRoot:   true,
 		Offset:         200,
 		Limit:          200,
 	})
+	if err != nil {
+		t.Fatalf("ListMessagesPage preservedPage2: %v", err)
+	}
 	if len(preservedPage2.Messages) != 6 || preservedPage2.Total != 206 || preservedPage2.Offset != 200 || preservedPage2.Limit != 200 || preservedPage2.HasMore {
 		t.Fatalf("unexpected preserved page2: len=%d total=%d offset=%d limit=%d hasMore=%v",
 			len(preservedPage2.Messages), preservedPage2.Total, preservedPage2.Offset, preservedPage2.Limit, preservedPage2.HasMore)
@@ -165,13 +177,16 @@ func TestListMessagesThreadIDPreservesRootWhenCapped(t *testing.T) {
 	}
 
 	// PreserveRoot=true with Offset>0 must NOT duplicate or swap the root into the offset slice.
-	offsetPage := svc.ListMessagesPage(ctx, MessageListOptions{
+	offsetPage, err := svc.ListMessagesPage(ctx, MessageListOptions{
 		ThreadID:       root.ID,
 		IncludeExpired: true,
 		PreserveRoot:   true,
 		Offset:         5,
 		Limit:          50,
 	})
+	if err != nil {
+		t.Fatalf("ListMessagesPage offsetPage: %v", err)
+	}
 	if len(offsetPage.Messages) != 50 || offsetPage.Total != 206 || offsetPage.Offset != 5 || offsetPage.Limit != 50 || !offsetPage.HasMore {
 		t.Fatalf("unexpected offset page: len=%d total=%d offset=%d limit=%d hasMore=%v",
 			len(offsetPage.Messages), offsetPage.Total, offsetPage.Offset, offsetPage.Limit, offsetPage.HasMore)
@@ -211,12 +226,15 @@ func TestListMessagesPage_PreserveRootLosslessSmallPagination(t *testing.T) {
 
 	// With sorted [reply2, reply1, reply0, root] and limit=2, PreserveRoot=true
 	// promotes root to index 0 -> [root, reply2], [reply1, reply0] (zero drops, zero dups).
-	p0 := svc.ListMessagesPage(ctx, MessageListOptions{
+	p0, err := svc.ListMessagesPage(ctx, MessageListOptions{
 		ThreadID:     root.ID,
 		PreserveRoot: true,
 		Offset:       0,
 		Limit:        2,
 	})
+	if err != nil {
+		t.Fatalf("ListMessagesPage p0: %v", err)
+	}
 	if len(p0.Messages) != 2 || p0.Total != 4 || p0.Offset != 0 || p0.Limit != 2 || !p0.HasMore {
 		t.Fatalf("page 0 = %+v", p0)
 	}
@@ -224,12 +242,15 @@ func TestListMessagesPage_PreserveRootLosslessSmallPagination(t *testing.T) {
 		t.Fatalf("page 0 IDs = [%s, %s], want [%s, %s]", p0.Messages[0].ID, p0.Messages[1].ID, root.ID, replies[2].ID)
 	}
 
-	p1 := svc.ListMessagesPage(ctx, MessageListOptions{
+	p1, err := svc.ListMessagesPage(ctx, MessageListOptions{
 		ThreadID:     root.ID,
 		PreserveRoot: true,
 		Offset:       2,
 		Limit:        2,
 	})
+	if err != nil {
+		t.Fatalf("ListMessagesPage p1: %v", err)
+	}
 	if len(p1.Messages) != 2 || p1.Total != 4 || p1.Offset != 2 || p1.Limit != 2 || p1.HasMore {
 		t.Fatalf("page 1 = %+v", p1)
 	}

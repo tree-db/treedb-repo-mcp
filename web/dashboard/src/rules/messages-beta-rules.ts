@@ -208,18 +208,57 @@ export function buildRepoResolver(overview: any): (raw: string) => string {
   const aliases = new Map<string, string>();
   const reposList = overview?.repos_list;
   if (Array.isArray(reposList)) {
+    const rows: Array<{ canonical: string; name: string; gh: string; hasAliases: boolean; aliasKeys: string[] }> = [];
     for (const r of reposList) {
       if (!r || typeof r !== 'object') continue;
-      const canonical = String(r.github_repo || r.name || '').trim().toLowerCase();
-      if (!canonical) continue;
-      aliases.set(canonical, canonical);
       const name = String(r.name || '').trim().toLowerCase();
-      if (name) aliases.set(name, canonical);
-      if (Array.isArray(r.aliases)) {
+      const gh = String(r.github_repo || '').trim().toLowerCase();
+      const canonical = name || gh;
+      if (!canonical) continue;
+      const hasAliases = Array.isArray(r.aliases);
+      const aliasKeys: string[] = [];
+      if (hasAliases) {
         for (const a of r.aliases) {
           const k = String(a || '').trim().toLowerCase();
-          if (k) aliases.set(k, canonical);
+          if (k) aliasKeys.push(k);
         }
+      }
+      rows.push({ canonical, name, gh, hasAliases, aliasKeys });
+    }
+
+    // Pass 1: mounted primary names take top precedence (matching daemon tier 1).
+    for (const row of rows) {
+      if (row.name) aliases.set(row.name, row.canonical);
+    }
+
+    // Pass 2: daemon-resolved lookup keys (aliases, owned github_repo, unambiguous suffixes).
+    const aliasOwners = new Map<string, string>();
+    for (const row of rows) {
+      if (!row.hasAliases) continue;
+      for (const k of row.aliasKeys) {
+        if (aliases.has(k)) continue;
+        const prev = aliasOwners.get(k);
+        if (prev === undefined) aliasOwners.set(k, row.canonical);
+        else if (prev !== row.canonical) aliasOwners.set(k, '*');
+      }
+    }
+    for (const [k, owner] of aliasOwners.entries()) {
+      if (owner !== '*') aliases.set(k, owner);
+    }
+
+    // Pass 3: legacy/mock rows omitting r.aliases may fall back to unambiguous github_repo.
+    const ghOwners = new Map<string, string>();
+    for (const row of rows) {
+      if (!row.gh) continue;
+      const prev = ghOwners.get(row.gh);
+      if (prev === undefined) ghOwners.set(row.gh, row.canonical);
+      else if (prev !== row.canonical) ghOwners.set(row.gh, '*');
+    }
+    for (const row of rows) {
+      if (row.hasAliases || !row.gh) continue;
+      if (aliases.has(row.gh)) continue;
+      if (ghOwners.get(row.gh) === row.canonical) {
+        aliases.set(row.gh, row.canonical);
       }
     }
   }

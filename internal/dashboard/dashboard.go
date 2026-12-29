@@ -3029,7 +3029,7 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		// that omit preserve_root; callers may still pass preserve_root=false.
 		preserveRoot = true
 	}
-	page := coordSvc.ListMessagesPage(r.Context(), coord.MessageListOptions{
+	page, err := coordSvc.ListMessagesPage(r.Context(), coord.MessageListOptions{
 		AgentID:        agentID,
 		Sender:         strings.TrimSpace(q.Get("sender")),
 		Participant:    strings.TrimSpace(q.Get("participant")),
@@ -3045,6 +3045,17 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		Offset:         offset,
 		Limit:          limit,
 	})
+	if err != nil {
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			writeJSON(w, http.StatusGatewayTimeout, map[string]string{"error": err.Error()})
+		case errors.Is(err, context.Canceled):
+			writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		return
+	}
 	msgs := page.Messages
 	if msgs == nil {
 		msgs = []coord.MessageRecord{}

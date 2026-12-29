@@ -1181,13 +1181,14 @@ func TestOverviewAPI_RepoAliasesUnambiguous(t *testing.T) {
 		byName[item.Name] = item
 	}
 
-	// tree-db/alpha: keeps unambiguous short suffixes and configured aliases,
-	// omits exact case-insensitive duplicates of Name / GitHubRepo, "global", and colliding "shared-alias".
+	// tree-db/alpha: keeps daemon-resolved lookup keys (unambiguous short suffixes,
+	// configured aliases, and daemon-owned github_repo), omitting Name itself,
+	// "global", and colliding "shared-alias".
 	alpha, ok := byName["tree-db/alpha"]
 	if !ok {
 		t.Fatalf("expected tree-db/alpha in overview repos_list, got keys: %#v", byName)
 	}
-	wantAlpha := []string{"alpha", "snissn/alpha-legacy", "alpha-legacy", "alpha-gh"}
+	wantAlpha := []string{"alpha", "snissn/alpha-legacy", "alpha-legacy", "tree-db/alpha-gh", "alpha-gh"}
 	if strings.Join(alpha.Aliases, ",") != strings.Join(wantAlpha, ",") {
 		t.Fatalf("tree-db/alpha aliases = %q, want %q", alpha.Aliases, wantAlpha)
 	}
@@ -1209,7 +1210,7 @@ func TestOverviewAPI_RepoAliasesUnambiguous(t *testing.T) {
 		t.Fatalf("org-b/shared aliases = %q, want [unique-b]", sharedB.Aliases)
 	}
 
-	// team/global: "global" suffix is excluded, leaving no distinct aliases -> omitted from JSON.
+	// team/global: "global" suffix is excluded, leaving an explicit empty JSON array [].
 	teamGlobal, ok := byName["team/global"]
 	if !ok {
 		t.Fatalf("expected team/global in overview repos_list, got keys: %#v", byName)
@@ -1221,18 +1222,22 @@ func TestOverviewAPI_RepoAliasesUnambiguous(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected team/global in raw overview repos_list, got keys: %#v", rawByName)
 	}
-	if _, hasAliasesKey := rawTeamGlobal["aliases"]; hasAliasesKey {
-		t.Fatalf("expected team/global to omit aliases key via omitempty, got %#v", rawTeamGlobal)
+	rawAliases, ok := rawTeamGlobal["aliases"].([]any)
+	if !ok || len(rawAliases) != 0 {
+		t.Fatalf("expected team/global to emit empty JSON array aliases: [], got %#v", rawTeamGlobal["aliases"])
 	}
 }
 
 func TestOverviewAPI_RepoAliasesDoNotCollideWithOtherRepoIdentities(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		aFirst bool
+		name              string
+		aFirst            bool
+		clearRepoBAliases bool
 	}{
-		{name: "alias_owner_first", aFirst: true},
-		{name: "github_owner_first", aFirst: false},
+		{name: "alias_beats_github_repo_a_first", aFirst: true, clearRepoBAliases: true},
+		{name: "alias_beats_github_repo_b_first", aFirst: false, clearRepoBAliases: true},
+		{name: "resolved_config_ambiguous_a_first", aFirst: true, clearRepoBAliases: false},
+		{name: "resolved_config_ambiguous_b_first", aFirst: false, clearRepoBAliases: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tmp := t.TempDir()
@@ -1281,6 +1286,16 @@ func TestOverviewAPI_RepoAliasesDoNotCollideWithOtherRepoIdentities(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
+			if tc.clearRepoBAliases {
+				// Simulate a mounted repo whose GitHubRepo ("org/b") is not
+				// duplicated into its explicit Aliases list so tier-2 alias
+				// precedence on team/repo-a beats tier-3 github_repo on team/repo-b.
+				for i := range resolved {
+					if resolved[i].Name == "team/repo-b" {
+						resolved[i].Aliases = nil
+					}
+				}
+			}
 			md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{})
 			if err != nil {
 				t.Fatal(err)
@@ -1314,20 +1329,38 @@ func TestOverviewAPI_RepoAliasesDoNotCollideWithOtherRepoIdentities(t *testing.T
 			if gotB.GitHubRepo != "org/b" {
 				t.Fatalf("team/repo-b github_repo=%q, want org/b", gotB.GitHubRepo)
 			}
-			for _, a := range gotA.Aliases {
-				if strings.EqualFold(a, "org/b") {
-					t.Fatalf("team/repo-a must not export alias %q owned as github_repo by team/repo-b; aliases=%q", a, gotA.Aliases)
+			hasAlias := func(list []string, target string) bool {
+				for _, a := range list {
+					if strings.EqualFold(a, target) {
+						return true
+					}
 				}
+				return false
 			}
-			foundLegacyA := false
-			for _, a := range gotA.Aliases {
-				if a == "legacy-a" {
-					foundLegacyA = true
-					break
-				}
-			}
-			if !foundLegacyA {
+			if !hasAlias(gotA.Aliases, "legacy-a") {
 				t.Fatalf("expected team/repo-a to retain non-colliding alias legacy-a, got %q", gotA.Aliases)
+			}
+			if hasAlias(gotB.Aliases, "org/b") {
+				t.Fatalf("team/repo-b must NOT export org/b in aliases; aliases=%q", gotB.Aliases)
+			}
+			if tc.clearRepoBAliases {
+				// Daemon routes explicit alias "org/b" to team/repo-a (tier 2 before tier 3 github_repo),
+				// so overview aliases must match daemon ownership in BOTH row orders.
+				if canon := md.CanonicalRepoName("org/b"); canon != "team/repo-a" {
+					t.Fatalf("daemon CanonicalRepoName(org/b) = %q, want team/repo-a", canon)
+				}
+				if !hasAlias(gotA.Aliases, "org/b") {
+					t.Fatalf("expected team/repo-a to export daemon-owned alias org/b, got %q", gotA.Aliases)
+				}
+			} else {
+				// ResolveRepoConfigs adds repoB's github_repo ("org/b") to repoB's alias list,
+				// making "org/b" ambiguous across both repos; neither may export it in aliases.
+				if canon := md.CanonicalRepoName("org/b"); canon != "org/b" {
+					t.Fatalf("daemon CanonicalRepoName(org/b) = %q, want org/b (ambiguous)", canon)
+				}
+				if hasAlias(gotA.Aliases, "org/b") {
+					t.Fatalf("ambiguous org/b must NOT be exported in team/repo-a aliases; aliases=%q", gotA.Aliases)
+				}
 			}
 		})
 	}

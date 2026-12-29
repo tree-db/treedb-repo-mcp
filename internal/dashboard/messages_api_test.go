@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
 
 type testMessagesListResponse struct {
@@ -372,5 +375,47 @@ func TestMessagesAPI_PreserveRootOptInAndInboxBranchUntouched(t *testing.T) {
 	}
 	if !strings.Contains(recInbox.Body.String(), root.ID) {
 		t.Fatalf("expected inbox=true to include root message %s, body=%s", root.ID, recInbox.Body.String())
+	}
+}
+
+func TestMessagesAPI_ContextCancellationAndStorageErrors(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	// 1. Canceled request context -> HTTP 408 Request Timeout (never 200).
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	recCanceled := httptest.NewRecorder()
+	h.ServeHTTP(recCanceled, httptest.NewRequest(http.MethodGet, "/api/messages?include_expired=true", nil).WithContext(canceledCtx))
+	if recCanceled.Code != http.StatusRequestTimeout {
+		t.Fatalf("canceled GET /api/messages status=%d body=%s, want 408", recCanceled.Code, recCanceled.Body.String())
+	}
+
+	// 2. Deadline-exceeded request context -> HTTP 504 Gateway Timeout (never 200).
+	deadlineCtx, expireCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expireCancel()
+	recDeadline := httptest.NewRecorder()
+	h.ServeHTTP(recDeadline, httptest.NewRequest(http.MethodGet, "/api/messages?include_expired=true", nil).WithContext(deadlineCtx))
+	if recDeadline.Code != http.StatusGatewayTimeout {
+		t.Fatalf("deadline GET /api/messages status=%d body=%s, want 504", recDeadline.Code, recDeadline.Body.String())
+	}
+
+	// 3. Storage failure on closed underlying store while coordSvc remains open -> HTTP 500 (never 200).
+	st, err := store.Open(config.Config{DataDir: filepath.Join(t.TempDir(), "mem")}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	hErr := NewStandalone(nil, coordSvc)
+	// Close underlying store directly to induce a storage error during ListMessagesPage.
+	_ = st.Close()
+	recErr := httptest.NewRecorder()
+	hErr.ServeHTTP(recErr, httptest.NewRequest(http.MethodGet, "/api/messages?include_expired=true", nil))
+	if recErr.Code != http.StatusInternalServerError {
+		t.Fatalf("storage-error GET /api/messages status=%d body=%s, want 500", recErr.Code, recErr.Body.String())
 	}
 }

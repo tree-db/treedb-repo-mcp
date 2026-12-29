@@ -2,6 +2,7 @@ package coord
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -672,18 +673,27 @@ func TestMessageCursorAtBoundary(t *testing.T) {
 	}
 }
 
+func mustListMessagesPage(t *testing.T, svc *Service, ctx context.Context, opts MessageListOptions) MessageListPage {
+	t.Helper()
+	pg, err := svc.ListMessagesPage(ctx, opts)
+	if err != nil {
+		t.Fatalf("ListMessagesPage(%+v): %v", opts, err)
+	}
+	return pg
+}
+
 func TestListMessagesPage_NilAndClosedReturnZeroPage(t *testing.T) {
 	ctx := context.Background()
 	var nilSvc *Service
-	if got := nilSvc.ListMessagesPage(ctx, MessageListOptions{Limit: 10, Offset: 2}); got.Messages != nil || got.Total != 0 || got.Offset != 0 || got.Limit != 0 || got.HasMore {
-		t.Fatalf("nil ListMessagesPage = %+v, want zero page", got)
+	if got, err := nilSvc.ListMessagesPage(ctx, MessageListOptions{Limit: 10, Offset: 2}); err != nil || got.Messages != nil || got.Total != 0 || got.Offset != 0 || got.Limit != 0 || got.HasMore {
+		t.Fatalf("nil ListMessagesPage = (%+v, %v), want zero page, nil", got, err)
 	}
 
 	svc, cleanup := openTestCoord(t)
 	defer cleanup()
 	svc.Close()
-	if got := svc.ListMessagesPage(ctx, MessageListOptions{Limit: 10, Offset: 2}); got.Messages != nil || got.Total != 0 || got.Offset != 0 || got.Limit != 0 || got.HasMore {
-		t.Fatalf("closed ListMessagesPage = %+v, want zero page", got)
+	if got, err := svc.ListMessagesPage(ctx, MessageListOptions{Limit: 10, Offset: 2}); err != nil || got.Messages != nil || got.Total != 0 || got.Offset != 0 || got.Limit != 0 || got.HasMore {
+		t.Fatalf("closed ListMessagesPage = (%+v, %v), want zero page, nil", got, err)
 	}
 }
 
@@ -767,7 +777,7 @@ func TestListMessagesPage_FiltersAndPagination(t *testing.T) {
 	}
 
 	// Sender filter (case-insensitive exact from_agent_id).
-	bySender := svc.ListMessagesPage(ctx, MessageListOptions{Sender: "aLiCe", Limit: 20})
+	bySender := mustListMessagesPage(t, svc, ctx, MessageListOptions{Sender: "aLiCe", Limit: 20})
 	if bySender.Total != 2 || len(bySender.Messages) != 2 {
 		t.Fatalf("Sender=aLiCe got total=%d len=%d", bySender.Total, len(bySender.Messages))
 	}
@@ -776,7 +786,7 @@ func TestListMessagesPage_FiltersAndPagination(t *testing.T) {
 	}
 
 	// Participant filter (from == p || to == p): excludes unrelated broadcasts (mCarolBcast, legacyRec).
-	byParticipant := svc.ListMessagesPage(ctx, MessageListOptions{Participant: "bOb", Limit: 20})
+	byParticipant := mustListMessagesPage(t, svc, ctx, MessageListOptions{Participant: "bOb", Limit: 20})
 	if byParticipant.Total != 2 || len(byParticipant.Messages) != 2 {
 		t.Fatalf("Participant=bOb got total=%d len=%d msgs=%+v", byParticipant.Total, len(byParticipant.Messages), byParticipant.Messages)
 	}
@@ -785,7 +795,7 @@ func TestListMessagesPage_FiltersAndPagination(t *testing.T) {
 	}
 
 	// BroadcastOnly matches both Broadcast=true and legacy ToAgentID="*".
-	bcasts := svc.ListMessagesPage(ctx, MessageListOptions{BroadcastOnly: true, Limit: 20})
+	bcasts := mustListMessagesPage(t, svc, ctx, MessageListOptions{BroadcastOnly: true, Limit: 20})
 	if bcasts.Total != 2 || len(bcasts.Messages) != 2 {
 		t.Fatalf("BroadcastOnly got total=%d len=%d", bcasts.Total, len(bcasts.Messages))
 	}
@@ -795,22 +805,22 @@ func TestListMessagesPage_FiltersAndPagination(t *testing.T) {
 
 	// Logical AND combinations:
 	// Sender + Participant -> only Alice->Bob.
-	andSP := svc.ListMessagesPage(ctx, MessageListOptions{Sender: "alice", Participant: "bob", Limit: 20})
+	andSP := mustListMessagesPage(t, svc, ctx, MessageListOptions{Sender: "alice", Participant: "bob", Limit: 20})
 	if andSP.Total != 1 || len(andSP.Messages) != 1 || andSP.Messages[0].ID != mAliceBob.ID {
 		t.Fatalf("Sender+Participant got %+v, want [%s]", andSP, mAliceBob.ID)
 	}
 	// Sender + BroadcastOnly -> only Alice's legacy broadcast.
-	andSB := svc.ListMessagesPage(ctx, MessageListOptions{Sender: "alice", BroadcastOnly: true, Limit: 20})
+	andSB := mustListMessagesPage(t, svc, ctx, MessageListOptions{Sender: "alice", BroadcastOnly: true, Limit: 20})
 	if andSB.Total != 1 || len(andSB.Messages) != 1 || andSB.Messages[0].ID != legacyRec.ID {
 		t.Fatalf("Sender+BroadcastOnly got %+v, want [%s]", andSB, legacyRec.ID)
 	}
 	// Participant + BroadcastOnly -> Carol's broadcast (Carol is sender).
-	andPB := svc.ListMessagesPage(ctx, MessageListOptions{Participant: "carol", BroadcastOnly: true, Limit: 20})
+	andPB := mustListMessagesPage(t, svc, ctx, MessageListOptions{Participant: "carol", BroadcastOnly: true, Limit: 20})
 	if andPB.Total != 1 || len(andPB.Messages) != 1 || andPB.Messages[0].ID != mCarolBcast.ID {
 		t.Fatalf("Participant+BroadcastOnly got %+v, want [%s]", andPB, mCarolBcast.ID)
 	}
 	// BroadcastOnly + Repo -> only tree-db/beta broadcast.
-	andBR := svc.ListMessagesPage(ctx, MessageListOptions{BroadcastOnly: true, Repo: "tree-db/beta", Limit: 20})
+	andBR := mustListMessagesPage(t, svc, ctx, MessageListOptions{BroadcastOnly: true, Repo: "tree-db/beta", Limit: 20})
 	if andBR.Total != 1 || len(andBR.Messages) != 1 || andBR.Messages[0].ID != mCarolBcast.ID {
 		t.Fatalf("BroadcastOnly+Repo got %+v, want [%s]", andBR, mCarolBcast.ID)
 	}
@@ -831,7 +841,7 @@ func TestListMessagesPage_FiltersAndPagination(t *testing.T) {
 		{"thread_id", "thread-ab", mAliceBob.ID},
 		{"priority", "urgent", mCarolBcast.ID},
 	} {
-		res := svc.ListMessagesPage(ctx, MessageListOptions{Query: tc.query, Limit: 20})
+		res := mustListMessagesPage(t, svc, ctx, MessageListOptions{Query: tc.query, Limit: 20})
 		found := false
 		for _, m := range res.Messages {
 			if m.ID == tc.wantID {
@@ -844,32 +854,32 @@ func TestListMessagesPage_FiltersAndPagination(t *testing.T) {
 		}
 	}
 	// Cross-field concatenation ("AlphaSubject BetaBody") MUST NOT match.
-	cross := svc.ListMessagesPage(ctx, MessageListOptions{Query: "AlphaSubject BetaBody", Limit: 20})
+	cross := mustListMessagesPage(t, svc, ctx, MessageListOptions{Query: "AlphaSubject BetaBody", Limit: 20})
 	if cross.Total != 0 || len(cross.Messages) != 0 {
 		t.Fatalf("expected cross-field query not to match, got %+v", cross)
 	}
 
 	// Pagination, offset clamping, and limit clamping.
-	pNeg := svc.ListMessagesPage(ctx, MessageListOptions{Offset: -5, Limit: 2})
+	pNeg := mustListMessagesPage(t, svc, ctx, MessageListOptions{Offset: -5, Limit: 2})
 	if pNeg.Offset != 0 || pNeg.Limit != 2 || pNeg.Total != 4 || !pNeg.HasMore || len(pNeg.Messages) != 2 {
 		t.Fatalf("negative offset page = %+v", pNeg)
 	}
-	p2 := svc.ListMessagesPage(ctx, MessageListOptions{Offset: 2, Limit: 2})
+	p2 := mustListMessagesPage(t, svc, ctx, MessageListOptions{Offset: 2, Limit: 2})
 	if p2.Offset != 2 || p2.Limit != 2 || p2.Total != 4 || p2.HasMore || len(p2.Messages) != 2 {
 		t.Fatalf("second page = %+v", p2)
 	}
 	if pNeg.Messages[0].ID == p2.Messages[0].ID || pNeg.Messages[1].ID == p2.Messages[0].ID {
 		t.Fatalf("overlapping pages: p1=%v p2=%v", pNeg.Messages, p2.Messages)
 	}
-	pPast := svc.ListMessagesPage(ctx, MessageListOptions{Offset: 10, Limit: 2})
+	pPast := mustListMessagesPage(t, svc, ctx, MessageListOptions{Offset: 10, Limit: 2})
 	if pPast.Messages != nil || pPast.Total != 4 || pPast.Offset != 10 || pPast.Limit != 2 || pPast.HasMore {
 		t.Fatalf("past-end page = %+v", pPast)
 	}
-	pClamp := svc.ListMessagesPage(ctx, MessageListOptions{Limit: 999})
+	pClamp := mustListMessagesPage(t, svc, ctx, MessageListOptions{Limit: 999})
 	if pClamp.Limit != 200 || pClamp.Total != 4 || len(pClamp.Messages) != 4 || pClamp.HasMore {
 		t.Fatalf("limit>200 clamp page = %+v", pClamp)
 	}
-	pDef := svc.ListMessagesPage(ctx, MessageListOptions{Limit: 0})
+	pDef := mustListMessagesPage(t, svc, ctx, MessageListOptions{Limit: 0})
 	if pDef.Limit != 50 {
 		t.Fatalf("limit<=0 default = %d, want 50", pDef.Limit)
 	}
@@ -912,13 +922,13 @@ func TestListMessagesPage_IncludeExpiredBeyondMaxMessageTTL(t *testing.T) {
 	svc.SetNowFunc(func() time.Time { return now })
 
 	// IncludeExpired=false keeps the 30d optimization and omits the expired 45d-old message.
-	active := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: false, Limit: 50})
+	active := mustListMessagesPage(t, svc, ctx, MessageListOptions{IncludeExpired: false, Limit: 50})
 	if active.Total != 1 || len(active.Messages) != 1 || active.Messages[0].ID != recentMsg.ID {
 		t.Fatalf("IncludeExpired=false got %+v, want only [%s]", active, recentMsg.ID)
 	}
 
-	// IncludeExpired=true with SinceUnix==0 scans all docs and returns both recent and 45d-old messages.
-	all := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Limit: 50})
+	// IncludeExpired=true with SinceUnix==0 streams all docs and returns both recent and 45d-old messages.
+	all := mustListMessagesPage(t, svc, ctx, MessageListOptions{IncludeExpired: true, Limit: 50})
 	if all.Total != 2 || len(all.Messages) != 2 {
 		t.Fatalf("IncludeExpired=true got total=%d len=%d, want 2", all.Total, len(all.Messages))
 	}
@@ -928,7 +938,7 @@ func TestListMessagesPage_IncludeExpiredBeyondMaxMessageTTL(t *testing.T) {
 	}
 
 	// Text search with IncludeExpired=true finds the 45d-old message even when recent messages exist.
-	searched := svc.ListMessagesPage(ctx, MessageListOptions{
+	searched := mustListMessagesPage(t, svc, ctx, MessageListOptions{
 		IncludeExpired: true,
 		Query:          "ancient-needle-45d",
 		Limit:          50,
@@ -938,7 +948,7 @@ func TestListMessagesPage_IncludeExpiredBeyondMaxMessageTTL(t *testing.T) {
 	}
 
 	// IncludeExpired=true with SinceUnix still bounds to the requested window.
-	bounded := svc.ListMessagesPage(ctx, MessageListOptions{
+	bounded := mustListMessagesPage(t, svc, ctx, MessageListOptions{
 		IncludeExpired: true,
 		SinceUnix:      now.Add(-24 * time.Hour).Unix(),
 		Limit:          50,
@@ -1052,7 +1062,7 @@ func TestListMessagesPage_IncludeExpiredIndexedPaginationAndTieBreaking(t *testi
 	for _, pageSize := range []int{1, 2, 3, 5} {
 		var collected []string
 		for off := 0; ; {
-			pg := svc.ListMessagesPage(ctx, MessageListOptions{
+			pg := mustListMessagesPage(t, svc, ctx, MessageListOptions{
 				IncludeExpired: true,
 				Offset:         off,
 				Limit:          pageSize,
@@ -1083,7 +1093,7 @@ func TestListMessagesPage_IncludeExpiredIndexedPaginationAndTieBreaking(t *testi
 	}
 
 	// Past-end offset on unfiltered IncludeExpired returns empty page with exact Total.
-	past := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Offset: len(all) + 3, Limit: 2})
+	past := mustListMessagesPage(t, svc, ctx, MessageListOptions{IncludeExpired: true, Offset: len(all) + 3, Limit: 2})
 	if past.Messages != nil || past.Total != len(all) || past.HasMore {
 		t.Fatalf("unfiltered past-end = %+v, want nil messages & total=%d", past, len(all))
 	}
@@ -1092,7 +1102,7 @@ func TestListMessagesPage_IncludeExpiredIndexedPaginationAndTieBreaking(t *testi
 	for _, pageSize := range []int{1, 2, 4} {
 		var collected []string
 		for off := 0; ; {
-			pg := svc.ListMessagesPage(ctx, MessageListOptions{
+			pg := mustListMessagesPage(t, svc, ctx, MessageListOptions{
 				IncludeExpired: true,
 				Query:          "match-token-xyz",
 				Offset:         off,
@@ -1178,34 +1188,84 @@ func TestListMessagesPage_SkipsMalformedRecordsAtBothEnds(t *testing.T) {
 	// Walk IncludeExpired=true with Limit=1 across offsets:
 	// offset=0 -> [m2] (total=2, hasMore=true), offset=1 -> [m1] (total=2, hasMore=false),
 	// offset=2 -> nil (total=2, hasMore=false). No duplicates, no stuck hasMore!
-	p0 := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Offset: 0, Limit: 1})
+	p0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{IncludeExpired: true, Offset: 0, Limit: 1})
 	if p0.Total != 2 || len(p0.Messages) != 1 || p0.Messages[0].ID != m2.ID || !p0.HasMore {
 		t.Fatalf("offset=0 = %+v, want [%s] total=2 hasMore=true", p0, m2.ID)
 	}
-	p1 := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Offset: 1, Limit: 1})
+	p1 := mustListMessagesPage(t, svc, ctx, MessageListOptions{IncludeExpired: true, Offset: 1, Limit: 1})
 	if p1.Total != 2 || len(p1.Messages) != 1 || p1.Messages[0].ID != m1.ID || p1.HasMore {
 		t.Fatalf("offset=1 = %+v, want [%s] total=2 hasMore=false", p1, m1.ID)
 	}
-	p2 := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Offset: 2, Limit: 1})
+	p2 := mustListMessagesPage(t, svc, ctx, MessageListOptions{IncludeExpired: true, Offset: 2, Limit: 1})
 	if p2.Total != 2 || len(p2.Messages) != 0 || p2.HasMore {
 		t.Fatalf("offset=2 = %+v, want empty total=2 hasMore=false", p2)
 	}
+}
 
-	// Also verify loadMessagesReversePageLocked directly when missing IDs bookend valid IDs.
-	svc.mu.RLock()
-	direct, ok := svc.loadMessagesReversePageLocked(
-		[][]byte{[]byte("missing_oldest"), []byte(m1.ID), []byte(m2.ID), []byte("missing_newest")},
-		0, 1, func(MessageRecord) bool { return true },
-	)
-	direct2, ok2 := svc.loadMessagesReversePageLocked(
-		[][]byte{[]byte("missing_oldest"), []byte(m1.ID), []byte(m2.ID), []byte("missing_newest")},
-		1, 1, func(MessageRecord) bool { return true },
-	)
-	svc.mu.RUnlock()
-	if !ok || direct.Total != 2 || len(direct.Messages) != 1 || direct.Messages[0].ID != m2.ID || !direct.HasMore {
-		t.Fatalf("direct offset=0 = %+v ok=%v", direct, ok)
+func TestListMessagesPage_ContextCancellationAndStorageError(t *testing.T) {
+	dbDir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open treedb: %v", err)
 	}
-	if !ok2 || direct2.Total != 2 || len(direct2.Messages) != 1 || direct2.Messages[0].ID != m1.ID || direct2.HasMore {
-		t.Fatalf("direct offset=1 = %+v ok=%v", direct2, ok2)
+	mgr := collections.NewCollectionManager(backend)
+	svc, err := OpenOnManager(mgr, func() error {
+		if err := mgr.FlushAll(); err != nil {
+			return err
+		}
+		return backend.Checkpoint()
+	}, false)
+	if err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("OpenOnManager: %v", err)
+	}
+	closedBackend := false
+	defer func() {
+		if !closedBackend {
+			_ = mgr.Close()
+			_ = closeFn()
+		}
+	}()
+
+	ctx := context.Background()
+	if _, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice",
+		ToAgentID:   "bob",
+		Subject:     "seed",
+		Body:        "hello",
+	}); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	// 1. Pre-canceled context returns context.Canceled (never a partial empty page).
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := svc.ListMessagesPage(canceledCtx, MessageListOptions{IncludeExpired: true, Limit: 10}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ListMessagesPage err = %v, want context.Canceled", err)
+	}
+
+	// 2. Deadline-exceeded context returns context.DeadlineExceeded.
+	expiredCtx, expireCancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer expireCancel()
+	if _, err := svc.ListMessagesPage(expiredCtx, MessageListOptions{IncludeExpired: true, Limit: 10}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline ListMessagesPage err = %v, want context.DeadlineExceeded", err)
+	}
+
+	// 3. Storage failure on underlying closed DB propagates an error across both
+	//    the created_at streaming path and narrowed-index path (never returns nil err).
+	_ = mgr.Close()
+	_ = closeFn()
+	closedBackend = true
+
+	if _, err := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Limit: 10}); err == nil {
+		t.Fatalf("expected storage error on closed backend for IncludeExpired streaming path, got nil")
+	}
+	if _, err := svc.ListMessagesPage(ctx, MessageListOptions{Sender: "alice", Limit: 10}); err == nil {
+		t.Fatalf("expected storage error on closed backend for Sender indexed path, got nil")
 	}
 }

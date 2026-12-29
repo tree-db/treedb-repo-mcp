@@ -152,29 +152,22 @@ func (h *Handler) overviewCacheLen() int {
 type overviewRepoItem struct {
 	Name       string   `json:"name"`
 	GitHubRepo string   `json:"github_repo,omitempty"`
-	Aliases    []string `json:"aliases,omitempty"`
+	Aliases    []string `json:"aliases"`
 	Health     string   `json:"health"`
 	LagCommits int      `json:"lag_commits"`
 }
 
-func overviewAliasesForRepo(raw []string, name, githubRepo string, declaredOwners map[string]string) []string {
-	if len(raw) == 0 {
-		return nil
-	}
+func overviewAliasesForRepo(raw []string, name string) []string {
 	nameLow := strings.ToLower(strings.TrimSpace(name))
-	ghLow := strings.ToLower(strings.TrimSpace(githubRepo))
 	seen := make(map[string]struct{}, len(raw))
-	var out []string
+	out := make([]string, 0, len(raw))
 	for _, entry := range raw {
 		trimmed := strings.TrimSpace(entry)
 		if trimmed == "" {
 			continue
 		}
 		low := strings.ToLower(trimmed)
-		if low == nameLow || (ghLow != "" && low == ghLow) {
-			continue
-		}
-		if owner, taken := declaredOwners[low]; taken && owner != nameLow {
+		if low == nameLow {
 			continue
 		}
 		if _, dup := seen[low]; dup {
@@ -429,24 +422,6 @@ func (h *Handler) buildOverview(
 			out.OverallHealth = statusRep.OverallHealth
 		}
 		out.RepoCount = statusRep.RepoCount
-		declaredOwners := make(map[string]string, len(statusRep.Summaries)*2)
-		for _, s := range statusRep.Summaries {
-			owner := strings.ToLower(strings.TrimSpace(s.Name))
-			if owner != "" {
-				if prev, exists := declaredOwners[owner]; exists && prev != owner {
-					declaredOwners[owner] = "*"
-				} else {
-					declaredOwners[owner] = owner
-				}
-			}
-			if gh := strings.ToLower(strings.TrimSpace(s.GitHubRepo)); gh != "" {
-				if prev, exists := declaredOwners[gh]; exists && prev != owner {
-					declaredOwners[gh] = "*"
-				} else {
-					declaredOwners[gh] = owner
-				}
-			}
-		}
 		reposList := make([]overviewRepoItem, 0, len(statusRep.Summaries))
 		var diskMiB float64
 		for _, s := range statusRep.Summaries {
@@ -454,7 +429,7 @@ func (h *Handler) buildOverview(
 			reposList = append(reposList, overviewRepoItem{
 				Name:       s.Name,
 				GitHubRepo: s.GitHubRepo,
-				Aliases:    overviewAliasesForRepo(h.md.RepoAliasesFor(s.Name), s.Name, s.GitHubRepo, declaredOwners),
+				Aliases:    overviewAliasesForRepo(h.md.RepoAliasesFor(s.Name), s.Name),
 				Health:     s.Health,
 				LagCommits: s.LagCommits,
 			})
