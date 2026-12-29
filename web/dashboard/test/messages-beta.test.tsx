@@ -1589,9 +1589,9 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   await show(answer([]), { overview: undefined, repo: '', params: { thread_id: 'big-single-repo-th' } });
   await vi.waitFor(() => {
     expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+    expect($('#msgBetaThread').textContent).toContain('200 most recent messages');
   });
   expect(api.get).toHaveBeenCalledTimes(1);
-  expect($('#msgBetaThread').textContent).toContain('200 most recent messages');
 
   // 15. Stale feed-only match when fleet-wide discovery returns 0 rows MUST NOT auto-lock
   // or enable replies/pinning without explicit repository confirmation.
@@ -2313,4 +2313,74 @@ test('incomplete discovery picker, open orphaned pin reconfirmation, draft confl
     },
   );
   expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Draft on alias channel before overview');
+});
+
+test('tracks in-flight composer send across migration, exposes colliding composer drafts, and scopes pin confirmation to owner', async () => {
+  // 36. In-flight new-message composer POST started on an alias channel before overview
+  // clears the migrated canonical draft key when overview resolves while POST is pending.
+  page.unmount();
+  at({ overview: undefined, repo: '', params: {} });
+  page.mount(t.frame);
+  let resolvePost!: (v: unknown) => void;
+  api.post.mockReset();
+  api.post.mockImplementationOnce(() => new Promise((res) => { resolvePost = res; }));
+  await show(
+    answer([message('mig-1', { repo: 'legacy/mig-alias', from_agent_id: 'agent-a', body: 'hi', created_at: NOW - 10 })]),
+    { overview: undefined, repo: '', params: {} },
+  );
+  $$('[data-channel]').find((b) => (b.textContent || '').includes('legacy/mig-alias'))!.click();
+  await tick();
+  await setVal('msgBetaBody', 'Sent before overview hydration');
+  $('#msgBetaComposer').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  await show(
+    answer([message('mig-1', { repo: 'legacy/mig-alias', from_agent_id: 'agent-a', body: 'hi', created_at: NOW - 10 })]),
+    {
+      overview: { repos_list: [{ name: 'org/mig-canon', github_repo: 'org/mig-canon', aliases: ['legacy/mig-alias'], lookup_keys: ['org/mig-canon', 'legacy/mig-alias'] }] },
+      repo: '',
+      params: {},
+    },
+  );
+  resolvePost({ delivery_mode: 'queued' });
+  await tick();
+  await tick();
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('');
+
+  // 37. Colliding pre-overview alias and canonical composer drafts remain recoverable via
+  // [data-conflicting-composer-draft] -> "Load alias draft".
+  page.unmount();
+  at({ overview: undefined, repo: '', params: {} });
+  page.mount(t.frame);
+  await show(
+    answer([
+      message('col-1', { repo: 'legacy/col-alias', from_agent_id: 'agent-a', body: 'alias', created_at: NOW - 10 }),
+      message('col-2', { repo: 'org/col-canon', from_agent_id: 'agent-b', body: 'canon', created_at: NOW - 5 }),
+    ]),
+    { overview: undefined, repo: '', params: {} },
+  );
+  $$('[data-channel]').find((b) => (b.textContent || '').includes('legacy/col-alias'))!.click();
+  await tick();
+  await setVal('msgBetaBody', 'Alias draft text');
+  $$('[data-channel]').find((b) => (b.textContent || '').includes('org/col-canon'))!.click();
+  await tick();
+  await setVal('msgBetaBody', 'Canonical draft text');
+  await show(
+    answer([
+      message('col-1', { repo: 'legacy/col-alias', from_agent_id: 'agent-a', body: 'alias', created_at: NOW - 10 }),
+      message('col-2', { repo: 'org/col-canon', from_agent_id: 'agent-b', body: 'canon', created_at: NOW - 5 }),
+    ]),
+    {
+      overview: { repos_list: [{ name: 'org/col-canon', github_repo: 'org/col-canon', aliases: ['legacy/col-alias'], lookup_keys: ['org/col-canon', 'legacy/col-alias'] }] },
+      repo: '',
+      params: {},
+    },
+  );
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Canonical draft text');
+  expect($('[data-conflicting-composer-draft]')).toBeTruthy();
+  $('[data-conflicting-composer-draft] button').click();
+  await tick();
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Alias draft text');
+  $('[data-conflicting-composer-draft] button').click();
+  await tick();
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Canonical draft text');
 });

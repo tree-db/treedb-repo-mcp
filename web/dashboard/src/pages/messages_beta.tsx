@@ -837,7 +837,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [activeThreadScope, setActiveThreadScope] = useState<ThreadRepoScope>({ kind: 'unspecified' });
   const [lockedUnscoped, setLockedUnscoped] = useState<{ threadKey: string; rawRepo: string; canonicalRepoKey: string; hadOverview: boolean; overviewKey: string } | null>(null);
   const [resolvingLegacyPinKey, setResolvingLegacyPinKey] = useState('');
-  const [userConfirmedOrphanedScope, setUserConfirmedOrphanedScope] = useState(false);
+  const [confirmedOrphanedOwner, setConfirmedOrphanedOwner] = useState('');
   const [density, setDensity] = useState<DensityMode>(() => loadDensity());
   const [pinnedMap, setPinnedMap] = useState<Map<string, PinnedThreadMeta>>(() => loadPinnedMap());
   const [fetchedThreadMsgs, setFetchedThreadMsgs] = useState<Map<string, BoardMessage[]>>(() => new Map());
@@ -848,14 +848,14 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [threadFetchRev, setThreadFetchRev] = useState(0);
   const [threadFetchBusy, setThreadFetchBusy] = useState(false);
   const [threadFetchError, setThreadFetchError] = useState('');
-  const openThread = (id: string, scope: ThreadRepoScope = { kind: 'unspecified' }, legacyPinKey = '', confirmedByUser = false) => {
+  const openThread = (id: string, scope: ThreadRepoScope = { kind: 'unspecified' }, legacyPinKey = '', confirmedOwner = '') => {
     seededLockedCacheRef.current = '';
     setThreadOpenGen((g) => g + 1);
     setActiveThreadId(id);
     setActiveThreadScope(id ? scope : { kind: 'unspecified' });
     setLockedUnscoped(null);
     setResolvingLegacyPinKey(id ? legacyPinKey : '');
-    setUserConfirmedOrphanedScope(id ? confirmedByUser : false);
+    setConfirmedOrphanedOwner(id ? confirmedOwner : '');
   };
   const [draftsByKey, setDraftsByKey] = useState<Record<string, DraftState>>({});
   const [composerExpanded, setComposerExpanded] = useState(false);
@@ -873,6 +873,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const threadReplyDraftsRef = useRef<Map<string, ReplyDraftEntry>>(new Map());
   const hydratedOverviewRef = useRef(false);
   const composerHydratedRef = useRef(false);
+  const composerDraftKeyMapRef = useRef<Map<string, string>>(new Map());
   const [draftConflictRev, setDraftConflictRev] = useState(0);
   const nextReplyDraftIdRef = useRef(1);
   const nextReplyDraftRevRef = useRef(1);
@@ -983,16 +984,21 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   );
   const resolvingPinItem = resolvingLegacyPinKey ? pinnedMap.get(resolvingLegacyPinKey) : undefined;
   const openOrphanedPinEntry = useMemo(() => {
-    if (!hasOverview || userConfirmedOrphanedScope || activeThreadScope.kind !== 'repo' || !activeThreadId) return null;
+    if (!hasOverview || activeThreadScope.kind !== 'repo' || !activeThreadId) return null;
     const wantRepoKey = threadKeyOf(activeThreadScope.repo);
     const wantTidKey = threadKeyOf(activeThreadId);
+    // Only bypass reconfirmation when the user explicitly confirmed THIS exact
+    // canonical repository and it is still mounted as a canonical owner.
+    if (confirmedOrphanedOwner && confirmedOrphanedOwner === wantRepoKey && canonicalRepos.has(confirmedOrphanedOwner)) {
+      return null;
+    }
     for (const [k, item] of pinnedMap.entries()) {
       if (isOrphanedConfirmedPin(item) && threadKeyOf(item.repo || '') === wantRepoKey && threadKeyOf(item.id) === wantTidKey) {
         return { key: k, item };
       }
     }
     return null;
-  }, [hasOverview, userConfirmedOrphanedScope, activeThreadScope, activeThreadId, pinnedMap, canonicalRepos]);
+  }, [hasOverview, confirmedOrphanedOwner, activeThreadScope, activeThreadId, pinnedMap, canonicalRepos]);
   const isResolvingOrphanedPin = Boolean((resolvingPinItem && isOrphanedConfirmedPin(resolvingPinItem)) || openOrphanedPinEntry);
   const channels = useMemo(() => buildChannels(allMessages, state.repo || '', resolveRepo), [allMessages, state.repo, resolveRepo]);
   const availableRepoChoices = useMemo(() => {
@@ -1046,6 +1052,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         if (!next[targetKey]) {
           next[targetKey] = next[k];
           delete next[k];
+          composerDraftKeyMapRef.current.set(k, targetKey);
           changed = true;
         }
       }
@@ -1987,11 +1994,12 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       if (submittedDraft.taskRef.trim()) payload.task_ref = submittedDraft.taskRef.trim();
       const receipt = formatSendReceipt(await api.post('/api/messages', payload));
       if (!here.current) return;
+      const clearKey = composerDraftKeyMapRef.current.get(submittedKey) || submittedKey;
       setDraftsByKey((prev) => {
-        const cur = prev[submittedKey] || EMPTY_DRAFT;
+        const cur = prev[clearKey] || EMPTY_DRAFT;
         return {
           ...prev,
-          [submittedKey]: {
+          [clearKey]: {
             ...cur,
             subject: cur.subject === submittedDraft.subject ? '' : cur.subject,
             body: cur.body === submittedDraft.body ? '' : cur.body,
@@ -1999,7 +2007,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           },
         };
       });
-      setStatusFor(submittedKey, { text: receipt, tone: 'ok' });
+      setStatusFor(clearKey, { text: receipt, tone: 'ok' });
       ui.emitToast(receipt, 'ok');
       await everything();
     } catch (err) {
@@ -2384,6 +2392,49 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
               {agents.map((a) => <option key={a.agent_id} value={a.agent_id}>{a.agent_id}</option>)}
             </datalist>
 
+            {(() => {
+              if (!hasOverview || dmAgent) return null;
+              const curSel = parseChannelSelection(activeChannel);
+              if (curSel.kind !== 'repo') return null;
+              const curCanon = threadKeyOf(resolveRepo(curSel.repo));
+              let found: { key: string; label: string; draft: DraftState } | null = null;
+              for (const [k, d] of Object.entries(draftsByKey)) {
+                if (k === draftKey || !k.startsWith('chan:')) continue;
+                if (!d || !(d.body || d.subject || d.taskRef)) continue;
+                const rest = k.slice('chan:'.length);
+                const atIdx = rest.indexOf('@');
+                const rawChan = atIdx >= 0 ? rest.slice(0, atIdx) : rest;
+                const sel = parseChannelSelection(rawChan);
+                if (sel.kind !== 'repo') continue;
+                if (threadKeyOf(resolveRepo(sel.repo)) === curCanon) {
+                  found = { key: k, label: sel.repo, draft: d };
+                  break;
+                }
+              }
+              if (!found) return null;
+              const hit = found;
+              return (
+                <div className="msgb-notice" data-conflicting-composer-draft="" role="status">
+                  <span>Another unsent draft exists from alias <code>{hit.label}</code>: &ldquo;{(hit.draft.body || hit.draft.subject || hit.draft.taskRef).slice(0, 48)}&rdquo;</span>{' '}
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      setDraftsByKey((prev) => {
+                        const cur = prev[draftKey];
+                        const next = { ...prev, [draftKey]: hit.draft };
+                        if (cur && (cur.body || cur.subject || cur.taskRef)) next[hit.key] = cur;
+                        else delete next[hit.key];
+                        return next;
+                      });
+                    }}
+                  >
+                    Load alias draft
+                  </button>
+                </div>
+              );
+            })()}
+
             <input
               id="msgBetaSubject"
               type="text"
@@ -2465,7 +2516,12 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             agentMap={agentMap}
             agents={agents}
             resolveRepo={resolveRepo}
-            onSelectThreadScope={(scope) => openThread(activeThreadId, scope, resolvingLegacyPinKey || openOrphanedPinEntry?.key || '', true)}
+            onSelectThreadScope={(scope) => openThread(
+              activeThreadId,
+              scope,
+              resolvingLegacyPinKey || openOrphanedPinEntry?.key || '',
+              scope.kind === 'repo' ? threadKeyOf(resolveRepo(scope.repo)) : (scope.kind === 'empty' ? '__empty__' : ''),
+            )}
             onClose={() => openThread('', { kind: 'unspecified' })}
             onTogglePin={() => togglePin(activeThreadId, activeThread ? pinnedMetaOf(activeThread) : undefined)}
             onCopyId={(id) => void copyId(id)}
