@@ -652,17 +652,20 @@ func (m *Manager) rebalancePendingLocked() {
 	}
 }
 
-func (m *Manager) lowPendingCapLocked() int {
-	if m.queueCap <= 1 {
-		return m.queueCap
-	}
-	return m.queueCap / 2
-}
-
 func (m *Manager) queuedLowCountLocked() int {
 	n := len(m.pendingLow)
 	for i := range m.quotaDeferred {
 		if m.repoPriorityLocked(m.quotaDeferred[i].Repo) == ReviewPriorityLow {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *Manager) queuedNonLowCountLocked() int {
+	n := len(m.pendingHigh) + len(m.pendingNormal)
+	for i := range m.quotaDeferred {
+		if m.repoPriorityLocked(m.quotaDeferred[i].Repo) != ReviewPriorityLow {
 			n++
 		}
 	}
@@ -1559,12 +1562,15 @@ func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string)
 			return SubmitDuplicate, p.effMode
 		}
 	}
-	if m.pendingLenLocked()+len(m.quotaDeferred) >= m.queueCap {
-		return SubmitQueueFull, ""
-	}
 	prio := m.repoPriorityLocked(normRepo)
-	if prio == ReviewPriorityLow && m.queuedLowCountLocked() >= m.lowPendingCapLocked() {
-		return SubmitQueueFull, ""
+	if prio == ReviewPriorityLow {
+		if m.queuedLowCountLocked() >= m.queueCap {
+			return SubmitQueueFull, ""
+		}
+	} else {
+		if m.queuedNonLowCountLocked() >= m.queueCap {
+			return SubmitQueueFull, ""
+		}
 	}
 	m.enqueueSeq++
 	m.enqueuePendingLocked(queuedCandidate{cand: cand, recID: recID, seq: m.enqueueSeq}, prio)

@@ -6077,7 +6077,7 @@ func TestManager_RepoPriorityTiers(t *testing.T) {
 		}
 	})
 
-	t.Run("low_priority_admission_headroom_reservation", func(t *testing.T) {
+	t.Run("low_priority_isolated_queue_cap_preserves_full_headroom", func(t *testing.T) {
 		t.Parallel()
 		fx := m8NewMultiPRGitFixture(t, 9831, 9832, 9833, 9834, 9835, 9836)
 		st, err := Open(t.TempDir())
@@ -6101,7 +6101,7 @@ func TestManager_RepoPriorityTiers(t *testing.T) {
 				LowPriorityRepos:  []string{"tree-db/rusty-gopher"},
 				MaxConcurrency:    1,
 			},
-			QueueSize: 4, // lowPendingCap = 2, reserving 2 headroom slots for high/normal
+			QueueSize: 2, // independent bounded lanes: 2 low + 2 high/normal
 			RepoDirResolver: func(context.Context, string) (string, error) {
 				return fx.MirrorDir, nil
 			},
@@ -6134,7 +6134,7 @@ func TestManager_RepoPriorityTiers(t *testing.T) {
 		high1 := makeCand(4, "tree-db/treedb", false)
 		high2 := makeCand(5, "tree-db/treedb", false)
 
-		// Low-priority admission is capped at QueueSize/2 = 2 so high/normal headroom stays free.
+		// Low-priority lane receives full QueueSize=2 capacity (no premature 429).
 		if res, _ := mgr.TrySubmit(low1); res != SubmitQueued {
 			t.Fatalf("TrySubmit(low1) = %q, want queued", res)
 		}
@@ -6142,19 +6142,19 @@ func TestManager_RepoPriorityTiers(t *testing.T) {
 			t.Fatalf("TrySubmit(low2) = %q, want queued", res)
 		}
 		if res, _ := mgr.TrySubmit(low3); res != SubmitQueueFull {
-			t.Fatalf("TrySubmit(low3) = %q, want queue_full at low headroom cap", res)
+			t.Fatalf("TrySubmit(low3) = %q, want queue_full at low lane cap", res)
 		}
 
-		// Reserved headroom immediately admits normal1 and high1 without evicting low1/low2.
+		// High/normal lane remains completely isolated and admits full QueueSize=2
+		// even while low lane is full, with zero eviction of accepted low items.
 		if res, _ := mgr.TrySubmit(normal1); res != SubmitQueued {
-			t.Fatalf("TrySubmit(normal1) = %q, want queued in reserved headroom", res)
+			t.Fatalf("TrySubmit(normal1) = %q, want queued in isolated high/normal lane", res)
 		}
 		if res, _ := mgr.TrySubmit(high1); res != SubmitQueued {
-			t.Fatalf("TrySubmit(high1) = %q, want queued in reserved headroom", res)
+			t.Fatalf("TrySubmit(high1) = %q, want queued in isolated high/normal lane", res)
 		}
-		// Queue is now full (4/4): further submissions return queue_full and NEVER evict accepted work.
 		if res, _ := mgr.TrySubmit(high2); res != SubmitQueueFull {
-			t.Fatalf("TrySubmit(high2) = %q, want queue_full when total cap reached", res)
+			t.Fatalf("TrySubmit(high2) = %q, want queue_full when high/normal lane cap reached", res)
 		}
 		if snap := mgr.StatusSnapshot(); snap.QueuedHigh != 1 || snap.QueuedNormal != 1 || snap.QueuedLow != 2 {
 			t.Fatalf("unexpected pre-drain snapshot: %+v", snap)
@@ -6168,7 +6168,7 @@ func TestManager_RepoPriorityTiers(t *testing.T) {
 		select {
 		case <-doneAll:
 		case <-time.After(10 * time.Second):
-			t.Fatal("timed out draining headroom-reserved queue")
+			t.Fatal("timed out draining isolated priority lanes")
 		}
 		ranMu.Lock()
 		got := append([]int(nil), ran...)
@@ -6399,15 +6399,16 @@ func TestManager_RepoPriorityTiers(t *testing.T) {
 		)
 		doneAll := make(chan struct{})
 		baseCfg := config.AutoReviewConfig{
-			Enabled:        true,
-			Mode:           config.AutoReviewModeShadow,
-			Allowlist:      []string{"tree-db/*"},
-			MaxConcurrency: 1,
+			Enabled:          true,
+			Mode:             config.AutoReviewModeShadow,
+			Allowlist:        []string{"tree-db/*"},
+			LowPriorityRepos: []string{"tree-db/archive-repo"},
+			MaxConcurrency:   1,
 		}
 		mgr, err := NewManager(ManagerConfig{
 			Store:     st,
 			Config:    baseCfg,
-			QueueSize: 4, // lowPendingCap = 2
+			QueueSize: 2,
 			RepoDirResolver: func(context.Context, string) (string, error) {
 				return fx.MirrorDir, nil
 			},
@@ -6426,19 +6427,24 @@ func TestManager_RepoPriorityTiers(t *testing.T) {
 			t.Fatalf("NewManager: %v", err)
 		}
 
-		// Accept 3 candidates while repo is normal priority (above lowPendingCap=2).
-		for i := 0; i < 3; i++ {
-			c := fx.Cands[i]
-			c.Repo = "tree-db/rusty-gopher"
+		// Accept 2 normal candidates on rusty-gopher + 1 low candidate on archive-repo.
+		c1 := fx.Cands[0]
+		c1.Repo = "tree-db/rusty-gopher"
+		c2 := fx.Cands[1]
+		c2.Repo = "tree-db/rusty-gopher"
+		c3 := fx.Cands[2]
+		c3.Repo = "tree-db/archive-repo"
+		for _, c := range []PRCandidate{c1, c2, c3} {
 			if res, _ := mgr.TrySubmit(c); res != SubmitQueued {
-				t.Fatalf("TrySubmit(normal #%d) = %q, want queued", c.PRNumber, res)
+				t.Fatalf("TrySubmit(%s#%d) = %q, want queued", c.Repo, c.PRNumber, res)
 			}
 		}
 
-		// Demote repo to low priority via UpdateConfig: all 3 accepted items MUST survive,
-		// while a 4th low-priority admission is rejected until pendingLow drains below cap.
+		// Demote rusty-gopher to low priority via UpdateConfig: all 3 accepted items MUST
+		// survive in pendingLow (3 > QueueSize=2), while a 4th low admission is rejected
+		// until pendingLow drains below QueueSize.
 		demotedCfg := baseCfg
-		demotedCfg.LowPriorityRepos = []string{"tree-db/rusty-gopher"}
+		demotedCfg.LowPriorityRepos = []string{"tree-db/archive-repo", "tree-db/rusty-gopher"}
 		if err := mgr.UpdateConfig(demotedCfg); err != nil {
 			t.Fatalf("UpdateConfig: %v", err)
 		}
