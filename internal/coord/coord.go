@@ -449,6 +449,7 @@ type Service struct {
 	testReadMessageErr          func(id []byte) error
 	testCorruptTemplatePayload  func(id []byte) bool
 	testAfterCreatedAtCountHook func()
+	testMaxIndexedCandidates    int
 }
 
 // OpenOnManager attaches the coordination collections to an existing TreeDB CollectionManager.
@@ -1834,49 +1835,172 @@ func messageMatchesQuery(rec MessageRecord, queryLower string) bool {
 		strings.Contains(strings.ToLower(rec.Priority), queryLower)
 }
 
-// scanMessagesByCreatedAtPageLocked streams created_at-indexed documents from a
-// single pinned CollectionReadView snapshot without materializing an archive ID slice.
-// At offset == 0, Pass 1 retains the latest limit matching records in a bounded ring
-// (holding any PreserveRoot match separately) and returns in a single pass.
-// At offset > 0, Pass 1 counts matching valid messages and Pass 2 collects only
-// [wantStart, wantEnd) and reverses it for (CreatedAt DESC, ID DESC) order in O(limit) memory.
-// Caller must hold s.mu.RLock().
-func (s *Service) scanMessagesByCreatedAtPageLocked(
+const defaultMaxDirectIndexedCandidates = 512
+
+var errIndexedCandidateCapExceeded = errors.New("coord: indexed candidate cap exceeded")
+
+type messageIndexLookup struct {
+	index string
+	value any
+}
+
+type messageIndexSelector struct {
+	indexes []string
+	seedIDs [][]byte
+	lookups []messageIndexLookup
+}
+
+func collectBoundedSelectorIDs(
 	ctx context.Context,
+	view *collections.CollectionReadView,
+	sel messageIndexSelector,
+	maxCandidates int,
+) ([][]byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if maxCandidates <= 0 {
+		maxCandidates = defaultMaxDirectIndexedCandidates
+	}
+	seen := make(map[string]struct{}, min(maxCandidates, 64))
+	ids := make([][]byte, 0, min(maxCandidates, 64))
+	addID := func(id []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if len(id) == 0 {
+			return nil
+		}
+		if _, dup := seen[string(id)]; dup {
+			return nil
+		}
+		if len(ids) >= maxCandidates {
+			return errIndexedCandidateCapExceeded
+		}
+		cloned := bytes.Clone(id)
+		seen[string(cloned)] = struct{}{}
+		ids = append(ids, cloned)
+		return nil
+	}
+	for _, seed := range sel.seedIDs {
+		if err := addID(seed); err != nil {
+			if errors.Is(err, errIndexedCandidateCapExceeded) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+	}
+	for _, lk := range sel.lookups {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		err := view.VisitIndexValueIDs(lk.index, lk.value, addID)
+		if err != nil {
+			if errors.Is(err, errIndexedCandidateCapExceeded) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	return ids, true, nil
+}
+
+func paginateMatchedMessages(
+	ctx context.Context,
+	matched []MessageRecord,
+	offset, limit int,
+	preserveRootID string,
+) (MessageListPage, error) {
+	if err := ctx.Err(); err != nil {
+		return MessageListPage{}, err
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].CreatedAt != matched[j].CreatedAt {
+			return matched[i].CreatedAt > matched[j].CreatedAt
+		}
+		return matched[i].ID > matched[j].ID
+	})
+	if preserveRootID != "" {
+		for i := 1; i < len(matched); i++ {
+			if strings.ToLower(strings.TrimSpace(matched[i].ID)) == preserveRootID {
+				// Promote the thread root to index 0 before pagination so page 0
+				// always includes the root while subsequent pages remain complete.
+				root := matched[i]
+				copy(matched[1:i+1], matched[:i])
+				matched[0] = root
+				break
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return MessageListPage{}, err
+	}
+	total := len(matched)
+	if offset >= total {
+		return MessageListPage{
+			Messages: nil,
+			Total:    total,
+			Offset:   offset,
+			Limit:    limit,
+			HasMore:  false,
+		}, nil
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	page := slices.Clone(matched[offset:end])
+	return MessageListPage{
+		Messages: page,
+		Total:    total,
+		Offset:   offset,
+		Limit:    limit,
+		HasMore:  offset+len(page) < total,
+	}, nil
+}
+
+// queryMessagesPageOnReadViewLocked evaluates message pagination against a single
+// pinned CollectionReadView snapshot. It first attempts selective secondary indexes
+// (ordered most-selective first, hard-capped at maxCandidates IDs via streaming
+// VisitIndexValueIDs) so opening a thread or narrow filter reads only matching rows.
+// When no equality selector fits within maxCandidates (or none are set), it streams
+// TreeDB's created_at index in bounded O(limit) memory (single-pass ring at offset 0).
+// Caller must hold s.mu.RLock().
+func (s *Service) queryMessagesPageOnReadViewLocked(
+	ctx context.Context,
+	selectors []messageIndexSelector,
+	hasCreatedAtIdx bool,
 	lower collections.IndexRangeBound,
 	offset, limit int,
 	preserveRootID string,
 	strictErrors bool,
 	matches func(MessageRecord) bool,
-) (MessageListPage, error) {
+) (MessageListPage, []string, bool, error) {
 	if s.msgCol == nil {
-		return MessageListPage{}, nil
+		return MessageListPage{}, nil, true, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return MessageListPage{}, err
+		return MessageListPage{}, nil, true, err
 	}
 	view, err := s.msgCol.OpenCollectionReadViewContext(ctx)
 	if err != nil {
-		return MessageListPage{}, err
+		return MessageListPage{}, nil, true, err
 	}
 	defer func() { _ = view.Close() }()
 
 	// Open the TemplateV1 materializer AFTER pinning view so every template
 	// referenced by documents visible in view already exists in mat, avoiding
-	// any collection re-entry / refresh inside VisitIndexRangeIDs callbacks.
+	// any collection re-entry / refresh inside VisitIndex* callbacks.
 	var mat *collections.StoredDocumentJSONMaterializer
 	if doccodec.IsTemplateV1(s.msgCol) {
 		mat, err = s.msgCol.NewStoredDocumentJSONMaterializer()
 		if err != nil {
-			return MessageListPage{}, err
+			return MessageListPage{}, nil, true, err
 		}
 		defer func() { _ = mat.Close() }()
-	}
-
-	scanOpts := collections.IndexRangeOptions{
-		Lower:     lower,
-		Upper:     collections.IndexRangeBound{Unbounded: true},
-		BorrowIDs: true,
 	}
 
 	var (
@@ -1944,6 +2068,50 @@ func (s *Service) scanMessagesByCreatedAtPageLocked(
 		return rec, true, nil
 	}
 
+	// 1. Selective bounded secondary-index fast path (e.g. thread_lower, from_lower, repo_lower).
+	maxCandidates := defaultMaxDirectIndexedCandidates
+	if s.testMaxIndexedCandidates > 0 {
+		maxCandidates = s.testMaxIndexedCandidates
+	}
+	for _, sel := range selectors {
+		ids, fits, sErr := collectBoundedSelectorIDs(ctx, view, sel, maxCandidates)
+		if sErr != nil {
+			if errors.Is(sErr, collections.ErrIndexNotFound) {
+				continue
+			}
+			if strictErrors || ctx.Err() != nil {
+				return MessageListPage{}, sel.indexes, true, sErr
+			}
+			continue
+		}
+		if !fits {
+			continue
+		}
+		matched := make([]MessageRecord, 0, len(ids))
+		for _, id := range ids {
+			rec, ok, rErr := readAndMatch(id)
+			if rErr != nil {
+				return MessageListPage{}, sel.indexes, true, rErr
+			}
+			if ok {
+				matched = append(matched, rec)
+			}
+		}
+		page, pErr := paginateMatchedMessages(ctx, matched, offset, limit, preserveRootID)
+		return page, sel.indexes, true, pErr
+	}
+
+	if !hasCreatedAtIdx {
+		return MessageListPage{}, nil, false, nil
+	}
+
+	// 2. Bounded O(limit) created_at index streaming on the same pinned snapshot.
+	scanOpts := collections.IndexRangeOptions{
+		Lower:     lower,
+		Upper:     collections.IndexRangeBound{Unbounded: true},
+		BorrowIDs: true,
+	}
+
 	var ring []MessageRecord
 	if offset == 0 && limit > 0 {
 		ring = make([]MessageRecord, limit)
@@ -1979,10 +2147,13 @@ func (s *Service) scanMessagesByCreatedAtPageLocked(
 		nonRootTotal++
 		return true, nil
 	}); err != nil {
-		return MessageListPage{}, err
+		if errors.Is(err, collections.ErrIndexNotFound) {
+			return MessageListPage{}, nil, false, nil
+		}
+		return MessageListPage{}, []string{"created_at"}, true, err
 	}
 	if err := ctx.Err(); err != nil {
-		return MessageListPage{}, err
+		return MessageListPage{}, []string{"created_at"}, true, err
 	}
 
 	total := nonRootTotal
@@ -1990,11 +2161,11 @@ func (s *Service) scanMessagesByCreatedAtPageLocked(
 		total++
 	}
 	if total == 0 || offset >= total {
-		return MessageListPage{Total: total, Offset: offset, Limit: limit}, nil
+		return MessageListPage{Total: total, Offset: offset, Limit: limit}, []string{"created_at"}, true, nil
 	}
 	if offset == 0 {
 		if limit <= 0 {
-			return MessageListPage{Total: total, Offset: 0, Limit: limit, HasMore: total > 0}, nil
+			return MessageListPage{Total: total, Offset: 0, Limit: limit, HasMore: total > 0}, []string{"created_at"}, true, nil
 		}
 		pageCap := min(total, limit)
 		page := make([]MessageRecord, 0, pageCap)
@@ -2008,7 +2179,7 @@ func (s *Service) scanMessagesByCreatedAtPageLocked(
 			page = append(page, ring[(nonRootTotal-1-i)%len(ring)])
 		}
 		if err := ctx.Err(); err != nil {
-			return MessageListPage{}, err
+			return MessageListPage{}, []string{"created_at"}, true, err
 		}
 		return MessageListPage{
 			Messages: page,
@@ -2016,13 +2187,13 @@ func (s *Service) scanMessagesByCreatedAtPageLocked(
 			Offset:   0,
 			Limit:    limit,
 			HasMore:  len(page) < total,
-		}, nil
+		}, []string{"created_at"}, true, nil
 	}
 	if s.testAfterCreatedAtCountHook != nil {
 		s.testAfterCreatedAtCountHook()
 	}
 	if err := ctx.Err(); err != nil {
-		return MessageListPage{}, err
+		return MessageListPage{}, []string{"created_at"}, true, err
 	}
 
 	nonRootOffset := offset
@@ -2050,10 +2221,10 @@ func (s *Service) scanMessagesByCreatedAtPageLocked(
 		seen++
 		return seen < wantEnd, nil
 	}); err != nil {
-		return MessageListPage{}, err
+		return MessageListPage{}, []string{"created_at"}, true, err
 	}
 	if err := ctx.Err(); err != nil {
-		return MessageListPage{}, err
+		return MessageListPage{}, []string{"created_at"}, true, err
 	}
 	slices.Reverse(page)
 	return MessageListPage{
@@ -2062,7 +2233,7 @@ func (s *Service) scanMessagesByCreatedAtPageLocked(
 		Offset:   offset,
 		Limit:    limit,
 		HasMore:  offset+len(page) < total,
-	}, nil
+	}, []string{"created_at"}, true, nil
 }
 
 // ListMessages returns recent messages across all agents for dashboard / owner inspection.
@@ -2179,12 +2350,75 @@ func (s *Service) listMessagesPage(ctx context.Context, opts MessageListOptions,
 		preserveRootID = threadLower
 	}
 
-	// Stream directly from TreeDB's created_at index on a single pinned
-	// CollectionReadView snapshot so all filtered and unfiltered queries run
-	// in bounded O(limit) memory without materializing candidate ID or record slices.
-	// Fall back to forEachDoc only when the created_at index is missing (ErrIndexNotFound);
-	// never swallow storage or context errors in strict mode.
-	if collectionHasIndex(s.msgCol, "created_at") {
+	// Build candidate secondary-index selectors in selectivity order (most selective first).
+	// Each selector is evaluated lazily on the pinned CollectionReadView with a strict
+	// candidate cap; broad selectors fall back to bounded O(limit) created_at streaming.
+	var selectors []messageIndexSelector
+	if threadLower != "" && collectionHasIndex(s.msgCol, "thread_lower") {
+		seedIDs := [][]byte{[]byte(threadLower)}
+		if raw := strings.TrimSpace(opts.ThreadID); raw != "" && raw != threadLower {
+			seedIDs = append(seedIDs, []byte(raw))
+		}
+		selectors = append(selectors, messageIndexSelector{
+			indexes: []string{"thread_lower"},
+			seedIDs: seedIDs,
+			lookups: []messageIndexLookup{{index: "thread_lower", value: threadLower}},
+		})
+	}
+	if senderLower != "" && collectionHasIndex(s.msgCol, "from_lower") {
+		selectors = append(selectors, messageIndexSelector{
+			indexes: []string{"from_lower"},
+			lookups: []messageIndexLookup{{index: "from_lower", value: senderLower}},
+		})
+	}
+	if participantLower != "" && collectionHasIndex(s.msgCol, "from_lower") && collectionHasIndex(s.msgCol, "to_lower") {
+		selectors = append(selectors, messageIndexSelector{
+			indexes: []string{"from_lower", "to_lower"},
+			lookups: []messageIndexLookup{
+				{index: "from_lower", value: participantLower},
+				{index: "to_lower", value: participantLower},
+			},
+		})
+	}
+	if prioLower != "" && collectionHasIndex(s.msgCol, "priority") {
+		selectors = append(selectors, messageIndexSelector{
+			indexes: []string{"priority"},
+			lookups: []messageIndexLookup{{index: "priority", value: prioLower}},
+		})
+	}
+	if len(repoKeys) > 0 && collectionHasIndex(s.msgCol, "repo_lower") {
+		lookups := make([]messageIndexLookup, 0, len(repoKeys))
+		for _, k := range repoKeys {
+			lookups = append(lookups, messageIndexLookup{index: "repo_lower", value: k})
+		}
+		selectors = append(selectors, messageIndexSelector{
+			indexes: []string{"repo_lower"},
+			lookups: lookups,
+		})
+	}
+	if opts.BroadcastOnly && collectionHasIndex(s.msgCol, "broadcast") && collectionHasIndex(s.msgCol, "to_lower") {
+		selectors = append(selectors, messageIndexSelector{
+			indexes: []string{"broadcast", "to_lower"},
+			lookups: []messageIndexLookup{
+				{index: "broadcast", value: true},
+				{index: "to_lower", value: "*"},
+			},
+		})
+	}
+	if agentLower != "" && collectionHasIndex(s.msgCol, "to_lower") && collectionHasIndex(s.msgCol, "from_lower") && collectionHasIndex(s.msgCol, "broadcast") {
+		selectors = append(selectors, messageIndexSelector{
+			indexes: []string{"to_lower", "from_lower", "broadcast"},
+			lookups: []messageIndexLookup{
+				{index: "to_lower", value: agentLower},
+				{index: "from_lower", value: agentLower},
+				{index: "broadcast", value: true},
+				{index: "to_lower", value: "*"},
+			},
+		})
+	}
+
+	hasCreatedAtIdx := collectionHasIndex(s.msgCol, "created_at")
+	if len(selectors) > 0 || hasCreatedAtIdx {
 		lower := collections.IndexRangeBound{Unbounded: true}
 		var minCreatedAt int64
 		if !opts.IncludeExpired {
@@ -2196,14 +2430,17 @@ func (s *Service) listMessagesPage(ctx context.Context, opts MessageListOptions,
 		if minCreatedAt > 0 {
 			lower = collections.IndexRangeBound{Value: minCreatedAt, Inclusive: true}
 		}
-		page, err := s.scanMessagesByCreatedAtPageLocked(ctx, lower, offset, limit, preserveRootID, strictErrors, matches)
-		if err == nil {
-			s.stats.recordIndexed(ColAgentMessages, "created_at")
-			s.mu.RUnlock()
-			return page, nil
-		}
-		if !errors.Is(err, collections.ErrIndexNotFound) {
-			s.stats.recordIndexed(ColAgentMessages, "created_at")
+		page, usedIdx, handled, err := s.queryMessagesPageOnReadViewLocked(
+			ctx, selectors, hasCreatedAtIdx, lower, offset, limit, preserveRootID, strictErrors, matches,
+		)
+		if handled {
+			if len(usedIdx) > 0 {
+				s.stats.recordIndexed(ColAgentMessages, usedIdx...)
+			}
+			if err == nil {
+				s.mu.RUnlock()
+				return page, nil
+			}
 			if strictErrors || ctx.Err() != nil {
 				s.mu.RUnlock()
 				return MessageListPage{}, err
@@ -2227,53 +2464,7 @@ func (s *Service) listMessagesPage(ctx context.Context, opts MessageListOptions,
 	if scanErr != nil && (strictErrors || ctx.Err() != nil) {
 		return MessageListPage{}, scanErr
 	}
-	if err := ctx.Err(); err != nil {
-		return MessageListPage{}, err
-	}
-
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].CreatedAt != out[j].CreatedAt {
-			return out[i].CreatedAt > out[j].CreatedAt
-		}
-		return out[i].ID > out[j].ID
-	})
-	if preserveRootID != "" {
-		for i := 1; i < len(out); i++ {
-			if strings.ToLower(strings.TrimSpace(out[i].ID)) == preserveRootID {
-				// Promote the thread root to index 0 before pagination so page 0
-				// always includes the root while subsequent pages remain complete.
-				root := out[i]
-				copy(out[1:i+1], out[:i])
-				out[0] = root
-				break
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return MessageListPage{}, err
-	}
-	total := len(out)
-	if offset >= total {
-		return MessageListPage{
-			Messages: nil,
-			Total:    total,
-			Offset:   offset,
-			Limit:    limit,
-			HasMore:  false,
-		}, nil
-	}
-	end := offset + limit
-	if end > total {
-		end = total
-	}
-	page := slices.Clone(out[offset:end])
-	return MessageListPage{
-		Messages: page,
-		Total:    total,
-		Offset:   offset,
-		Limit:    limit,
-		HasMore:  offset+len(page) < total,
-	}, nil
+	return paginateMatchedMessages(ctx, out, offset, limit, preserveRootID)
 }
 
 // AckMessages marks messages as acknowledged/read by in.AgentID (and its canonical session if bound).

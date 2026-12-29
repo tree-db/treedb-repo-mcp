@@ -1560,7 +1560,27 @@ func TestListMessagesPage_CancelOnFinalRecordRead(t *testing.T) {
 	}
 	svc.SetNowFunc(func() time.Time { return base.Add(10 * time.Second) })
 
-	// 1. Offset == 0: cancel ctx during the final record read of Pass 1.
+	// 1. Selective index path: cancel ctx during the final record read.
+	ctx0, cancel0 := context.WithCancel(context.Background())
+	readCount := 0
+	svc.testReadMessageErr = func(id []byte) error {
+		readCount++
+		if readCount == 4 {
+			cancel0()
+		}
+		return nil
+	}
+	if _, err := svc.ListMessagesPage(ctx0, MessageListOptions{
+		Sender:         "alice",
+		Repo:           "tree-db/alpha",
+		IncludeExpired: true,
+		Offset:         0,
+		Limit:          2,
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("selective index cancel during final record read err = %v, want context.Canceled", err)
+	}
+
+	// 2. Streaming created_at path (offset == 0): cancel ctx during the final record read of Pass 1.
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	svc.testReadMessageErr = func(id []byte) error {
 		if string(id) == msgs[3].ID {
@@ -1569,8 +1589,6 @@ func TestListMessagesPage_CancelOnFinalRecordRead(t *testing.T) {
 		return nil
 	}
 	if _, err := svc.ListMessagesPage(ctx1, MessageListOptions{
-		Sender:         "alice",
-		Repo:           "tree-db/alpha",
 		IncludeExpired: true,
 		Offset:         0,
 		Limit:          2,
@@ -1578,7 +1596,7 @@ func TestListMessagesPage_CancelOnFinalRecordRead(t *testing.T) {
 		t.Fatalf("offset=0 cancel during final record read err = %v, want context.Canceled", err)
 	}
 
-	// 2. Offset > 0: cancel ctx during the final collected record read of Pass 2.
+	// 3. Streaming created_at path (offset > 0): cancel ctx during the final collected record read of Pass 2.
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	reads := 0
 	svc.testReadMessageErr = func(id []byte) error {
@@ -1590,8 +1608,6 @@ func TestListMessagesPage_CancelOnFinalRecordRead(t *testing.T) {
 		return nil
 	}
 	if _, err := svc.ListMessagesPage(ctx2, MessageListOptions{
-		Sender:         "alice",
-		Repo:           "tree-db/alpha",
 		IncludeExpired: true,
 		Offset:         1,
 		Limit:          2,
@@ -1601,14 +1617,29 @@ func TestListMessagesPage_CancelOnFinalRecordRead(t *testing.T) {
 	svc.testReadMessageErr = nil
 }
 
-func TestListMessagesPage_FilteredBoundedMemoryAndPreserveRoot(t *testing.T) {
+func TestListMessagesPage_SelectiveThreadIndexAndCapFallback(t *testing.T) {
 	svc, cleanup := openTestCoord(t)
 	defer cleanup()
 
 	ctx := context.Background()
 	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
 
-	svc.SetNowFunc(func() time.Time { return base.Add(1 * time.Second) })
+	// Seed 40 unrelated archive messages across other threads/repos.
+	for i := 1; i <= 40; i++ {
+		ts := base.Add(time.Duration(i) * time.Second)
+		svc.SetNowFunc(func() time.Time { return ts })
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "noise-agent",
+			ToAgentID:   "bob",
+			Repo:        "tree-db/other",
+			Subject:     fmt.Sprintf("noise-%d", i),
+			Body:        "noise-body",
+		}); err != nil {
+			t.Fatalf("SendMessage noise %d: %v", i, err)
+		}
+	}
+
+	svc.SetNowFunc(func() time.Time { return base.Add(50 * time.Second) })
 	root, err := svc.SendMessage(ctx, SendMessageInput{
 		FromAgentID: "alice",
 		ToAgentID:   "bob",
@@ -1622,7 +1653,7 @@ func TestListMessagesPage_FilteredBoundedMemoryAndPreserveRoot(t *testing.T) {
 
 	var replies []MessageRecord
 	for i := 1; i <= 5; i++ {
-		ts := base.Add(time.Duration(i+1) * time.Second)
+		ts := base.Add(time.Duration(50+i) * time.Second)
 		svc.SetNowFunc(func() time.Time { return ts })
 		rec, err := svc.SendMessage(ctx, SendMessageInput{
 			FromAgentID: "alice",
@@ -1637,48 +1668,84 @@ func TestListMessagesPage_FilteredBoundedMemoryAndPreserveRoot(t *testing.T) {
 		}
 		replies = append(replies, rec)
 	}
-	svc.SetNowFunc(func() time.Time { return base.Add(20 * time.Second) })
+	svc.SetNowFunc(func() time.Time { return base.Add(100 * time.Second) })
 
-	// Page 0 with PreserveRoot=true promotes root to index 0, retains newest replies,
-	// uses a single pass (6 row reads), and allocates backing array bounded to limit.
 	reads := 0
 	svc.testReadMessageErr = func([]byte) error {
 		reads++
 		return nil
 	}
-	defer func() { svc.testReadMessageErr = nil }()
+	defer func() {
+		svc.testReadMessageErr = nil
+		svc.testMaxIndexedCandidates = 0
+	}()
 
+	// 1. Selective thread_lower index path reads ONLY the 6 thread rows (never the 40 archive rows),
+	// promotes root losslessly, and clones the returned page so cap <= limit.
+	statsBefore := svc.IndexStats()
 	p0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
 		ThreadID:       root.ID,
-		Sender:         "alice",
-		Repo:           "tree-db/alpha",
-		SinceUnix:      base.Unix(),
 		IncludeExpired: true,
 		PreserveRoot:   true,
 		Offset:         0,
 		Limit:          3,
 	})
 	if reads != 6 {
-		t.Fatalf("PreserveRoot offset=0 performed %d reads, want 6 (single pass)", reads)
+		t.Fatalf("selective thread lookup performed %d reads, want 6 (must not scan 40 unrelated rows)", reads)
+	}
+	statsAfter := svc.IndexStats()
+	if statsAfter.PerIndexHits[ColAgentMessages+".thread_lower"] <= statsBefore.PerIndexHits[ColAgentMessages+".thread_lower"] {
+		t.Fatalf("expected thread_lower index hit to increment, before=%+v after=%+v", statsBefore.PerIndexHits, statsAfter.PerIndexHits)
 	}
 	if p0.Total != 6 || !p0.HasMore || len(p0.Messages) != 3 || cap(p0.Messages) > 3 ||
 		p0.Messages[0].ID != root.ID || p0.Messages[1].ID != replies[4].ID || p0.Messages[2].ID != replies[3].ID {
-		t.Fatalf("PreserveRoot p0 = %+v (cap=%d), want [root r5 r4] total=6 hasMore=true cap<=3", p0, cap(p0.Messages))
+		t.Fatalf("selective PreserveRoot p0 = %+v (cap=%d), want [root r5 r4] total=6 hasMore=true cap<=3", p0, cap(p0.Messages))
 	}
 
-	// Page 1 (offset=3, limit=3) delivers remaining [r3 r2 r1] without duplicating root.
+	// Page 1 on selective path delivers [r3 r2 r1] without duplicating root.
+	reads = 0
 	p1 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
 		ThreadID:       root.ID,
-		Sender:         "alice",
-		Repo:           "tree-db/alpha",
-		SinceUnix:      base.Unix(),
 		IncludeExpired: true,
 		PreserveRoot:   true,
 		Offset:         3,
 		Limit:          3,
 	})
+	if reads != 6 {
+		t.Fatalf("selective thread page 1 performed %d reads, want 6", reads)
+	}
 	if p1.Total != 6 || p1.HasMore || len(p1.Messages) != 3 || cap(p1.Messages) > 3 ||
 		p1.Messages[0].ID != replies[2].ID || p1.Messages[1].ID != replies[1].ID || p1.Messages[2].ID != replies[0].ID {
-		t.Fatalf("PreserveRoot p1 = %+v (cap=%d), want [r3 r2 r1] total=6 hasMore=false cap<=3", p1, cap(p1.Messages))
+		t.Fatalf("selective PreserveRoot p1 = %+v (cap=%d), want [r3 r2 r1] total=6 hasMore=false cap<=3", p1, cap(p1.Messages))
+	}
+
+	// 2. When selector cardinality exceeds cap, falls back seamlessly to bounded O(limit) created_at
+	// streaming on the same pinned snapshot, preserving exact PreserveRoot pagination across pages.
+	svc.testMaxIndexedCandidates = 3
+	reads = 0
+	f0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		ThreadID:       root.ID,
+		IncludeExpired: true,
+		PreserveRoot:   true,
+		Offset:         0,
+		Limit:          3,
+	})
+	if reads != 46 {
+		t.Fatalf("cap-fallback offset=0 performed %d reads, want 46 (single-pass created_at ring)", reads)
+	}
+	if f0.Total != 6 || !f0.HasMore || len(f0.Messages) != 3 || cap(f0.Messages) > 3 ||
+		f0.Messages[0].ID != root.ID || f0.Messages[1].ID != replies[4].ID || f0.Messages[2].ID != replies[3].ID {
+		t.Fatalf("cap-fallback p0 = %+v (cap=%d), want [root r5 r4] total=6 hasMore=true cap<=3", f0, cap(f0.Messages))
+	}
+	f1 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		ThreadID:       root.ID,
+		IncludeExpired: true,
+		PreserveRoot:   true,
+		Offset:         3,
+		Limit:          3,
+	})
+	if f1.Total != 6 || f1.HasMore || len(f1.Messages) != 3 || cap(f1.Messages) > 3 ||
+		f1.Messages[0].ID != replies[2].ID || f1.Messages[1].ID != replies[1].ID || f1.Messages[2].ID != replies[0].ID {
+		t.Fatalf("cap-fallback p1 = %+v (cap=%d), want [r3 r2 r1] total=6 hasMore=false cap<=3", f1, cap(f1.Messages))
 	}
 }
