@@ -54,3 +54,46 @@ func TestListMessagesThreadIDIncludesStandaloneRoot(t *testing.T) {
 		t.Fatalf("missing expected IDs root=%s reply=%s got=%v", root.ID, reply.ID, ids)
 	}
 }
+
+func TestListMessagesThreadIDPreservesRootWhenCapped(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	root, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "worker-a",
+		Subject:     "Old root subject",
+		Body:        "Original root message older than 200 newer replies",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage root: %v", err)
+	}
+	for i := 0; i < 205; i++ {
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "worker-a",
+			ToAgentID:   "owner",
+			ThreadID:    root.ID,
+			Body:        "Reply",
+		}); err != nil {
+			t.Fatalf("SendMessage reply %d: %v", i, err)
+		}
+	}
+	got := svc.ListMessages(ctx, MessageListOptions{ThreadID: root.ID, IncludeExpired: true, Limit: 200})
+	if len(got) != 200 {
+		t.Fatalf("expected capped len 200, got %d", len(got))
+	}
+	foundRoot := false
+	for _, m := range got {
+		if m.ID == root.ID {
+			foundRoot = true
+			if m.Subject != "Old root subject" {
+				t.Fatalf("unexpected root subject: %q", m.Subject)
+			}
+			break
+		}
+	}
+	if !foundRoot {
+		t.Fatalf("expected root %s to be preserved in capped thread response", root.ID)
+	}
+}

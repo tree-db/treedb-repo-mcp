@@ -3,6 +3,7 @@ import page from '../src/pages/messages_beta';
 import {
   buildBetaMessagesPath,
   buildChannels,
+  buildRepoResolver,
   composerTargetFor,
   DENSITY_STORAGE_KEY,
   draftKeyFor,
@@ -446,4 +447,87 @@ test('keeps pins separate for identical synthetic thread IDs in different reposi
   pinButtons[1].click();
   await tick();
   expect($$('[data-saved-thread="release"]')).toHaveLength(2);
+});
+
+test('buildRepoResolver groups legacy alias roots with canonical repo replies', () => {
+  const resolveRepo = buildRepoResolver({
+    repos_list: [{ name: 'treedb-alias', github_repo: 'tree-db/treedb', aliases: ['legacy/treedb'] }],
+  });
+  const grouped = groupThreads([
+    message('root-1', { repo: 'legacy/treedb', subject: 'Canonical root', created_at: NOW - 20 }),
+    message('rep-1', { thread_id: 'root-1', repo: 'tree-db/treedb', body: 'Reply on canonical', created_at: NOW - 10 }),
+  ], resolveRepo);
+  expect(grouped).toHaveLength(1);
+  expect(grouped[0].replies).toHaveLength(1);
+  expect(grouped[0].root.id).toBe('root-1');
+});
+
+test('opens pinned thread in its own repo without showing another repo thread while loading or empty', async () => {
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([{
+    id: 'release',
+    subject: 'Release B',
+    channel: 'org/b',
+    replyCount: 1,
+    lastAt: NOW - 5,
+  }]));
+  page.mount(t.frame);
+  api.get.mockClear();
+  let resolveHistory!: (v: unknown) => void;
+  api.get.mockImplementationOnce(() => new Promise((res) => { resolveHistory = res; }));
+
+  await show(answer([
+    message('rel-a', { thread_id: 'release', repo: 'org/a', subject: 'Release A', body: 'Wrong repo body', created_at: NOW - 10 }),
+  ]), { repo: '', params: {} });
+
+  $('[data-saved-thread="release"]').click();
+  await tick();
+  expect(api.get).toHaveBeenCalledWith('/api/messages?thread_id=release&repo=org%2Fb&include_expired=true&limit=200');
+  expect($('#msgBetaThread').textContent).not.toContain('Wrong repo body');
+
+  resolveHistory({ messages: [] });
+  await tick();
+  expect($('#msgBetaThread').textContent).not.toContain('Wrong repo body');
+  expect($('#msgBetaThread').textContent).toContain('Thread not found');
+});
+
+test('releases automatic reply recipient after sending without overriding manual edits', async () => {
+  api.get.mockResolvedValueOnce({
+    messages: [message('t1', { from_agent_id: 'agent-1', body: 'First', created_at: NOW - 20 })],
+  });
+  await show(answer([
+    message('t1', { from_agent_id: 'agent-1', body: 'First', created_at: NOW - 20 }),
+  ]), { params: { thread_id: 't1' } });
+  expect($<HTMLInputElement>('#msgBetaReplyTo').value).toBe('agent-1');
+
+  await setVal('msgBetaReplyBody', 'First reply');
+  api.post.mockResolvedValueOnce({ delivery_mode: 'piggyback' });
+  api.batch.mockResolvedValueOnce(answer([
+    message('t1', { from_agent_id: 'agent-1', body: 'First', created_at: NOW - 20 }),
+    message('t1-r2', { thread_id: 't1', from_agent_id: 'agent-2', body: 'Follow-up', created_at: NOW - 5 }),
+  ]));
+  api.get.mockResolvedValueOnce({
+    messages: [
+      message('t1', { from_agent_id: 'agent-1', body: 'First', created_at: NOW - 20 }),
+      message('t1-r2', { thread_id: 't1', from_agent_id: 'agent-2', body: 'Follow-up', created_at: NOW - 5 }),
+    ],
+  });
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  await tick();
+  expect($<HTMLInputElement>('#msgBetaReplyTo').value).toBe('agent-2');
+});
+
+test('migrates legacy ID-only pin keys on refresh and removes by exact key', async () => {
+  page.unmount();
+  localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(['t-legacy']));
+  page.mount(t.frame);
+  await show(answer([
+    message('t-legacy', { repo: 'org/legacy', subject: 'Migrated pin', created_at: NOW - 10 }),
+  ]), { repo: '', params: {} });
+
+  expect($$('[data-saved-thread="t-legacy"]')).toHaveLength(1);
+  $('[aria-label="Unpin Migrated pin"]').click();
+  await tick();
+  expect($$('[data-saved-thread="t-legacy"]')).toHaveLength(0);
 });

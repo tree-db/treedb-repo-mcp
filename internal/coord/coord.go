@@ -1953,6 +1953,15 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 		return out[i].ID > out[j].ID
 	})
 	if len(out) > limit {
+		if threadLower != "" && limit > 0 {
+			for i := limit; i < len(out); i++ {
+				if strings.ToLower(strings.TrimSpace(out[i].ID)) == threadLower {
+					// Preserve the thread root inside capped thread-filtered responses.
+					out[limit-1] = out[i]
+					break
+				}
+			}
+		}
 		out = out[:limit]
 	}
 	return out

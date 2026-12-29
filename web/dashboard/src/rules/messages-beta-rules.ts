@@ -204,13 +204,39 @@ export function buildChannels(messages: BoardMessage[], scopeRepo = ''): BoardCh
   ];
 }
 
-export function groupThreads(messages: BoardMessage[]): BoardThread[] {
+export function buildRepoResolver(overview: any): (raw: string) => string {
+  const aliases = new Map<string, string>();
+  const reposList = overview?.repos_list;
+  if (Array.isArray(reposList)) {
+    for (const r of reposList) {
+      if (!r || typeof r !== 'object') continue;
+      const canonical = String(r.github_repo || r.name || '').trim().toLowerCase();
+      if (!canonical) continue;
+      aliases.set(canonical, canonical);
+      const name = String(r.name || '').trim().toLowerCase();
+      if (name) aliases.set(name, canonical);
+      if (Array.isArray(r.aliases)) {
+        for (const a of r.aliases) {
+          const k = String(a || '').trim().toLowerCase();
+          if (k) aliases.set(k, canonical);
+        }
+      }
+    }
+  }
+  return (raw: string) => {
+    const k = String(raw || '').trim().toLowerCase();
+    if (!k) return '';
+    return aliases.get(k) || k;
+  };
+}
+
+export function groupThreads(messages: BoardMessage[], resolveRepo: (raw: string) => string = (r) => r): BoardThread[] {
   const buckets = new Map<string, { displayId: string; hasExactRoot: boolean; list: BoardMessage[] }>();
   for (const m of messages) {
     if (!m || !m.id) continue;
     const tid = threadIdOf(m);
     const tidKey = threadKeyOf(tid);
-    const key = `${threadKeyOf(m.repo || '')}\0${tidKey}`;
+    const key = `${threadKeyOf(resolveRepo(m.repo || ''))}\0${tidKey}`;
     const isRoot = threadKeyOf(m.id) === tidKey;
     const bucket = buckets.get(key);
     if (bucket) {

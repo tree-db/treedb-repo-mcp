@@ -32,6 +32,7 @@ import {
   type BoardThread,
   buildBetaMessagesPath,
   buildChannels,
+  buildRepoResolver,
   COMPACT_BODY_PREVIEW_MAX,
   composerTargetFor,
   type DensityMode,
@@ -369,26 +370,30 @@ function ThreadPanel({
   const { api, ui } = useFrame();
   const [replyBody, setReplyBody] = useState('');
   const [replyToOverride, setReplyToOverride] = useState<string | null>(null);
+  const [autoReplyTo, setAutoReplyTo] = useState<string | null>(null);
   const [replyPriority, setReplyPriority] = useState('normal');
   const [replyStatus, setReplyStatus] = useState<{ text: string; tone: string }>({ text: '', tone: 'neutral' });
   const [sending, setSending] = useState(false);
   const busy = useRef(false);
   const here = useRef(true);
   const activeThreadIdRef = useRef(threadId);
+  const replyBodyRef = useRef('');
   const replyInputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => () => { here.current = false; }, []);
 
   useEffect(() => {
     activeThreadIdRef.current = threadId;
+    replyBodyRef.current = '';
     setReplyBody('');
     setReplyPriority('normal');
     setReplyStatus({ text: '', tone: 'neutral' });
     setReplyToOverride(null);
+    setAutoReplyTo(null);
   }, [threadId]);
 
   const defaultReplyTo = thread ? replyRecipientFor(thread) : '';
-  const replyTo = replyToOverride !== null ? replyToOverride : defaultReplyTo;
+  const replyTo = replyToOverride !== null ? replyToOverride : (autoReplyTo !== null ? autoReplyTo : defaultReplyTo);
   const hasRoot = Boolean(thread && thread.all.some((m) => threadKeyOf(m.id) === threadKeyOf(threadId)));
 
   const submitReply = async (ev?: FormEvent) => {
@@ -430,6 +435,10 @@ function ThreadPanel({
       const receipt = formatSendReceipt(await api.post('/api/messages', payload));
       if (!here.current) return;
       if (activeThreadIdRef.current === submittedThreadId) {
+        if (replyBodyRef.current === submittedBody) {
+          replyBodyRef.current = '';
+          setAutoReplyTo(null);
+        }
         setReplyBody((cur) => (cur === submittedBody ? '' : cur));
         setReplyStatus({ text: receipt, tone: 'ok' });
       }
@@ -589,9 +598,12 @@ function ThreadPanel({
             value={replyBody}
             onChange={(ev) => {
               const next = ev.target.value;
-              if (!replyBody && next && replyToOverride === null && defaultReplyTo) {
-                setReplyToOverride(defaultReplyTo);
+              if (!next) {
+                setAutoReplyTo(null);
+              } else if (!replyBody && replyToOverride === null && autoReplyTo === null && defaultReplyTo) {
+                setAutoReplyTo(defaultReplyTo);
               }
+              replyBodyRef.current = next;
               setReplyBody(next);
             }}
             onKeyDown={onKeyDown}
@@ -656,7 +668,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   useEffect(() => {
     if (pendingOpenThread !== null) {
       setActiveThreadId(pendingOpenThread);
-      setActiveThreadRepo(state.repo || '');
+      setActiveThreadRepo('');
       pendingOpenThread = null;
     }
     if (pendingDmAgent !== null) {
@@ -674,26 +686,28 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const liveCount = useMemo(() => agents.filter((a) => isAgentLive(a)).length, [agents]);
 
   const allMessages = messages || [];
+  const resolveRepo = useMemo(() => buildRepoResolver(state.overview), [state.overview]);
   const channels = useMemo(() => buildChannels(allMessages, state.repo || ''), [allMessages, state.repo]);
-  const allThreads = useMemo(() => groupThreads(allMessages), [allMessages]);
+  const allThreads = useMemo(() => groupThreads(allMessages, resolveRepo), [allMessages, resolveRepo]);
 
-  // Merge live feed threads with any cached thread-history responses keyed by repo + thread ID.
+  // Merge live feed threads with any cached thread-history responses keyed by canonical repo + thread ID.
   const threadsByRepoAndKey = useMemo(() => {
     const map = new Map<string, BoardThread>();
     for (const t of allThreads) {
-      map.set(`${threadKeyOf(t.root.repo || '')}\0${threadKeyOf(t.id)}`, t);
+      map.set(`${threadKeyOf(resolveRepo(t.root.repo || ''))}\0${threadKeyOf(t.id)}`, t);
     }
     return map;
-  }, [allThreads]);
-  const repoScopeKey = threadKeyOf(state.repo || activeThreadRepo || '');
+  }, [allThreads, resolveRepo]);
+  const effectiveThreadRepo = (activeThreadRepo || state.repo || '').trim();
+  const repoScopeKey = threadKeyOf(resolveRepo(effectiveThreadRepo));
   const activeThreadKey = threadKeyOf(activeThreadId);
   const activeCacheKey = `${repoScopeKey}\0${activeThreadKey}`;
-  const effectiveThreadRepo = (state.repo || activeThreadRepo || '').trim();
+  const stateRepoKey = threadKeyOf(resolveRepo(state.repo || ''));
   const mergedThreadsById = useMemo(() => {
     const map = new Map<string, BoardThread>();
     for (const t of allThreads) {
-      const tRepo = threadKeyOf(t.root.repo || '');
-      if (state.repo && tRepo !== threadKeyOf(state.repo)) continue;
+      const tRepo = threadKeyOf(resolveRepo(t.root.repo || ''));
+      if (state.repo && tRepo !== stateRepoKey) continue;
       if (!state.repo && map.has(threadKeyOf(t.id))) continue;
       map.set(threadKeyOf(t.id), t);
     }
@@ -723,30 +737,34 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         };
         for (const m of extra) put(m);
         for (const m of fromFeed.all) put(m);
-        const combined = groupThreads([...merged.values()]).find((t) => threadKeyOf(t.id) === key);
+        const combined = groupThreads([...merged.values()], resolveRepo).find((t) => threadKeyOf(t.id) === key);
         if (combined) map.set(key, combined);
       } else if (!fromFeed && extra.length) {
-        const fetched = groupThreads(extra).find((t) => threadKeyOf(t.id) === key);
+        const fetched = groupThreads(extra, resolveRepo).find((t) => threadKeyOf(t.id) === key);
         if (fetched) map.set(key, fetched);
       }
     }
     return map;
-  }, [allThreads, state.repo, threadsByRepoAndKey, fetchedThreadMsgs, repoScopeKey]);
+  }, [allThreads, state.repo, stateRepoKey, threadsByRepoAndKey, fetchedThreadMsgs, repoScopeKey, resolveRepo]);
 
   const refreshActiveThread = () => setThreadFetchRev((n) => n + 1);
-  // Keep saved-thread metadata fresh (and persisted) using repo+thread keyed merged data,
-  // never overwriting richer metadata with a partial feed snapshot.
+  // Keep saved-thread metadata fresh (and persisted) using canonical repo+thread keys,
+  // migrating legacy repositoryless pins when resolved and deduplicating any collision.
   useEffect(() => {
     setPinnedMap((prev) => {
       if (prev.size === 0) return prev;
       let changed = false;
       const next = new Map(prev);
       for (const [pinKey, old] of prev.entries()) {
-        const live = threadsByRepoAndKey.get(pinKey) || (
-          (old.channel === '#all' || old.channel === '#broadcasts')
-            ? mergedThreadsById.get(threadKeyOf(old.id))
-            : (repoScopeKey === threadKeyOf(old.channel) ? mergedThreadsById.get(threadKeyOf(old.id)) : undefined)
-        );
+        const oldRepoKey = old.channel && !old.channel.startsWith('#') ? threadKeyOf(resolveRepo(old.channel)) : '';
+        const canonicalOldKey = `${oldRepoKey}\0${threadKeyOf(old.id)}`;
+        const live = threadsByRepoAndKey.get(pinKey)
+          || (oldRepoKey ? threadsByRepoAndKey.get(canonicalOldKey) : undefined)
+          || (
+            (old.channel === '#all' || old.channel === '#broadcasts')
+              ? mergedThreadsById.get(threadKeyOf(old.id))
+              : (repoScopeKey === oldRepoKey ? mergedThreadsById.get(threadKeyOf(old.id)) : undefined)
+          );
         if (!live) continue;
         const meta = pinnedMetaOf(live);
         const hasActualRoot = live.all.some((m) => threadKeyOf(m.id) === threadKeyOf(old.id));
@@ -756,6 +774,21 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           lastAt: Math.max(old.lastAt, meta.lastAt),
           subject: (hasActualRoot && meta.subject) ? meta.subject : (old.subject || meta.subject),
         };
+        const isLegacyKey = old.channel === '#all' || old.channel === '#broadcasts' || pinKey === savedThreadKey(old.id, '') || pinKey === threadKeyOf(old.id);
+        const resolvedRepo = String(live.root.repo || '').trim();
+        const targetKey = (isLegacyKey && resolvedRepo) ? savedThreadKey(old.id, resolvedRepo) : pinKey;
+        if (targetKey !== pinKey) {
+          next.delete(pinKey);
+          const existing = next.get(targetKey);
+          next.set(targetKey, existing ? {
+            ...mergedMeta,
+            replyCount: Math.max(existing.replyCount, mergedMeta.replyCount),
+            lastAt: Math.max(existing.lastAt, mergedMeta.lastAt),
+            subject: existing.subject || mergedMeta.subject,
+          } : mergedMeta);
+          changed = true;
+          continue;
+        }
         if (
           old.lastAt !== mergedMeta.lastAt
           || old.replyCount !== mergedMeta.replyCount
@@ -769,7 +802,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       if (changed) savePinnedMap(next);
       return changed ? next : prev;
     });
-  }, [threadsByRepoAndKey, mergedThreadsById, repoScopeKey]);
+  }, [threadsByRepoAndKey, mergedThreadsById, repoScopeKey, resolveRepo]);
 
   const globalQuery = (state.search || '').trim();
   const quickQuery = inlineQuery.trim();
@@ -796,15 +829,15 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     else if (error) ui.setSearchSummary(0, null);
   });
 
-  // Resolve active thread case-insensitively by repo + thread key from merged feed + fetched history.
+  // Resolve active thread case-insensitively by canonical repo + thread key from merged feed + fetched history.
   const activeThread = useMemo<BoardThread | null>(() => {
     if (!activeThreadKey) return null;
     const direct = mergedThreadsById.get(activeThreadKey);
-    if (direct && (!effectiveThreadRepo || threadKeyOf(direct.root.repo || '') === repoScopeKey)) return direct;
+    if (direct && (!effectiveThreadRepo || threadKeyOf(resolveRepo(direct.root.repo || '')) === repoScopeKey)) return direct;
     const exactRepoThread = threadsByRepoAndKey.get(activeCacheKey);
     if (exactRepoThread) return exactRepoThread;
-    return direct || null;
-  }, [activeThreadKey, activeCacheKey, effectiveThreadRepo, repoScopeKey, mergedThreadsById, threadsByRepoAndKey]);
+    return effectiveThreadRepo ? null : (direct || null);
+  }, [activeThreadKey, activeCacheKey, effectiveThreadRepo, repoScopeKey, mergedThreadsById, threadsByRepoAndKey, resolveRepo]);
 
   // Always fetch thread replies scoped to the thread/active repository (clamped to 200 by Service.ListMessages)
   // and merge with any root/fragment present in the current feed window.
@@ -851,6 +884,16 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       .sort((a, b) => (b.item.lastAt - a.item.lastAt) || a.item.id.localeCompare(b.item.id) || a.key.localeCompare(b.key)),
     [pinnedMap],
   );
+
+  const removePinByKey = (pinKey: string) => {
+    setPinnedMap((prev) => {
+      if (!prev.has(pinKey)) return prev;
+      const next = new Map(prev);
+      next.delete(pinKey);
+      savePinnedMap(next);
+      return next;
+    });
+  };
 
   const togglePin = (threadId: string, meta?: PinnedThreadMeta) => {
     const channel = meta?.channel || effectiveThreadRepo || '#all';
@@ -1016,10 +1059,10 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       <div className="msgb-stream">
         {visibleThreads.map((thread) => (
           <FeedCard
-            key={`${threadKeyOf(thread.root.repo || '')}\0${threadKeyOf(thread.id)}`}
+            key={`${threadKeyOf(resolveRepo(thread.root.repo || ''))}\0${threadKeyOf(thread.id)}`}
             thread={thread}
             agentMap={agentMap}
-            selected={activeThreadId === thread.id && (!activeThreadRepo || threadKeyOf(thread.root.repo || '') === threadKeyOf(activeThreadRepo))}
+            selected={activeThreadId === thread.id && (!effectiveThreadRepo || threadKeyOf(resolveRepo(thread.root.repo || '')) === repoScopeKey)}
             pinned={pinnedMap.has(savedThreadKey(thread.id, thread.root.repo || thread.channel))}
             density={density}
             onOpenThread={(t) => openThread(t.id, t.root.repo || '')}
@@ -1105,7 +1148,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
                       type="button"
                       className="msgb-pin-remove"
                       aria-label={`Unpin ${item.subject}`}
-                      onClick={() => togglePin(item.id, item)}
+                      onClick={() => removePinByKey(pinKey)}
                     >
                       ×
                     </button>
