@@ -743,7 +743,15 @@ function ThreadPanel({
           {conflictingDraft && (
             <div className="msgb-notice" data-conflicting-draft="" role="status">
               <span>Another unsent draft exists from alias <code>{conflictingDraft.label}</code>: &ldquo;{conflictingDraft.body.slice(0, 48)}&rdquo;</span>{' '}
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => onRestoreConflictingDraft?.(conflictingDraft.key)}>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={sending}
+                onClick={() => {
+                  if (busy.current) return;
+                  onRestoreConflictingDraft?.(conflictingDraft.key);
+                }}
+              >
                 Load alias draft
               </button>
             </div>
