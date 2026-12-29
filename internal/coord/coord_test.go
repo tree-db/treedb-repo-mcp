@@ -2899,3 +2899,243 @@ func TestListMessagesPage_ReadOnlyRepoEmptyMissingFieldKeepsLegacyVisible(t *tes
 		t.Fatalf("read-only RepoEmptyOnly with unbackfilled legacy doc = %+v, want [legacy-empty-1]", pg)
 	}
 }
+
+func TestListMessagesPage_NonExpiringOldMessageParity(t *testing.T) {
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+	ctx := context.Background()
+
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	oldTS := now.Add(-45 * 24 * time.Hour).Unix() // older than 30d MaxMessageTTLSec
+	recentTS := now.Add(-1 * time.Hour).Unix()
+
+	// Insert an old non-expiring message (expires_at omitted -> 0) and an old expired message.
+	oldNonExpDoc := fmt.Sprintf(
+		`{"id":"legacy-no-expiry","from_agent_id":"alice","from_lower":"alice","to_agent_id":"bob","to_lower":"bob","repo":"tree-db/old-parity","repo_lower":"tree-db/old-parity","priority":"normal","subject":"forever","body":"still valid","created_at":%d}`,
+		oldTS,
+	)
+	if _, err := svc.insertDoc(svc.msgCol, []byte("legacy-no-expiry"), []byte(oldNonExpDoc)); err != nil {
+		t.Fatalf("insertDoc oldNonExpDoc: %v", err)
+	}
+	oldExpDoc := fmt.Sprintf(
+		`{"id":"legacy-expired","from_agent_id":"alice","from_lower":"alice","to_agent_id":"bob","to_lower":"bob","repo":"tree-db/old-parity","repo_lower":"tree-db/old-parity","priority":"normal","subject":"expired","body":"gone","created_at":%d,"expires_at":%d}`,
+		oldTS+10, oldTS+3600,
+	)
+	if _, err := svc.insertDoc(svc.msgCol, []byte("legacy-expired"), []byte(oldExpDoc)); err != nil {
+		t.Fatalf("insertDoc oldExpDoc: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return time.Unix(recentTS, 0).UTC() })
+	recent, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice",
+		ToAgentID:   "bob",
+		Repo:        "tree-db/old-parity",
+		Subject:     "recent",
+		Body:        "active",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage recent: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return now })
+
+	// Both unfiltered and repo-filtered queries with IncludeExpired=false MUST return
+	// both recent and old non-expiring messages (omitting only legacy-expired).
+	for _, tc := range []struct {
+		name string
+		opts MessageListOptions
+	}{
+		{name: "unfiltered", opts: MessageListOptions{IncludeExpired: false, Limit: 20}},
+		{name: "repo_filtered", opts: MessageListOptions{Repo: "tree-db/old-parity", IncludeExpired: false, Limit: 20}},
+	} {
+		pg := mustListMessagesPage(t, svc, ctx, tc.opts)
+		if pg.Total != 2 || len(pg.Messages) != 2 ||
+			pg.Messages[0].ID != recent.ID || pg.Messages[1].ID != "legacy-no-expiry" {
+			t.Fatalf("%s IncludeExpired=false = %+v, want [%s, legacy-no-expiry] total=2", tc.name, pg, recent.ID)
+		}
+	}
+}
+
+func TestSelectPageFromIDStream_NondeterministicOrderDisablesPositionalPaging(t *testing.T) {
+	ctx := context.Background()
+	docs := make(map[string]MessageRecord, 12)
+	pass1Order := make([]string, 0, 12)
+	for i := 0; i < 12; i++ {
+		id := fmt.Sprintf("leg-%02d", i)
+		docs[id] = MessageRecord{
+			ID:        id,
+			CreatedAt: int64(1000 + i),
+		}
+		pass1Order = append(pass1Order, id)
+	}
+	// Pass 2+ emits the exact same IDs in a different order (simulating Go map iteration).
+	pass2Order := []string{
+		"leg-05", "leg-11", "leg-00", "leg-09", "leg-02", "leg-07",
+		"leg-04", "leg-10", "leg-01", "leg-08", "leg-03", "leg-06",
+	}
+
+	call := 0
+	stream := func(emit func(id string) error) (bool, bool, error) {
+		call++
+		order := pass1Order
+		if call > 1 {
+			order = pass2Order
+		}
+		for _, id := range order {
+			if err := emit(id); err != nil {
+				return true, false, err
+			}
+		}
+		// deterministic=false disables positional monotonic paging even though Pass 1 was ascending.
+		return true, false, nil
+	}
+	readAndMatch := func(id []byte) (MessageRecord, bool, error) {
+		rec, ok := docs[string(id)]
+		return rec, ok, nil
+	}
+
+	// Descending order: leg-11 (idx 0) .. leg-04 (idx 7), leg-03 (idx 8), leg-02 (idx 9), ...
+	pg, handled, err := selectPageFromIDStream(
+		ctx, 8, 2, "", 4, nil, nil, stream, nil, readAndMatch,
+	)
+	if err != nil || !handled {
+		t.Fatalf("selectPageFromIDStream handled=%v err=%v", handled, err)
+	}
+	if pg.Total != 12 || !pg.HasMore || len(pg.Messages) != 2 ||
+		pg.Messages[0].ID != "leg-03" || pg.Messages[1].ID != "leg-02" {
+		t.Fatalf("nondeterministic deep page = %+v, want [leg-03, leg-02] total=12", pg)
+	}
+}
+
+func TestListMessagesPage_LegacyOverflowPreservesSelectorExclusions(t *testing.T) {
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+	ctx := context.Background()
+
+	base := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 5; i++ {
+		id := fmt.Sprintf("leg-target-%d", i)
+		ts := base.Add(time.Duration(100+i) * time.Second).Unix()
+		doc := fmt.Sprintf(
+			`{"id":%q,"from_agent_id":"alice","from_lower":"alice","to_agent_id":"bob","to_lower":"bob","repo":"tree-db/target","repo_lower":"tree-db/target","priority":"normal","subject":"t","body":"t","created_at":%d,"expires_at":%d}`,
+			id, ts, ts+86400*10,
+		)
+		if _, err := svc.insertDoc(svc.msgCol, []byte(id), []byte(doc)); err != nil {
+			t.Fatalf("insertDoc %s: %v", id, err)
+		}
+	}
+	// Insert an unreadable row in an UNRELATED repository inside the exact same time window.
+	unrelatedTS := base.Add(102 * time.Second).Unix()
+	unrelatedDoc := fmt.Sprintf(
+		`{"id":"corrupt-unrelated","from_agent_id":"eve","from_lower":"eve","to_agent_id":"bob","to_lower":"bob","repo":"tree-db/other","repo_lower":"tree-db/other","priority":"normal","subject":"bad","body":"bad","created_at":%d,"expires_at":%d}`,
+		unrelatedTS, unrelatedTS+86400*10,
+	)
+	if _, err := svc.insertDoc(svc.msgCol, []byte("corrupt-unrelated"), []byte(unrelatedDoc)); err != nil {
+		t.Fatalf("insertDoc corrupt-unrelated: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(200 * time.Second) })
+
+	svc.testMaxIndexedCandidates = 2
+	svc.testReadMessageErr = func(id []byte) error {
+		if string(id) == "corrupt-unrelated" {
+			return errors.New("unrelated repo row must never be read")
+		}
+		return nil
+	}
+	defer func() {
+		svc.testMaxIndexedCandidates = 0
+		svc.testReadMessageErr = nil
+	}()
+
+	// Offset 0 and Offset 2 must both succeed strictly without reading corrupt-unrelated.
+	p0 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Repo:           "tree-db/target",
+		SinceUnix:      base.Add(100 * time.Second).Unix(),
+		IncludeExpired: true,
+		Offset:         0,
+		Limit:          2,
+	})
+	if p0.Total != 5 || !p0.HasMore || len(p0.Messages) != 2 ||
+		p0.Messages[0].ID != "leg-target-4" || p0.Messages[1].ID != "leg-target-3" {
+		t.Fatalf("legacy overflow offset=0 = %+v, want [leg-target-4 leg-target-3] total=5", p0)
+	}
+
+	p2 := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Repo:           "tree-db/target",
+		SinceUnix:      base.Add(100 * time.Second).Unix(),
+		IncludeExpired: true,
+		Offset:         2,
+		Limit:          2,
+	})
+	if p2.Total != 5 || !p2.HasMore || len(p2.Messages) != 2 ||
+		p2.Messages[0].ID != "leg-target-2" || p2.Messages[1].ID != "leg-target-1" {
+		t.Fatalf("legacy overflow offset=2 = %+v, want [leg-target-2 leg-target-1] total=5", p2)
+	}
+}
+
+func TestListMessagesPage_DeepNonMonotonicOffsetUsesTimeIndexAndPreservesExclusions(t *testing.T) {
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+	ctx := context.Background()
+
+	base := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	// Insert 24 messages whose lexicographical ID order is REVERSE of CreatedAt order
+	// (nm-00 is newest, nm-23 is oldest) so the secondary-index ID stream is non-monotonic.
+	for i := 0; i < 24; i++ {
+		id := fmt.Sprintf("nm-%02d", i)
+		ts := base.Add(time.Duration(200-i) * time.Second).Unix()
+		doc := fmt.Sprintf(
+			`{"id":%q,"from_agent_id":"alice","from_lower":"alice","to_agent_id":"bob","to_lower":"bob","repo":"tree-db/nonmono","repo_lower":"tree-db/nonmono","priority":"normal","subject":"nm","body":"nm","created_at":%d,"expires_at":%d}`,
+			id, ts, ts+86400*10,
+		)
+		if _, err := svc.insertDoc(svc.msgCol, []byte(id), []byte(doc)); err != nil {
+			t.Fatalf("insertDoc %s: %v", id, err)
+		}
+	}
+	// Insert an unreadable row in an unrelated repository in the same time range.
+	otherTS := base.Add(190 * time.Second).Unix()
+	otherDoc := fmt.Sprintf(
+		`{"id":"corrupt-other","from_agent_id":"eve","from_lower":"eve","to_agent_id":"bob","to_lower":"bob","repo":"tree-db/other","repo_lower":"tree-db/other","priority":"normal","subject":"bad","body":"bad","created_at":%d,"expires_at":%d}`,
+		otherTS, otherTS+86400*10,
+	)
+	if _, err := svc.insertDoc(svc.msgCol, []byte("corrupt-other"), []byte(otherDoc)); err != nil {
+		t.Fatalf("insertDoc corrupt-other: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(300 * time.Second) })
+
+	streamPasses := 0
+	rangeScans := 0
+	svc.testSelectionWindowCap = 4
+	svc.testOnStreamPass = func() { streamPasses++ }
+	svc.testOnCreatedAtRangeScan = func() { rangeScans++ }
+	svc.testReadMessageErr = func(id []byte) error {
+		if string(id) == "corrupt-other" {
+			return errors.New("unrelated repo row must not be read")
+		}
+		return nil
+	}
+	defer func() {
+		svc.testSelectionWindowCap = 0
+		svc.testOnStreamPass = nil
+		svc.testOnCreatedAtRangeScan = nil
+		svc.testReadMessageErr = nil
+	}()
+
+	// Offset=16, Limit=2 with windowCap=4 would take ceil(18/4)=5 heap passes;
+	// instead it must use the constant-pass selector-filtered created_at scan.
+	pg := mustListMessagesPage(t, svc, ctx, MessageListOptions{
+		Repo:           "tree-db/nonmono",
+		IncludeExpired: true,
+		Offset:         16,
+		Limit:          2,
+	})
+	if streamPasses != 1 {
+		t.Fatalf("deep non-monotonic offset took %d selector stream passes, want 1 (no repeated heap windows)", streamPasses)
+	}
+	if rangeScans != 2 {
+		t.Fatalf("deep non-monotonic offset took %d created_at range scans, want 2", rangeScans)
+	}
+	// Descending order: nm-00 (idx 0) .. nm-16 (idx 16), nm-17 (idx 17)
+	if pg.Total != 24 || !pg.HasMore || len(pg.Messages) != 2 ||
+		pg.Messages[0].ID != "nm-16" || pg.Messages[1].ID != "nm-17" {
+		t.Fatalf("deep non-monotonic page = %+v, want [nm-16 nm-17] total=24", pg)
+	}
+}

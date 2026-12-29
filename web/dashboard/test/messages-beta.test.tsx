@@ -1371,4 +1371,116 @@ test('preserves unresolved legacy ID-only pins across saves, disables pinning wh
   await tick();
   expect($('[data-ambiguous-repos]')).toBeTruthy();
   expect($('#msgBetaThreadReplyForm')).toBeNull();
+
+  // 10. Unchanged 15s overview polls (new overview object reference with identical repo
+  // mappings) MUST NOT cancel or restart an in-flight multi-page discovery scan at page 0.
+  api.get.mockClear();
+  let resolvePage1!: (v: unknown) => void;
+  api.get
+    .mockResolvedValueOnce({
+      messages: Array.from({ length: 200 }, (_, i) => (
+        message(`poll-a-${i}`, { thread_id: 'poll-multi', repo: 'org/a', from_agent_id: 'agent-a', body: `Poll A ${i}`, created_at: NOW - 200 + i })
+      )),
+      has_more: true,
+      total: 201,
+    })
+    .mockImplementationOnce(() => new Promise((res) => { resolvePage1 = res; }));
+  const mkPollOverview = () => ({
+    repos_list: [{ name: 'org/a', github_repo: 'org/a', aliases: ['legacy/a'], lookup_keys: ['org/a', 'legacy/a'] }],
+  });
+  await show(answer([]), { overview: mkPollOverview(), repo: '', params: { thread_id: 'poll-multi' } });
+  await vi.waitFor(() => {
+    expect(api.get).toHaveBeenCalledTimes(2);
+  });
+  // Simulate an AppShell 15s refresh delivering a new overview object with unchanged mappings.
+  await show(answer([]), { overview: mkPollOverview(), repo: '', params: { thread_id: 'poll-multi' } });
+  await tick();
+  // Must NOT have restarted page 0 (still exactly 2 calls: page 0 + pending page 1).
+  expect(api.get).toHaveBeenCalledTimes(2);
+  expect(api.get).toHaveBeenNthCalledWith(
+    2,
+    '/api/messages?thread_id=poll-multi&include_expired=true&preserve_root=true&limit=200&offset=200',
+  );
+  resolvePage1({
+    messages: [message('poll-b-old', { thread_id: 'poll-multi', repo: 'org/b', from_agent_id: 'agent-b', body: 'Older repo B', created_at: NOW - 600 })],
+    has_more: false,
+    total: 201,
+  });
+  await vi.waitFor(() => {
+    expect($('[data-ambiguous-repos]')).toBeTruthy();
+  });
+  expect($('[data-choose-repo="org/a"]')).toBeTruthy();
+  expect($('[data-choose-repo="org/b"]')).toBeTruthy();
+
+  // 11. Discovery retains 1 representative per normalized RAW repo key (not aliased key)
+  // AND revalidates any automatic lock when the overview alias map changes without losing
+  // the user's draft when they confirm or stay on the same repository.
+  api.get.mockReset();
+  api.get.mockResolvedValue({ messages: [], has_more: false });
+  api.get
+    .mockResolvedValueOnce({
+      messages: Array.from({ length: 200 }, (_, i) => (
+        message(`al-a-${i}`, { thread_id: 'alias-split-th', repo: 'org/a', from_agent_id: 'agent-a', body: `Org A ${i}`, created_at: NOW - 200 + i })
+      )),
+      has_more: true,
+      total: 201,
+    })
+    .mockResolvedValueOnce({
+      messages: [message('al-b-old', { thread_id: 'alias-split-th', repo: 'legacy/b', from_agent_id: 'agent-b', body: 'Legacy B', created_at: NOW - 700 })],
+      has_more: false,
+      total: 201,
+    });
+  const aliasedOverview = {
+    repos_list: [{
+      name: 'org/a',
+      github_repo: 'org/a',
+      aliases: ['legacy/b'],
+      lookup_keys: ['org/a', 'legacy/b'],
+    }],
+  };
+  await show(answer([]), { overview: aliasedOverview, repo: '', params: { thread_id: 'alias-split-th' } });
+  await vi.waitFor(() => {
+    expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+  });
+  await setVal('msgBetaReplyBody', 'Draft across alias revalidation');
+  await setVal('msgBetaReplyPriority', 'urgent', 'change');
+
+  // Adding an unrelated repo to overview keeps the lock valid and preserves draft & priority.
+  const expandedAliasedOverview = {
+    repos_list: [
+      ...aliasedOverview.repos_list,
+      { name: 'org/unrelated', github_repo: 'org/unrelated', aliases: [], lookup_keys: ['org/unrelated'] },
+    ],
+  };
+  await show(answer([]), { overview: expandedAliasedOverview, repo: '', params: { thread_id: 'alias-split-th' } });
+  expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft across alias revalidation');
+  expect($<HTMLSelectElement>('#msgBetaReplyPriority').value).toBe('urgent');
+
+  // Removing the legacy/b -> org/a alias splits the retained raw samples into 2 repositories:
+  // lock must immediately invalidate and show picker with BOTH org/a and legacy/b!
+  const unaliasedOverview = {
+    repos_list: [
+      { name: 'org/a', github_repo: 'org/a', aliases: [], lookup_keys: ['org/a'] },
+      { name: 'legacy/b', github_repo: 'legacy/b', aliases: [], lookup_keys: ['legacy/b'] },
+    ],
+  };
+  await show(answer([]), { overview: unaliasedOverview, repo: '', params: { thread_id: 'alias-split-th' } });
+  expect($('[data-ambiguous-repos]')).toBeTruthy();
+  expect($('[data-choose-repo="org/a"]')).toBeTruthy();
+  expect($('[data-choose-repo="legacy/b"]')).toBeTruthy();
+  expect($('#msgBetaThreadReplyForm')).toBeNull();
+
+  // Confirming org/a restores the user's draft; opening legacy/b stays isolated (empty).
+  api.get.mockResolvedValueOnce({
+    messages: [message('al-a-199', { thread_id: 'alias-split-th', repo: 'org/a', from_agent_id: 'agent-a', body: 'Org A 199', created_at: NOW - 1 })],
+    has_more: false,
+    total: 200,
+  });
+  $('[data-choose-repo="org/a"]').click();
+  await vi.waitFor(() => {
+    expect($('#msgBetaThreadReplyForm')).toBeTruthy();
+  });
+  expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Draft across alias revalidation');
+  expect($<HTMLSelectElement>('#msgBetaReplyPriority').value).toBe('urgent');
 });

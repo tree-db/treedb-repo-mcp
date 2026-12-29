@@ -45,6 +45,7 @@ import {
   loadDensity,
   loadPinnedMap,
   mountedRepoKeys,
+  overviewReposSignature,
   parseChannelSelection,
   pinCanonicalKey,
   pinnedMetaOf,
@@ -352,6 +353,8 @@ interface ThreadPanelProps {
   pinned: boolean;
   canPin?: boolean;
   canReply?: boolean;
+  initialReplyDraft?: { body: string; priority: string; toOverride: string | null };
+  onReplyDraftChange?: (draft: { body: string; priority: string; toOverride: string | null }) => void;
   agentMap: Map<string, BoardAgent>;
   agents: BoardAgent[];
   resolveRepo?: (raw: string) => string;
@@ -375,6 +378,8 @@ function ThreadPanel({
   pinned,
   canPin = true,
   canReply = true,
+  initialReplyDraft,
+  onReplyDraftChange,
   agentMap,
   agents,
   resolveRepo = (r) => r.trim().toLowerCase(),
@@ -387,24 +392,33 @@ function ThreadPanel({
   onRetry,
 }: ThreadPanelProps) {
   const { api, ui } = useFrame();
-  const [replyBody, setReplyBody] = useState('');
-  const [replyToOverride, setReplyToOverride] = useState<string | null>(null);
+  const [replyBody, setReplyBody] = useState(() => initialReplyDraft?.body ?? '');
+  const [replyToOverride, setReplyToOverride] = useState<string | null>(() => initialReplyDraft?.toOverride ?? null);
   const [autoReplyTo, setAutoReplyTo] = useState<string | null>(null);
-  const [replyPriority, setReplyPriority] = useState('normal');
+  const [replyPriority, setReplyPriority] = useState(() => initialReplyDraft?.priority ?? 'normal');
   const [replyStatus, setReplyStatus] = useState<{ text: string; tone: string }>({ text: '', tone: 'neutral' });
   const [sending, setSending] = useState(false);
   const busy = useRef(false);
   const here = useRef(true);
   const activeThreadIdRef = useRef(threadId);
-  const replyBodyRef = useRef('');
+  const replyBodyRef = useRef(initialReplyDraft?.body ?? '');
+  const replyPriorityRef = useRef(initialReplyDraft?.priority ?? 'normal');
+  const replyToOverrideRef = useRef<string | null>(initialReplyDraft?.toOverride ?? null);
   const replyInputRef = useRef<HTMLTextAreaElement>(null);
+
+  const syncReplyDraft = (body: string, priority: string, toOverride: string | null) => {
+    replyBodyRef.current = body;
+    replyPriorityRef.current = priority;
+    replyToOverrideRef.current = toOverride;
+    onReplyDraftChange?.({ body, priority, toOverride });
+  };
 
   useEffect(() => () => { here.current = false; }, []);
 
   useEffect(() => {
     if (activeThreadIdRef.current === threadId) return;
     activeThreadIdRef.current = threadId;
-    replyBodyRef.current = '';
+    syncReplyDraft('', 'normal', null);
     setReplyBody('');
     setReplyPriority('normal');
     setReplyStatus({ text: '', tone: 'neutral' });
@@ -463,7 +477,7 @@ function ThreadPanel({
       if (!here.current) return;
       if (activeThreadIdRef.current === submittedThreadId) {
         if (replyBodyRef.current === submittedBody) {
-          replyBodyRef.current = '';
+          syncReplyDraft('', replyPriorityRef.current, replyToOverrideRef.current);
           setAutoReplyTo(null);
         }
         setReplyBody((cur) => (cur === submittedBody ? '' : cur));
@@ -632,13 +646,21 @@ function ThreadPanel({
               aria-label="Reply recipient"
               placeholder="Recipient (* or agent_id)"
               value={replyTo}
-              onChange={(ev) => setReplyToOverride(ev.target.value)}
+              onChange={(ev) => {
+                const nextTo = ev.target.value;
+                syncReplyDraft(replyBodyRef.current, replyPriorityRef.current, nextTo);
+                setReplyToOverride(nextTo);
+              }}
             />
             <select
               id="msgBetaReplyPriority"
               aria-label="Reply priority"
               value={replyPriority}
-              onChange={(ev) => setReplyPriority(ev.target.value)}
+              onChange={(ev) => {
+                const nextPriority = ev.target.value;
+                syncReplyDraft(replyBodyRef.current, nextPriority, replyToOverrideRef.current);
+                setReplyPriority(nextPriority);
+              }}
             >
               <option value="normal">Normal</option>
               <option value="high">High</option>
@@ -663,7 +685,7 @@ function ThreadPanel({
               } else if (!replyBody && replyToOverride === null && autoReplyTo === null && defaultReplyTo) {
                 setAutoReplyTo(defaultReplyTo);
               }
-              replyBodyRef.current = next;
+              syncReplyDraft(next, replyPriorityRef.current, replyToOverrideRef.current);
               setReplyBody(next);
             }}
             onKeyDown={onKeyDown}
@@ -699,7 +721,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [inlineQuery, setInlineQuery] = useState('');
   const [activeThreadId, setActiveThreadId] = useState(() => pendingOpenThread ?? '');
   const [activeThreadScope, setActiveThreadScope] = useState<ThreadRepoScope>({ kind: 'unspecified' });
-  const [lockedUnscoped, setLockedUnscoped] = useState<{ threadKey: string; rawRepo: string } | null>(null);
+  const [lockedUnscoped, setLockedUnscoped] = useState<{ threadKey: string; rawRepo: string; overviewKey: string } | null>(null);
   const [resolvingLegacyPinKey, setResolvingLegacyPinKey] = useState('');
   const [density, setDensity] = useState<DensityMode>(() => loadDensity());
   const [pinnedMap, setPinnedMap] = useState<Map<string, PinnedThreadMeta>>(() => loadPinnedMap());
@@ -713,6 +735,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const [threadFetchError, setThreadFetchError] = useState('');
   const openThread = (id: string, scope: ThreadRepoScope = { kind: 'unspecified' }, legacyPinKey = '') => {
     seededLockedCacheRef.current = '';
+    if (!id) threadReplyDraftsRef.current.clear();
     setThreadOpenGen((g) => g + 1);
     setActiveThreadId(id);
     setActiveThreadScope(id ? scope : { kind: 'unspecified' });
@@ -729,6 +752,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const prevRepoRef = useRef(state.repo || '');
   const composerBodyRef = useRef<HTMLTextAreaElement>(null);
   const seededLockedCacheRef = useRef('');
+  const discoveryCompletedTokenRef = useRef<Map<string, string>>(new Map());
+  const threadReplyDraftsRef = useRef<Map<string, { body: string; priority: string; toOverride: string | null }>>(new Map());
 
   useEffect(() => () => { here.current = false; }, []);
 
@@ -738,6 +763,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     if (prevRepoRef.current === nextRepo) return;
     prevRepoRef.current = nextRepo;
     seededLockedCacheRef.current = '';
+    discoveryCompletedTokenRef.current = new Map();
     setDiscoveryCompletedToken((prev) => (prev.size ? new Map() : prev));
     setLockedUnscoped(null);
     setActiveChannel((cur) => (isSpecialChannel(cur) ? cur : (nextRepo ? repoChannelId(nextRepo) : '#all')));
@@ -770,10 +796,12 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
 
   const allMessages = messages || [];
   const hasOverview = Array.isArray((state.overview as any)?.repos_list);
-  const resolveRepo = useMemo(() => buildRepoResolver(state.overview), [state.overview]);
-  const resolveRepoRef = useRef(resolveRepo);
-  resolveRepoRef.current = resolveRepo;
-  const mountedRepos = useMemo(() => mountedRepoKeys(state.overview), [state.overview]);
+  const overviewSig = useMemo(() => overviewReposSignature(state.overview), [state.overview]);
+  const overviewKey = `${hasOverview ? '1' : '0'}:${overviewSig}`;
+  const overviewRef = useRef(state.overview);
+  overviewRef.current = state.overview;
+  const resolveRepo = useMemo(() => buildRepoResolver(overviewRef.current), [overviewKey]);
+  const mountedRepos = useMemo(() => mountedRepoKeys(overviewRef.current), [overviewKey]);
   const channels = useMemo(() => buildChannels(allMessages, state.repo || '', resolveRepo), [allMessages, state.repo, resolveRepo]);
   const allThreads = useMemo(() => groupThreads(allMessages, resolveRepo), [allMessages, resolveRepo]);
 
@@ -799,9 +827,58 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
 
   const activeThreadKey = threadKeyOf(activeThreadId);
   const isDiscoveryScope = effectiveThreadScope.kind === 'unspecified' || effectiveThreadScope.kind === 'ambiguous';
-  const activeLock = isDiscoveryScope && lockedUnscoped?.threadKey === activeThreadKey
+  const rawActiveLock = isDiscoveryScope && lockedUnscoped?.threadKey === activeThreadKey
     ? lockedUnscoped
     : null;
+  const discoveryCacheKey = `any:\0${activeThreadKey}`;
+  const discoveryTruncated = Boolean(threadTruncatedById.get(discoveryCacheKey));
+  const discoveryToken = `${threadOpenGen}\0${threadFetchRev}`;
+
+  // When the effective overview alias map changes while an automatic unscoped lock is
+  // active, immediately revalidate against retained raw-repo discovery samples so
+  // replies are never authorized if an alias change introduced multi-repo ambiguity.
+  const { activeLock, lockNeedsClear, lockNeedsOverviewRefresh } = useMemo<{
+    activeLock: { threadKey: string; rawRepo: string; overviewKey: string } | null;
+    lockNeedsClear: boolean;
+    lockNeedsOverviewRefresh: boolean;
+  }>(() => {
+    if (!rawActiveLock) {
+      return { activeLock: null, lockNeedsClear: false, lockNeedsOverviewRefresh: false };
+    }
+    if (rawActiveLock.overviewKey === overviewKey) {
+      return { activeLock: rawActiveLock, lockNeedsClear: false, lockNeedsOverviewRefresh: false };
+    }
+    const hasDisc = discoveryCompletedToken.get(discoveryCacheKey) === discoveryToken;
+    if (!hasDisc || discoveryTruncated) {
+      return { activeLock: null, lockNeedsClear: true, lockNeedsOverviewRefresh: false };
+    }
+    const discMsgs = fetchedThreadMsgs.get(discoveryCacheKey) || [];
+    const revalCandidates = groupThreads(discMsgs, resolveRepo)
+      .filter((t) => threadKeyOf(t.id) === activeThreadKey);
+    if (revalCandidates.length !== 1) {
+      return { activeLock: null, lockNeedsClear: true, lockNeedsOverviewRefresh: false };
+    }
+    const chosenRawRepo = String(revalCandidates[0].root.repo || '').trim();
+    const sameResolvedRepo = threadKeyOf(resolveRepo(chosenRawRepo)) === threadKeyOf(resolveRepo(rawActiveLock.rawRepo));
+    if (!sameResolvedRepo) {
+      return { activeLock: null, lockNeedsClear: true, lockNeedsOverviewRefresh: false };
+    }
+    return {
+      activeLock: { ...rawActiveLock, overviewKey },
+      lockNeedsClear: false,
+      lockNeedsOverviewRefresh: true,
+    };
+  }, [rawActiveLock, overviewKey, discoveryCompletedToken, discoveryCacheKey, discoveryToken, discoveryTruncated, fetchedThreadMsgs, resolveRepo, activeThreadKey]);
+
+  useEffect(() => {
+    if (lockNeedsClear) {
+      seededLockedCacheRef.current = '';
+      setLockedUnscoped(null);
+    } else if (lockNeedsOverviewRefresh && activeLock) {
+      seededLockedCacheRef.current = '';
+      setLockedUnscoped(activeLock);
+    }
+  }, [lockNeedsClear, lockNeedsOverviewRefresh, activeLock]);
 
   // Once an unscoped/ambiguous thread locks onto a repository (including empty repo ''),
   // subsequent history requests and their cache key use that locked repository scope so
@@ -817,12 +894,13 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     return effectiveThreadScope;
   }, [effectiveThreadScope, activeLock, resolveRepo]);
 
-  const effectiveThreadRepo = fetchThreadScope.kind === 'repo' ? fetchThreadScope.repo : '';
-  const repoScopeKey = fetchThreadScope.kind === 'repo' ? threadKeyOf(resolveRepo(fetchThreadScope.repo)) : '';
-  const discoveryCacheKey = `any:\0${activeThreadKey}`;
-  const activeCacheKey = fetchThreadScope.kind === 'repo'
+  const fetchScopeKind = fetchThreadScope.kind;
+  const fetchScopeRepo = fetchThreadScope.kind === 'repo' ? fetchThreadScope.repo : '';
+  const effectiveThreadRepo = fetchScopeRepo;
+  const repoScopeKey = fetchScopeKind === 'repo' ? threadKeyOf(resolveRepo(fetchScopeRepo)) : '';
+  const activeCacheKey = fetchScopeKind === 'repo'
     ? `repo:${repoScopeKey}\0${activeThreadKey}`
-    : fetchThreadScope.kind === 'empty'
+    : fetchScopeKind === 'empty'
       ? `empty:\0${activeThreadKey}`
       : discoveryCacheKey;
 
@@ -876,14 +954,12 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   // - If multiple repositories match OR discovery history is truncated (`has_more: true`
   //   or missing `has_more` with 200 rows), require explicit repository selection first.
   const activeCacheTruncated = Boolean(threadTruncatedById.get(activeCacheKey));
-  const discoveryTruncated = Boolean(threadTruncatedById.get(discoveryCacheKey));
-  const discoveryToken = `${threadOpenGen}\0${threadFetchRev}`;
 
   const { activeThread, ambiguousUnscopedThreads, partialUnscopedHistory, pendingUnscopedLock } = useMemo<{
     activeThread: BoardThread | null;
     ambiguousUnscopedThreads: BoardThread[];
     partialUnscopedHistory: boolean;
-    pendingUnscopedLock: { threadKey: string; rawRepo: string } | null;
+    pendingUnscopedLock: { threadKey: string; rawRepo: string; overviewKey: string } | null;
   }>(() => {
     if (!activeThreadKey) {
       return { activeThread: null, ambiguousUnscopedThreads: [], partialUnscopedHistory: false, pendingUnscopedLock: null };
@@ -950,7 +1026,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           activeThread: chosen,
           ambiguousUnscopedThreads: [],
           partialUnscopedHistory: false,
-          pendingUnscopedLock: { threadKey: activeThreadKey, rawRepo },
+          pendingUnscopedLock: { threadKey: activeThreadKey, rawRepo, overviewKey },
         };
       }
       return { activeThread: null, ambiguousUnscopedThreads: [], partialUnscopedHistory: false, pendingUnscopedLock: null };
@@ -974,7 +1050,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       };
     }
     return { activeThread: null, ambiguousUnscopedThreads: [], partialUnscopedHistory: false, pendingUnscopedLock: null };
-  }, [activeThreadKey, activeCacheKey, discoveryCacheKey, discoveryToken, discoveryCompletedToken, discoveryTruncated, activeLock, effectiveThreadScope, repoScopeKey, allThreads, threadsByRepoAndKey, fetchedThreadMsgs, resolveRepo]);
+  }, [activeThreadKey, activeCacheKey, discoveryCacheKey, discoveryToken, discoveryCompletedToken, discoveryTruncated, activeLock, effectiveThreadScope, repoScopeKey, allThreads, threadsByRepoAndKey, fetchedThreadMsgs, resolveRepo, overviewKey]);
 
   useEffect(() => {
     if (!pendingUnscopedLock) return;
@@ -1034,6 +1110,11 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   }, [fetchThreadScope, pendingUnscopedLock, resolveRepo]);
   const resolvedScopeRepo = resolvedThreadScope.kind === 'repo' ? resolvedThreadScope.repo : '';
   const canPinActiveThread = resolvedThreadScope.kind === 'repo' || resolvedThreadScope.kind === 'empty';
+  const replyDraftStorageKey = resolvedThreadScope.kind === 'empty'
+    ? `empty:\0${activeThreadKey}`
+    : resolvedThreadScope.kind === 'repo'
+      ? `scope:${threadKeyOf(resolvedThreadScope.repo)}\0${activeThreadKey}`
+      : `any:\0${activeThreadKey}`;
 
   const isAmbiguousLegacyPin = (pinKey: string, item: PinnedThreadMeta): boolean => {
     if (pinKey.startsWith('legacy_id:\0') || typeof item.repo === 'string') return false;
@@ -1213,7 +1294,11 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     }
     const cacheKey = activeCacheKey;
     const currentToken = `${threadOpenGen}\0${threadFetchRev}`;
-    if (seededLockedCacheRef.current === `${cacheKey}\0${currentToken}`) {
+    const isCurrentDiscovery = fetchScopeKind === 'unspecified' || fetchScopeKind === 'ambiguous';
+    if (
+      seededLockedCacheRef.current === `${cacheKey}\0${currentToken}`
+      || (isCurrentDiscovery && discoveryCompletedTokenRef.current.get(cacheKey) === currentToken)
+    ) {
       setThreadFetchBusy(false);
       setThreadFetchError('');
       return;
@@ -1222,12 +1307,11 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     setThreadFetchBusy(true);
     setThreadFetchError('');
     const encoded = encodeURIComponent(activeThreadId);
-    const scopeParam = fetchThreadScope.kind === 'repo'
-      ? `&repo=${encodeURIComponent(fetchThreadScope.repo)}`
-      : fetchThreadScope.kind === 'empty'
+    const scopeParam = fetchScopeKind === 'repo'
+      ? `&repo=${encodeURIComponent(fetchScopeRepo)}`
+      : fetchScopeKind === 'empty'
         ? '&no_repo=true'
         : '';
-    const isCurrentDiscovery = fetchThreadScope.kind === 'unspecified' || fetchThreadScope.kind === 'ambiguous';
     const MAX_DISCOVERY_PAGES = 25;
     const runFetch = async () => {
       const res0 = await api.get(`/api/messages?thread_id=${encoded}${scopeParam}&include_expired=true&preserve_root=true&limit=200`);
@@ -1251,11 +1335,12 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       }
 
       // Fleet-wide discovery: paginate beyond the first 200 rows when has_more is true
-      // so older repositories sharing the thread ID still appear in the repository picker,
-      // while keeping only page 0 messages plus 1 representative row per additional repo.
-      const seenRepoKeys = new Set<string>();
+      // so older repositories sharing the thread ID still appear in the repository picker.
+      // Deduplicate retained samples by normalized RAW repository key (not aliased key)
+      // so later overview alias changes can regroup all distinct raw repositories accurately.
+      const seenRawRepoKeys = new Set<string>();
       for (const m of clean0) {
-        seenRepoKeys.add(threadKeyOf(resolveRepoRef.current(m.repo || '')));
+        seenRawRepoKeys.add(threadKeyOf(m.repo || ''));
       }
       const extraSamples: BoardMessage[] = [];
       let hasMore = Boolean(res0?.has_more);
@@ -1273,9 +1358,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           break;
         }
         for (const m of cleanN) {
-          const rk = threadKeyOf(resolveRepoRef.current(m.repo || ''));
-          if (!seenRepoKeys.has(rk)) {
-            seenRepoKeys.add(rk);
+          const rawRk = threadKeyOf(m.repo || '');
+          if (!seenRawRepoKeys.has(rawRk)) {
+            seenRawRepoKeys.add(rawRk);
             extraSamples.push(m);
           }
         }
@@ -1301,6 +1386,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         next.set(cacheKey, combined);
         return next;
       });
+      discoveryCompletedTokenRef.current.set(cacheKey, currentToken);
       setDiscoveryCompletedToken((prev) => {
         const next = new Map(prev);
         next.set(cacheKey, currentToken);
@@ -1316,7 +1402,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         if (!cancelled && here.current) setThreadFetchBusy(false);
       });
     return () => { cancelled = true; };
-  }, [activeThreadId, activeThreadKey, fetchThreadScope, activeCacheKey, api, threadOpenGen, threadFetchRev]);
+  }, [activeThreadId, activeThreadKey, fetchScopeKind, fetchScopeRepo, activeCacheKey, api, threadOpenGen, threadFetchRev]);
 
   const canonicalPinnedKeys = useMemo(() => {
     const keys = new Set<string>();
@@ -1915,6 +2001,14 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             pinned={canPinActiveThread && canonicalPinnedKeys.has(repoThreadKey(activeThreadId, resolvedThreadScope.kind === 'empty' ? '' : (activeThread ? (activeThread.root.repo || '') : resolvedScopeRepo), resolveRepo))}
             canPin={canPinActiveThread}
             canReply={canPinActiveThread}
+            initialReplyDraft={threadReplyDraftsRef.current.get(replyDraftStorageKey)}
+            onReplyDraftChange={(draft) => {
+              if (draft.body || draft.priority !== 'normal' || draft.toOverride !== null) {
+                threadReplyDraftsRef.current.set(replyDraftStorageKey, draft);
+              } else {
+                threadReplyDraftsRef.current.delete(replyDraftStorageKey);
+              }
+            }}
             agentMap={agentMap}
             agents={agents}
             resolveRepo={resolveRepo}
