@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -184,13 +185,17 @@ type ResultUpdate struct {
 	Now                time.Time
 }
 
-// ListFilter filters List queries using TreeDB secondary indexes where available.
+// ListFilter filters List/ListPage/Summarize queries using TreeDB secondary indexes where available.
 type ListFilter struct {
 	Repo      string
 	PRNumber  int
-	HeadSHA   string
+	HeadSHA   string // exact match when len == 40, case-insensitive prefix match when len < 40
 	Status    string
+	Runner    string
+	Model     string
+	Query     string // case-insensitive substring match across repo, PR #, title, head/base SHA, summary, error, runner, model
 	SinceUnix int64
+	Offset    int
 	Limit     int
 }
 
@@ -1110,10 +1115,182 @@ func (s *Store) Get(id string) (ReviewRecord, bool, error) {
 }
 
 // List returns persisted ReviewRecords matching filter, sorted newest first.
-// Uses TreeDB secondary indexes on repo, status, and created_at when provided.
+// It delegates directly to ListPage.
 func (s *Store) List(filter ListFilter) ([]ReviewRecord, error) {
+	items, _, err := s.ListPage(filter)
+	return items, err
+}
+
+type compiledListFilter struct {
+	wantRepo   string
+	wantStatus string
+	wantSHA    string
+	wantRunner string
+	wantModel  string
+	wantQuery  string
+	prNumber   int
+	sinceUnix  int64
+}
+
+func compileListFilter(filter ListFilter) (compiledListFilter, error) {
+	wantRepoRaw := strings.TrimSpace(filter.Repo)
+	wantRepo := NormalizeRepoPattern(wantRepoRaw)
+	if wantRepoRaw != "" && wantRepo == "" {
+		return compiledListFilter{}, fmt.Errorf("autoreview: invalid repo filter %q", filter.Repo)
+	}
+	return compiledListFilter{
+		wantRepo:   wantRepo,
+		wantStatus: strings.ToLower(strings.TrimSpace(filter.Status)),
+		wantSHA:    strings.ToLower(strings.TrimSpace(filter.HeadSHA)),
+		wantRunner: strings.ToLower(strings.TrimSpace(filter.Runner)),
+		wantModel:  strings.ToLower(strings.TrimSpace(filter.Model)),
+		wantQuery:  strings.ToLower(strings.TrimSpace(filter.Query)),
+		prNumber:   filter.PRNumber,
+		sinceUnix:  filter.SinceUnix,
+	}, nil
+}
+
+func (f compiledListFilter) matches(rec ReviewRecord) bool {
+	if f.wantRepo != "" && NormalizeRepoPattern(rec.Repo) != f.wantRepo {
+		return false
+	}
+	if f.prNumber > 0 && rec.PRNumber != f.prNumber {
+		return false
+	}
+	if f.wantSHA != "" {
+		recSHA := strings.ToLower(strings.TrimSpace(rec.HeadSHA))
+		if len(f.wantSHA) < 40 {
+			if !strings.HasPrefix(recSHA, f.wantSHA) {
+				return false
+			}
+		} else if recSHA != f.wantSHA {
+			return false
+		}
+	}
+	if f.wantStatus != "" && strings.ToLower(strings.TrimSpace(rec.Status)) != f.wantStatus {
+		return false
+	}
+	if f.wantRunner != "" && strings.ToLower(strings.TrimSpace(rec.Runner)) != f.wantRunner {
+		return false
+	}
+	if f.wantModel != "" && strings.ToLower(strings.TrimSpace(rec.Model)) != f.wantModel {
+		return false
+	}
+	if f.sinceUnix > 0 && rec.CreatedAt < f.sinceUnix {
+		return false
+	}
+	if f.wantQuery != "" {
+		q := f.wantQuery
+		prStr := strconv.Itoa(rec.PRNumber)
+		matched := strings.Contains(strings.ToLower(rec.Repo), q) ||
+			strings.Contains(prStr, q) ||
+			strings.Contains("#"+prStr, q) ||
+			strings.Contains(strings.ToLower(rec.PRTitle), q) ||
+			strings.Contains(strings.ToLower(rec.HeadSHA), q) ||
+			strings.Contains(strings.ToLower(rec.BaseSHA), q) ||
+			strings.Contains(strings.ToLower(rec.Summary), q) ||
+			strings.Contains(strings.ToLower(rec.Error), q) ||
+			strings.Contains(strings.ToLower(rec.Runner), q) ||
+			strings.Contains(strings.ToLower(rec.Model), q)
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) forEachMatchingLocked(cf compiledListFilter, fn func(ReviewRecord)) error {
+	var idSets [][][]byte
+	if cf.wantRepo != "" {
+		if ids, err := s.reviewsCol.FindByIndexValue("repo", cf.wantRepo); err == nil {
+			idSets = append(idSets, ids)
+		}
+	}
+	if cf.wantStatus != "" {
+		if ids, err := s.reviewsCol.FindByIndexValue("status", cf.wantStatus); err == nil {
+			idSets = append(idSets, ids)
+		}
+	}
+	if cf.sinceUnix > 0 {
+		if ids, _, err := s.reviewsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: cf.sinceUnix, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+		}); err == nil {
+			idSets = append(idSets, ids)
+		}
+	}
+
+	if len(idSets) > 0 {
+		candidateIDs := intersectIDs(idSets)
+		if len(candidateIDs) == 0 {
+			return nil
+		}
+		reader, err := doccodec.NewReader(s.reviewsCol)
+		if err != nil {
+			return fmt.Errorf("autoreview: open reader: %w", err)
+		}
+		defer func() { _ = reader.Close() }()
+		var buf []byte
+		for _, id := range candidateIDs {
+			raw, nextBuf, found, gErr := reader.GetIntoJSON(id, buf)
+			buf = nextBuf
+			if gErr != nil {
+				if errors.Is(gErr, collections.ErrNotFound) {
+					continue
+				}
+				return fmt.Errorf("autoreview: read record %q: %w", string(id), gErr)
+			}
+			if !found || len(raw) == 0 {
+				continue
+			}
+			var rec ReviewRecord
+			if dErr := decodeReviewRecordJSON(raw, &rec); dErr != nil {
+				return fmt.Errorf("autoreview: decode record %q: %w", string(id), dErr)
+			}
+			if cf.matches(rec) {
+				fn(rec)
+			}
+		}
+		return nil
+	}
+
+	if err := doccodec.ForEachJSON(s.reviewsCol, 4096, func(id, raw []byte) error {
+		var rec ReviewRecord
+		if dErr := decodeReviewRecordJSON(raw, &rec); dErr != nil {
+			return fmt.Errorf("autoreview: decode record %q: %w", string(id), dErr)
+		}
+		if cf.matches(rec) {
+			fn(rec)
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("autoreview: scan records: %w", err)
+	}
+	return nil
+}
+
+// ListPage returns a paginated slice of persisted ReviewRecords matching filter,
+// sorted newest first, along with the total count of matching records before
+// offset and limit are applied.
+// Uses TreeDB secondary indexes on repo, status, and created_at when provided.
+type sortableReviewRecord struct {
+	rec       ReviewRecord
+	createdAt time.Time
+}
+
+func reviewRecordBetter(a, b sortableReviewRecord) bool {
+	if !a.createdAt.Equal(b.createdAt) {
+		return a.createdAt.After(b.createdAt)
+	}
+	if a.rec.CreatedAt != b.rec.CreatedAt {
+		return a.rec.CreatedAt > b.rec.CreatedAt
+	}
+	return a.rec.ID > b.rec.ID
+}
+
+func (s *Store) ListPage(filter ListFilter) ([]ReviewRecord, int, error) {
 	if s == nil {
-		return nil, ErrStoreClosed
+		return nil, 0, ErrStoreClosed
 	}
 	s.closeMu.RLock()
 	defer s.closeMu.RUnlock()
@@ -1124,126 +1301,47 @@ func (s *Store) List(filter ListFilter) ([]ReviewRecord, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
-		return nil, ErrStoreClosed
+		return nil, 0, ErrStoreClosed
 	}
 
-	wantRepoRaw := strings.TrimSpace(filter.Repo)
-	wantRepo := NormalizeRepoPattern(wantRepoRaw)
-	if wantRepoRaw != "" && wantRepo == "" {
-		return nil, fmt.Errorf("autoreview: invalid repo filter %q", filter.Repo)
-	}
-	wantStatus := strings.ToLower(strings.TrimSpace(filter.Status))
-	wantSHA := strings.ToLower(strings.TrimSpace(filter.HeadSHA))
-
-	matches := func(rec ReviewRecord) bool {
-		if wantRepo != "" && NormalizeRepoPattern(rec.Repo) != wantRepo {
-			return false
-		}
-		if filter.PRNumber > 0 && rec.PRNumber != filter.PRNumber {
-			return false
-		}
-		if wantSHA != "" && strings.ToLower(strings.TrimSpace(rec.HeadSHA)) != wantSHA {
-			return false
-		}
-		if wantStatus != "" && strings.ToLower(strings.TrimSpace(rec.Status)) != wantStatus {
-			return false
-		}
-		if filter.SinceUnix > 0 && rec.CreatedAt < filter.SinceUnix {
-			return false
-		}
-		return true
+	cf, err := compileListFilter(filter)
+	if err != nil {
+		return nil, 0, err
 	}
 
-	var idSets [][][]byte
-	if wantRepo != "" {
-		if ids, err := s.reviewsCol.FindByIndexValue("repo", wantRepo); err == nil {
-			idSets = append(idSets, ids)
-		}
-	}
-	if wantStatus != "" {
-		if ids, err := s.reviewsCol.FindByIndexValue("status", wantStatus); err == nil {
-			idSets = append(idSets, ids)
-		}
-	}
-	if filter.SinceUnix > 0 {
-		if ids, _, err := s.reviewsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
-			Lower: collections.IndexRangeBound{Value: filter.SinceUnix, Inclusive: true},
-			Upper: collections.IndexRangeBound{Unbounded: true},
-		}); err == nil {
-			idSets = append(idSets, ids)
-		}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
 	}
 
-	type sortableRecord struct {
-		rec       ReviewRecord
-		createdAt time.Time
-	}
-	var items []sortableRecord
-	if len(idSets) > 0 {
-		candidateIDs := intersectIDs(idSets)
-		if len(candidateIDs) > 0 {
-			reader, err := doccodec.NewReader(s.reviewsCol)
-			if err != nil {
-				return nil, fmt.Errorf("autoreview: open reader: %w", err)
-			}
-			defer func() { _ = reader.Close() }()
-			var buf []byte
-			for _, id := range candidateIDs {
-				raw, nextBuf, found, gErr := reader.GetIntoJSON(id, buf)
-				buf = nextBuf
-				if gErr != nil {
-					if errors.Is(gErr, collections.ErrNotFound) {
-						continue
-					}
-					return nil, fmt.Errorf("autoreview: read record %q: %w", string(id), gErr)
-				}
-				if !found || len(raw) == 0 {
-					continue
-				}
-				var rec ReviewRecord
-				if dErr := decodeReviewRecordJSON(raw, &rec); dErr != nil {
-					return nil, fmt.Errorf("autoreview: decode record %q: %w", string(id), dErr)
-				}
-				if matches(rec) {
-					items = append(items, sortableRecord{rec: rec, createdAt: recordCreatedTime(rec)})
-				}
-			}
-		}
-	} else {
-		if err := doccodec.ForEachJSON(s.reviewsCol, 4096, func(id, raw []byte) error {
-			var rec ReviewRecord
-			if dErr := decodeReviewRecordJSON(raw, &rec); dErr != nil {
-				return fmt.Errorf("autoreview: decode record %q: %w", string(id), dErr)
-			}
-			if matches(rec) {
-				items = append(items, sortableRecord{rec: rec, createdAt: recordCreatedTime(rec)})
-			}
-			return nil
-		}); err != nil {
-			return nil, fmt.Errorf("autoreview: scan records: %w", err)
-		}
+	var items []sortableReviewRecord
+	if err := s.forEachMatchingLocked(cf, func(rec ReviewRecord) {
+		items = append(items, sortableReviewRecord{rec: rec, createdAt: recordCreatedTime(rec)})
+	}); err != nil {
+		return nil, 0, err
 	}
 
-	sort.Slice(items, func(i, j int) bool {
-		if !items[i].createdAt.Equal(items[j].createdAt) {
-			return items[i].createdAt.After(items[j].createdAt)
-		}
-		if items[i].rec.CreatedAt != items[j].rec.CreatedAt {
-			return items[i].rec.CreatedAt > items[j].rec.CreatedAt
-		}
-		return items[i].rec.ID > items[j].rec.ID
-	})
+	total := len(items)
+	if offset >= total {
+		return nil, total, nil
+	}
+	if len(items) > 1 {
+		sort.Slice(items, func(i, j int) bool {
+			return reviewRecordBetter(items[i], items[j])
+		})
+	}
+	items = items[offset:]
 	if filter.Limit > 0 && len(items) > filter.Limit {
 		items = items[:filter.Limit]
 	}
 	if len(items) == 0 {
-		return nil, nil
+		return nil, total, nil
 	}
 	out := make([]ReviewRecord, len(items))
 	for i := range items {
 		out[i] = items[i].rec
 	}
-	return out, nil
+	return out, total, nil
 }
 
 // ReviewCounts aggregates status counts across matching auto-review records.
@@ -1296,7 +1394,7 @@ type ReviewSummary struct {
 }
 
 // Summarize computes uncapped counts and per-runner/per-model rollups across
-// all matching ReviewRecords (ignoring filter.Limit).
+// all matching ReviewRecords (ignoring filter.Limit and filter.Offset).
 func (s *Store) Summarize(filter ListFilter) (ReviewSummary, error) {
 	if s == nil {
 		return ReviewSummary{}, ErrStoreClosed
@@ -1313,31 +1411,9 @@ func (s *Store) Summarize(filter ListFilter) (ReviewSummary, error) {
 		return ReviewSummary{}, ErrStoreClosed
 	}
 
-	wantRepoRaw := strings.TrimSpace(filter.Repo)
-	wantRepo := NormalizeRepoPattern(wantRepoRaw)
-	if wantRepoRaw != "" && wantRepo == "" {
-		return ReviewSummary{}, fmt.Errorf("autoreview: invalid repo filter %q", filter.Repo)
-	}
-	wantStatus := strings.ToLower(strings.TrimSpace(filter.Status))
-	wantSHA := strings.ToLower(strings.TrimSpace(filter.HeadSHA))
-
-	matches := func(rec ReviewRecord) bool {
-		if wantRepo != "" && NormalizeRepoPattern(rec.Repo) != wantRepo {
-			return false
-		}
-		if filter.PRNumber > 0 && rec.PRNumber != filter.PRNumber {
-			return false
-		}
-		if wantSHA != "" && strings.ToLower(strings.TrimSpace(rec.HeadSHA)) != wantSHA {
-			return false
-		}
-		if wantStatus != "" && strings.ToLower(strings.TrimSpace(rec.Status)) != wantStatus {
-			return false
-		}
-		if filter.SinceUnix > 0 && rec.CreatedAt < filter.SinceUnix {
-			return false
-		}
-		return true
+	cf, err := compileListFilter(filter)
+	if err != nil {
+		return ReviewSummary{}, err
 	}
 
 	type rollupKey struct {
@@ -1357,10 +1433,7 @@ func (s *Store) Summarize(filter ListFilter) (ReviewSummary, error) {
 	var counts ReviewCounts
 	groups := make(map[rollupKey]*rollupAcc)
 
-	consume := func(rec ReviewRecord) {
-		if !matches(rec) {
-			return
-		}
+	if err := s.forEachMatchingLocked(cf, func(rec ReviewRecord) {
 		counts.Total++
 		counts.TotalFindings += rec.FindingsCount
 		switch rec.Status {
@@ -1432,67 +1505,8 @@ func (s *Store) Summarize(filter ListFilter) (ReviewSummary, error) {
 		case StatusFailed:
 			r.Failed++
 		}
-	}
-
-	var idSets [][][]byte
-	if wantRepo != "" {
-		if ids, err := s.reviewsCol.FindByIndexValue("repo", wantRepo); err == nil {
-			idSets = append(idSets, ids)
-		}
-	}
-	if wantStatus != "" {
-		if ids, err := s.reviewsCol.FindByIndexValue("status", wantStatus); err == nil {
-			idSets = append(idSets, ids)
-		}
-	}
-	if filter.SinceUnix > 0 {
-		if ids, _, err := s.reviewsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
-			Lower: collections.IndexRangeBound{Value: filter.SinceUnix, Inclusive: true},
-			Upper: collections.IndexRangeBound{Unbounded: true},
-		}); err == nil {
-			idSets = append(idSets, ids)
-		}
-	}
-
-	if len(idSets) > 0 {
-		candidateIDs := intersectIDs(idSets)
-		if len(candidateIDs) > 0 {
-			reader, err := doccodec.NewReader(s.reviewsCol)
-			if err != nil {
-				return ReviewSummary{}, fmt.Errorf("autoreview: open reader: %w", err)
-			}
-			defer func() { _ = reader.Close() }()
-			var buf []byte
-			for _, id := range candidateIDs {
-				raw, nextBuf, found, gErr := reader.GetIntoJSON(id, buf)
-				buf = nextBuf
-				if gErr != nil {
-					if errors.Is(gErr, collections.ErrNotFound) {
-						continue
-					}
-					return ReviewSummary{}, fmt.Errorf("autoreview: read record %q: %w", string(id), gErr)
-				}
-				if !found || len(raw) == 0 {
-					continue
-				}
-				var rec ReviewRecord
-				if dErr := decodeReviewRecordJSON(raw, &rec); dErr != nil {
-					return ReviewSummary{}, fmt.Errorf("autoreview: decode record %q: %w", string(id), dErr)
-				}
-				consume(rec)
-			}
-		}
-	} else {
-		if err := doccodec.ForEachJSON(s.reviewsCol, 4096, func(id, raw []byte) error {
-			var rec ReviewRecord
-			if dErr := decodeReviewRecordJSON(raw, &rec); dErr != nil {
-				return fmt.Errorf("autoreview: decode record %q: %w", string(id), dErr)
-			}
-			consume(rec)
-			return nil
-		}); err != nil {
-			return ReviewSummary{}, fmt.Errorf("autoreview: scan records: %w", err)
-		}
+	}); err != nil {
+		return ReviewSummary{}, err
 	}
 
 	rollups := make([]RunnerModelRollup, 0, len(groups))
