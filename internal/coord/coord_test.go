@@ -1269,3 +1269,182 @@ func TestListMessagesPage_ContextCancellationAndStorageError(t *testing.T) {
 		t.Fatalf("expected storage error on closed backend for Sender indexed path, got nil")
 	}
 }
+
+func TestListMessagesPage_CreatedAtSingleSnapshotConsistency(t *testing.T) {
+	dbDir := filepath.Join(t.TempDir(), "db")
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dbDir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open treedb: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	flushFn := func() error {
+		if err := mgr.FlushAll(); err != nil {
+			return err
+		}
+		return backend.Checkpoint()
+	}
+	svcReader, err := OpenOnManager(mgr, flushFn, false)
+	if err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("OpenOnManager reader: %v", err)
+	}
+	svcWriter, err := OpenOnManager(mgr, flushFn, false)
+	if err != nil {
+		_ = mgr.Close()
+		_ = closeFn()
+		t.Fatalf("OpenOnManager writer: %v", err)
+	}
+	defer func() {
+		_ = mgr.Close()
+		_ = closeFn()
+	}()
+
+	if !doccodec.IsTemplateV1(svcReader.msgCol) {
+		t.Fatalf("expected msgCol to use DocumentFormatTemplateV1")
+	}
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	var seeded []MessageRecord
+	for i := 1; i <= 4; i++ {
+		ts := base.Add(time.Duration(i) * time.Second)
+		svcWriter.SetNowFunc(func() time.Time { return ts })
+		rec, err := svcWriter.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "alice",
+			ToAgentID:   "bob",
+			Subject:     fmt.Sprintf("msg-%d", i),
+			Body:        fmt.Sprintf("body-%d", i),
+		})
+		if err != nil {
+			t.Fatalf("SendMessage %d: %v", i, err)
+		}
+		seeded = append(seeded, rec)
+	}
+	svcReader.SetNowFunc(func() time.Time { return base.Add(10 * time.Second) })
+
+	// Inject two concurrent writes from a second Service on the same CollectionManager
+	// (including a new TemplateV1 field shape) strictly between Pass 1 (count) and
+	// Pass 2 (collect). Both passes share one pinned CollectionReadView snapshot,
+	// so the page must reflect the 4-message snapshot consistently.
+	var injected []MessageRecord
+	hookFired := false
+	svcReader.testAfterCreatedAtCountHook = func() {
+		hookFired = true
+		for i := 5; i <= 6; i++ {
+			ts := base.Add(time.Duration(i) * time.Second)
+			svcWriter.SetNowFunc(func() time.Time { return ts })
+			rec, err := svcWriter.SendMessage(ctx, SendMessageInput{
+				FromAgentID: "carol",
+				ToAgentID:   "bob",
+				Priority:    "high",
+				Repo:        "tree-db/treedb-repo-mcp",
+				TaskRef:     fmt.Sprintf("#%d", i),
+				ThreadID:    seeded[0].ID,
+				Subject:     fmt.Sprintf("late-%d", i),
+				Body:        fmt.Sprintf("late-body-%d", i),
+			})
+			if err != nil {
+				t.Errorf("concurrent SendMessage %d: %v", i, err)
+				return
+			}
+			injected = append(injected, rec)
+		}
+	}
+
+	pg := mustListMessagesPage(t, svcReader, ctx, MessageListOptions{
+		IncludeExpired: true,
+		Offset:         0,
+		Limit:          2,
+	})
+	if !hookFired {
+		t.Fatalf("expected testAfterCreatedAtCountHook to run between count and collect passes")
+	}
+	if len(injected) != 2 {
+		t.Fatalf("expected 2 concurrent messages written during scan, got %d", len(injected))
+	}
+	if pg.Total != 4 || !pg.HasMore || len(pg.Messages) != 2 ||
+		pg.Messages[0].ID != seeded[3].ID || pg.Messages[1].ID != seeded[2].ID {
+		t.Fatalf("single-snapshot page = %+v, want total=4 hasMore=true [%s, %s]", pg, seeded[3].ID, seeded[2].ID)
+	}
+
+	// Next read opens a fresh CollectionReadView and observes all 6 messages (including new TemplateV1 shapes).
+	svcReader.testAfterCreatedAtCountHook = nil
+	pgAfter := mustListMessagesPage(t, svcReader, ctx, MessageListOptions{
+		IncludeExpired: true,
+		Offset:         0,
+		Limit:          2,
+	})
+	if pgAfter.Total != 6 || !pgAfter.HasMore || len(pgAfter.Messages) != 2 ||
+		pgAfter.Messages[0].ID != injected[1].ID || pgAfter.Messages[1].ID != injected[0].ID {
+		t.Fatalf("post-write page = %+v, want total=6 hasMore=true [%s, %s]", pgAfter, injected[1].ID, injected[0].ID)
+	}
+}
+
+func TestListMessages_BestEffortVsStrictReadError(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+
+	svc.SetNowFunc(func() time.Time { return base.Add(1 * time.Second) })
+	m1, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice",
+		ToAgentID:   "bob",
+		Subject:     "unreadable-row",
+		Body:        "first",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage m1: %v", err)
+	}
+
+	svc.SetNowFunc(func() time.Time { return base.Add(2 * time.Second) })
+	m2, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "alice",
+		ToAgentID:   "bob",
+		Subject:     "readable-row",
+		Body:        "second",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage m2: %v", err)
+	}
+	svc.SetNowFunc(func() time.Time { return base.Add(10 * time.Second) })
+
+	simErr := errors.New("simulated row read error")
+	svc.testReadMessageErr = func(id []byte) error {
+		if string(id) == m1.ID {
+			return simErr
+		}
+		return nil
+	}
+
+	// 1. created_at streaming path: ListMessagesPage fails strictly; ListMessages skips unreadable row.
+	if _, err := svc.ListMessagesPage(ctx, MessageListOptions{IncludeExpired: true, Limit: 10}); !errors.Is(err, simErr) {
+		t.Fatalf("streaming ListMessagesPage err = %v, want %v", err, simErr)
+	}
+	streamMsgs := svc.ListMessages(ctx, MessageListOptions{IncludeExpired: true, Limit: 10})
+	if len(streamMsgs) != 1 || streamMsgs[0].ID != m2.ID {
+		t.Fatalf("streaming ListMessages = %+v, want [%s]", streamMsgs, m2.ID)
+	}
+
+	// 2. narrowed secondary-index path: ListMessagesPage fails strictly; ListMessages skips unreadable row.
+	if _, err := svc.ListMessagesPage(ctx, MessageListOptions{Sender: "alice", Limit: 10}); !errors.Is(err, simErr) {
+		t.Fatalf("indexed ListMessagesPage err = %v, want %v", err, simErr)
+	}
+	idxMsgs := svc.ListMessages(ctx, MessageListOptions{Sender: "alice", Limit: 10})
+	if len(idxMsgs) != 1 || idxMsgs[0].ID != m2.ID {
+		t.Fatalf("indexed ListMessages = %+v, want [%s]", idxMsgs, m2.ID)
+	}
+
+	// Clearing the read failure restores both rows on both APIs.
+	svc.testReadMessageErr = nil
+	fullPage := mustListMessagesPage(t, svc, ctx, MessageListOptions{IncludeExpired: true, Limit: 10})
+	if fullPage.Total != 2 || len(fullPage.Messages) != 2 || fullPage.Messages[0].ID != m2.ID || fullPage.Messages[1].ID != m1.ID {
+		t.Fatalf("restored ListMessagesPage = %+v, want [%s, %s]", fullPage, m2.ID, m1.ID)
+	}
+}

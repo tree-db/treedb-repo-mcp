@@ -10,7 +10,10 @@ export function buildMessagesPath(ctx: any, f: any): string {
   if (st.repo) params.set('repo', st.repo);
   if (f.priority && f.priority !== 'all') params.set('priority', f.priority);
   if (f.agent && f.agent.trim()) params.set('agent_id', f.agent.trim());
-  if (f.threadId && f.threadId.trim()) params.set('thread_id', f.threadId.trim());
+  if (f.threadId && f.threadId.trim()) {
+    params.set('thread_id', f.threadId.trim());
+    params.set('preserve_root', 'true');
+  }
   if (st.search && st.search.trim()) params.set('q', st.search.trim());
   if (st.window && st.window !== 'all') params.set('window', st.window);
   if (f.includeExpired) params.set('include_expired', 'true');

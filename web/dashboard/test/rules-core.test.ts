@@ -457,6 +457,7 @@ describe('knowledge-rules, message-rules, and repos-rules', () => {
     assert.equal(u1.searchParams.get('priority'), 'urgent');
     assert.equal(u1.searchParams.get('agent_id'), 'codex-185');
     assert.equal(u1.searchParams.get('thread_id'), 'thr-9');
+    assert.equal(u1.searchParams.get('preserve_root'), 'true');
     assert.equal(u1.searchParams.get('q'), 'urgent fix');
     assert.equal(u1.searchParams.get('include_expired'), 'true');
 
@@ -472,6 +473,8 @@ describe('knowledge-rules, message-rules, and repos-rules', () => {
     assert.equal(u2.searchParams.get('limit'), '100');
     assert.equal(u2.searchParams.has('window'), false);
     assert.equal(u2.searchParams.has('priority'), false);
+    assert.equal(u2.searchParams.has('thread_id'), false);
+    assert.equal(u2.searchParams.has('preserve_root'), false);
     assert.equal(u2.searchParams.has('include_expired'), false);
   });
 

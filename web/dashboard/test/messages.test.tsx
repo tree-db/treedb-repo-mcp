@@ -247,6 +247,7 @@ test('a thread keeps the message it began with', async () => {
   api.batch.mockResolvedValue(answer([message('r', { thread_id: 'a', repo: 'org/one' })]));
   await press('[data-thread="r"]');
   expect(asked().at(-1)!.get('thread_id')).toBe('a');
+  expect(asked().at(-1)!.get('preserve_root')).toBe('true');
   expect([$('#activeThreadBanner').hidden, $('#activeThreadBanner .mono').textContent, values('msgFilterThread')[0]]).toEqual([false, 'a', 'a']);
   expect(rows()).toEqual(['r', 'a']);
   await page.refresh(at({ repo: 'org/two' }));
@@ -257,6 +258,7 @@ test('a thread keeps the message it began with', async () => {
   await press('#clearThreadBtn');
   expect($('#activeThreadBanner').hidden).toBe(true);
   expect(asked().at(-1)!.has('thread_id')).toBe(false);
+  expect(asked().at(-1)!.has('preserve_root')).toBe(false);
 });
 
 test('a link sets the recipient, the thread and the agent once', async () => {
@@ -265,7 +267,7 @@ test('a link sets the recipient, the thread and the agent once', async () => {
   expect($('.msg-composer').hidden).toBe(false);
   await show(answer([]));
   expect(values('msgTo', 'msgFilterThread', 'msgFilterAgent')).toEqual(['zoe', 'th', 'ann']);
-  expect([asked()[0].get('thread_id'), asked()[0].get('agent_id')]).toEqual(['th', 'ann']);
+  expect([asked()[0].get('thread_id'), asked()[0].get('preserve_root'), asked()[0].get('agent_id')]).toEqual(['th', 'true', 'ann']);
   await type('msgTo', 'changed');
   await press('#clearThreadBtn');
   await show(answer([]));
