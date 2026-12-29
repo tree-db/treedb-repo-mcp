@@ -94,6 +94,7 @@ type ManagerStatusSnapshot struct {
 type queuedCandidate struct {
 	cand  PRCandidate
 	recID string
+	seq   uint64
 }
 
 type pendingReleaseEntry struct {
@@ -187,6 +188,7 @@ type Manager struct {
 	pendingHigh          []queuedCandidate
 	pendingNormal        []queuedCandidate
 	pendingLow           []queuedCandidate
+	enqueueSeq           uint64
 	lowInFlight          int
 	lowMaxConcurrency    int
 	inQueued             map[string]string
@@ -639,6 +641,9 @@ func (m *Manager) rebalancePendingLocked() {
 	all = append(all, m.pendingHigh...)
 	all = append(all, m.pendingNormal...)
 	all = append(all, m.pendingLow...)
+	sort.Slice(all, func(i, j int) bool {
+		return all[i].seq < all[j].seq
+	})
 	m.pendingHigh = m.pendingHigh[:0]
 	m.pendingNormal = m.pendingNormal[:0]
 	m.pendingLow = m.pendingLow[:0]
@@ -1598,7 +1603,8 @@ func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string)
 			evictedUnclaimed = &e
 		}
 	}
-	m.enqueuePendingLocked(queuedCandidate{cand: cand, recID: recID}, prio)
+	m.enqueueSeq++
+	m.enqueuePendingLocked(queuedCandidate{cand: cand, recID: recID, seq: m.enqueueSeq}, prio)
 	m.inQueued[recID] = effMode
 	if cand.ForceRetryFailed {
 		m.inQueuedForce[recID] = true

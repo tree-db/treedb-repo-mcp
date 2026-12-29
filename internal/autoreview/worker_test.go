@@ -6559,4 +6559,85 @@ func TestManager_RepoPriorityTiers(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	})
+
+	t.Run("update_config_rebalance_preserves_admission_fifo_on_tier_merge", func(t *testing.T) {
+		t.Parallel()
+		fx := m8NewMultiPRGitFixture(t, 9871, 9872)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		var (
+			orderMu sync.Mutex
+			order   []int
+		)
+		doneAll := make(chan struct{})
+		baseCfg := config.AutoReviewConfig{
+			Enabled:           true,
+			Mode:              config.AutoReviewModeShadow,
+			Allowlist:         []string{"tree-db/*"},
+			HighPriorityRepos: []string{"tree-db/treedb"},
+			MaxConcurrency:    1,
+		}
+		mgr, err := NewManager(ManagerConfig{
+			Store:  st,
+			Config: baseCfg,
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+				orderMu.Lock()
+				order = append(order, req.PRNumber)
+				if len(order) == 2 {
+					close(doneAll)
+				}
+				orderMu.Unlock()
+				return ReviewOutput{Summary: fmt.Sprintf("pr-%d", req.PRNumber)}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		// Enqueue normal A (9871) BEFORE high B (9872) while paused before Start.
+		candA := fx.Cands[0]
+		candA.Repo = "tree-db/demo"
+		candB := fx.Cands[1]
+		candB.Repo = "tree-db/treedb"
+		if res, _ := mgr.TrySubmit(candA); res != SubmitQueued {
+			t.Fatalf("TrySubmit(A) = %q, want queued", res)
+		}
+		if res, _ := mgr.TrySubmit(candB); res != SubmitQueued {
+			t.Fatalf("TrySubmit(B) = %q, want queued", res)
+		}
+
+		// Reload config removing B's high-priority rule: both merge into normal tier
+		// and must preserve original FIFO admission order [A(9871), B(9872)].
+		demotedCfg := baseCfg
+		demotedCfg.HighPriorityRepos = nil
+		if err := mgr.UpdateConfig(demotedCfg); err != nil {
+			t.Fatalf("UpdateConfig: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		select {
+		case <-doneAll:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out draining rebalanced queue")
+		}
+
+		orderMu.Lock()
+		got := append([]int(nil), order...)
+		orderMu.Unlock()
+		if len(got) != 2 || got[0] != 9871 || got[1] != 9872 {
+			t.Fatalf("rebalanced normal-tier order = %v, want [9871 9872] (original admission FIFO)", got)
+		}
+	})
 }
