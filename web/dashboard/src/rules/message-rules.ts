@@ -82,6 +82,7 @@ export interface PinnedThreadMeta {
 
 export interface MessageFilters {
   channel?: string;
+  repoName?: string;
   dmAgent?: string;
   sender?: string;
   priority: string;
@@ -261,7 +262,8 @@ export function buildMessagesPath(
   const dm = String(filters.dmAgent || '').trim();
   const sel = parseChannelSelection(filters.channel);
   const stateRepo = String(st.repo || '').trim();
-  const repo = stateRepo || (!dm && sel.kind === 'repo' ? sel.repo : '');
+  const filterRepo = String(filters.repoName || '').trim();
+  const repo = stateRepo || (!dm && sel.kind === 'repo' ? (filterRepo || sel.repo) : '');
   if (repo) params.set('repo', repo);
   if (!dm && sel.kind === 'broadcasts') params.set('broadcast', 'true');
   if (dm) params.set('participant', dm);

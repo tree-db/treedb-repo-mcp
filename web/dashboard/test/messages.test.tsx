@@ -3572,4 +3572,78 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
   await pollP;
   await tick();
   expect($('#msgFeed').textContent).toContain('Deepest concurrent page');
+
+  // 16. New arrival at top of feed revalidates through the retained boundary without dropping oldest loaded row.
+  page.unmount();
+  at({ overview: undefined, repo: '', window: '1h', search: '' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('nb-1', { subject: 'Oldest valid row 1', created_at: NOW - 100 })],
+          has_more: true,
+          next_before_created_at: NOW - 100,
+          next_before_id: 'nb-1',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  await page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
+  await tick();
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [message('nb-2', { subject: 'Oldest loaded row 2', created_at: NOW - 200 })],
+    has_more: false,
+  });
+  $('#msgLoadMoreBtn').click();
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Oldest loaded row 2'));
+  // Receive a brand-new message at the top: poll must exhaust past the new head to keep nb-2!
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('nb-0', { subject: 'Brand new arrival', created_at: NOW - 5 })],
+          has_more: true,
+          next_before_created_at: NOW - 5,
+          next_before_id: 'nb-0',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  api.get.mockReset();
+  api.get
+    .mockResolvedValueOnce({
+      messages: [message('nb-1', { subject: 'Oldest valid row 1', created_at: NOW - 100 })],
+      has_more: true,
+      next_before_created_at: NOW - 100,
+      next_before_id: 'nb-1',
+    })
+    .mockResolvedValueOnce({
+      messages: [message('nb-2', { subject: 'Oldest loaded row 2', created_at: NOW - 200 })],
+      has_more: false,
+    });
+  await page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
+  await tick();
+  expect($('#msgFeed').textContent).toContain('Brand new arrival');
+  expect($('#msgFeed').textContent).toContain('Oldest loaded row 2');
+
+  // 17. Selecting a Unicode repo channel sends the original display name (not JS-lowercased key).
+  page.unmount();
+  at({ overview: undefined, repo: '', window: 'all', search: '' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue(answer([
+    message('ur-1', { repo: 'team/İstanbul', subject: 'Unicode repo msg', created_at: NOW - 10 }),
+  ]));
+  await page.refresh(at({ overview: undefined, repo: '', window: 'all', search: '' }));
+  await tick();
+  api.batch.mockClear();
+  $$('[data-channel]').find((b) => (b.textContent || '').includes('team/İstanbul'))!.click();
+  await tick();
+  const repoURL = new URL((api.batch.mock.calls.at(-1)![0] as Array<{ id: string; path: string }>).find((x) => x.id === 'messages')!.path, 'http://localhost');
+  expect(repoURL.searchParams.get('repo')).toBe('team/İstanbul');
 });

@@ -164,7 +164,7 @@ function followParams(frame: Frame) {
   if (nextRepo !== lastRepoScope) {
     lastRepoScope = nextRepo;
     if (!isSpecialChannel(filters.channel || '#all')) {
-      filters = { ...filters, channel: nextRepo ? repoChannelId(nextRepo) : '#all' };
+      filters = { ...filters, channel: nextRepo ? repoChannelId(nextRepo) : '#all', repoName: nextRepo };
     }
   }
   const { to = '', thread_id: thread = '', agent = '', agent_id = '' } = frame.state.params || {};
@@ -277,17 +277,37 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
       const winLower = String(frame.state.window || '').trim().toLowerCase();
       const hasMovingCutoff = !snapshotFilters.includeExpired || (winLower !== '' && winLower !== 'all');
       if (hasMovingCutoff) {
-        // Re-fetch every retained older page from the server under its own clock/cutoffs
-        // (no arbitrary page cap, no Date.now() browser-clock pruning).
+        // Re-fetch retained older pages through the previously loaded continuation boundary
+        // (with O(N) Set dedupe, no row-count truncation, and no Date.now() clock comparisons).
         const pageSize = Math.max(page0.limit || 200, 1);
         const targetLen = retained.messages.length;
-        const maxPages = Math.max(Math.ceil((targetLen - page0.messages.length) / pageSize), 1) + 2;
-        let acc = page0.messages;
+        const maxPages = Math.max(Math.ceil((targetLen - page0.messages.length) / pageSize), 1) + 4;
+        const hasBoundary = retained.nextBeforeCreatedAt > 0 && retained.nextBeforeId !== '';
+        const seenIds = new Set<string>();
+        const acc: BoardMessage[] = [];
+        const pushUnique = (rows: readonly BoardMessage[]) => {
+          for (const m of rows) {
+            if (!m || !m.id || seenIds.has(m.id)) continue;
+            seenIds.add(m.id);
+            acc.push(m);
+          }
+        };
+        pushUnique(page0.messages);
         let curHasMore: boolean = page0.hasMore;
         let curOffset = page0.nextOffset;
         let curBeforeAt = page0.nextBeforeCreatedAt;
         let curBeforeId = page0.nextBeforeId;
-        for (let i = 0; i < maxPages && curHasMore && acc.length < targetLen; i += 1) {
+        const reachedBoundary = (): boolean => {
+          if (!curHasMore) return true;
+          if (!retained.hasMore) return false;
+          if (hasBoundary) {
+            if (curBeforeAt <= 0 || !curBeforeId) return false;
+            return curBeforeAt < retained.nextBeforeCreatedAt
+              || (curBeforeAt === retained.nextBeforeCreatedAt && curBeforeId <= retained.nextBeforeId);
+          }
+          return acc.length >= targetLen;
+        };
+        for (let i = 0; i < maxPages && !reachedBoundary(); i += 1) {
           if (signal?.aborted || olderPages !== retained) {
             return { ...still(loading.shown, frame), error: '' };
           }
@@ -305,7 +325,7 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
               return { ...still(loading.shown, frame), error: '' };
             }
             const contPage = parseMessagesPage(contBody, curOffset);
-            acc = mergeMessagesById(acc, contPage.messages);
+            pushUnique(contPage.messages);
             curOffset = useCursor ? curOffset + contPage.messages.length : contPage.nextOffset;
             curBeforeAt = contPage.nextBeforeCreatedAt;
             curBeforeId = contPage.nextBeforeId;
@@ -1159,10 +1179,11 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
   const activeLoadMoreCtrlRef = useRef<AbortController | null>(null);
   const loadMoreBusyRef = useRef(false);
 
-  const setActiveChannelSilent = (next: string | ((cur: string) => string)) => {
+  const setActiveChannelSilent = (next: string | ((cur: string) => string), repoName?: string) => {
     const resolved = typeof next === 'function' ? next(filters.channel || '#all') : next;
-    if (resolved !== (filters.channel || '#all')) {
-      filters = { ...filters, channel: resolved };
+    const nextRepoName = repoName !== undefined ? repoName : (isSpecialChannel(resolved) ? '' : (filters.repoName || ''));
+    if (resolved !== (filters.channel || '#all') || nextRepoName !== (filters.repoName || '')) {
+      filters = { ...filters, channel: resolved, repoName: nextRepoName };
       setFilterRev((n) => n + 1);
     }
   };
@@ -1176,6 +1197,9 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
     activeLoadMoreCtrlRef.current?.abort();
     activeLoadMoreCtrlRef.current = null;
   }, [currentPath]);
+  useEffect(() => {
+    if (!hasMore) setLoadMoreError('');
+  }, [hasMore]);
   useEffect(() => () => {
     activeLoadMoreCtrlRef.current?.abort();
     activeLoadMoreCtrlRef.current = null;
@@ -1249,7 +1273,10 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
       setDiscoveryCompletedToken((prev) => (prev.size ? new Map() : prev));
       setLockedUnscoped(null);
     }
-    setActiveChannelSilent((cur) => (isSpecialChannel(cur) ? cur : (nextRepo ? repoChannelId(nextRepo) : '#all')));
+    const curChan = filters.channel || '#all';
+    if (!isSpecialChannel(curChan)) {
+      setActiveChannelSilent(nextRepo ? repoChannelId(nextRepo) : '#all', nextRepo);
+    }
   }, [state.repo]);
 
   // Capture pending deep-link navigation during render (before effects clear it) so
@@ -1396,8 +1423,8 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
       if (canon && threadKeyOf(canon) !== threadKeyOf(parsed.repo)) {
         const prevPath = buildMessagesPath(frame, filters);
         const nextChan = repoChannelId(canon);
-        setActiveChannelSilent(nextChan);
-        const nextPath = buildMessagesPath(frame, { ...filters, channel: nextChan });
+        setActiveChannelSilent(nextChan, canon);
+        const nextPath = buildMessagesPath(frame, { ...filters, channel: nextChan, repoName: canon });
         if (nextPath !== prevPath) {
           queueMicrotask(() => {
             if (here.current) again();
@@ -2775,8 +2802,9 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
               onTogglePin={(t) => togglePin(t.id, pinnedMetaOf(t))}
               onFilterSender={(s) => changeFilters({ sender: filters.sender === s ? '' : s })}
               onSelectRepo={(repo) => {
+                const display = displayRepoForChannel(repo, resolveRepo) || repo.trim();
                 const key = threadKeyOf(resolveRepo(repo)) || repo.trim();
-                changeFilters({ dmAgent: '', channel: repoChannelId(key) });
+                changeFilters({ dmAgent: '', channel: repoChannelId(key), repoName: display });
               }}
               onCopyId={(id) => void copyId(id)}
             />
@@ -2818,7 +2846,7 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
                       className="msgb-rail-item"
                       data-channel={ch.id}
                       aria-pressed={active}
-                      onClick={() => changeFilters({ dmAgent: '', channel: ch.id })}
+                      onClick={() => changeFilters({ dmAgent: '', channel: ch.id, repoName: ch.kind === 'repo' ? (ch.repo || '') : '' })}
                     >
                       <span className="msgb-rail-item-label" title={display}>{display}</span>
                       <span className="msgb-rail-badge">{ch.count}</span>
@@ -3029,7 +3057,7 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
               </div>
             )}
             {feedContent}
-            {isCurrentFeed && !failure && (hasMore || loadMoreError) && (
+            {isCurrentFeed && !failure && hasMore && (
               <div id="msgLoadMore" className="msgb-load-more">
                 {loadMoreError && (
                   <div className="msgb-load-more-error" role="alert">
@@ -3044,25 +3072,23 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
                     </button>
                   </div>
                 )}
-                {hasMore && (
-                  <div className="msgb-load-more-row">
-                    <span className="msgb-load-more-meta">
-                      {hasExplicitTotal
-                        ? `Showing ${allMessages.length} of ${total} messages`
-                        : `Showing ${allMessages.length}+ messages`}
-                    </span>
-                    <button
-                      id="msgLoadMoreBtn"
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      disabled={loadingMore}
-                      aria-disabled={loadingMore || undefined}
-                      onClick={() => void loadOlderMessages()}
-                    >
-                      {loadingMore ? 'Loading older messages…' : 'Load older messages'}
-                    </button>
-                  </div>
-                )}
+                <div className="msgb-load-more-row">
+                  <span className="msgb-load-more-meta">
+                    {hasExplicitTotal
+                      ? `Showing ${allMessages.length} of ${total} messages`
+                      : `Showing ${allMessages.length}+ messages`}
+                  </span>
+                  <button
+                    id="msgLoadMoreBtn"
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={loadingMore}
+                    aria-disabled={loadingMore || undefined}
+                    onClick={() => void loadOlderMessages()}
+                  >
+                    {loadingMore ? 'Loading older messages…' : 'Load older messages'}
+                  </button>
+                </div>
               </div>
             )}
           </div>
