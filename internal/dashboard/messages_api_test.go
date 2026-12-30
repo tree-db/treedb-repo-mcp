@@ -909,6 +909,23 @@ func TestMessagesAPI_DiscoverReposSingleRequestAndValidation(t *testing.T) {
 	if p1.HasMore || !reflect.DeepEqual(walkedLimit2, wantThreadOrder) {
 		t.Fatalf("limit=2 root-preserving cursor walked %v (p1.HasMore=%v), want %v (false)", walkedLimit2, p1.HasMore, wantThreadOrder)
 	}
+
+	// 5c. Timestamp-only cutoff (before_created_at without before_id) keeps an eligible
+	// root matching the cutoff instead of assuming it was already returned.
+	recTSOnly := httptest.NewRecorder()
+	h.ServeHTTP(recTSOnly, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/messages?thread_id=%s&preserve_root=true&include_expired=true&before_created_at=%d&limit=10", rootMsg.ID, base.Add(60*time.Second).Unix()), nil))
+	if recTSOnly.Code != http.StatusOK {
+		t.Fatalf("timestamp-only before_created_at status=%d body=%s", recTSOnly.Code, recTSOnly.Body.String())
+	}
+	var tsOnly struct {
+		Messages []coord.MessageRecord `json:"messages"`
+	}
+	if err := json.Unmarshal(recTSOnly.Body.Bytes(), &tsOnly); err != nil {
+		t.Fatalf("decode tsOnly: %v", err)
+	}
+	if len(tsOnly.Messages) == 0 || tsOnly.Messages[0].ID != rootMsg.ID {
+		t.Fatalf("timestamp-only cutoff dropped eligible root: got %+v, want root %s at index 0", tsOnly.Messages, rootMsg.ID)
+	}
 }
 
 func TestMessagesAPI_OmittedIncludeTotalIsBestEffortWhileExplicitTrueIsStrict(t *testing.T) {

@@ -4453,7 +4453,7 @@ func (s *Service) listMessagesPageWithOptions(ctx context.Context, opts MessageL
 	excludeRootID := ""
 	preserveRootID := ""
 	if threadLower != "" {
-		if opts.ExcludeRoot || (opts.PreserveRoot && opts.BeforeCreatedAt > 0) {
+		if opts.ExcludeRoot || (opts.PreserveRoot && opts.BeforeCreatedAt > 0 && beforeID != "") {
 			excludeRootID = threadLower
 		} else if opts.PreserveRoot {
 			preserveRootID = threadLower

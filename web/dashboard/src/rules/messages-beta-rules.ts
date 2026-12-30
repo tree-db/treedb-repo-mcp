@@ -289,7 +289,7 @@ export function repoAliasSignatureFor(overview: any, repo: string): string {
       }
     }
   }
-  return [...members].sort().join(',');
+  return JSON.stringify([...members].sort());
 }
 
 export function buildChannels(
@@ -357,23 +357,22 @@ const AMBIGUOUS = Symbol('ambiguous');
 export function overviewReposSignature(overview: any): string {
   const reposList = overview?.repos_list;
   if (!Array.isArray(reposList)) return '';
-  return reposList
+  const rows = reposList
+    .filter((r: any) => r && typeof r === 'object')
     .map((r: any) => {
-      if (!r || typeof r !== 'object') return '';
       const name = String(r.name || '').trim().toLowerCase();
       const gh = String(r.github_repo || '').trim().toLowerCase();
       const aliases = Array.isArray(r.aliases)
-        ? r.aliases.map((a: unknown) => String(a || '').trim().toLowerCase()).filter(Boolean).sort().join(',')
-        : '';
-      const hasKeys = Array.isArray(r.lookup_keys) ? '1' : '0';
-      const keys = Array.isArray(r.lookup_keys)
-        ? r.lookup_keys.map((k: unknown) => String(k || '').trim().toLowerCase()).filter(Boolean).sort().join(',')
-        : '';
-      return `${name}\x1f${gh}\x1f${aliases}\x1f${hasKeys}:${keys}`;
+        ? r.aliases.map((a: unknown) => String(a || '').trim().toLowerCase()).filter(Boolean).sort()
+        : [];
+      const hasKeys = Array.isArray(r.lookup_keys);
+      const keys = hasKeys
+        ? r.lookup_keys.map((k: unknown) => String(k || '').trim().toLowerCase()).filter(Boolean).sort()
+        : [];
+      return JSON.stringify([name, gh, aliases, hasKeys, keys]);
     })
-    .filter(Boolean)
-    .sort()
-    .join('\x1e');
+    .sort();
+  return JSON.stringify(rows);
 }
 
 export function buildRepoResolver(overview: any): (raw: string) => string {

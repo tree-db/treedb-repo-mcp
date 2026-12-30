@@ -368,6 +368,7 @@ interface ThreadPanelProps {
   onRestoreConflictingDraft?: (key: string) => void;
   threadId: string;
   draftStorageKey?: string;
+  resolvedScope?: ThreadRepoScope;
   loading: boolean;
   error: string;
   truncated: boolean;
@@ -400,6 +401,7 @@ function ThreadPanel({
   onRestoreConflictingDraft,
   threadId,
   draftStorageKey = '',
+  resolvedScope,
   loading,
   error,
   truncated,
@@ -509,10 +511,20 @@ function ThreadPanel({
         if (canonical && !replyRepoSet.has(canonical)) replyRepoSet.set(canonical, raw);
       }
       const replyRepoKeys = [...replyRepoSet.keys()];
-      const replyRepo = hasRoot ? String(thread.root.repo || '').trim() : (replyRepoKeys.length === 1 ? (replyRepoSet.get(replyRepoKeys[0]) || '') : '');
-      if (!hasRoot && replyRepoKeys.length > 1) {
-        setReplyStatus({ text: 'Reply repository is ambiguous because the root message is not loaded.', tone: 'danger' });
-        return;
+      let replyRepo: string;
+      if (resolvedScope?.kind === 'empty') {
+        replyRepo = '';
+      } else if (resolvedScope?.kind === 'repo') {
+        // Always send the confirmed canonical repository name rather than a historical
+        // alias on the loaded root/reply so an alias reassignment before overview refresh
+        // cannot reroute the reply to a different repository.
+        replyRepo = resolvedScope.repo;
+      } else {
+        replyRepo = hasRoot ? String(thread.root.repo || '').trim() : (replyRepoKeys.length === 1 ? (replyRepoSet.get(replyRepoKeys[0]) || '') : '');
+        if (!hasRoot && replyRepoKeys.length > 1) {
+          setReplyStatus({ text: 'Reply repository is ambiguous because the root message is not loaded.', tone: 'danger' });
+          return;
+        }
       }
       const replyTasks = [...new Set(thread.all.map((m) => String(m.task_ref || '').trim()).filter(Boolean))];
       const replyTaskRef = hasRoot ? String(thread.root.task_ref || '').trim() : (replyTasks.length === 1 ? replyTasks[0] : '');
@@ -1019,7 +1031,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         // Collision: quarantine the alias draft under its confirmed owner so a
         // repository mounted later under that alias name cannot load or overwrite it.
         const owner = item.entry.confirmedOwner || '';
-        migrated.set(`collision:${owner}\0${item.fromKey}`, item.entry);
+        migrated.set(`collision:${owner}#${item.entry.id}\0${item.fromKey}`, item.entry);
         hydratedCollisionKeys.add(item.fromKey);
       }
     }
@@ -1120,7 +1132,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           // Quarantine colliding alias draft under its confirmed owner so a later
           // alias reassignment cannot load or overwrite it, and redirect any
           // in-flight pre-overview submission so completion clears it cleanly.
-          const collisionKey = `collision:${owner}\0${k}`;
+          const collisionKey = `collision:${owner}#${stamped.draftId || 0}\0${k}`;
           next[collisionKey] = stamped;
           delete next[k];
           composerDraftKeyMapRef.current.set(k, collisionKey);
@@ -1523,7 +1535,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           // Collision: quarantine the alias draft under its confirmed owner so a
           // repository mounted later under that alias name cannot load or overwrite it.
           threadReplyDraftsRef.current.set(
-            `collision:${currentResolvedDraftOwner}\0${fromDraftKey}`,
+            `collision:${currentResolvedDraftOwner}#${existing.id}\0${fromDraftKey}`,
             { ...existing, hadOverview: true, confirmedOwner: currentResolvedDraftOwner },
           );
           threadReplyDraftsRef.current.delete(fromDraftKey);
@@ -2072,7 +2084,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       const next: Record<string, DraftState> = { ...prev };
       let base: DraftState = existing || EMPTY_DRAFT;
       if (activeComposerOwner && existing?.confirmedOwner && existing.confirmedOwner !== activeComposerOwner) {
-        next[`collision:${existing.confirmedOwner}\0${draftKey}`] = existing;
+        next[`collision:${existing.confirmedOwner}#${existing.draftId || 0}\0${draftKey}`] = existing;
         base = EMPTY_DRAFT;
       }
       next[draftKey] = {
@@ -2638,6 +2650,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             }}
             threadId={activeThreadId}
             draftStorageKey={replyDraftStorageKey}
+            resolvedScope={resolvedThreadScope}
             loading={threadFetchBusy}
             error={threadFetchError}
             truncated={activeCacheTruncated}
@@ -2661,7 +2674,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
                 : '';
               const isForeign = Boolean(activeOwner && existing?.confirmedOwner && existing.confirmedOwner !== activeOwner);
               if (isForeign && existing) {
-                threadReplyDraftsRef.current.set(`collision:${existing.confirmedOwner}\0${replyDraftStorageKey}`, existing);
+                threadReplyDraftsRef.current.set(`collision:${existing.confirmedOwner}#${existing.id}\0${replyDraftStorageKey}`, existing);
               }
               if (draft.body || draft.priority !== 'normal' || draft.toOverride !== null) {
                 const base = isForeign ? undefined : existing;

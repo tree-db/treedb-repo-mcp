@@ -7,6 +7,8 @@ import {
   composerTargetFor,
   DENSITY_STORAGE_KEY,
   draftKeyFor,
+  overviewReposSignature,
+  repoAliasSignatureFor,
   filterThreads,
   groupThreads,
   loadPinnedEntries,
@@ -2867,4 +2869,64 @@ test('quarantines colliding reply drafts from new alias owners and ties composer
   await tick();
   // New owner's draft MUST survive intact (old send cleared ONLY old owner's draftId).
   expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Shared text across owners');
+
+  // 8. Signature helpers encode tuples/arrays unambiguously (commas in aliases and missing
+  // vs empty lookup_keys never collide).
+  const ovCommaSingle = { repos_list: [{ name: 'org/sig', github_repo: 'org/sig', aliases: ['old,extra'] }] };
+  const ovCommaSplit = { repos_list: [{ name: 'org/sig', github_repo: 'org/sig', aliases: ['old', 'extra'] }] };
+  const ovMissingKeys = { repos_list: [{ name: 'org/sig', github_repo: 'org/sig' }] };
+  const ovEmptyKeys = { repos_list: [{ name: 'org/sig', github_repo: 'org/sig', lookup_keys: [] }] };
+  expect(overviewReposSignature(ovCommaSingle)).not.toBe(overviewReposSignature(ovCommaSplit));
+  expect(repoAliasSignatureFor(ovCommaSingle, 'org/sig')).not.toBe(repoAliasSignatureFor(ovCommaSplit, 'org/sig'));
+  expect(overviewReposSignature(ovMissingKeys)).not.toBe(overviewReposSignature(ovEmptyKeys));
+
+  // 9. Thread reply POST sends the confirmed canonical repository name rather than a
+  // historical alias from thread.root.repo.
+  page.unmount();
+  at({ overview: undefined, repo: '', params: {} });
+  page.mount(t.frame);
+  const ovReplyCanon = {
+    repos_list: [
+      { name: 'org/reply-canon', github_repo: 'org/reply-canon', aliases: ['legacy/reply-alias'], lookup_keys: ['org/reply-canon', 'legacy/reply-alias'] },
+    ],
+  };
+  api.get.mockReset();
+  api.get.mockResolvedValue({
+    messages: [message('rc-root', { thread_id: 'rc-th', repo: 'legacy/reply-alias', from_agent_id: 'agent-a', body: 'Historical alias root', created_at: NOW - 10 })],
+    repo_samples: [],
+    repo_discovery_complete: true,
+    has_more: false,
+  });
+  await show(
+    answer([message('rc-root', { thread_id: 'rc-th', repo: 'legacy/reply-alias', from_agent_id: 'agent-a', body: 'Historical alias root', created_at: NOW - 10 })]),
+    { overview: ovReplyCanon, repo: 'org/reply-canon', params: { thread_id: 'rc-th' } },
+  );
+  await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
+  await setVal('msgBetaReplyBody', 'Reply to canonical owner');
+  api.post.mockReset();
+  api.post.mockResolvedValueOnce({ delivery_mode: 'queued' });
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await vi.waitFor(() => expect(api.post).toHaveBeenCalledTimes(1));
+  expect(api.post.mock.calls[0][1].repo).toBe('org/reply-canon');
+
+  // 10. Repeated alias reassignment (A -> B -> A -> B) preserves distinct quarantined
+  // composer drafts for A instead of overwriting A's first quarantined draft.
+  page.unmount();
+  at({ overview: undefined, repo: '', params: {} });
+  page.mount(t.frame);
+  const ovCycleA1 = { repos_list: [{ name: 'org/cyc-a', github_repo: 'org/cyc-a', lookup_keys: ['org/cyc-a'] }] };
+  const ovCycleB1 = { repos_list: [{ name: 'org/cyc-b', github_repo: 'org/cyc-b', aliases: ['org/cyc-a'], lookup_keys: ['org/cyc-b', 'org/cyc-a'] }] };
+  await show(answer([message('c-1', { repo: 'org/cyc-a', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]), { overview: ovCycleA1, repo: '', params: {} });
+  $$('[data-channel]').find((b) => (b.textContent || '').includes('org/cyc-a'))!.click();
+  await tick();
+  await setVal('msgBetaBody', 'First draft for A');
+  await show(answer([message('c-1', { repo: 'org/cyc-a', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]), { overview: ovCycleB1, repo: '', params: {} });
+  await setVal('msgBetaBody', 'First draft for B');
+  await show(answer([message('c-1', { repo: 'org/cyc-a', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]), { overview: ovCycleA1, repo: '', params: {} });
+  await setVal('msgBetaBody', 'Second draft for A');
+  await show(answer([message('c-1', { repo: 'org/cyc-a', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]), { overview: ovCycleB1, repo: '', params: {} });
+  await setVal('msgBetaBody', 'Second draft for B');
+  // Return to A: A's first quarantined draft must still exist alongside B's isolated drafts.
+  await show(answer([message('c-1', { repo: 'org/cyc-a', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]), { overview: ovCycleA1, repo: '', params: {} });
+  expect($('[data-conflicting-composer-draft]')?.textContent).toContain('First draft for A');
 });
