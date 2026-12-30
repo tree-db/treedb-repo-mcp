@@ -14697,4 +14697,195 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			time.Sleep(15 * time.Millisecond)
 		}
 	})
+
+	// 11. Review 6559820266: Hydrated persisted retries arm by DeferredUntil (earlier before later pinned),
+	// newly deferred earlier retries evict later persisted timers OR wake via overflow refill when all slots
+	// hold non-evictable timers, and forced pre-claim retries preempt older failed-record RetryAfter in refill.
+	t.Run("EarlierPersistedRetryTimerAccessAndForcedPreClaimOverflowDeadline", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		cPinnedLate := fx.Cands[0]
+		cPinnedLate.Repo = "tree-db/demo"
+		idPinnedLate := ReviewRecordID(cPinnedLate.Repo, cPinnedLate.PRNumber, cPinnedLate.HeadSHA)
+		cSoon := fx.Cands[1]
+		cSoon.Repo = "tree-db/demo"
+		idSoon := ReviewRecordID(cSoon.Repo, cSoon.PRNumber, cSoon.HeadSHA)
+		cEarlier := fx.Cands[2]
+		cEarlier.Repo = "tree-db/demo"
+		idEarlier := ReviewRecordID(cEarlier.Repo, cEarlier.PRNumber, cEarlier.HeadSHA)
+
+		// (a) Restart with 1-slot timer pool: pinned 1h retry vs unpinned 5m retry -> 5m retry MUST get the timer slot.
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: idPinnedLate, Repo: cPinnedLate.Repo, PRNumber: cPinnedLate.PRNumber, BaseSHA: cPinnedLate.BaseSHA, HeadSHA: cPinnedLate.HeadSHA,
+			Priority: ReviewPriorityHigh, PriorityOverride: true, PinnedTop: true, PinSeq: 99,
+			EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(), IsPersistedRetry: true, DeferredUntil: clock.Now().Add(time.Hour).Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(pinnedLate): %v", err)
+		}
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: idSoon, Repo: cSoon.Repo, PRNumber: cSoon.PRNumber, BaseSHA: cSoon.BaseSHA, HeadSHA: cSoon.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 2, EnqueuedAt: clock.Now().Unix(),
+			IsPersistedRetry: true, DeferredUntil: clock.Now().Add(5 * time.Minute).Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(soon): %v", err)
+		}
+
+		mgr1, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(1): %v", err)
+		}
+		mgr1.maxRetryTimers = 1
+		mgr1.retryRefillRetryDelay = 15 * time.Millisecond
+		if err := mgr1.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(true): %v", err)
+		}
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		mgr1.Start(ctx1)
+		dl1 := time.Now().Add(5 * time.Second)
+		for {
+			mgr1.mu.Lock()
+			_, armedSoon := mgr1.retryTimers[idSoon]
+			_, armedLate := mgr1.retryTimers[idPinnedLate]
+			refilling := mgr1.retryRefilling
+			mgr1.mu.Unlock()
+			if armedSoon && !armedLate && !refilling {
+				break
+			}
+			if time.Now().After(dl1) {
+				t.Fatalf("restart hydration did not prioritize earlier DeferredUntil: armedSoon=%v armedLate=%v", armedSoon, armedLate)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// (b) Newly deferred earlier persisted retry wakes via overflow recovery at its deadline
+		// and enters the ready queue EVEN WHILE the single timer slot stays occupied by a later unclaimed timer!
+		earlierDeadline := clock.Now().Add(40 * time.Millisecond)
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: idEarlier, Repo: cEarlier.Repo, PRNumber: cEarlier.PRNumber, BaseSHA: cEarlier.BaseSHA, HeadSHA: cEarlier.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 3, EnqueuedAt: clock.Now().Unix(),
+			IsPersistedRetry: true, DeferredUntil: earlierDeadline.Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(earlier): %v", err)
+		}
+		cEarlierRetry := cEarlier
+		cEarlierRetry.persistedRetrySeq = 3
+		if _, _, armed := mgr1.scheduleRetryAt(cEarlierRetry, idEarlier, cEarlier.HeadSHA, earlierDeadline, 0, true, false, false); armed {
+			t.Fatal("expected single unclaimed timer slot to stay protected while earlier persisted retry uses overflow wake")
+		}
+		// Advance manual clock past earlierDeadline so DeferredUntil <= nowUnix when the overflow wake fires.
+		clock.Advance(2 * time.Second)
+		dlWake := time.Now().Add(5 * time.Second)
+		for {
+			mgr1.mu.Lock()
+			_, queuedEarlier := mgr1.inQueued[idEarlier]
+			_, stillArmedSoon := mgr1.retryTimers[idSoon]
+			mgr1.mu.Unlock()
+			if queuedEarlier && stillArmedSoon {
+				break
+			}
+			if time.Now().After(dlWake) {
+				t.Fatalf("earlier persisted retry did not wake and submit while 1-slot timer pool was occupied: queuedEarlier=%v stillArmedSoon=%v", queuedEarlier, stillArmedSoon)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		cancel1()
+		mgr1.Close()
+
+		// (c) PRRT_kwDOV7_xSs7KcAJW: Forced pre-claim retry (DeferredUntil = +2m) on a PR whose StatusFailed
+		// ReviewRecord has RetryAfter = +2h MUST be scheduled at +2m during overflow recovery, NOT +2h!
+		st2, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(2): %v", err)
+		}
+		defer func() { _ = st2.Close() }()
+		st2.nowFn = clock.Now
+
+		clF, err := st2.TryClaim(cEarlier.Repo, cEarlier.PRNumber, cEarlier.HeadSHA, ClaimOptions{
+			BaseSHA: cEarlier.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !clF.Claimed {
+			t.Fatalf("TryClaim(cEarlier): claimed=%v err=%v", clF.Claimed, err)
+		}
+		longRetryAfter := clock.Now().Add(2 * time.Hour).Unix()
+		if _, err := st2.MarkResult(idEarlier, ResultUpdate{
+			ExpectedClaimToken: clF.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeShadow,
+			Error:              "502 prior",
+			RetryCount:         1,
+			RetryAfter:         longRetryAfter,
+		}); err != nil {
+			t.Fatalf("MarkResult(cEarlier): %v", err)
+		}
+		shortDeferred := clock.Now().Add(2 * time.Minute).Unix()
+		if _, err := st2.UpsertQueueItem(QueueItem{
+			ID: idEarlier, Repo: cEarlier.Repo, PRNumber: cEarlier.PRNumber, BaseSHA: cEarlier.BaseSHA, HeadSHA: cEarlier.HeadSHA,
+			Force: true, ForceRetryFailed: true, PreClaimRetries: 1,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 10, EnqueuedAt: clock.Now().Unix(),
+			IsPersistedRetry: true, DeferredUntil: shortDeferred,
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(forced preclaim): %v", err)
+		}
+
+		mgr2, err := NewManager(ManagerConfig{
+			Store: st2,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(2): %v", err)
+		}
+		if err := mgr2.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(true): %v", err)
+		}
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		mgr2.Start(ctx2)
+		defer mgr2.Close()
+		waitStartupRefill(t, mgr2)
+
+		// Clear armed timer and trigger overflow refill from store; refill must arm idEarlier at shortDeferred (+2m), not longRetryAfter (+2h).
+		mgr2.mu.Lock()
+		for id, e := range mgr2.retryTimers {
+			if e != nil && e.timer != nil && e.timer.Stop() {
+				mgr2.wg.Done()
+			}
+			delete(mgr2.retryTimers, id)
+		}
+		mgr2.retryOverflowPending = true
+		mgr2.retryOverflowGen++
+		mgr2.mu.Unlock()
+		mgr2.refillRetryTimersFromStore()
+
+		mgr2.mu.Lock()
+		rt, armedForced := mgr2.retryTimers[idEarlier]
+		mgr2.mu.Unlock()
+		if !armedForced || rt == nil || !rt.allowUnclaimed || rt.fireAt.Unix() != shortDeferred || !rt.cand.ForceRetryFailed {
+			t.Fatalf("overflow refill did not honor forced pre-claim DeferredUntil (%d): armed=%v entry=%+v", shortDeferred, armedForced, rt)
+		}
+	})
 }

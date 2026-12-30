@@ -441,6 +441,7 @@ type Manager struct {
 	retryRefillRequested   bool
 	retryRefillTimerSeq    uint64
 	retryRefillTimer       *time.Timer
+	retryRefillFireAt      time.Time
 	retryRefillFailures    int
 	quotaTripped           bool
 	quotaCooldownUntil     time.Time
@@ -3562,7 +3563,21 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) ([]QueueItem, []str
 }
 
 func (m *Manager) armHydratedDeferredRetries(items []QueueItem) {
-	for _, item := range items {
+	if len(items) == 0 {
+		return
+	}
+	ordered := make([]QueueItem, len(items))
+	copy(ordered, items)
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].DeferredUntil != ordered[j].DeferredUntil {
+			return ordered[i].DeferredUntil < ordered[j].DeferredUntil
+		}
+		if ordered[i].EnqueueSeq != ordered[j].EnqueueSeq {
+			return ordered[i].EnqueueSeq < ordered[j].EnqueueSeq
+		}
+		return ordered[i].ID < ordered[j].ID
+	})
+	for _, item := range ordered {
 		normRepo := NormalizeRepoPattern(item.Repo)
 		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
 			continue
@@ -6201,6 +6216,7 @@ func (m *Manager) cancelRetryTimersLocked() {
 			m.wg.Done()
 		}
 		m.retryRefillTimer = nil
+		m.retryRefillFireAt = time.Time{}
 	}
 	for id, entry := range m.retryTimers {
 		if entry != nil && entry.timer != nil && entry.timer.Stop() {
@@ -6955,14 +6971,20 @@ func (m *Manager) scheduleRetryAtLocked(cand PRCandidate, recID, expectedHeadSHA
 				victimEntry = entry
 			}
 		}
-		if !allowUnclaimed {
+		incomingPersisted := !allowUnclaimed || cand.persistedRetrySeq > 0
+		if incomingPersisted {
 			m.retryOverflowPending = true
 			m.retryOverflowGen++
 		}
-		if victimEntry == nil || (!allowUnclaimed && !fireAt.Before(victimEntry.fireAt)) {
+		if victimEntry == nil || (incomingPersisted && !fireAt.Before(victimEntry.fireAt)) {
 			deferredAt = !allowUnclaimed
 			if !allowUnclaimed {
 				m.recordOverflowFailedLocked(recID, cand, fireAt, now.Unix())
+			}
+			if incomingPersisted {
+				if earliestArmed, hasArmed := m.earliestArmedRetryFireAtLocked(); !hasArmed || fireAt.Before(earliestArmed) {
+					m.scheduleRefillAtLocked(fireAt, now)
+				}
 			}
 			return delay, false, false, "", deferredAt
 		}
@@ -6970,10 +6992,12 @@ func (m *Manager) scheduleRetryAtLocked(cand PRCandidate, recID, expectedHeadSHA
 			if victimEntry.timer != nil && victimEntry.timer.Stop() {
 				m.wg.Done()
 			}
-			if !victimEntry.allowUnclaimed {
+			if !victimEntry.allowUnclaimed || victimEntry.cand.persistedRetrySeq > 0 {
 				m.retryOverflowPending = true
 				m.retryOverflowGen++
-				m.recordOverflowFailedLocked(victimID, victimEntry.cand, victimEntry.fireAt, victimEntry.enqueuedAt)
+				if !victimEntry.allowUnclaimed {
+					m.recordOverflowFailedLocked(victimID, victimEntry.cand, victimEntry.fireAt, victimEntry.enqueuedAt)
+				}
 			}
 			delete(m.retryTimers, victimID)
 			evictedID = victimID
@@ -7018,10 +7042,6 @@ func (m *Manager) refillRetryTimersFromStore() {
 		m.mu.Unlock()
 		return
 	}
-	if len(m.retryTimers) >= limit && len(m.orphanedDeferrals) == 0 {
-		m.mu.Unlock()
-		return
-	}
 	m.retryRefilling = true
 	m.retryRefillRequested = false
 	m.mu.Unlock()
@@ -7049,7 +7069,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 
 	for {
 		m.mu.Lock()
-		if !m.retryOverflowPending || !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) || (len(m.retryTimers) >= limit && len(m.orphanedDeferrals) == 0) {
+		if !m.retryOverflowPending || !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 			m.retryRefilling = false
 			m.retryRefillRequested = false
 			m.mu.Unlock()
@@ -7087,6 +7107,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 				m.wg.Done()
 			}
 			m.retryRefillTimer = nil
+			m.retryRefillFireAt = time.Time{}
 		}
 		var candidates []ReviewRecord
 		for _, rec := range failedRecs {
@@ -7132,6 +7153,15 @@ func (m *Manager) refillRetryTimersFromStore() {
 
 		unscheduled := 0
 		madeProgress := false
+		var earliestUnscheduled time.Time
+		noteUnscheduledAt := func(at time.Time) {
+			if at.IsZero() {
+				return
+			}
+			if earliestUnscheduled.IsZero() || at.Before(earliestUnscheduled) {
+				earliestUnscheduled = at
+			}
+		}
 		unscheduledFailedIDs := make(map[string]struct{})
 		for _, rec := range candidates {
 			m.queueOpMu.Lock()
@@ -7155,8 +7185,29 @@ func (m *Manager) refillRetryTimersFromStore() {
 				m.queueOpMu.Unlock()
 				continue
 			}
+			qItem, qOK, qErr := m.store.GetQueueItem(cur.ID)
+			if qErr == nil && qOK && qItem.IsPersistedRetry &&
+				(qItem.Force || qItem.ForceRetryFailed || qItem.PreClaimRetries > 0 || (qItem.DeferredUntil > 0 && qItem.DeferredUntil < cur.RetryAfter)) {
+				// Let the persisted pre-claim retry recovery loop own scheduling so
+				// its DeferredUntil and Force flags are honored instead of the old RetryAfter.
+				m.mu.Lock()
+				delete(m.overflowFailedCache, cur.ID)
+				m.mu.Unlock()
+				m.queueOpMu.Unlock()
+				continue
+			}
+			fireAt := time.Unix(cur.RetryAfter, 0).Add(10 * time.Millisecond)
+			if fireAt.Before(now) {
+				fireAt = now
+			}
 			m.mu.Lock()
 			full := len(m.retryTimers) >= limit
+			canEvict := false
+			if full {
+				if latestEvict, hasEvict := m.latestEvictableRetryFireAtLocked(); hasEvict && fireAt.Before(latestEvict) {
+					canEvict = true
+				}
+			}
 			stopped := m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
 			if stopped {
 				m.mu.Unlock()
@@ -7164,12 +7215,13 @@ func (m *Manager) refillRetryTimersFromStore() {
 				finishRefill()
 				return
 			}
-			if full {
+			if full && !canEvict {
 				if _, armed := m.retryTimers[cur.ID]; !armed {
 					if _, queued := m.inQueued[cur.ID]; !queued {
 						if _, deferred := m.quotaDeferredModes[cur.ID]; !deferred {
 							m.putOverflowFailedSummaryLocked(overflowFailedSummaryFromRecord(cur))
 							unscheduled++
+							noteUnscheduledAt(fireAt)
 							unscheduledFailedIDs[cur.ID] = struct{}{}
 						}
 					}
@@ -7180,10 +7232,6 @@ func (m *Manager) refillRetryTimersFromStore() {
 			}
 			m.mu.Unlock()
 
-			fireAt := time.Unix(cur.RetryAfter, 0).Add(10 * time.Millisecond)
-			if fireAt.Before(now) {
-				fireAt = now
-			}
 			normRepo := NormalizeRepoPattern(cur.Repo)
 			cand := PRCandidate{
 				Repo:               normRepo,
@@ -7198,7 +7246,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 				fromPersistedQueue: true,
 				storedRetryMode:    strings.TrimSpace(cur.Mode),
 			}
-			if qItem, qOK, qErr := m.store.GetQueueItem(cur.ID); qErr == nil && qOK && qItem.IsPersistedRetry {
+			if qErr == nil && qOK && qItem.IsPersistedRetry {
 				itemPrio := ReviewPriorityNormal
 				if normPrio, pErr := normalizeReviewPriority(qItem.Priority); pErr == nil {
 					itemPrio = normPrio
@@ -7227,6 +7275,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 				}
 				m.mu.Unlock()
 				unscheduled++
+				noteUnscheduledAt(fireAt)
 				unscheduledFailedIDs[cur.ID] = struct{}{}
 			} else if inserted {
 				madeProgress = true
@@ -7357,17 +7406,26 @@ func (m *Manager) refillRetryTimersFromStore() {
 					}
 					if subRes == SubmitQueueFull || subRes == SubmitStoreError {
 						wait := m.effectiveRetryQueueFullWait(0)
-						if _, inserted, armed := m.scheduleRetryAt(cand, recID, cand.HeadSHA, now.Add(wait), 1, true, false, true); !armed {
+						nextAt := now.Add(wait)
+						if _, inserted, armed := m.scheduleRetryAt(cand, recID, cand.HeadSHA, nextAt, 1, true, false, true); !armed {
 							unscheduled++
+							noteUnscheduledAt(nextAt)
 						} else if inserted {
 							madeProgress = true
 						}
 					}
 					continue
 				}
+				fireAt := time.Unix(item.DeferredUntil, 0).UTC()
 				if full {
-					unscheduled += len(deferredQueueItems) - i
-					break
+					m.mu.Lock()
+					latestEvict, hasEvict := m.latestEvictableRetryFireAtLocked()
+					m.mu.Unlock()
+					if !hasEvict || !fireAt.Before(latestEvict) {
+						noteUnscheduledAt(fireAt)
+						unscheduled += len(deferredQueueItems) - i
+						break
+					}
 				}
 				m.queueOpMu.Lock()
 				curItem, ok, gErr := m.store.GetQueueItem(recID)
@@ -7397,9 +7455,10 @@ func (m *Manager) refillRetryTimersFromStore() {
 					source:           curItem.Source,
 					enqueuedAt:       curItem.EnqueuedAt,
 				}
-				fireAt := time.Unix(curItem.DeferredUntil, 0).UTC()
-				if _, inserted, armed := m.scheduleRetryAt(cand, recID, cand.HeadSHA, fireAt, 0, true, false, true); !armed {
+				curFireAt := time.Unix(curItem.DeferredUntil, 0).UTC()
+				if _, inserted, armed := m.scheduleRetryAt(cand, recID, cand.HeadSHA, curFireAt, 0, true, false, true); !armed {
 					unscheduled++
+					noteUnscheduledAt(curFireAt)
 				} else if inserted {
 					madeProgress = true
 				}
@@ -7554,12 +7613,93 @@ func (m *Manager) refillRetryTimersFromStore() {
 			m.mu.Unlock()
 			return
 		}
+		if !earliestUnscheduled.IsZero() {
+			if earliestArmed, hasArmed := m.earliestArmedRetryFireAtLocked(); !hasArmed || earliestUnscheduled.Before(earliestArmed) {
+				m.scheduleRefillAtLocked(earliestUnscheduled, m.now())
+			}
+		}
 		m.retryRefillFailures = 0
 		m.retryRefilling = false
 		m.retryRefillRequested = false
 		m.mu.Unlock()
 		return
 	}
+}
+
+func (m *Manager) earliestArmedRetryFireAtLocked() (time.Time, bool) {
+	var (
+		earliest time.Time
+		ok       bool
+	)
+	for _, entry := range m.retryTimers {
+		if entry == nil {
+			continue
+		}
+		if !ok || entry.fireAt.Before(earliest) {
+			earliest = entry.fireAt
+			ok = true
+		}
+	}
+	return earliest, ok
+}
+
+func (m *Manager) latestEvictableRetryFireAtLocked() (time.Time, bool) {
+	var (
+		latest time.Time
+		ok     bool
+	)
+	for _, entry := range m.retryTimers {
+		if entry == nil || entry.allowUnclaimed {
+			continue
+		}
+		if !ok || entry.fireAt.After(latest) {
+			latest = entry.fireAt
+			ok = true
+		}
+	}
+	return latest, ok
+}
+
+func (m *Manager) scheduleRefillAtLocked(fireAt, now time.Time) {
+	if !m.retryOverflowPending || !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		return
+	}
+	wait := fireAt.Sub(now)
+	if wait <= 0 {
+		wait = m.effectiveRefillRetryDelay(m.retryRefillFailures)
+		m.retryRefillFailures = min(m.retryRefillFailures+1, 32)
+	} else {
+		m.retryRefillFailures = 0
+	}
+	target := now.Add(wait)
+	if m.retryRefillTimer != nil {
+		if !m.retryRefillFireAt.IsZero() && !target.Before(m.retryRefillFireAt) {
+			return
+		}
+		if m.retryRefillTimer.Stop() {
+			m.wg.Done()
+		}
+		m.retryRefillTimer = nil
+		m.retryRefillFireAt = time.Time{}
+	}
+	m.retryRefillTimerSeq++
+	seq := m.retryRefillTimerSeq
+	m.retryRefillFireAt = target
+	m.wg.Add(1)
+	m.retryRefillTimer = time.AfterFunc(wait, func() {
+		defer m.wg.Done()
+		m.mu.Lock()
+		if m.retryRefillTimerSeq == seq {
+			m.retryRefillTimer = nil
+			m.retryRefillFireAt = time.Time{}
+		}
+		stopped := !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
+		m.mu.Unlock()
+		if stopped {
+			return
+		}
+		m.refillRetryTimersFromStore()
+	})
 }
 
 func (m *Manager) scheduleRefillBackoffTimerLocked() {
@@ -7570,12 +7710,14 @@ func (m *Manager) scheduleRefillBackoffTimerLocked() {
 	m.retryRefillFailures = min(m.retryRefillFailures+1, 32)
 	m.retryRefillTimerSeq++
 	seq := m.retryRefillTimerSeq
+	m.retryRefillFireAt = m.now().Add(wait)
 	m.wg.Add(1)
 	m.retryRefillTimer = time.AfterFunc(wait, func() {
 		defer m.wg.Done()
 		m.mu.Lock()
 		if m.retryRefillTimerSeq == seq {
 			m.retryRefillTimer = nil
+			m.retryRefillFireAt = time.Time{}
 		}
 		stopped := !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
 		m.mu.Unlock()
