@@ -64,6 +64,7 @@ func (h *Handler) autoReviewSummary() map[string]any {
 	if h == nil || h.md == nil {
 		return map[string]any{
 			"enabled":                      false,
+			"paused":                       false,
 			"quota_paused":                 false,
 			"quota_cooldown_until":         "",
 			"high_priority_repos":          []string{},
@@ -109,6 +110,7 @@ func (h *Handler) autoReviewSummary() map[string]any {
 	out := map[string]any{
 		"enabled":                      cfg.Enabled,
 		"running_manager":              mgr != nil,
+		"paused":                       quotaSnap.Paused,
 		"quota_paused":                 quotaSnap.QuotaPaused,
 		"quota_cooldown_until":         quotaSnap.QuotaCooldownUntil,
 		"mode":                         cfg.EffectiveMode(),
@@ -241,6 +243,7 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"enabled":                      false,
+			"paused":                       false,
 			"quota_paused":                 false,
 			"quota_cooldown_until":         "",
 			"mode":                         config.DefaultAutoReviewMode,
@@ -391,6 +394,7 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"enabled":                      cfg.Enabled,
 		"running_manager":              mgr != nil,
+		"paused":                       quotaSnap.Paused,
 		"quota_paused":                 quotaSnap.QuotaPaused,
 		"quota_cooldown_until":         quotaSnap.QuotaCooldownUntil,
 		"mode":                         cfg.EffectiveMode(),

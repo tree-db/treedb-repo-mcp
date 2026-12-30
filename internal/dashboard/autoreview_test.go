@@ -686,6 +686,7 @@ func TestDashboardAutoReviewsPriorityConfigAndLiveQueueTelemetry(t *testing.T) {
 		t.Fatalf("GET /api/auto-reviews (prio) status=%d body=%s", recPrio.Code, recPrio.Body.String())
 	}
 	var prioResp struct {
+		Paused                    bool     `json:"paused"`
 		HighPriorityRepos         []string `json:"high_priority_repos"`
 		LowPriorityRepos          []string `json:"low_priority_repos"`
 		LowPriorityMaxConcurrency int      `json:"low_priority_max_concurrency"`
@@ -696,6 +697,30 @@ func TestDashboardAutoReviewsPriorityConfigAndLiveQueueTelemetry(t *testing.T) {
 	}
 	if err := json.Unmarshal(recPrio.Body.Bytes(), &prioResp); err != nil {
 		t.Fatalf("unmarshal prio response: %v", err)
+	}
+	if prioResp.Paused {
+		t.Fatalf("expected paused=false on fresh manager, got true")
+	}
+	if err := mdPrio.AutoReviewManager().SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+	recPaused := httptest.NewRecorder()
+	hPrio.ServeHTTP(recPaused, httptest.NewRequest(http.MethodGet, "/api/auto-reviews?rollups_only=1", nil))
+	if recPaused.Code != http.StatusOK {
+		t.Fatalf("GET /api/auto-reviews (paused) status=%d", recPaused.Code)
+	}
+	var pausedResp struct {
+		Paused      bool `json:"paused"`
+		QuotaPaused bool `json:"quota_paused"`
+	}
+	if err := json.Unmarshal(recPaused.Body.Bytes(), &pausedResp); err != nil {
+		t.Fatalf("unmarshal paused response: %v", err)
+	}
+	if !pausedResp.Paused || pausedResp.QuotaPaused {
+		t.Fatalf("expected paused=true quota_paused=false, got %+v", pausedResp)
+	}
+	if err := mdPrio.AutoReviewManager().SetQueuePaused(false); err != nil {
+		t.Fatalf("SetQueuePaused(false): %v", err)
 	}
 	if len(prioResp.HighPriorityRepos) != 1 || prioResp.HighPriorityRepos[0] != "github.com/tree-db/treedb" {
 		t.Fatalf("high_priority_repos = %#v, want [github.com/tree-db/treedb]", prioResp.HighPriorityRepos)

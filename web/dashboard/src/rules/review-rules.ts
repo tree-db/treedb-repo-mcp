@@ -86,6 +86,7 @@ export interface ReviewRollup {
 export interface AutoReviewsResponse {
   enabled?: boolean;
   running_manager?: boolean;
+  paused?: boolean;
   quota_paused?: boolean;
   quota_cooldown_until?: string | number;
   mode?: string;

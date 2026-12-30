@@ -17149,6 +17149,27 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		clock := m8NewManualClock(baseNow)
 		fxR := m8NewMultiPRGitFixture(t, 10230, 10231, 10232)
 
+		installSyncHook := func(st *Store) (set func(func() error), orig func() error) {
+			orig = st.syncDurable
+			var cur atomic.Pointer[func() error]
+			st.syncDurable = func() error {
+				if fn := cur.Load(); fn != nil && *fn != nil {
+					return (*fn)()
+				}
+				if orig != nil {
+					return orig()
+				}
+				return nil
+			}
+			return func(fn func() error) {
+				if fn == nil {
+					cur.Store(nil)
+					return
+				}
+				cur.Store(&fn)
+			}, orig
+		}
+
 		// (1) PRRT_kwDOV7_xSs7KhRCE: Failed SetQueuePaused(false) flush returns ErrQueueSyncIndeterminate
 		// and exposes PauseSyncIndeterminate in QueueSnapshot() until resolved by SetQueuePaused(true).
 		stPause, err := Open(t.TempDir())
@@ -17160,6 +17181,7 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		if err := stPause.SetQueuePaused(true); err != nil {
 			t.Fatalf("SetQueuePaused(true): %v", err)
 		}
+		setPauseSync, _ := installSyncHook(stPause)
 		mgrPause, err := NewManager(ManagerConfig{
 			Store: stPause,
 			Config: config.AutoReviewConfig{
@@ -17178,10 +17200,9 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}
 		ctxP, cancelP := context.WithCancel(context.Background())
 		mgrPause.Start(ctxP)
-		origPSync := stPause.syncDurable
-		stPause.syncDurable = func() error { return errors.New("injected pause flush failure") }
+		setPauseSync(func() error { return errors.New("injected pause flush failure") })
 		pErr := mgrPause.SetQueuePaused(false)
-		stPause.syncDurable = origPSync
+		setPauseSync(nil)
 		if !errors.Is(pErr, ErrQueueSyncIndeterminate) {
 			t.Fatalf("SetQueuePaused(false) on flush failure = %v, want ErrQueueSyncIndeterminate", pErr)
 		}
@@ -17230,9 +17251,11 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 				Allowlist:      []string{"tree-db/*"},
 				MaxConcurrency: 1,
 			},
-			NowFn:            clock.Now,
-			GitHubAPIBase:    ghAuth.URL,
-			GitHubToken:      "expired-then-valid-token",
+			NowFn:         clock.Now,
+			GitHubAPIBase: ghAuth.URL,
+			GitHubTokenProvider: func(context.Context) (string, error) {
+				return "refreshable-installation-token", nil
+			},
 			GitHubHTTPClient: ghAuth.Client(),
 			RepoDirResolver:  func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
 			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
@@ -17283,6 +17306,7 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		if err := stUp.SetQueuePaused(true); err != nil {
 			t.Fatalf("SetQueuePaused(stUp): %v", err)
 		}
+		setUpSync, _ := installSyncHook(stUp)
 		mgrUp, err := NewManager(ManagerConfig{
 			Store: stUp,
 			Config: config.AutoReviewConfig{
@@ -17310,12 +17334,11 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		cUpForce := cUp
 		cUpForce.Force = true
 		cUpForce.ForceRetryFailed = true
-		origUpSync := stUp.syncDurable
-		stUp.syncDurable = func() error { return errors.New("injected upgrade flush failure") }
+		setUpSync(func() error { return errors.New("injected upgrade flush failure") })
 		if res, _ := mgrUp.TrySubmitWithSource(cUpForce, config.AutoReviewModeShadow, "manual"); res != SubmitSyncIndeterminate {
 			t.Fatalf("upgrade on flush fail = %q, want store_sync_indeterminate", res)
 		}
-		stUp.syncDurable = origUpSync
+		setUpSync(nil)
 		snapUp1 := mgrUp.QueueSnapshot()
 		if len(snapUp1.Queued) != 1 || snapUp1.Queued[0].ID != idUp || !snapUp1.Queued[0].SyncIndeterminate || snapUp1.Queued[0].Force || snapUp1.Queued[0].ForceRetry {
 			t.Fatalf("expected live entry annotated with SyncIndeterminate=true and unchanged flags, got %+v", snapUp1.Queued)
@@ -17341,6 +17364,7 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		if err := stCR.SetQueuePaused(true); err != nil {
 			t.Fatalf("SetQueuePaused(stCR): %v", err)
 		}
+		setCRSync, origCRSync := installSyncHook(stCR)
 		mgrCR, err := NewManager(ManagerConfig{
 			Store: stCR,
 			Config: config.AutoReviewConfig{
@@ -17365,9 +17389,8 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		if res, _ := mgrCR.TrySubmitWithSource(cCR, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
 			t.Fatalf("TrySubmit(cCR): %q", res)
 		}
-		origCRSync := stCR.syncDurable
 		// Attempt 1: RecordCanceledIfAbsent writes tombstone in memory, flush fails -> live entry MUST remain.
-		stCR.syncDurable = func() error { return errors.New("tombstone flush 1 failed") }
+		setCRSync(func() error { return errors.New("tombstone flush 1 failed") })
 		if err := mgrCR.CancelQueued(idCR); err == nil {
 			t.Fatal("attempt 1: expected error on tombstone flush failure")
 		}
@@ -17383,7 +17406,7 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}
 		// Attempt 3: SyncDurable (step 1) succeeds, DeleteQueueItem (step 2) fails -> NOW tombstone is durable, so live entry IS evicted!
 		var crStep atomic.Int32
-		stCR.syncDurable = func() error {
+		setCRSync(func() error {
 			if crStep.Add(1) == 2 {
 				return errors.New("delete flush failed after durable tombstone")
 			}
@@ -17391,11 +17414,11 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 				return origCRSync()
 			}
 			return nil
-		}
+		})
 		if err := mgrCR.CancelQueued(idCR); err == nil {
 			t.Fatal("attempt 3: expected DeleteQueueItem error")
 		}
-		stCR.syncDurable = origCRSync
+		setCRSync(nil)
 		if snap := mgrCR.QueueSnapshot(); len(snap.Queued) != 0 {
 			t.Fatalf("attempt 3: expected live entry evicted once tombstone was durable, got %+v", snap.Queued)
 		}
@@ -17563,6 +17586,7 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		if err := stMut.SetQueuePaused(true); err != nil {
 			t.Fatalf("SetQueuePaused(stMut): %v", err)
 		}
+		setMutSync, origMutSync := installSyncHook(stMut)
 		mgrMut, err := NewManager(ManagerConfig{
 			Store: stMut,
 			Config: config.AutoReviewConfig{
@@ -17587,12 +17611,11 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		if res, _ := mgrMut.TrySubmitWithSource(cMut, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
 			t.Fatalf("TrySubmit(cMut): %q", res)
 		}
-		origMutSync := stMut.syncDurable
-		stMut.syncDurable = func() error { return errors.New("injected pin flush failure") }
+		setMutSync(func() error { return errors.New("injected pin flush failure") })
 		if _, mErr := mgrMut.MoveToTop(idMut); !errors.Is(mErr, ErrQueueSyncIndeterminate) {
 			t.Fatalf("MoveToTop on flush failure = %v, want ErrQueueSyncIndeterminate", mErr)
 		}
-		stMut.syncDurable = origMutSync
+		setMutSync(nil)
 		if s := mgrMut.QueueSnapshot(); len(s.Queued) != 1 || !s.Queued[0].SyncIndeterminate || s.Queued[0].PinnedTop {
 			t.Fatalf("expected SyncIndeterminate=true and unpinned live entry after MoveToTop flush fail, got %+v", s.Queued)
 		}
@@ -17602,11 +17625,11 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		if s := mgrMut.QueueSnapshot(); len(s.Queued) != 1 || s.Queued[0].SyncIndeterminate || !s.Queued[0].PinnedTop {
 			t.Fatalf("expected SyncIndeterminate=false and PinnedTop=true after MoveToTop recovery, got %+v", s.Queued)
 		}
-		stMut.syncDurable = func() error { return errors.New("injected priority flush failure") }
+		setMutSync(func() error { return errors.New("injected priority flush failure") })
 		if _, pErr := mgrMut.SetQueuePriority(idMut, ReviewPriorityHigh); !errors.Is(pErr, ErrQueueSyncIndeterminate) {
 			t.Fatalf("SetQueuePriority on flush failure = %v, want ErrQueueSyncIndeterminate", pErr)
 		}
-		stMut.syncDurable = origMutSync
+		setMutSync(nil)
 		if s := mgrMut.QueueSnapshot(); len(s.Queued) != 1 || !s.Queued[0].SyncIndeterminate || s.Queued[0].Priority != ReviewPriorityNormal {
 			t.Fatalf("expected SyncIndeterminate=true and unchanged live priority after SetQueuePriority flush fail, got %+v", s.Queued)
 		}
@@ -17624,7 +17647,7 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		cShut.Repo = "tree-db/demo"
 		idShut := ReviewRecordID(cShut.Repo, cShut.PRNumber, cShut.HeadSHA)
 		var shutOnce atomic.Bool
-		stMut.syncDurable = func() error {
+		setMutSync(func() error {
 			if origMutSync != nil {
 				if err := origMutSync(); err != nil {
 					return err
@@ -17634,9 +17657,9 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 				cancelMut()
 			}
 			return nil
-		}
+		})
 		subRes, subMode := mgrMut.TrySubmitWithSource(cShut, config.AutoReviewModeShadow, "manual")
-		stMut.syncDurable = origMutSync
+		setMutSync(nil)
 		if subRes != SubmitQueued || subMode != config.AutoReviewModeShadow {
 			t.Fatalf("committed submission during shutdown = (%q, %q), want (queued, shadow)", subRes, subMode)
 		}
@@ -17650,5 +17673,143 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			t.Fatal("shutdown-committed submission must not be added to stopping manager's live queue")
 		}
 		mgrMut.Close()
+
+		// (9) PRRT_kwDOV7_xSs7KiQuD: Static GitHubToken rejected with HTTP 401 suspends
+		// further metadata HTTP requests until the credential changes (never loops indefinitely).
+		var staticHTTPReqs atomic.Int32
+		ghStatic401 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			staticHTTPReqs.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer ghStatic401.Close()
+		stStat, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stStat): %v", err)
+		}
+		defer func() { _ = stStat.Close() }()
+		stStat.nowFn = clock.Now
+		mgrStat, err := NewManager(ManagerConfig{
+			Store: stStat,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    ghStatic401.URL,
+			GitHubToken:      "bad-static-pat",
+			GitHubHTTPClient: ghStatic401.Client(),
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
+			Runner:           fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:           nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(stat): %v", err)
+		}
+		cStat := fxR.Cands[0]
+		cStat.Repo = "tree-db/demo"
+		cStat.fromPersistedQueue = true
+		res1 := mgrStat.rehydratePersistedPRMetadata(context.Background(), cStat.Repo, &cStat, true)
+		if res1.transient || res1.err == nil {
+			t.Fatalf("first static 401 = (transient=%v err=%v), want non-transient error", res1.transient, res1.err)
+		}
+		res2 := mgrStat.rehydratePersistedPRMetadata(context.Background(), cStat.Repo, &cStat, true)
+		if res2.transient || res2.err == nil {
+			t.Fatalf("second static 401 = (transient=%v err=%v), want non-transient error", res2.transient, res2.err)
+		}
+		if got := staticHTTPReqs.Load(); got != 1 {
+			t.Fatalf("rejected static token kept hitting GitHub HTTP: requests=%d, want 1", got)
+		}
+
+		// (10) PRRT_kwDOV7_xSs7KiQuJ: Indeterminate manual force-retry of a terminal review
+		// reconciles into the live queue once storage recovers and dispatches exactly once
+		// without restart or resubmission.
+		stRec, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stRec): %v", err)
+		}
+		defer func() { _ = stRec.Close() }()
+		stRec.nowFn = clock.Now
+		cRec := fxR.Cands[2]
+		cRec.Repo = "tree-db/demo"
+		cRec.Force = true
+		cRec.ForceRetryFailed = true
+		idRec := ReviewRecordID(cRec.Repo, cRec.PRNumber, cRec.HeadSHA)
+		// Seed an exhausted terminal StatusFailed review so background polling would skip it.
+		outTerm, err := stRec.TryClaim(cRec.Repo, cRec.PRNumber, cRec.HeadSHA, ClaimOptions{
+			BaseSHA: cRec.BaseSHA, Mode: config.AutoReviewModeShadow,
+		})
+		if err != nil || !outTerm.Claimed {
+			t.Fatalf("TryClaim(term): claimed=%v err=%v", outTerm.Claimed, err)
+		}
+		if _, err := stRec.MarkResult(idRec, ResultUpdate{
+			ExpectedClaimToken: outTerm.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeShadow,
+			Error:              "prior terminal failure",
+			RetryCount:         maxInfraRetries,
+		}); err != nil {
+			t.Fatalf("MarkResult(term): %v", err)
+		}
+		var recRuns atomic.Int32
+		mgrRec, err := NewManager(ManagerConfig{
+			Store: stRec,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				recRuns.Add(1)
+				return ReviewOutput{Summary: "reconciled once"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(rec): %v", err)
+		}
+		setRecSync, origRecSync := installSyncHook(stRec)
+		mgrRec.retryRefillRetryDelay = 20 * time.Millisecond
+		ctxRec, cancelRec := context.WithCancel(context.Background())
+		mgrRec.Start(ctxRec)
+		var failRecSync atomic.Bool
+		failRecSync.Store(true)
+		setRecSync(func() error {
+			if failRecSync.Load() {
+				return errors.New("transient storage outage")
+			}
+			if origRecSync != nil {
+				return origRecSync()
+			}
+			return nil
+		})
+		if res, _ := mgrRec.TrySubmitWithSource(cRec, config.AutoReviewModeShadow, "manual"); res != SubmitSyncIndeterminate {
+			t.Fatalf("TrySubmit(cRec during outage) = %q, want store_sync_indeterminate", res)
+		}
+		// Storage recovers (no restart, no resubmission) -> reconciliation hydrates and runs exactly once!
+		failRecSync.Store(false)
+		dlRec := time.Now().Add(5 * time.Second)
+		for {
+			if r, okR, _ := stRec.Get(idRec); okR && r.Status == StatusShadow {
+				break
+			}
+			if time.Now().After(dlRec) {
+				t.Fatalf("timed out waiting for indeterminate force-retry to reconcile and run after storage recovery (runs=%d)", recRuns.Load())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		time.Sleep(80 * time.Millisecond)
+		if got := recRuns.Load(); got != 1 {
+			t.Fatalf("expected indeterminate submission to dispatch exactly once after recovery, got %d", got)
+		}
+		if s := mgrRec.QueueSnapshot(); len(s.Indeterminate) != 0 {
+			t.Fatalf("expected Indeterminate empty after reconciliation, got %+v", s.Indeterminate)
+		}
+		cancelRec()
+		mgrRec.Close()
 	})
 }

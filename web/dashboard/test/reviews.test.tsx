@@ -168,6 +168,7 @@ describe('top-level Reviews page', () => {
     await show({
       enabled: true,
       running_manager: true,
+      paused: true,
       quota_paused: true,
       quota_cooldown_until: iso(-10),
       mode: 'shadow',
@@ -185,6 +186,7 @@ describe('top-level Reviews page', () => {
       has_more: true,
     }, { repo: '', search: '', params: { offset: '50' } });
 
+    expect(t.root().textContent).toContain('Auto Reviews queue paused.');
     expect($('.reviews-quota-banner').textContent).toContain('quota paused');
     expect($('[data-status-chip="failed"]').textContent).toBe('Failed8');
     expect(t.root().querySelector('[data-status-chip="skipped"]')).toBeNull();

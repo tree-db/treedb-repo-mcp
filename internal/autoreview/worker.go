@@ -477,9 +477,10 @@ type Manager struct {
 	quotaDeferred           []PRCandidate
 	quotaDeferredModes      map[string]string
 	quotaDeferredMeta       map[string]queuedMeta
-	indeterminateQueueIDs   map[string]struct{}
-	pauseSyncIndeterminate  bool
-	wg                      sync.WaitGroup
+	indeterminateQueueIDs    map[string]struct{}
+	pauseSyncIndeterminate   bool
+	rejectedStaticToken      string
+	wg                       sync.WaitGroup
 
 	// claimPostMu / recordLocks serialize per-record Store.TryClaim against
 	// VerifyActiveClaim + Poster.PostReview + final Store.MarkResult so a
@@ -1907,7 +1908,30 @@ func (m *Manager) markIndeterminateQueueID(recID string) {
 		m.indeterminateQueueIDs = make(map[string]struct{})
 	}
 	m.indeterminateQueueIDs[recID] = struct{}{}
+	m.retryOverflowPending = true
+	m.retryOverflowGen++
+	m.scheduleRefillBackoffTimerLocked()
 	m.mu.Unlock()
+}
+
+func (m *Manager) triggerIndeterminateReconcileIfNeededLocked() {
+	if m == nil || !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		return
+	}
+	if len(m.indeterminateQueueIDs) == 0 && !m.pauseSyncIndeterminate {
+		return
+	}
+	m.retryOverflowPending = true
+	m.retryOverflowGen++
+	if m.retryRefilling {
+		m.retryRefillRequested = true
+		return
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		m.refillRetryTimersFromStore()
+	}()
 }
 
 func (m *Manager) queueEntrySnapshotLocked(recID string, now time.Time, existingRecs map[string]ReviewRecord) (QueueEntrySnapshot, bool) {
@@ -1997,6 +2021,9 @@ func (m *Manager) SetQueuePaused(paused bool) error {
 			if errors.Is(err, ErrQueueSyncIndeterminate) {
 				m.mu.Lock()
 				m.pauseSyncIndeterminate = true
+				m.retryOverflowPending = true
+				m.retryOverflowGen++
+				m.scheduleRefillBackoffTimerLocked()
 				m.mu.Unlock()
 			}
 			return err
@@ -2014,6 +2041,7 @@ func (m *Manager) SetQueuePaused(paused bool) error {
 	}
 	m.queuePaused = paused
 	m.pauseSyncIndeterminate = false
+	m.triggerIndeterminateReconcileIfNeededLocked()
 	if paused {
 		for _, tier := range []*[]queuedCandidate{&m.pendingPinned, &m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
 			s := *tier
@@ -2226,6 +2254,7 @@ func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
 	}
 	delete(m.mutatingQueueIDs, recID)
 	delete(m.indeterminateQueueIDs, recID)
+	m.triggerIndeterminateReconcileIfNeededLocked()
 	m.notifyQuotaWaitersLocked()
 	entry, ok := m.queueEntrySnapshotLocked(recID, m.now(), existingRecs)
 	if !ok {
@@ -2331,6 +2360,7 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 	}
 	delete(m.mutatingQueueIDs, recID)
 	delete(m.indeterminateQueueIDs, recID)
+	m.triggerIndeterminateReconcileIfNeededLocked()
 	m.notifyQuotaWaitersLocked()
 	entry, ok := m.queueEntrySnapshotLocked(recID, m.now(), existingRecs)
 	if !ok {
@@ -4235,6 +4265,17 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 		token = strings.TrimSpace(tok)
 	} else {
 		token = m.githubToken
+		if token != "" {
+			m.mu.Lock()
+			staticRejected := m.rejectedStaticToken != "" && m.rejectedStaticToken == token
+			m.mu.Unlock()
+			if staticRejected {
+				return prMetadataRefreshResult{
+					err:       errors.New("HTTP 401: static GitHub token previously rejected"),
+					transient: false,
+				}
+			}
+		}
 	}
 	apiBase := m.githubAPIBase
 	if token == "" && apiBase == "" {
@@ -4330,9 +4371,15 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 		anonymousAuthError := token == "" && (resp.StatusCode == http.StatusNotFound ||
 			resp.StatusCode == http.StatusUnauthorized ||
 			resp.StatusCode == http.StatusForbidden)
+		staticUnauthorized := m.githubTokenProvider == nil && token != "" && resp.StatusCode == http.StatusUnauthorized
+		if staticUnauthorized {
+			m.mu.Lock()
+			m.rejectedStaticToken = token
+			m.mu.Unlock()
+		}
 		authOrAccessError := anonymousAuthError ||
-			resp.StatusCode == http.StatusUnauthorized ||
-			resp.StatusCode == http.StatusForbidden
+			resp.StatusCode == http.StatusForbidden ||
+			(resp.StatusCode == http.StatusUnauthorized && !staticUnauthorized)
 		transient := authOrAccessError ||
 			resp.StatusCode == http.StatusTooManyRequests ||
 			resp.StatusCode == http.StatusRequestTimeout ||
@@ -4340,6 +4387,8 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 		errMsg := fmt.Errorf("HTTP %d", resp.StatusCode)
 		if anonymousAuthError {
 			errMsg = fmt.Errorf("HTTP %d without GitHub REST credentials", resp.StatusCode)
+		} else if staticUnauthorized {
+			errMsg = fmt.Errorf("HTTP 401: static GitHub token rejected")
 		}
 		return prMetadataRefreshResult{
 			quotaUntil: quotaUntil,
@@ -5472,6 +5521,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	m.mu.Lock()
 	delete(m.indeterminateQueueIDs, recID)
 	delete(m.overflowFailedOmittedIDs, recID)
+	m.triggerIndeterminateReconcileIfNeededLocked()
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 		m.mu.Unlock()
 		return SubmitQueued, effMode, false
@@ -7803,7 +7853,19 @@ func (m *Manager) refillRetryTimersFromStore() {
 		}
 		m.retryRefillRequested = false
 		gen := m.retryOverflowGen
+		hasIndet := len(m.indeterminateQueueIDs) > 0 || m.pauseSyncIndeterminate
 		m.mu.Unlock()
+
+		if hasIndet {
+			if rErr := m.reconcileIndeterminateState(); rErr != nil {
+				if errors.Is(rErr, ErrStoreClosed) {
+					finishRefill()
+					return
+				}
+				scheduleRefillBackoff("autoreview: reconcile indeterminate queue state failed", rErr)
+				return
+			}
+		}
 
 		failedRecs, err := m.listFailedRecordsForRefill()
 		if err != nil {
@@ -8352,7 +8414,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 			m.mu.Unlock()
 			return
 		}
-		hasPending := unscheduled > 0 || m.retryOverflowGen != gen || m.retryRefillRequested
+		hasPending := unscheduled > 0 || len(m.indeterminateQueueIDs) > 0 || m.pauseSyncIndeterminate || m.retryOverflowGen != gen || m.retryRefillRequested
 		if !hasPending {
 			m.retryRefillFailures = 0
 			m.retryOverflowPending = false
@@ -8491,6 +8553,245 @@ func (m *Manager) scheduleRefillBackoffTimerLocked() {
 		}
 		m.refillRetryTimersFromStore()
 	})
+}
+
+func (m *Manager) reconcileIndeterminateState() error {
+	if m == nil || m.store == nil {
+		return nil
+	}
+	m.queueOpMu.Lock()
+
+	m.mu.Lock()
+	if !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		m.mu.Unlock()
+		m.queueOpMu.Unlock()
+		return ErrStoreClosed
+	}
+	pauseIndet := m.pauseSyncIndeterminate
+	indetIDs := make([]string, 0, len(m.indeterminateQueueIDs))
+	for id := range m.indeterminateQueueIDs {
+		indetIDs = append(indetIDs, id)
+	}
+	m.mu.Unlock()
+	if !pauseIndet && len(indetIDs) == 0 {
+		m.queueOpMu.Unlock()
+		return nil
+	}
+
+	if err := m.store.SyncDurable(); err != nil {
+		m.queueOpMu.Unlock()
+		return err
+	}
+
+	var persistedPaused bool
+	if pauseIndet {
+		p, pErr := m.store.QueuePaused()
+		if pErr != nil {
+			m.queueOpMu.Unlock()
+			return pErr
+		}
+		persistedPaused = p
+	}
+
+	var (
+		missingIDs   []string
+		presentItems []QueueItem
+	)
+	for _, id := range indetIDs {
+		item, ok, gErr := m.store.GetQueueItem(id)
+		if gErr != nil {
+			m.queueOpMu.Unlock()
+			return gErr
+		}
+		if !ok {
+			missingIDs = append(missingIDs, id)
+			continue
+		}
+		presentItems = append(presentItems, item)
+	}
+	existingRecs := m.loadHydrationExistingRecords(presentItems)
+
+	var (
+		deferredRetries []QueueItem
+		invalidIDs      []string
+	)
+	m.mu.Lock()
+	if !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		m.mu.Unlock()
+		m.queueOpMu.Unlock()
+		return ErrStoreClosed
+	}
+	if pauseIndet {
+		m.queuePaused = persistedPaused
+		m.pauseSyncIndeterminate = false
+		if !persistedPaused {
+			m.notifyQuotaWaitersLocked()
+		}
+	}
+	for _, id := range missingIDs {
+		delete(m.indeterminateQueueIDs, id)
+	}
+
+	var freshItems []QueueItem
+	reconciledLive := false
+	for _, item := range presentItems {
+		normRepo := NormalizeRepoPattern(item.Repo)
+		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+			delete(m.indeterminateQueueIDs, item.ID)
+			if strings.TrimSpace(item.ID) != "" {
+				invalidIDs = append(invalidIDs, item.ID)
+			}
+			continue
+		}
+		recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
+		if item.EnqueueSeq > m.enqueueSeq {
+			m.enqueueSeq = item.EnqueueSeq
+		}
+		if item.PinSeq > m.pinSeq {
+			m.pinSeq = item.PinSeq
+		}
+		effForceRetry := item.ForceRetryFailed
+		if effForceRetry && item.EnqueueSeq > 0 {
+			if rec, ok := existingRecs[recID]; ok && rec.ConsumedForceEnqueueSeq >= item.EnqueueSeq {
+				effForceRetry = false
+			}
+		}
+		prio := m.repoPriorityLocked(normRepo)
+		if item.PriorityOverride {
+			if normPrio, pErr := normalizeReviewPriority(item.Priority); pErr == nil {
+				prio = normPrio
+			}
+		}
+
+		if _, inQ := m.inQueued[recID]; inQ {
+			var removed queuedCandidate
+			foundLive := false
+			for _, tier := range []*[]queuedCandidate{&m.pendingPinned, &m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
+				if q, ok := removeQueuedByID(tier, recID); ok {
+					removed = q
+					foundLive = true
+					break
+				}
+			}
+			if foundLive {
+				removed.cand.Force = removed.cand.Force || item.Force
+				removed.cand.ForceRetryFailed = effForceRetry
+				removed.priority = prio
+				removed.priorityOverride = item.PriorityOverride
+				removed.pinnedTop = item.PinnedTop
+				removed.pinSeq = item.PinSeq
+				if item.EnqueueSeq > 0 {
+					removed.seq = item.EnqueueSeq
+				}
+				m.enqueuePendingLocked(removed, prio)
+				sortPinnedCandidates(m.pendingPinned)
+				sortQueuedTierBySeq(m.pendingHigh)
+				sortQueuedTierBySeq(m.pendingNormal)
+				sortQueuedTierBySeq(m.pendingLow)
+				if effForceRetry {
+					m.inQueuedForce[recID] = true
+				} else {
+					delete(m.inQueuedForce, recID)
+				}
+				reconciledLive = true
+			}
+			delete(m.indeterminateQueueIDs, recID)
+			continue
+		}
+		if _, inDef := m.quotaDeferredModes[recID]; inDef {
+			for i := range m.quotaDeferred {
+				if candidateRecordID(m.quotaDeferred[i]) == recID {
+					m.quotaDeferred[i].Force = m.quotaDeferred[i].Force || item.Force
+					m.quotaDeferred[i].ForceRetryFailed = effForceRetry
+					break
+				}
+			}
+			meta := m.quotaDeferredMeta[recID]
+			meta.priority = prio
+			meta.priorityOverride = item.PriorityOverride
+			meta.pinnedTop = item.PinnedTop
+			meta.pinSeq = item.PinSeq
+			if item.EnqueueSeq > 0 {
+				meta.enqueueSeq = item.EnqueueSeq
+			}
+			m.quotaDeferredMeta[recID] = meta
+			if len(m.quotaDeferred) > 1 {
+				sort.SliceStable(m.quotaDeferred, func(i, j int) bool {
+					idI := candidateRecordID(m.quotaDeferred[i])
+					idJ := candidateRecordID(m.quotaDeferred[j])
+					seqI := m.quotaDeferredMeta[idI].enqueueSeq
+					seqJ := m.quotaDeferredMeta[idJ].enqueueSeq
+					if seqI != seqJ {
+						return seqI < seqJ
+					}
+					return idI < idJ
+				})
+			}
+			if effForceRetry {
+				m.inQueuedForce[recID] = true
+			} else {
+				delete(m.inQueuedForce, recID)
+			}
+			delete(m.indeterminateQueueIDs, recID)
+			reconciledLive = true
+			continue
+		}
+		if len(m.inFlightPermits[recID]) > 0 {
+			if m.quotaTripped {
+				if p := m.findWindingDownQuotaPermitLocked(recID); p != nil {
+					fb := p.cand
+					if p.hasFallbackResubmit {
+						fb = p.fallbackCand
+					}
+					fb.Force = fb.Force || item.Force
+					fb.ForceRetryFailed = fb.ForceRetryFailed || effForceRetry
+					p.hasFallbackResubmit = true
+					p.fallbackCand = fb
+					p.fallbackEffMode = p.effMode
+					if item.EnqueueSeq > p.enqueueSeq {
+						p.enqueueSeq = item.EnqueueSeq
+						p.meta.enqueueSeq = item.EnqueueSeq
+					}
+				}
+			}
+			delete(m.indeterminateQueueIDs, recID)
+			continue
+		}
+		if m.retryTimers[recID] != nil || m.inFlightRetries[recID] > 0 || m.isMutatingQueueIDLocked(recID) {
+			delete(m.indeterminateQueueIDs, recID)
+			continue
+		}
+		if !item.IsPersistedRetry || item.DeferredUntil <= m.now().Unix() {
+			var tierFull bool
+			if prio == ReviewPriorityLow {
+				tierFull = m.queuedLowCountLocked() >= m.queueCap
+			} else {
+				tierFull = m.queuedNonLowCountLocked() >= m.queueCap
+			}
+			if tierFull {
+				continue
+			}
+		}
+		freshItems = append(freshItems, item)
+		delete(m.indeterminateQueueIDs, recID)
+	}
+	if len(freshItems) > 0 {
+		deferredRetries, invalidIDs = m.hydrateQueueItemsLocked(freshItems, existingRecs)
+		reconciledLive = true
+	}
+	if reconciledLive {
+		m.notifyQuotaWaitersLocked()
+	}
+	m.mu.Unlock()
+	m.queueOpMu.Unlock()
+
+	if len(invalidIDs) > 0 {
+		m.discardMalformedPersistedQueueItems(invalidIDs)
+	}
+	if len(deferredRetries) > 0 {
+		m.armHydratedDeferredRetries(deferredRetries)
+	}
+	return nil
 }
 
 func (m *Manager) deleteStalePersistedRetryRow(recID string, expectedSeq, callbackSeq uint64) {
