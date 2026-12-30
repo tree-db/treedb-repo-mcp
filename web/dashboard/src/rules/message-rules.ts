@@ -629,6 +629,31 @@ export function buildRepoResolver(overview: any): (raw: string) => string {
   };
 }
 
+/**
+ * Maps a raw repository name or alias (e.g. 'legacy/a' or 'team/istanbul') to the
+ * server's original canonical `repos_list[].name` spelling (e.g. 'team/İstanbul')
+ * for API filter requests, preserving non-ASCII case rules that JS toLowerCase() alters.
+ */
+export function buildCanonicalRepoDisplay(overview: any): (raw: string) => string {
+  const byKey = new Map<string, string>();
+  const reposList = overview?.repos_list;
+  if (Array.isArray(reposList)) {
+    for (const r of reposList) {
+      if (!r || typeof r !== 'object') continue;
+      const rawName = String(r.name || r.github_repo || '').trim();
+      const key = rawName.toLowerCase();
+      if (key && !byKey.has(key)) byKey.set(key, rawName);
+    }
+  }
+  const resolve = buildRepoResolver(overview);
+  return (raw: string) => {
+    const clean = String(raw || '').trim();
+    if (!clean) return '';
+    const resolvedKey = resolve(clean);
+    return byKey.get(resolvedKey) || clean;
+  };
+}
+
 export function groupThreads(messages: BoardMessage[], resolveRepo: (raw: string) => string = (r) => r): BoardThread[] {
   const buckets = new Map<string, { displayId: string; hasExactRoot: boolean; list: BoardMessage[] }>();
   for (const m of messages) {

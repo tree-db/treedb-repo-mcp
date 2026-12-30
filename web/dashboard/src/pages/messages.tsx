@@ -30,6 +30,7 @@ import {
   type BoardAgent,
   type BoardMessage,
   type BoardThread,
+  buildCanonicalRepoDisplay,
   buildMessagesPath,
   buildChannels,
   buildRepoResolver,
@@ -142,6 +143,7 @@ let lastLink = { to: '', thread: '', agent: '' };
 let lastRepoScope = '';
 let pendingOpenThread: string | null = null;
 let olderPages: OlderPagesState | null = null;
+let latestFeedData: FeedData | null = null;
 let loadMoreState: LoadMoreState | null = null;
 let nextFeedGen = 1;
 let forceRecountNext = false;
@@ -274,146 +276,118 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
 
     const retained = olderPages && olderPages.path === path ? olderPages : null;
     if (retained && retained.messages.length > 0 && page0.hasMore && page0.messages.length > 0) {
-      const winLower = String(frame.state.window || '').trim().toLowerCase();
-      const hasMovingCutoff = !snapshotFilters.includeExpired || (winLower !== '' && winLower !== 'all');
-      if (hasMovingCutoff) {
-        // Re-fetch retained older pages up to the oldest displayed row's sort boundary
-        // (created_at DESC, id DESC) with O(N) Set dedupe, leaving older rows for Load older.
-        // We intentionally complete boundary revalidation rather than truncating retained rows
-        // (Codex P2); head-first out-of-band refresh budgeting is tracked in #1097.
-        const pageSize = Math.max(page0.limit || 200, 1);
-        const targetLen = retained.messages.length;
-        const maxPages = Math.max(Math.ceil((targetLen - page0.messages.length) / pageSize), 1) + 4;
-        const lastRetained = retained.messages[retained.messages.length - 1];
-        const boundaryAt = Number(lastRetained.created_at || 0);
-        const boundaryId = String(lastRetained.id || '');
-        const hasBoundary = boundaryAt > 0 && boundaryId !== '';
-        const isStrictlyOlder = (m: BoardMessage): boolean => {
-          if (!hasBoundary) return false;
-          const at = Number(m.created_at || 0);
-          const id = String(m.id || '');
-          return at < boundaryAt || (at === boundaryAt && id < boundaryId);
-        };
-        const isAtOrOlder = (at: number, id: string): boolean => {
-          if (!hasBoundary || at <= 0 || !id) return false;
-          return at < boundaryAt || (at === boundaryAt && id <= boundaryId);
-        };
-        const seenIds = new Set<string>();
-        const acc: BoardMessage[] = [];
-        let crossedBoundary = false;
-        const pushCapped = (rows: readonly BoardMessage[]) => {
-          for (const m of rows) {
-            if (!m || !m.id || seenIds.has(m.id)) continue;
-            if (isStrictlyOlder(m)) {
-              crossedBoundary = true;
-              continue;
-            }
-            seenIds.add(m.id);
-            acc.push(m);
+      // Always revalidate retained older pages up to the oldest displayed row's sort boundary
+      // (created_at DESC, id DESC) so mutable fields (e.g. ack_count, delivery state) stay fresh
+      // even on all-time/include_expired feeds, while leaving strictly older rows for Load older.
+      // Head-first out-of-band refresh budgeting is tracked in #1097.
+      const pageSize = Math.max(page0.limit || 200, 1);
+      const targetLen = retained.messages.length;
+      const maxPages = Math.max(Math.ceil((targetLen - page0.messages.length) / pageSize), 1) + 4;
+      const lastRetained = retained.messages[retained.messages.length - 1];
+      const boundaryAt = Number(lastRetained.created_at || 0);
+      const boundaryId = String(lastRetained.id || '');
+      const hasBoundary = boundaryAt > 0 && boundaryId !== '';
+      const isStrictlyOlder = (m: BoardMessage): boolean => {
+        if (!hasBoundary) return false;
+        const at = Number(m.created_at || 0);
+        const id = String(m.id || '');
+        return at < boundaryAt || (at === boundaryAt && id < boundaryId);
+      };
+      const isAtOrOlder = (at: number, id: string): boolean => {
+        if (!hasBoundary || at <= 0 || !id) return false;
+        return at < boundaryAt || (at === boundaryAt && id <= boundaryId);
+      };
+      const seenIds = new Set<string>();
+      const acc: BoardMessage[] = [];
+      let crossedBoundary = false;
+      const pushCapped = (rows: readonly BoardMessage[]) => {
+        for (const m of rows) {
+          if (!m || !m.id || seenIds.has(m.id)) continue;
+          if (isStrictlyOlder(m)) {
+            crossedBoundary = true;
+            continue;
           }
+          seenIds.add(m.id);
+          acc.push(m);
+        }
+      };
+      pushCapped(page0.messages);
+      if (crossedBoundary && acc.length === 0) {
+        // Every row in the fresh first page sorts strictly older than the retained boundary
+        // (e.g., newer rows expired/deleted). Discard the obsolete boundary and keep page 0.
+        olderPages = null;
+      } else {
+        let curHasMore: boolean = page0.hasMore || crossedBoundary;
+        let curOffset = crossedBoundary ? acc.length : page0.nextOffset;
+        let curBeforeAt = page0.nextBeforeCreatedAt;
+        let curBeforeId = page0.nextBeforeId;
+        if (crossedBoundary) {
+          const lastKept = acc[acc.length - 1];
+          curBeforeAt = Number(lastKept.created_at || 0);
+          curBeforeId = String(lastKept.id || '');
+        }
+        const isDone = (): boolean => {
+          if (crossedBoundary || !curHasMore) return true;
+          if (hasBoundary) return isAtOrOlder(curBeforeAt, curBeforeId);
+          return acc.length >= targetLen;
         };
-        pushCapped(page0.messages);
-        if (crossedBoundary && acc.length === 0) {
-          // Every row in the fresh first page sorts strictly older than the retained boundary
-          // (e.g., newer rows expired/deleted). Discard the obsolete boundary and keep page 0.
-          olderPages = null;
-        } else {
-          let curHasMore: boolean = page0.hasMore || crossedBoundary;
-          let curOffset = crossedBoundary ? acc.length : page0.nextOffset;
-          let curBeforeAt = page0.nextBeforeCreatedAt;
-          let curBeforeId = page0.nextBeforeId;
-          if (crossedBoundary) {
-            const lastKept = acc[acc.length - 1];
-            curBeforeAt = Number(lastKept.created_at || 0);
-            curBeforeId = String(lastKept.id || '');
-          }
-          const isDone = (): boolean => {
-            if (crossedBoundary || !curHasMore) return true;
-            if (hasBoundary) return isAtOrOlder(curBeforeAt, curBeforeId);
-            return acc.length >= targetLen;
-          };
-          for (let i = 0; i < maxPages && !isDone(); i += 1) {
-            if (signal?.aborted || olderPages !== retained) {
-              return { ...still(loading.shown, frame), error: '' };
-            }
-            const useCursor = curBeforeAt > 0 && curBeforeId !== '';
-            const contPath = buildMessagesPath(
-              frame,
-              snapshotFilters,
-              useCursor
-                ? { beforeCreatedAt: curBeforeAt, beforeId: curBeforeId, includeTotal: false }
-                : { offset: curOffset, includeTotal: false },
-            );
-            try {
-              const contBody = await frame.api.get(contPath, { signal });
-              if (signal?.aborted || olderPages !== retained) {
-                return { ...still(loading.shown, frame), error: '' };
-              }
-              const contPage = parseMessagesPage(contBody, curOffset);
-              const prevLen = acc.length;
-              pushCapped(contPage.messages);
-              if (crossedBoundary) {
-                curHasMore = true;
-                curOffset = acc.length;
-                const lastKept = acc.length > 0 ? acc[acc.length - 1] : null;
-                curBeforeAt = lastKept ? Number(lastKept.created_at || 0) : 0;
-                curBeforeId = lastKept ? String(lastKept.id || '') : '';
-                break;
-              }
-              curOffset = useCursor ? curOffset + contPage.messages.length : contPage.nextOffset;
-              curBeforeAt = contPage.nextBeforeCreatedAt;
-              curBeforeId = contPage.nextBeforeId;
-              curHasMore = contPage.hasMore && contPage.messages.length > 0;
-              if (contPage.messages.length === 0 || (acc.length === prevLen && !curHasMore)) break;
-            } catch (contErr) {
-              if (signal?.aborted || olderPages !== retained) {
-                return { ...still(loading.shown, frame), error: '' };
-              }
-              // Preserve the displayed paginated feed and continuation boundary; report the error.
-              return {
-                ...still(loading.shown, frame),
-                agents: nextAgents,
-                error: (contErr as Error)?.message || 'Unable to refresh older messages',
-              };
-            }
-          }
+        for (let i = 0; i < maxPages && !isDone(); i += 1) {
           if (signal?.aborted || olderPages !== retained) {
             return { ...still(loading.shown, frame), error: '' };
           }
-          if (!isDone()) {
-            // Request budget exhausted before reaching the retained boundary or server end:
-            // preserve the displayed history and its cursor instead of committing a partial refresh.
+          const useCursor = curBeforeAt > 0 && curBeforeId !== '';
+          const contPath = buildMessagesPath(
+            frame,
+            snapshotFilters,
+            useCursor
+              ? { beforeCreatedAt: curBeforeAt, beforeId: curBeforeId, includeTotal: false }
+              : { offset: curOffset, includeTotal: false },
+          );
+          try {
+            const contBody = await frame.api.get(contPath, { signal });
+            if (signal?.aborted || olderPages !== retained) {
+              return { ...still(loading.shown, frame), error: '' };
+            }
+            const contPage = parseMessagesPage(contBody, curOffset);
+            const prevLen = acc.length;
+            pushCapped(contPage.messages);
+            if (crossedBoundary) {
+              curHasMore = true;
+              curOffset = acc.length;
+              const lastKept = acc.length > 0 ? acc[acc.length - 1] : null;
+              curBeforeAt = lastKept ? Number(lastKept.created_at || 0) : 0;
+              curBeforeId = lastKept ? String(lastKept.id || '') : '';
+              break;
+            }
+            curOffset = useCursor ? curOffset + contPage.messages.length : contPage.nextOffset;
+            curBeforeAt = contPage.nextBeforeCreatedAt;
+            curBeforeId = contPage.nextBeforeId;
+            curHasMore = contPage.hasMore && contPage.messages.length > 0;
+            if (contPage.messages.length === 0 || (acc.length === prevLen && !curHasMore)) break;
+          } catch (contErr) {
+            if (signal?.aborted || olderPages !== retained) {
+              return { ...still(loading.shown, frame), error: '' };
+            }
+            // Preserve the displayed paginated feed and continuation boundary; report the error.
             return {
               ...still(loading.shown, frame),
               agents: nextAgents,
-              error: 'Unable to refresh all loaded older messages; keeping previous view.',
+              error: (contErr as Error)?.message || 'Unable to refresh older messages',
             };
           }
-          messages = acc;
-          hasMore = curHasMore;
-          nextOffset = curOffset;
-          nextBeforeCreatedAt = curBeforeAt;
-          nextBeforeId = curBeforeId;
-          total = hasExplicitTotal ? Math.max(total, messages.length) : messages.length;
-          olderPages = { path, messages, total, hasExplicitTotal, hasMore, nextOffset, nextBeforeCreatedAt, nextBeforeId };
         }
-      } else {
-        const page0Ids = new Set(page0.messages.map((m) => m.id));
-        const isContiguous = retained.messages.some((m) => page0Ids.has(m.id));
-        if (isContiguous) {
-          messages = mergeMessagesById(page0.messages, retained.messages);
-          const hasLoadedOlder = messages.length > page0.messages.length;
-          if (hasLoadedOlder) {
-            nextOffset = retained.nextOffset;
-            nextBeforeCreatedAt = retained.nextBeforeCreatedAt;
-            nextBeforeId = retained.nextBeforeId;
-            hasMore = retained.hasMore;
-          }
-          total = hasExplicitTotal ? Math.max(total, messages.length) : messages.length;
-          olderPages = { path, messages, total, hasExplicitTotal, hasMore, nextOffset, nextBeforeCreatedAt, nextBeforeId };
-        } else {
-          olderPages = null;
+        if (signal?.aborted || olderPages !== retained) {
+          return { ...still(loading.shown, frame), error: '' };
         }
+        // Commit the freshly validated contiguous prefix even when maxPages expires so
+        // subsequent polls make forward progress instead of livelocking on the old boundary.
+        messages = acc;
+        hasMore = curHasMore;
+        nextOffset = curOffset;
+        nextBeforeCreatedAt = curBeforeAt;
+        nextBeforeId = curBeforeId;
+        total = hasExplicitTotal ? Math.max(total, messages.length) : messages.length;
+        olderPages = { path, messages, total, hasExplicitTotal, hasMore, nextOffset, nextBeforeCreatedAt, nextBeforeId };
       }
     } else if (retained) {
       olderPages = null;
@@ -439,7 +413,7 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
     } else if (messages.length > 0) {
       recordKnownRepos(scopeRepo, messages, false);
     }
-    return {
+    const nextData: FeedData = {
       path,
       feedGen,
       messages,
@@ -453,6 +427,8 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
       agents: nextAgents,
       error: '',
     };
+    latestFeedData = nextData;
+    return nextData;
   } catch (err) {
     return { ...still(loading.shown, frame), error: (err as Error)?.message || 'Unable to load messages' };
   }
@@ -1355,6 +1331,7 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
   const overviewRef = useRef(state.overview);
   overviewRef.current = state.overview;
   const resolveRepo = useMemo(() => buildRepoResolver(overviewRef.current), [overviewKey]);
+  const resolveRepoDisplay = useMemo(() => buildCanonicalRepoDisplay(overviewRef.current), [overviewKey]);
   const resolveRepoRef = useRef(resolveRepo);
   resolveRepoRef.current = resolveRepo;
   const mountedRepos = useMemo(() => mountedRepoKeys(overviewRef.current), [overviewKey]);
@@ -1437,8 +1414,8 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
     return out;
   }, [state.repo, activeChannel, messages]);
   const channels = useMemo(
-    () => buildChannels(allMessages, state.repo || '', resolveRepo, extraChannelRepos),
-    [allMessages, state.repo, resolveRepo, extraChannelRepos],
+    () => buildChannels(allMessages, state.repo || '', resolveRepoDisplay, extraChannelRepos),
+    [allMessages, state.repo, resolveRepoDisplay, extraChannelRepos],
   );
   const availableRepoChoices = useMemo(() => {
     const out = new Map<string, string>();
@@ -1463,7 +1440,7 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
     composerHydratedRef.current = true;
     const parsed = parseChannelSelection(activeChannel);
     if (parsed.kind === 'repo') {
-      const canon = displayRepoForChannel(parsed.repo, resolveRepo);
+      const canon = resolveRepoDisplay(parsed.repo);
       if (canon && threadKeyOf(canon) !== threadKeyOf(parsed.repo)) {
         const prevPath = buildMessagesPath(frame, filters);
         const nextChan = repoChannelId(canon);
@@ -2499,24 +2476,26 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
     try {
       const res = await api.get(reqPath, { signal: ctrl.signal });
       if (ctrl.signal.aborted || !here.current || keyOf(currentFrame) !== targetPath) return;
-      const latest = loadedRef.current;
+      const latestRendered = loadedRef.current;
+      const latest = latestFeedData;
       if (
-        !latest
-        || latest.data.path !== targetPath
-        || latest.data.messages === null
-        || latest.data.feedGen !== reqFeedGen
-        || latest.data.nextOffset !== reqOffset
-        || latest.data.nextBeforeCreatedAt !== reqBeforeCreatedAt
-        || latest.data.nextBeforeId !== reqBeforeId
+        !latestRendered
+        || !latest
+        || latest.path !== targetPath
+        || latest.messages === null
+        || latest.feedGen !== reqFeedGen
+        || latest.nextOffset !== reqOffset
+        || latest.nextBeforeCreatedAt !== reqBeforeCreatedAt
+        || latest.nextBeforeId !== reqBeforeId
       ) {
         return;
       }
       const nextPage = parseMessagesPage(res, reqOffset);
-      const merged = mergeMessagesById(latest.data.messages, nextPage.messages);
-      const hasExplicit = latest.data.hasExplicitTotal || nextPage.hasExplicitTotal;
-      const nextTotal = hasExplicit ? Math.max(latest.data.total, nextPage.total, merged.length) : merged.length;
+      const merged = mergeMessagesById(latest.messages, nextPage.messages);
+      const hasExplicit = latest.hasExplicitTotal || nextPage.hasExplicitTotal;
+      const nextTotal = hasExplicit ? Math.max(latest.total, nextPage.total, merged.length) : merged.length;
       const nextHasMore = nextPage.hasMore && nextPage.messages.length > 0;
-      const nextOffsetVal = useCursor ? latest.data.nextOffset + nextPage.messages.length : nextPage.nextOffset;
+      const nextOffsetVal = useCursor ? latest.nextOffset + nextPage.messages.length : nextPage.nextOffset;
       const nextBeforeCreatedAtVal = nextPage.nextBeforeCreatedAt;
       const nextBeforeIdVal = nextPage.nextBeforeId;
       olderPages = {
@@ -2529,24 +2508,22 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
         nextBeforeCreatedAt: nextBeforeCreatedAtVal,
         nextBeforeId: nextBeforeIdVal,
       };
-      if (latest.data.unfiltered) {
+      if (latest.unfiltered) {
         recordKnownRepos(scopeRepo, merged, false);
       }
-      replace(
-        latest,
-        {
-          ...latest.data,
-          messages: merged,
-          total: nextTotal,
-          hasExplicitTotal: hasExplicit,
-          hasMore: nextHasMore,
-          nextOffset: nextOffsetVal,
-          nextBeforeCreatedAt: nextBeforeCreatedAtVal,
-          nextBeforeId: nextBeforeIdVal,
-          error: '',
-        },
-        true,
-      );
+      const updated: FeedData = {
+        ...latest,
+        messages: merged,
+        total: nextTotal,
+        hasExplicitTotal: hasExplicit,
+        hasMore: nextHasMore,
+        nextOffset: nextOffsetVal,
+        nextBeforeCreatedAt: nextBeforeCreatedAtVal,
+        nextBeforeId: nextBeforeIdVal,
+        error: '',
+      };
+      latestFeedData = updated;
+      replace(latestRendered, updated, true);
     } catch (err) {
       if (ctrl.signal.aborted || !here.current || keyOf(currentFrame) !== targetPath) return;
       setLoadMoreError((err as Error)?.message || 'Unable to load older messages');
@@ -2583,62 +2560,8 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
       ui.emitToast(`Could not acknowledge ${m.id} (missing or session-pinned).`, 'warn');
       return;
     }
-    // Never infer ack_count increments from acked membership: AckMessages is idempotent,
-    // lowercases bare agent keys, and may write ack_by_session. If the row is cached in
-    // olderPages, refresh its authoritative record from the server (paginating repo-scoped
-    // threads by cursor); if it cannot be refreshed, invalidate olderPages rather than
-    // keeping a stale ack count in an all-time/include-expired feed.
-    if (olderPages && olderPages.messages.some((row) => row.id === m.id)) {
-      const snapOlder = olderPages;
-      const tid = String(m.thread_id || m.id || '').trim();
-      const repoScope = String(m.repo || '').trim();
-      let freshRow: BoardMessage | undefined;
-      if (tid) {
-        try {
-          const maxLookupPages = repoScope ? 10 : 1;
-          let beforeAt = 0;
-          let beforeId = '';
-          for (let i = 0; i < maxLookupPages; i += 1) {
-            const params = new URLSearchParams();
-            params.set('thread_id', tid);
-            if (repoScope) {
-              params.set('repo', repoScope);
-              if (beforeAt > 0 && beforeId) {
-                params.set('before_created_at', String(beforeAt));
-                params.set('before_id', beforeId);
-              }
-            } else {
-              params.set('discover_repos', 'true');
-            }
-            params.set('window', 'all');
-            params.set('include_expired', 'true');
-            params.set('include_total', 'false');
-            params.set('limit', '200');
-            const freshBody = await currentFrame.api.get(`/api/messages?${params.toString()}`);
-            if (!here.current) return;
-            const freshPage = parseMessagesPage(freshBody, 0);
-            freshRow = freshPage.messages.find((r) => r && r.id === m.id);
-            if (freshRow || !repoScope || !freshPage.hasMore || freshPage.nextBeforeCreatedAt <= 0 || !freshPage.nextBeforeId) {
-              break;
-            }
-            beforeAt = freshPage.nextBeforeCreatedAt;
-            beforeId = freshPage.nextBeforeId;
-          }
-        } catch {
-          freshRow = undefined;
-        }
-      }
-      if (olderPages === snapOlder) {
-        if (freshRow) {
-          olderPages = {
-            ...olderPages,
-            messages: olderPages.messages.map((row) => (row.id === m.id ? freshRow : row)),
-          };
-        } else {
-          olderPages = null;
-        }
-      }
-    }
+    // Rely on everything() to authoritatively revalidate all displayed rows (including
+    // older pages and mutable ack fields) rather than mutating cached ack counts locally.
     ui.emitToast(`Acknowledged message as ${agent}`, 'ok');
     refreshActiveThread();
     await everything();
@@ -2886,7 +2809,7 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
               onTogglePin={(t) => togglePin(t.id, pinnedMetaOf(t))}
               onFilterSender={(s) => changeFilters({ sender: filters.sender === s ? '' : s })}
               onSelectRepo={(repo) => {
-                const display = displayRepoForChannel(repo, resolveRepo) || repo.trim();
+                const display = resolveRepoDisplay(repo) || repo.trim();
                 const key = threadKeyOf(resolveRepo(repo)) || repo.trim();
                 changeFilters({ dmAgent: '', channel: repoChannelId(key), repoName: display });
               }}
@@ -2930,7 +2853,7 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
                       className="msgb-rail-item"
                       data-channel={ch.id}
                       aria-pressed={active}
-                      onClick={() => changeFilters({ dmAgent: '', channel: ch.id, repoName: ch.kind === 'repo' ? (ch.repo || '') : '' })}
+                      onClick={() => changeFilters({ dmAgent: '', channel: ch.id, repoName: ch.kind === 'repo' ? (resolveRepoDisplay(ch.repo || '') || ch.repo || '') : '' })}
                     >
                       <span className="msgb-rail-item-label" title={display}>{display}</span>
                       <span className="msgb-rail-badge">{ch.count}</span>

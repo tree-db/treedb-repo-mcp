@@ -3725,7 +3725,8 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
   expect($('#msgFeed').textContent).not.toContain('Unrequested older row');
   expect($('#msgLoadMoreBtn')).not.toBeNull();
 
-  // 19. Exhausting refresh page budget preserves previously loaded history instead of truncating it.
+  // 19. Exhausting refresh page budget commits the freshly validated contiguous prefix with its
+  // exact cursor so subsequent polls make forward progress instead of livelocking.
   page.unmount();
   at({ overview: undefined, repo: '', window: '1h', search: '' });
   page.mount(t.frame);
@@ -3776,8 +3777,9 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
   }));
   await page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
   await tick();
-  expect($('#msgFeed').textContent).toContain('Retained budget row 2');
-  expect($('#msgFeed').textContent).not.toContain('Too many new rows');
+  expect($('#msgFeed').textContent).toContain('Too many new rows');
+  expect($('#msgFeed').textContent).toContain('Mid 2');
+  expect($('#msgLoadMoreBtn')).not.toBeNull();
 
   // 20. Pre-overview server-matched alias repo row is not hidden by local filterThreads.
   page.unmount();
@@ -3895,8 +3897,7 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
   expect(expContURL.searchParams.get('before_id')).toBe('exp-3');
   expect(expContURL.searchParams.get('before_created_at')).toBe(String(NOW - 500));
 
-  // 23. When an acked cached row cannot be found in a discover_repos thread lookup, invalidate
-  // olderPages instead of keeping a stale acknowledgement count.
+  // 23. All-time include_expired=true poll revalidates mutable ack_count changed by another agent.
   page.unmount();
   at({ overview: undefined, repo: '', window: 'all', search: '' });
   page.mount(t.frame);
@@ -3905,10 +3906,10 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
       messages: {
         status: 200,
         body: {
-          messages: [message('ak2-head', { subject: 'Ack2 head', created_at: NOW - 10 })],
+          messages: [message('mut-head', { subject: 'Mut head', created_at: NOW - 10 })],
           has_more: true,
           next_before_created_at: NOW - 10,
-          next_before_id: 'ak2-head',
+          next_before_id: 'mut-head',
         },
       },
       agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
@@ -3916,30 +3917,41 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
   });
   await page.refresh(at({ overview: undefined, repo: '', window: 'all', search: '' }));
   await tick();
-  const olderAck2Row = message('ak2-old', {
-    subject: 'Ack2 older row',
-    to_agent_id: 'worker-alpha',
-    created_at: NOW - 200,
-    ack_count: 0,
-    ack_by: {},
-  });
+  if (!($('#msgIncludeExpired') as HTMLInputElement).checked) {
+    $('#msgIncludeExpired').click();
+    await tick();
+  }
+  const mutOld0 = message('mut-old', { subject: 'Mut older row', created_at: NOW - 200, ack_count: 0, ack_by: {} });
   api.get.mockReset();
-  api.get.mockResolvedValue({ messages: [olderAck2Row], has_more: false });
+  api.get.mockResolvedValueOnce({ messages: [mutOld0], has_more: false });
   $('#msgLoadMoreBtn').click();
-  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Ack2 older row'));
-  $('[data-open-thread="ak2-old"]').click();
-  await vi.waitFor(() => {
-    const btn = $$('#msgThread .msgb-act-btn').find((el) => el.textContent?.trim() === 'Ack');
-    expect(btn).toBeTruthy();
-  });
-  api.post.mockReset();
-  api.post.mockResolvedValueOnce({ acked: ['ak2-old'] });
+  await vi.waitFor(() => expect($('[data-thread-card="mut-old"]')?.textContent).toContain('0 acks'));
+  // Another agent acknowledges mut-old; next poll must refresh it to 1 ack even on all-time/include_expired.
+  const mutOld1 = message('mut-old', { subject: 'Mut older row', created_at: NOW - 200, ack_count: 1, ack_by: { 'peer-agent': NOW - 5 } });
   api.get.mockReset();
-  // Simulate row missing from the first 200 discover_repos rows (returns empty).
-  api.get.mockResolvedValueOnce({ messages: [], has_more: false });
-  const ack2Btn = $$('#msgThread .msgb-act-btn').find((el) => el.textContent?.trim() === 'Ack')!;
-  ack2Btn.click();
-  await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith('/api/messages/ack', expect.objectContaining({ message_id: 'ak2-old' })));
-  await vi.waitFor(() => expect($('#msgFeed').textContent).not.toContain('Ack2 older row'));
-  expect($('#msgFeed').textContent).toContain('Ack2 head');
+  api.get.mockResolvedValueOnce({ messages: [mutOld1], has_more: false });
+  await page.refresh(at({ overview: undefined, repo: '', window: 'all', search: '' }));
+  await vi.waitFor(() => expect($('[data-thread-card="mut-old"]')?.textContent).toContain('1 ack'));
+
+  // 24. Canonical repo 'team/İstanbul' with alias 'legacy/a' sends original server spelling in repo=.
+  page.unmount();
+  const ovIst = {
+    repos_list: [
+      { name: 'team/İstanbul', github_repo: 'team/İstanbul', aliases: ['legacy/a'], lookup_keys: ['team/İstanbul', 'legacy/a'] },
+    ],
+  };
+  at({ overview: ovIst, repo: '', window: 'all', search: '' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue(answer([
+    message('ist-1', { repo: 'legacy/a', subject: 'Alias for Istanbul', created_at: NOW - 10 }),
+  ]));
+  await page.refresh(at({ overview: ovIst, repo: '', window: 'all', search: '' }));
+  await tick();
+  api.batch.mockClear();
+  const istBtn = $$('[data-channel]').find((b) => (b.textContent || '').includes('İstanbul'))!;
+  expect(istBtn).toBeTruthy();
+  istBtn.click();
+  await tick();
+  const istURL = new URL((api.batch.mock.calls.at(-1)![0] as Array<{ id: string; path: string }>).find((x) => x.id === 'messages')!.path, 'http://localhost');
+  expect(istURL.searchParams.get('repo')).toBe('team/İstanbul');
 });
