@@ -7832,7 +7832,7 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 		}
 		// Directly verify BaseRef backfill from base.ref in the same GitHub PR JSON.
 		probe := PRCandidate{Repo: "tree-db/demo", PRNumber: 9971, fromPersistedQueue: true}
-		mgr.rehydratePersistedPRMetadata(ctx, "tree-db/demo", &probe)
+		mgr.rehydratePersistedPRMetadata(ctx, "tree-db/demo", &probe, false)
 		if probe.BaseRef != "main" {
 			t.Fatalf("rehydratePersistedPRMetadata BaseRef = %q, want main", probe.BaseRef)
 		}
@@ -10312,5 +10312,413 @@ func TestManager_QueueRehydratesBaseRefBeforeTryClaim(t *testing.T) {
 	}
 	if got, _ := gotBaseRefInClaim.Load().(string); got != "release/v2" {
 		t.Fatalf("ReviewRecord.BaseRef persisted at TryClaim = %q, want %q", got, "release/v2")
+	}
+}
+
+func TestManager_QueueControlBucketCapAndFlushRollback(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10025, 10026, 10027)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:          true,
+			Mode:             config.AutoReviewModeShadow,
+			Allowlist:        []string{"tree-db/*"},
+			LowPriorityRepos: []string{"tree-db/low"},
+			MaxConcurrency:   1,
+		},
+		QueueSize:       1,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster:          nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+
+	cNorm := fx.Cands[0]
+	cNorm.Repo = "tree-db/demo"
+	idNorm := ReviewRecordID(cNorm.Repo, cNorm.PRNumber, cNorm.HeadSHA)
+	if res, _ := mgr.TrySubmitWithSource(cNorm, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(cNorm) = %q", res)
+	}
+	cLow := fx.Cands[1]
+	cLow.Repo = "tree-db/low"
+	idLow := ReviewRecordID(cLow.Repo, cLow.PRNumber, cLow.HeadSHA)
+	if res, _ := mgr.TrySubmitWithSource(cLow, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(cLow) = %q", res)
+	}
+
+	// 1. KVAit: Crossing into a full destination bucket returns ErrQueueFull; intra-bucket high <-> normal succeeds.
+	if _, err := mgr.SetQueuePriority(idNorm, ReviewPriorityLow); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("SetQueuePriority(normal->low when low full) err = %v, want ErrQueueFull", err)
+	}
+	if _, err := mgr.SetQueuePriority(idLow, ReviewPriorityHigh); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("SetQueuePriority(low->high when non-low full) err = %v, want ErrQueueFull", err)
+	}
+	if entry, err := mgr.SetQueuePriority(idNorm, ReviewPriorityHigh); err != nil || entry.Priority != ReviewPriorityHigh {
+		t.Fatalf("SetQueuePriority(normal->high intra-bucket) = (%+v, %v), want high", entry, err)
+	}
+
+	// 2. KVAiv: Failed flush in MoveToTop, SetQueuePriority, and CancelQueued restores prevItem so a later flush
+	// never ghost-publishes the rejected mutation or ghost-deletes the canceled row.
+	var failFirst atomic.Bool
+	origSync := st.syncDurable
+	st.syncDurable = func() error {
+		if failFirst.Swap(false) {
+			return errors.New("injected control flush failure")
+		}
+		if origSync != nil {
+			return origSync()
+		}
+		return nil
+	}
+	triggerUnrelatedFlush := func() {
+		if err := mgr.SetQueuePaused(true); err != nil {
+			t.Fatalf("unrelated flush SetQueuePaused(true): %v", err)
+		}
+	}
+
+	// Failed MoveToTop must not ghost-pin idNorm on later flush.
+	failFirst.Store(true)
+	if _, err := mgr.MoveToTop(idNorm); err == nil {
+		t.Fatal("expected MoveToTop to fail on injected flush error")
+	}
+	triggerUnrelatedFlush()
+	if cur, found, err := st.GetQueueItem(idNorm); err != nil || !found || cur.PinnedTop {
+		t.Fatalf("failed MoveToTop ghost-published PinnedTop: found=%v item=%+v err=%v", found, cur, err)
+	}
+
+	// Failed SetQueuePriority (high -> normal) must not ghost-downgrade idNorm on later flush.
+	failFirst.Store(true)
+	if _, err := mgr.SetQueuePriority(idNorm, ReviewPriorityNormal); err == nil {
+		t.Fatal("expected SetQueuePriority to fail on injected flush error")
+	}
+	triggerUnrelatedFlush()
+	if cur, found, err := st.GetQueueItem(idNorm); err != nil || !found || cur.Priority != ReviewPriorityHigh {
+		t.Fatalf("failed SetQueuePriority ghost-published priority: found=%v item=%+v err=%v", found, cur, err)
+	}
+
+	// Failed CancelQueued must not ghost-delete idNorm on later flush.
+	failFirst.Store(true)
+	if err := mgr.CancelQueued(idNorm); err == nil {
+		t.Fatal("expected CancelQueued to fail on injected flush error")
+	}
+	triggerUnrelatedFlush()
+	if cur, found, err := st.GetQueueItem(idNorm); err != nil || !found || cur.Priority != ReviewPriorityHigh {
+		t.Fatalf("failed CancelQueued ghost-deleted item: found=%v item=%+v err=%v", found, cur, err)
+	}
+	st.syncDurable = origSync
+}
+
+func TestManager_QueueBaseRefRoundtripAndOfflineDraftRecheck(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10028, 10029)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// 1. KVAi0: BaseRef persists on QueueItem and hydrates across restart without HTTP.
+	mgr1, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster:          nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(1): %v", err)
+	}
+	if err := mgr1.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+	c1 := fx.Cands[0]
+	c1.Repo = "tree-db/demo"
+	c1.BaseRef = "release/v3"
+	id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+	if res, _ := mgr1.TrySubmitWithSource(c1, "", "webhook"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(c1) = %q", res)
+	}
+	if stored, found, err := st.GetQueueItem(id1); err != nil || !found || stored.BaseRef != "release/v3" {
+		t.Fatalf("QueueItem.BaseRef not persisted: found=%v item=%+v err=%v", found, stored, err)
+	}
+	mgr1.Close()
+
+	var seenBaseRef atomic.Value
+	done1 := make(chan struct{})
+	if err := st.SetQueuePaused(false); err != nil {
+		t.Fatalf("st.SetQueuePaused(false): %v", err)
+	}
+	mgr2, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			defer close(done1)
+			if rec, ok, gErr := st.Get(id1); gErr == nil && ok {
+				seenBaseRef.Store(rec.BaseRef)
+			}
+			return ReviewOutput{Summary: "ok"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(2): %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	mgr2.Start(ctx2)
+	select {
+	case <-done1:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for restarted review with persisted BaseRef")
+	}
+	dl1 := time.Now().Add(5 * time.Second)
+	for {
+		rec, ok, gErr := st.Get(id1)
+		_, qFound, qErr := st.GetQueueItem(id1)
+		if gErr == nil && ok && rec.Status == StatusShadow && qErr == nil && !qFound {
+			break
+		}
+		if time.Now().After(dl1) {
+			t.Fatalf("timed out waiting for id1 completion and queue cleanup: ok=%v status=%q qFound=%v", ok, rec.Status, qFound)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel2()
+	mgr2.Close()
+	if got, _ := seenBaseRef.Load().(string); got != "release/v3" {
+		t.Fatalf("restarted ReviewRecord.BaseRef = %q, want release/v3", got)
+	}
+
+	// 2. KVAix: Restored non-forced candidate whose PR became draft while offline is rechecked, skipped, and deleted.
+	var draftFetches atomic.Int32
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		draftFetches.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"draft":true,"body":"converted to draft","base":{"ref":"main"}}`)
+	}))
+	defer ghSrv.Close()
+
+	c2 := fx.Cands[1]
+	c2.Repo = "tree-db/demo"
+	c2.BaseRef = "main"
+	id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: id2, Repo: c2.Repo, PRNumber: c2.PRNumber, HeadSHA: c2.HeadSHA, BaseSHA: c2.BaseSHA,
+		BaseRef: "main", IsDraft: false, Priority: ReviewPriorityNormal, EnqueueSeq: 10, EnqueuedAt: time.Now().UTC().Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(c2): %v", err)
+	}
+	var runnerRan atomic.Bool
+	mgr3, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		GitHubAPIBase:   ghSrv.URL,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			runnerRan.Store(true)
+			return ReviewOutput{Summary: "should not run"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(3): %v", err)
+	}
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	defer cancel3()
+	mgr3.Start(ctx3)
+	defer mgr3.Close()
+
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		_, found, err := st.GetQueueItem(id2)
+		if err == nil && !found {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("timed out waiting for offline-draft skip to delete QueueItem %s", id2)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if draftFetches.Load() != 1 {
+		t.Fatalf("expected exactly 1 GitHub metadata fetch for draft recheck, got %d", draftFetches.Load())
+	}
+	if runnerRan.Load() {
+		t.Fatal("runner executed for PR that converted to draft while offline")
+	}
+	if _, found, err := st.Get(id2); err != nil || found {
+		t.Fatalf("offline-draft skip should be non-persistent (no ReviewRecord claimed): found=%v err=%v", found, err)
+	}
+}
+
+func TestManager_QueueForcedReviewPreflightAndTryClaimContentionRetry(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10030, 10031)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// 1. Forced review of terminal StatusFailed survives transient GitHub 502 on HasPostedReview and completes on retry.
+	c1 := fx.Cands[0]
+	c1.Repo = "tree-db/demo"
+	id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+	claim1, err := st.TryClaim(c1.Repo, c1.PRNumber, c1.HeadSHA, ClaimOptions{BaseSHA: c1.BaseSHA, Mode: config.AutoReviewModeComment})
+	if err != nil || !claim1.Claimed {
+		t.Fatalf("TryClaim(c1): claimed=%v err=%v", claim1.Claimed, err)
+	}
+	if _, err := st.MarkResult(id1, ResultUpdate{
+		ExpectedClaimToken: claim1.Record.ClaimToken,
+		Status:             StatusFailed,
+		Mode:               config.AutoReviewModeComment,
+		Error:              "exhausted prior failure",
+		RetryCount:         maxInfraRetries,
+		RetryAfter:         0,
+	}); err != nil {
+		t.Fatalf("MarkResult(c1): %v", err)
+	}
+
+	var preflightCalls atomic.Int32
+	done1 := make(chan struct{})
+	var done1Once sync.Once
+	mgr1, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeComment,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			done1Once.Do(func() { close(done1) })
+			return ReviewOutput{Summary: "forced retry succeeded"}, nil
+		}),
+		Poster: preflightErrPoster{
+			hasPostedFn: func(context.Context, string, int, string) (bool, error) {
+				if preflightCalls.Add(1) == 1 {
+					return false, &GitHubAPIError{StatusCode: http.StatusBadGateway, Message: "502 bad gateway"}
+				}
+				return false, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(1): %v", err)
+	}
+	mgr1.retryBackoffFn = func(int, error) time.Duration { return 50 * time.Millisecond }
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	mgr1.Start(ctx1)
+
+	forced1 := c1
+	forced1.Force = true
+	forced1.ForceRetryFailed = true
+	if res, _ := mgr1.TrySubmitWithSource(forced1, "", "manual"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(forced1) = %q", res)
+	}
+	select {
+	case <-done1:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for forced review to retry after transient 502 preflight error")
+	}
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		rec, ok, gErr := st.Get(id1)
+		if gErr == nil && ok && rec.Status == StatusCompleted {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("forced review did not reach StatusCompleted after preflight retry: ok=%v rec=%+v err=%v", ok, rec, gErr)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel1()
+	mgr1.Close()
+	if preflightCalls.Load() < 2 {
+		t.Fatalf("expected >= 2 preflight attempts, got %d", preflightCalls.Load())
+	}
+
+	// 2. Recoverable TryClaim storage contention error re-arms pre-claim retry and completes on next attempt.
+	c2 := fx.Cands[1]
+	c2.Repo = "tree-db/demo"
+	id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+	var (
+		failClaimOnce      atomic.Bool
+		claimFlushFailures atomic.Int32
+	)
+	failClaimOnce.Store(true)
+	origSync := st.syncDurable
+	st.syncDurable = func() error {
+		if _, ok, gErr := st.Get(id2); gErr == nil && ok && failClaimOnce.Swap(false) {
+			claimFlushFailures.Add(1)
+			return errors.New("autoreview: store temporarily unavailable (busy)")
+		}
+		if origSync != nil {
+			return origSync()
+		}
+		return nil
+	}
+
+	done2 := make(chan struct{})
+	var done2Once sync.Once
+	mgr2, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			done2Once.Do(func() { close(done2) })
+			return ReviewOutput{Summary: "recovered after tryclaim contention"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(2): %v", err)
+	}
+	mgr2.retryBackoffFn = func(int, error) time.Duration { return 50 * time.Millisecond }
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	mgr2.Start(ctx2)
+	if res, _ := mgr2.TrySubmitWithSource(c2, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(c2) = %q", res)
+	}
+	select {
+	case <-done2:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for TryClaim contention retry completion")
+	}
+	cancel2()
+	mgr2.Close()
+	st.syncDurable = origSync
+	if claimFlushFailures.Load() != 1 {
+		t.Fatalf("expected 1 injected TryClaim contention failure, got %d", claimFlushFailures.Load())
 	}
 }

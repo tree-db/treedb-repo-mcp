@@ -37,6 +37,7 @@ type QueueItem struct {
 	PRNumber         int            `json:"pr_number"`
 	HeadSHA          string         `json:"head_sha"`
 	BaseSHA          string         `json:"base_sha,omitempty"`
+	BaseRef          string         `json:"base_ref,omitempty"`
 	PRTitle          string         `json:"pr_title,omitempty"`
 	PRAuthor         string         `json:"pr_author,omitempty"`
 	PRURL            string         `json:"pr_url,omitempty"`
@@ -154,6 +155,7 @@ func validateAndNormalizeQueueItem(item QueueItem, nowUnix int64) (QueueItem, er
 		return QueueItem{}, err
 	}
 	item.Priority = prio
+	item.BaseRef = strings.TrimSpace(item.BaseRef)
 	item.PRTitle = strings.TrimSpace(item.PRTitle)
 	item.PRAuthor = strings.TrimSpace(item.PRAuthor)
 	item.PRURL = strings.TrimSpace(item.PRURL)
@@ -856,6 +858,8 @@ func decodeQueueItemJSON(data []byte, out *QueueItem) error {
 			out.HeadSHA, err = jsoncodec.String(val, dt, &scratch)
 		case "base_sha":
 			out.BaseSHA, err = jsoncodec.String(val, dt, &scratch)
+		case "base_ref":
+			out.BaseRef, err = jsoncodec.String(val, dt, &scratch)
 		case "pr_title":
 			out.PRTitle, err = jsoncodec.String(val, dt, &scratch)
 		case "pr_author":

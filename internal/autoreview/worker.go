@@ -91,6 +91,10 @@ var ErrProviderQuotaPaused = errors.New("autoreview: paused by provider quota ci
 // that is already actively running on a worker.
 var ErrQueueItemRunning = errors.New("autoreview: review is already running")
 
+// ErrQueueFull indicates a queue priority change cannot cross into a
+// destination priority bucket that is already at capacity.
+var ErrQueueFull = errors.New("autoreview: destination priority queue is full")
+
 // ManagerStatusSnapshot reports live provider quota circuit-breaker status and
 // priority-queue telemetry for operator dashboards and /api/auto-reviews responses.
 type ManagerStatusSnapshot struct {
@@ -788,6 +792,7 @@ func buildQueueItemFromCandidate(
 		PRNumber:         cand.PRNumber,
 		HeadSHA:          strings.ToLower(strings.TrimSpace(cand.HeadSHA)),
 		BaseSHA:          strings.ToLower(strings.TrimSpace(cand.BaseSHA)),
+		BaseRef:          strings.TrimSpace(cand.BaseRef),
 		PRTitle:          strings.TrimSpace(cand.PRTitle),
 		PRAuthor:         strings.TrimSpace(cand.PRAuthor),
 		PRURL:            strings.TrimSpace(cand.PRURL),
@@ -1429,6 +1434,10 @@ func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
 	defer m.releaseMutatingQueueID(recID)
 	var newPinSeq uint64
 	if m.store != nil {
+		prevItem := qItem
+		if cur, ok, gErr := m.store.GetQueueItem(recID); gErr == nil && ok {
+			prevItem = cur
+		}
 		updated, err := m.store.PromoteQueueItemTop(recID)
 		if errors.Is(err, ErrQueueItemNotFound) && inQuotaDeferred {
 			seq, sErr := m.store.NextPinSeq()
@@ -1439,6 +1448,9 @@ func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
 			updated, err = m.store.UpsertQueueItem(qItem)
 		}
 		if err != nil {
+			if !errors.Is(err, ErrStoreClosed) && !errors.Is(err, ErrQueueItemNotFound) {
+				_, _ = m.store.UpsertQueueItem(prevItem)
+			}
 			return QueueEntrySnapshot{}, m.mapStoreNotFoundErr(recID, err)
 		}
 		newPinSeq = updated.PinSeq
@@ -1522,13 +1534,33 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 		return QueueEntrySnapshot{}, err
 	}
 	defer m.releaseMutatingQueueID(recID)
+	if (qItem.Priority == ReviewPriorityLow) != (normPrio == ReviewPriorityLow) {
+		m.mu.Lock()
+		var destFull bool
+		if normPrio == ReviewPriorityLow {
+			destFull = m.queuedLowCountLocked() >= m.queueCap
+		} else {
+			destFull = m.queuedNonLowCountLocked() >= m.queueCap
+		}
+		m.mu.Unlock()
+		if destFull {
+			return QueueEntrySnapshot{}, ErrQueueFull
+		}
+	}
 	if m.store != nil {
+		prevItem := qItem
+		if cur, ok, gErr := m.store.GetQueueItem(recID); gErr == nil && ok {
+			prevItem = cur
+		}
 		_, err := m.store.UpdateQueueItemPriority(recID, normPrio, true)
 		if errors.Is(err, ErrQueueItemNotFound) && inQuotaDeferred {
 			qItem.Priority, qItem.PriorityOverride = normPrio, true
 			_, err = m.store.UpsertQueueItem(qItem)
 		}
 		if err != nil {
+			if !errors.Is(err, ErrStoreClosed) && !errors.Is(err, ErrQueueItemNotFound) {
+				_, _ = m.store.UpsertQueueItem(prevItem)
+			}
 			return QueueEntrySnapshot{}, m.mapStoreNotFoundErr(recID, err)
 		}
 	}
@@ -1594,20 +1626,31 @@ func (m *Manager) CancelQueued(recID string) error {
 	m.queueOpMu.Lock()
 	defer m.queueOpMu.Unlock()
 
-	if _, _, err := m.precheckQueueMutation(recID); err != nil {
+	qItem, _, err := m.precheckQueueMutation(recID)
+	if err != nil {
 		return err
 	}
 	defer m.releaseMutatingQueueID(recID)
 	if m.store != nil {
+		prevItem := qItem
+		if cur, ok, gErr := m.store.GetQueueItem(recID); gErr == nil && ok {
+			prevItem = cur
+		}
 		existing, ok, gErr := m.store.Get(recID)
 		if gErr != nil {
 			return gErr
 		}
 		if _, err := m.store.DeleteQueueItem(recID); err != nil {
+			if !errors.Is(err, ErrStoreClosed) {
+				_, _ = m.store.UpsertQueueItem(prevItem)
+			}
 			return err
 		}
 		if ok && existing.Status == StatusFailed && !existing.StaleReclaimed && existing.RetryAfter > 0 {
 			if _, _, aErr := advanceDuePreClaimRetry(m.store, existing, existing.Mode, existing.RetryCount, 0, existing.Error); aErr != nil {
+				if !errors.Is(aErr, ErrStoreClosed) {
+					_, _ = m.store.UpsertQueueItem(prevItem)
+				}
 				return aErr
 			}
 		}
@@ -2684,6 +2727,7 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) []QueueItem {
 			Repo:               normRepo,
 			PRNumber:           item.PRNumber,
 			BaseSHA:            strings.ToLower(strings.TrimSpace(item.BaseSHA)),
+			BaseRef:            strings.TrimSpace(item.BaseRef),
 			HeadSHA:            strings.ToLower(strings.TrimSpace(item.HeadSHA)),
 			PRTitle:            strings.TrimSpace(item.PRTitle),
 			PRAuthor:           strings.TrimSpace(item.PRAuthor),
@@ -2742,6 +2786,7 @@ func (m *Manager) armHydratedDeferredRetries(items []QueueItem) {
 			Repo:               normRepo,
 			PRNumber:           item.PRNumber,
 			BaseSHA:            strings.ToLower(strings.TrimSpace(item.BaseSHA)),
+			BaseRef:            strings.TrimSpace(item.BaseRef),
 			HeadSHA:            strings.ToLower(strings.TrimSpace(item.HeadSHA)),
 			PRTitle:            strings.TrimSpace(item.PRTitle),
 			PRAuthor:           strings.TrimSpace(item.PRAuthor),
@@ -2901,8 +2946,8 @@ func (m *Manager) disarmPersistedForceRetryBeforeResult(recID string, expectedEn
 	}
 }
 
-func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo string, cand *PRCandidate) {
-	if m == nil || cand == nil || (strings.TrimSpace(cand.PRBody) != "" && strings.TrimSpace(cand.BaseRef) != "") {
+func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo string, cand *PRCandidate, forceFetch bool) {
+	if m == nil || cand == nil || (!forceFetch && strings.TrimSpace(cand.PRBody) != "" && strings.TrimSpace(cand.BaseRef) != "") {
 		return
 	}
 	var token string
@@ -3011,6 +3056,11 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 	if val, dt, _, gErr := jsonparser.Get(rawBody, "body"); gErr == nil && dt == jsonparser.String {
 		if parsed, pErr := jsonparser.ParseString(val); pErr == nil {
 			cand.PRBody = parsed
+		}
+	}
+	if val, dt, _, gErr := jsonparser.Get(rawBody, "draft"); gErr == nil && dt == jsonparser.Boolean {
+		if isDraft, pErr := jsonparser.ParseBoolean(val); pErr == nil {
+			cand.IsDraft = isDraft
 		}
 	}
 	if strings.TrimSpace(cand.PRTitle) == "" {
@@ -3484,6 +3534,9 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			if existingModeRaw := strings.ToLower(strings.TrimSpace(existingItem.Mode)); existingModeRaw != "" {
 				retryCand.Mode = existingModeRaw
 			}
+			if baseRef := strings.TrimSpace(existingItem.BaseRef); baseRef != "" {
+				retryCand.BaseRef = baseRef
+			}
 			if title := strings.TrimSpace(existingItem.PRTitle); title != "" {
 				retryCand.PRTitle = title
 			}
@@ -3514,6 +3567,11 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			if preservedMode := strings.ToLower(strings.TrimSpace(existingItem.Mode)); preservedMode != "" {
 				cand.Mode = preservedMode
 				effMode = preservedMode
+			}
+		}
+		if strings.TrimSpace(cand.BaseRef) == "" {
+			if preservedBaseRef := strings.TrimSpace(existingItem.BaseRef); preservedBaseRef != "" {
+				cand.BaseRef = preservedBaseRef
 			}
 		}
 		if existingItem.PinnedTop {
@@ -3782,6 +3840,16 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	}
 
 	// Non-persistent pre-claim skips (so a draft PR can still be reviewed once marked ready).
+	rehydratedMetadata := false
+	if !cand.Force && cand.fromPersistedQueue && arCfg.EffectiveSkipDrafts() &&
+		!(cand.IsBot && arCfg.EffectiveSkipBots()) &&
+		((len(arCfg.Allowlist) == 0 && len(arCfg.Denylist) == 0) || MatchAllowlist(normRepo, arCfg.Allowlist, arCfg.Denylist)) {
+		m.rehydratePersistedPRMetadata(ctx, normRepo, &cand, true)
+		rehydratedMetadata = true
+		if cErr := ctx.Err(); cErr != nil {
+			return ReviewRecord{}, false, cErr
+		}
+	}
 	if !cand.Force {
 		if cand.IsDraft && arCfg.EffectiveSkipDrafts() {
 			deleteQueueOnTerminal(recKey)
@@ -3983,13 +4051,13 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		return ReviewRecord{}, true, ErrProviderQuotaPaused
 	}
 
-	if !preAlreadyPosted {
+	if !preAlreadyPosted && !rehydratedMetadata {
 		if isDueRetryableExisting && strings.TrimSpace(cand.BaseRef) == "" && strings.TrimSpace(dueExisting.BaseRef) != "" {
 			cand.BaseRef = strings.TrimSpace(dueExisting.BaseRef)
 		}
 		if (cand.fromPersistedQueue && (strings.TrimSpace(cand.PRBody) == "" || strings.TrimSpace(cand.BaseRef) == "")) ||
 			(wctx.fromWorker && isDueRetryableExisting && strings.TrimSpace(cand.BaseRef) == "") {
-			m.rehydratePersistedPRMetadata(ctx, normRepo, &cand)
+			m.rehydratePersistedPRMetadata(ctx, normRepo, &cand, false)
 			if cErr := ctx.Err(); cErr != nil {
 				return ReviewRecord{}, false, cErr
 			}
@@ -4017,8 +4085,15 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	})
 	unlockClaim()
 	if err != nil {
-		if ctx.Err() == nil && IsRetryableInfraError(err) {
-			_, _ = m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, err)
+		if ctx.Err() == nil && !errors.Is(err, ErrStoreClosed) {
+			if isRetryableStoreError(err) {
+				rearmed, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, err)
+				if persistErr == nil && (isDueRetryableExisting || !rearmed) {
+					deleteQueueOnTerminal(recKey)
+				}
+			} else {
+				deleteQueueOnTerminal(recKey)
+			}
 		}
 		return ReviewRecord{}, false, err
 	}
@@ -4776,6 +4851,8 @@ func (m *Manager) persistPreClaimRetryProgress(cand PRCandidate, recKey string, 
 		item = buildQueueItemFromCandidate(cand, recKey, prio, false, false, 0, seq, "retry", nowUnix, nowUnix)
 	}
 	item.PreClaimRetries = cand.preClaimRetries
+	item.Force = item.Force || cand.Force
+	item.ForceRetryFailed = item.ForceRetryFailed || cand.ForceRetryFailed
 	item.IsPersistedRetry = true
 	item.DeferredUntil = deferredUntil
 	item.UpdatedAt = nowUnix
@@ -4784,6 +4861,22 @@ func (m *Manager) persistPreClaimRetryProgress(cand PRCandidate, recKey string, 
 		return 0, uErr
 	}
 	return persisted.EnqueueSeq, nil
+}
+
+func isRetryableStoreError(err error) bool {
+	if err == nil || errors.Is(err, ErrStoreClosed) {
+		return false
+	}
+	if IsRetryableInfraError(err) || isRetriableRootPublishErr(err) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "busy") ||
+		strings.Contains(msg, "locked") ||
+		strings.Contains(msg, "contention") ||
+		strings.Contains(msg, "conflict") ||
+		strings.Contains(msg, "try again") ||
+		strings.Contains(msg, "temporarily unavailable")
 }
 
 func (m *Manager) rearmPreClaimRetry(
@@ -4800,7 +4893,10 @@ func (m *Manager) rearmPreClaimRetry(
 	retryCand.Repo = normRepo
 	retryCand.BaseSHA = baseNorm
 	retryCand.HeadSHA = headNorm
-	retryCand.ForceRetryFailed = false
+	preserveForcedRetry := hasExistingRecord && !isDueRetryableExisting && cand.ForceRetryFailed
+	if !preserveForcedRetry {
+		retryCand.ForceRetryFailed = false
+	}
 
 	if isDueRetryableExisting {
 		retryCand.preClaimRetries = 0
@@ -4837,7 +4933,7 @@ func (m *Manager) rearmPreClaimRetry(
 		return false, uErr
 	}
 
-	if !hasExistingRecord && cand.preClaimRetries < maxInfraRetries {
+	if (!hasExistingRecord || preserveForcedRetry) && cand.preClaimRetries < maxInfraRetries {
 		m.mu.Lock()
 		started := m.started && !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil)
 		m.mu.Unlock()
@@ -5315,6 +5411,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 					Repo:               normRepo,
 					PRNumber:           item.PRNumber,
 					BaseSHA:            strings.ToLower(strings.TrimSpace(item.BaseSHA)),
+					BaseRef:            strings.TrimSpace(item.BaseRef),
 					HeadSHA:            strings.ToLower(strings.TrimSpace(item.HeadSHA)),
 					PRTitle:            strings.TrimSpace(item.PRTitle),
 					PRAuthor:           strings.TrimSpace(item.PRAuthor),
@@ -5487,7 +5584,8 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 		m.refillRetryTimersFromStore()
 		return
 	}
-	if found && allowUnclaimed && cur.Status == StatusRunning &&
+	if found && allowUnclaimed &&
+		(cur.Status == StatusRunning || (cand.ForceRetryFailed && (cur.Status == StatusFailed || cur.Status == StatusSkipped))) &&
 		strings.EqualFold(strings.TrimSpace(cur.HeadSHA), strings.TrimSpace(expectedHeadSHA)) {
 		displayMode := strings.ToLower(strings.TrimSpace(cand.Mode))
 		if displayMode == "" {
