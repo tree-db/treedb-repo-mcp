@@ -1487,7 +1487,7 @@ func TestDashboardOverviewAndMessagesIntermediateAliasSuffix(t *testing.T) {
 
 	// 2. Indexed /api/messages?repo=tree-db/widget must match the legacy "team/widget" record.
 	recMsg := httptest.NewRecorder()
-	h.ServeHTTP(recMsg, httptest.NewRequest(http.MethodGet, "/api/messages?repo=tree-db/widget&limit=10", nil))
+	h.ServeHTTP(recMsg, httptest.NewRequest(http.MethodGet, "/api/messages?repo=tree-db/widget&limit=10&include_total=true", nil))
 	if recMsg.Code != http.StatusOK {
 		t.Fatalf("/api/messages status=%d body=%s", recMsg.Code, recMsg.Body.String())
 	}
