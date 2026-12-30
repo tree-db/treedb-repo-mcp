@@ -298,6 +298,8 @@ func SeverityRank(sev string) int {
 }
 
 // FilterFindingsBySeverity returns findings at or above minSeverity (default "medium").
+// Unrecognized or empty severities fail closed by normalizing to "high" (blocking)
+// before comparing against minSeverity so the worker, rendered review, and marker agree.
 func FilterFindingsBySeverity(findings []ReviewFinding, minSeverity string) []ReviewFinding {
 	if len(findings) == 0 {
 		return nil
@@ -312,8 +314,12 @@ func FilterFindingsBySeverity(findings []ReviewFinding, minSeverity string) []Re
 	}
 	out := make([]ReviewFinding, 0, len(findings))
 	for _, f := range findings {
-		if SeverityRank(f.Severity) >= minRank {
-			f.Severity = normalizeFindingSeverity(f.Severity)
+		sev := normalizeFindingSeverity(f.Severity)
+		if SeverityRank(sev) == 0 {
+			sev = config.AutoReviewSeverityHigh
+		}
+		if SeverityRank(sev) >= minRank {
+			f.Severity = sev
 			out = append(out, f)
 		}
 	}

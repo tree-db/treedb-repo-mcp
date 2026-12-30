@@ -118,5 +118,30 @@ func TestFormatReviewMarkerWithFindingsSeverityBreakdown(t *testing.T) {
 		if blocking != 1 || counts.High != 1 {
 			t.Fatalf("expected unrecognized severity to fail closed as blocking high, got blocking=%d counts=%+v", blocking, counts)
 		}
+		// Verify the full FormatReviewComment path (through FilterFindingsBySeverity) retains
+		// unrecognized severities at default and low thresholds and marks them blocking high.
+		for _, minSev := range []string{"", "low", "medium"} {
+			body, inline, filtered := FormatReviewComment(PostRequest{
+				Repo:        "tree-db/treedb",
+				HeadSHA:     head,
+				MinSeverity: minSev,
+				Runner:      "pi",
+				Model:       "gpt-6.2-sol",
+				Findings: []ReviewFinding{
+					{Path: "x.go", Line: 12, Severity: "bogus", Title: "Unclassified bug", InDiffHunk: true},
+				},
+			})
+			if len(filtered) != 1 || len(inline) != 1 || filtered[0].Severity != "high" {
+				t.Fatalf("minSev=%q: expected 1 retained high finding, got filtered=%+v inline=%d", minSev, filtered, len(inline))
+			}
+			m := extractMarkerJSON(t, body)
+			if int(m["findings"].(float64)) != 1 || int(m["blocking_findings"].(float64)) != 1 {
+				t.Fatalf("minSev=%q: unexpected marker totals: %+v", minSev, m)
+			}
+			sc := m["severity_counts"].(map[string]any)
+			if int(sc["high"].(float64)) != 1 {
+				t.Fatalf("minSev=%q: expected high=1, got %+v", minSev, sc)
+			}
+		}
 	})
 }
