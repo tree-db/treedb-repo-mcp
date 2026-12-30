@@ -237,13 +237,26 @@ test('renders 3-pane board with channels, live agents, grouped threads, and safe
 });
 
 test('supports channel switching, DM scoping, sender filter, pin persistence, and density toggle', async () => {
-  await show(answer(
-    [
-      message('t1', { from_agent_id: 'owner', to_agent_id: '*', broadcast: true, repo: 'org/a', subject: 'Alpha post', created_at: NOW - 100 }),
-      message('t2', { from_agent_id: 'worker-b', to_agent_id: 'owner', repo: 'org/b', subject: 'Beta DM', created_at: NOW - 20 }),
-    ],
-    [agent('worker-b')],
-  ));
+  const rows = [
+    message('t1', { from_agent_id: 'owner', to_agent_id: '*', broadcast: true, repo: 'org/a', subject: 'Alpha post', created_at: NOW - 100 }),
+    message('t2', { from_agent_id: 'worker-b', to_agent_id: 'owner', repo: 'org/b', subject: 'Beta DM', created_at: NOW - 20 }),
+  ];
+  api.batch.mockImplementation(async (reqs: Array<{ id: string; path: string }>) => {
+    const msgPath = reqs.find((r) => r.id === 'messages')?.path || '/api/messages';
+    const u = new URL(msgPath, 'http://localhost');
+    const part = (u.searchParams.get('participant') || '').toLowerCase();
+    const snd = (u.searchParams.get('sender') || '').toLowerCase();
+    const bcast = u.searchParams.get('broadcast') === 'true';
+    const filtered = rows.filter((m: any) => {
+      if (part && m.from_agent_id.toLowerCase() !== part && m.to_agent_id.toLowerCase() !== part) return false;
+      if (snd && m.from_agent_id.toLowerCase() !== snd) return false;
+      if (bcast && !m.broadcast && m.to_agent_id !== '*') return false;
+      return true;
+    });
+    return answer(filtered, [agent('worker-b')]);
+  });
+  await page.refresh(at({}));
+  await tick();
 
   // Switch to #broadcasts
   $('[data-channel="#broadcasts"]').click();
@@ -3385,4 +3398,73 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
   await tick();
   expect($('#msgFeed').textContent).toContain('Newly loaded older');
   expect($('#msgFeed').textContent).toContain('transient refresh failure');
+
+  // 12. Background same-path poll skips include_total=true; explicit Refresh recounts and drops retained pages.
+  page.unmount();
+  at({ overview: undefined, repo: '', window: 'all', search: 'poll-check' });
+  page.mount(t.frame);
+  api.batch.mockClear();
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('pc-0', { subject: 'poll-check 0', created_at: NOW - 10 })],
+          total: 5,
+          has_more: true,
+          next_before_created_at: NOW - 10,
+          next_before_id: 'pc-0',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  await page.refresh(at({ overview: undefined, repo: '', window: 'all', search: 'poll-check' }));
+  await tick();
+  const initialURL = new URL((api.batch.mock.calls.at(-1)![0] as Array<{ id: string; path: string }>).find((x) => x.id === 'messages')!.path, 'http://localhost');
+  expect(initialURL.searchParams.get('include_total')).toBe('true');
+  // Quiet background refresh omits recount (include_total=false).
+  await page.refresh(at({ overview: undefined, repo: '', window: 'all', search: 'poll-check' }));
+  await tick();
+  const pollURL = new URL((api.batch.mock.calls.at(-1)![0] as Array<{ id: string; path: string }>).find((x) => x.id === 'messages')!.path, 'http://localhost');
+  expect(pollURL.searchParams.get('include_total')).toBe('false');
+  expect($('#msgFeedCount').textContent).toBe('Showing 1 of 5 messages');
+  // Load older, then trigger HTTP 500 -> no-total fallback overlapping retained pages: must drop exact-total label.
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [message('pc-1', { subject: 'poll-check 1', created_at: NOW - 20 })],
+    has_more: true,
+    next_before_created_at: NOW - 20,
+    next_before_id: 'pc-1',
+  });
+  $('#msgLoadMoreBtn').click();
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('poll-check 1'));
+  api.batch.mockResolvedValue({
+    results: {
+      messages: { status: 500, body: { error: 'strict scan failed' } },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [message('pc-0', { subject: 'poll-check 0', created_at: NOW - 10 })],
+    has_more: true,
+    next_before_created_at: NOW - 10,
+    next_before_id: 'pc-0',
+  });
+  $('#msgRefreshBtn').click();
+  await vi.waitFor(() => expect($('#msgFeedCount').textContent).toBe('Showing 1+ messages'));
+
+  // 13. Server Unicode sender match ('İstanbul') stays visible once current feed loaded.
+  page.unmount();
+  at({ overview: undefined, repo: '', window: 'all', search: '' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue(answer([
+    message('us-1', { from_agent_id: 'İstanbul', subject: 'Unicode sender', created_at: NOW - 10 }),
+  ]));
+  await page.refresh(at({ overview: undefined, repo: '', window: 'all', search: '' }));
+  await tick();
+  $('[data-thread-card="us-1"] [data-filter-sender="İstanbul"]').click();
+  await tick();
+  expect($('#msgFeed').textContent).toContain('Unicode sender');
 });

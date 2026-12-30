@@ -145,6 +145,7 @@ let pendingOpenThread: string | null = null;
 let olderPages: OlderPagesState | null = null;
 let loadMoreState: LoadMoreState | null = null;
 let nextFeedGen = 1;
+let forceRecountNext = false;
 let knownRepoCache: { scopeRepo: string; repos: string[] } = { scopeRepo: '', repos: [] };
 
 function recordKnownRepos(scopeRepo: string, msgs: readonly BoardMessage[], replaceList: boolean) {
@@ -213,10 +214,15 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
     loadMoreState.controller.abort();
     loadMoreState = null;
   }
+  const prevShown = still(loading.shown, frame);
+  const needTotal = !unfiltered && (forceRecountNext || prevShown.path !== path || prevShown.messages === null);
+  forceRecountNext = false;
+  const reqPath = buildMessagesPath(frame, snapshotFilters, { includeTotal: needTotal });
+  let usedNoTotalFallback = false;
   try {
     const { results } = await frame.api.batch(
       [
-        { id: 'messages', path },
+        { id: 'messages', path: reqPath },
         { id: 'agents', path: buildAgentsPath(frame) },
       ],
       { signal },
@@ -230,7 +236,7 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
     const nextAgents = isSubOK(people) ? people.body?.agents || [] : liveAtResult.agents;
     let pageBody = found?.body;
     if (!read) {
-      const canFallback = !unfiltered && Number(found?.status || 0) >= 500 && !signal?.aborted;
+      const canFallback = needTotal && Number(found?.status || 0) >= 500 && !signal?.aborted;
       if (canFallback) {
         try {
           const fallbackPath = buildMessagesPath(frame, snapshotFilters, { includeTotal: false });
@@ -239,6 +245,7 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
             return { ...still(loading.shown, frame), error: '' };
           }
           pageBody = fallbackBody;
+          usedNoTotalFallback = true;
         } catch (fallbackErr) {
           const liveOnFail = still(loading.shown, frame);
           return {
@@ -258,8 +265,12 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
     const nowMs = Date.now();
     const page0 = parseMessagesPage(pageBody, 0);
     let messages = page0.messages;
-    let total = page0.hasExplicitTotal ? Math.max(page0.total, messages.length) : messages.length;
-    let hasExplicitTotal = page0.hasExplicitTotal;
+    let hasExplicitTotal = usedNoTotalFallback
+      ? false
+      : (needTotal ? page0.hasExplicitTotal : (page0.hasExplicitTotal || liveAtResult.hasExplicitTotal));
+    let total = hasExplicitTotal
+      ? Math.max(page0.hasExplicitTotal ? page0.total : liveAtResult.total, messages.length)
+      : messages.length;
     let hasMore = page0.hasMore;
     let nextOffset = page0.nextOffset;
     let nextBeforeCreatedAt = page0.nextBeforeCreatedAt;
@@ -280,12 +291,11 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
           nextOffset = agedOut ? messages.length : retained.nextOffset;
           nextBeforeCreatedAt = retained.nextBeforeCreatedAt;
           nextBeforeId = retained.nextBeforeId;
-          hasMore = page0.hasExplicitTotal
-            ? (nextOffset < page0.total && retained.hasMore)
+          hasMore = hasExplicitTotal
+            ? (nextOffset < total && retained.hasMore)
             : retained.hasMore;
         }
-        hasExplicitTotal = page0.hasExplicitTotal || retained.hasExplicitTotal;
-        total = hasExplicitTotal ? Math.max(page0.total, messages.length) : messages.length;
+        total = hasExplicitTotal ? Math.max(total, messages.length) : messages.length;
         olderPages = { path, messages, total, hasExplicitTotal, hasMore, nextOffset, nextBeforeCreatedAt, nextBeforeId };
       } else {
         olderPages = null;
@@ -2086,13 +2096,13 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
     });
   }, [hasOverview, mountedRepos, canonicalRepos, threadsByRepoAndKey, activeThread, activeLock, pendingUnscopedLock, resolvingLegacyPinKey, fetchThreadScope, effectiveThreadScope, resolvedThreadScope, repoScopeKey, resolveRepo]);
 
-  // Trust the server's Unicode search matching once the current feed has loaded
-  // (Go and JS lowercase rules differ, e.g. 'istanbul' vs 'İstanbul'); apply the
-  // local text matcher only to stale rows shown while a new search is pending.
+  // Trust the server's Unicode matching for query, sender, and participant once the
+  // current feed has loaded (Go and JS lowercase rules differ, e.g. 'istanbul' vs 'İstanbul');
+  // apply local text/sender/participant matching only to stale rows while a request is pending.
   const visibleThreads = useMemo(() => filterThreads(allThreads, {
-    channel: activeChannel,
-    dmAgent,
-    sender: senderFilter,
+    channel: isCurrentFeed && dmAgent ? '#all' : activeChannel,
+    dmAgent: isCurrentFeed ? '' : dmAgent,
+    sender: isCurrentFeed ? '' : senderFilter,
     priority: filters.priority,
     query: isCurrentFeed ? '' : activeSearch,
   }, resolveRepo), [allThreads, activeChannel, dmAgent, senderFilter, filters.priority, isCurrentFeed, activeSearch, resolveRepo]);
@@ -2450,6 +2460,22 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
     if (!ackedList.includes(m.id)) {
       ui.emitToast(`Could not acknowledge ${m.id} (missing or session-pinned).`, 'warn');
       return;
+    }
+    // Update cached older page row so acknowledgement counts stay fresh across background polls.
+    if (olderPages) {
+      let patched = false;
+      const updatedMsgs = olderPages.messages.map((row) => {
+        if (row.id !== m.id) return row;
+        const prevBy = row.ack_by && typeof row.ack_by === 'object' ? row.ack_by : {};
+        if (Object.hasOwn(prevBy, agent)) return row;
+        patched = true;
+        return {
+          ...row,
+          ack_count: Number(row.ack_count || 0) + 1,
+          ack_by: { ...prevBy, [agent]: Math.floor(Date.now() / 1000) },
+        };
+      });
+      if (patched) olderPages = { ...olderPages, messages: updatedMsgs };
     }
     ui.emitToast(`Acknowledged message as ${agent}`, 'ok');
     refreshActiveThread();
@@ -2923,6 +2949,8 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
                 className="btn btn-sm btn-ghost"
                 id="msgRefreshBtn"
                 onClick={() => {
+                  olderPages = null;
+                  forceRecountNext = true;
                   refreshActiveThread();
                   again();
                 }}
@@ -3282,6 +3310,7 @@ export default {
     olderPages = null;
     loadMoreState?.controller.abort();
     loadMoreState = null;
+    forceRecountNext = false;
     knownRepoCache = { scopeRepo: '', repos: [] };
     lastLink = { to: '', thread: '', agent: '' };
     lastRepoScope = (frame.state.repo || '').trim();
