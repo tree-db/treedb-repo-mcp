@@ -83,69 +83,75 @@ type ReviewFinding struct {
 // ReviewRecord is one idempotent PR auto-review execution record persisted in
 // control.db's auto_reviews collection.
 type ReviewRecord struct {
-	ID              string          `json:"id"`
-	Repo            string          `json:"repo"`
-	PRNumber        int             `json:"pr_number"`
-	HeadSHA         string          `json:"head_sha"`
-	BaseSHA         string          `json:"base_sha,omitempty"`
-	BaseRef         string          `json:"base_ref,omitempty"`
-	PRTitle         string          `json:"pr_title,omitempty"`
-	PRAuthor        string          `json:"pr_author,omitempty"`
-	PRURL           string          `json:"pr_url,omitempty"`
-	Mode            string          `json:"mode,omitempty"`
-	Status          string          `json:"status"`
-	ClaimToken      string          `json:"claim_token,omitempty"`
-	Runner          string          `json:"runner,omitempty"`
-	Provider        string          `json:"provider,omitempty"`
-	Model           string          `json:"model,omitempty"`
-	Effort          string          `json:"effort,omitempty"`
-	FollowupRounds  int             `json:"followup_rounds,omitempty"`
-	Turns           int             `json:"turns,omitempty"`
-	ToolCalls       int             `json:"tool_calls,omitempty"`
-	FindingsCount   int             `json:"findings_count,omitempty"`
-	InlineCount     int             `json:"inline_count,omitempty"`
-	RemovedCount    int             `json:"removed_count,omitempty"`
-	Findings        []ReviewFinding `json:"findings,omitempty"`
-	Summary         string          `json:"summary,omitempty"`
-	ReportMarkdown  string          `json:"report_markdown,omitempty"`
-	PostedURL       string          `json:"posted_url,omitempty"`
-	GitHubReviewID  int64           `json:"github_review_id,omitempty"`
-	GitHubCommentID int64           `json:"github_comment_id,omitempty"`
-	InputTokens     int64           `json:"input_tokens,omitempty"`
-	OutputTokens    int64           `json:"output_tokens,omitempty"`
-	CacheReadTokens int64           `json:"cache_read_tokens,omitempty"`
-	ReasoningTokens int64           `json:"reasoning_tokens,omitempty"`
-	DurationMs      int64           `json:"duration_ms,omitempty"`
-	TraceID         string          `json:"trace_id,omitempty"`
-	Error           string          `json:"error,omitempty"`
-	StaleReclaimed  bool            `json:"stale_reclaimed,omitempty"`
-	RetryCount      int             `json:"retry_count,omitempty"`
-	RetryAfter      int64           `json:"retry_after,omitempty"`
-	CreatedAt       int64           `json:"created_at"`
-	CreatedAtISO    string          `json:"created_at_iso"`
-	UpdatedAt       int64           `json:"updated_at"`
-	UpdatedAtISO    string          `json:"updated_at_iso"`
-	CompletedAt     int64           `json:"completed_at,omitempty"`
-	CompletedAtISO  string          `json:"completed_at_iso,omitempty"`
+	ID                    string          `json:"id"`
+	Repo                  string          `json:"repo"`
+	PRNumber              int             `json:"pr_number"`
+	HeadSHA               string          `json:"head_sha"`
+	BaseSHA               string          `json:"base_sha,omitempty"`
+	BaseRef               string          `json:"base_ref,omitempty"`
+	PRTitle               string          `json:"pr_title,omitempty"`
+	PRAuthor              string          `json:"pr_author,omitempty"`
+	PRURL                 string          `json:"pr_url,omitempty"`
+	Mode                  string          `json:"mode,omitempty"`
+	Status                string          `json:"status"`
+	ClaimToken            string          `json:"claim_token,omitempty"`
+	Runner                string          `json:"runner,omitempty"`
+	Provider              string          `json:"provider,omitempty"`
+	Model                 string          `json:"model,omitempty"`
+	Effort                string          `json:"effort,omitempty"`
+	FollowupRounds        int             `json:"followup_rounds,omitempty"`
+	Turns                 int             `json:"turns,omitempty"`
+	ToolCalls             int             `json:"tool_calls,omitempty"`
+	FindingsCount         int             `json:"findings_count,omitempty"`
+	InlineCount           int             `json:"inline_count,omitempty"`
+	RemovedCount          int             `json:"removed_count,omitempty"`
+	Findings              []ReviewFinding `json:"findings,omitempty"`
+	Summary               string          `json:"summary,omitempty"`
+	ReportMarkdown        string          `json:"report_markdown,omitempty"`
+	PostedURL             string          `json:"posted_url,omitempty"`
+	GitHubReviewID        int64           `json:"github_review_id,omitempty"`
+	GitHubCommentID       int64           `json:"github_comment_id,omitempty"`
+	InputTokens           int64           `json:"input_tokens,omitempty"`
+	OutputTokens          int64           `json:"output_tokens,omitempty"`
+	CacheReadTokens       int64           `json:"cache_read_tokens,omitempty"`
+	ReasoningTokens       int64           `json:"reasoning_tokens,omitempty"`
+	DurationMs            int64           `json:"duration_ms,omitempty"`
+	TraceID               string          `json:"trace_id,omitempty"`
+	Error                 string          `json:"error,omitempty"`
+	StaleReclaimed        bool            `json:"stale_reclaimed,omitempty"`
+	RetryCount              int             `json:"retry_count,omitempty"`
+	RetryAfter              int64           `json:"retry_after,omitempty"`
+	MetadataFailureStreak   int             `json:"metadata_failure_streak,omitempty"`
+	ConsumedForceEnqueueSeq uint64          `json:"consumed_force_enqueue_seq,omitempty"`
+	CreatedAt               int64           `json:"created_at"`
+	CreatedAtISO          string          `json:"created_at_iso"`
+	UpdatedAt             int64           `json:"updated_at"`
+	UpdatedAtISO          string          `json:"updated_at_iso"`
+	CompletedAt           int64           `json:"completed_at,omitempty"`
+	CompletedAtISO        string          `json:"completed_at_iso,omitempty"`
 }
 
 // ClaimOptions supplies optional metadata and timeout settings for TryClaim.
 type ClaimOptions struct {
-	BaseSHA          string
-	BaseRef          string
-	PRTitle          string
-	PRAuthor         string
-	PRURL            string
-	Mode             string
-	Runner           string
-	Provider         string
-	Model            string
-	Effort           string
-	TraceID          string
-	Timeout          time.Duration // defaults to config.DefaultAutoReviewTimeout (8m) if <= 0
-	Now              time.Time     // defaults to current UTC time if zero
-	AllowRetryFailed bool
-	ForceRetryFailed bool // manually re-claim StatusFailed (including exhausted/future-backoff/stale-reclaimed) or StatusSkipped; never steals active StatusRunning or overwrites completed/shadow/dry_run/skipped_already_posted
+	BaseSHA                 string
+	BaseRef                 string
+	PRTitle                 string
+	PRAuthor                string
+	PRURL                   string
+	Mode                    string
+	Runner                  string
+	Provider                string
+	Model                   string
+	Effort                  string
+	TraceID                 string
+	Timeout                 time.Duration // defaults to config.DefaultAutoReviewTimeout (8m) if <= 0
+	Now                     time.Time     // defaults to current UTC time if zero
+	AllowRetryFailed        bool
+	AllowResumePausedFailed bool // atomically re-claim StatusFailed only when IsReopenablePausedFailedRecord matches optional ExpectedClaimToken/ExpectedUpdatedAtISO
+	ExpectedClaimToken      string
+	ExpectedUpdatedAtISO    string
+	ForceRetryFailed        bool // manually re-claim StatusFailed (including exhausted/future-backoff/stale-reclaimed) or StatusSkipped; never steals active StatusRunning or overwrites completed/shadow/dry_run/skipped_already_posted
+	ConsumedForceEnqueueSeq uint64
 }
 
 // ClaimOutcome reports the result of an atomic TryClaim call.
@@ -158,36 +164,38 @@ type ClaimOutcome struct {
 
 // ResultUpdate supplies terminal or progress updates for MarkResult.
 type ResultUpdate struct {
-	ExpectedClaimToken string
-	Status             string
-	Mode               string
-	Runner             string
-	Provider           string
-	Model              string
-	Effort             string
-	FollowupRounds     int
-	Turns              int
-	ToolCalls          int
-	FindingsCount      int
-	InlineCount        int
-	RemovedCount       int
-	Findings           []ReviewFinding
-	Summary            string
-	ReportMarkdown     string
-	PostedURL          string
-	GitHubReviewID     int64
-	GitHubCommentID    int64
-	InputTokens        int64
-	OutputTokens       int64
-	CacheReadTokens    int64
-	ReasoningTokens    int64
-	DurationMs         int64
-	TraceID            string
-	Error              string
-	StaleReclaimed     bool
-	RetryCount         int
-	RetryAfter         int64
-	Now                time.Time
+	ExpectedClaimToken    string
+	Status                string
+	Mode                  string
+	Runner                string
+	Provider              string
+	Model                 string
+	Effort                string
+	FollowupRounds        int
+	Turns                 int
+	ToolCalls             int
+	FindingsCount         int
+	InlineCount           int
+	RemovedCount          int
+	Findings              []ReviewFinding
+	Summary               string
+	ReportMarkdown        string
+	PostedURL             string
+	GitHubReviewID        int64
+	GitHubCommentID       int64
+	InputTokens           int64
+	OutputTokens          int64
+	CacheReadTokens       int64
+	ReasoningTokens       int64
+	DurationMs            int64
+	TraceID               string
+	Error                 string
+	StaleReclaimed        bool
+	RetryCount              int
+	RetryAfter              int64
+	MetadataFailureStreak   int
+	ConsumedForceEnqueueSeq uint64
+	Now                     time.Time
 }
 
 // ListFilter filters List/ListPage/Summarize queries using TreeDB secondary indexes where available.
@@ -726,13 +734,22 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 				return nil
 			}
 		}
-		canRetryFailed := existing.Status == StatusFailed && (opts.ForceRetryFailed || (!existing.StaleReclaimed && opts.AllowRetryFailed && IsRetryableFailedRecord(existing, now)))
-		canRetrySkipped := existing.Status == StatusSkipped && opts.ForceRetryFailed
+		effectiveForceRetryFailed := opts.ForceRetryFailed &&
+			!(opts.ConsumedForceEnqueueSeq > 0 && existing.ConsumedForceEnqueueSeq >= opts.ConsumedForceEnqueueSeq)
+		canResumePaused := existing.Status == StatusFailed && opts.AllowResumePausedFailed &&
+			(IsReopenablePausedFailedRecord(existing) || IsCredentialBlockedFailedRecord(existing)) &&
+			(opts.ExpectedUpdatedAtISO == "" || existing.UpdatedAtISO == opts.ExpectedUpdatedAtISO) &&
+			(opts.ExpectedClaimToken == "" || existing.ClaimToken == opts.ExpectedClaimToken)
+		canRetryFailed := existing.Status == StatusFailed && (effectiveForceRetryFailed || canResumePaused || (!opts.AllowResumePausedFailed && !existing.StaleReclaimed && opts.AllowRetryFailed && IsRetryableFailedRecord(existing, now)))
+		canRetrySkipped := existing.Status == StatusSkipped && effectiveForceRetryFailed
 		if canRetryFailed || canRetrySkipped {
 			prevCopy := existing
 			prevRunningPayload = append([]byte(nil), raw...)
 			existing.Status = StatusRunning
 			existing.ClaimToken = newClaimToken(now)
+			if effectiveForceRetryFailed && opts.ConsumedForceEnqueueSeq > existing.ConsumedForceEnqueueSeq {
+				existing.ConsumedForceEnqueueSeq = opts.ConsumedForceEnqueueSeq
+			}
 			prevBaseSHA := strings.ToLower(strings.TrimSpace(prevCopy.BaseSHA))
 			newBaseSHA := strings.ToLower(strings.TrimSpace(opts.BaseSHA))
 			existing.BaseSHA = newBaseSHA
@@ -772,6 +789,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 			existing.DurationMs = 0
 			existing.Error = ""
 			existing.RetryAfter = 0
+			existing.MetadataFailureStreak = 0
 			existing.StaleReclaimed = false
 			existing.CreatedAt = nowUnix
 			existing.CreatedAtISO = nowISO
@@ -822,29 +840,38 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 				err = handleExisting(raw)
 				return
 			}
+			if opts.AllowResumePausedFailed && !opts.ForceRetryFailed {
+				outcome = ClaimOutcome{Claimed: false}
+				return
+			}
 
+			var freshConsumedForceSeq uint64
+			if opts.ForceRetryFailed {
+				freshConsumedForceSeq = opts.ConsumedForceEnqueueSeq
+			}
 			rec := ReviewRecord{
-				ID:           id,
-				Repo:         normRepo,
-				PRNumber:     prNumber,
-				HeadSHA:      sha,
-				BaseSHA:      strings.ToLower(strings.TrimSpace(opts.BaseSHA)),
-				BaseRef:      strings.TrimSpace(opts.BaseRef),
-				PRTitle:      strings.TrimSpace(opts.PRTitle),
-				PRAuthor:     strings.TrimSpace(opts.PRAuthor),
-				PRURL:        strings.TrimSpace(opts.PRURL),
-				Mode:         strings.ToLower(strings.TrimSpace(opts.Mode)),
-				Status:       StatusRunning,
-				ClaimToken:   newClaimToken(now),
-				Runner:       strings.ToLower(strings.TrimSpace(opts.Runner)),
-				Provider:     strings.TrimSpace(opts.Provider),
-				Model:        strings.TrimSpace(opts.Model),
-				Effort:       strings.ToLower(strings.TrimSpace(opts.Effort)),
-				TraceID:      strings.ToLower(strings.TrimSpace(opts.TraceID)),
-				CreatedAt:    nowUnix,
-				CreatedAtISO: nowISO,
-				UpdatedAt:    nowUnix,
-				UpdatedAtISO: nowISO,
+				ID:                      id,
+				Repo:                    normRepo,
+				PRNumber:                prNumber,
+				HeadSHA:                 sha,
+				BaseSHA:                 strings.ToLower(strings.TrimSpace(opts.BaseSHA)),
+				BaseRef:                 strings.TrimSpace(opts.BaseRef),
+				PRTitle:                 strings.TrimSpace(opts.PRTitle),
+				PRAuthor:                strings.TrimSpace(opts.PRAuthor),
+				PRURL:                   strings.TrimSpace(opts.PRURL),
+				Mode:                    strings.ToLower(strings.TrimSpace(opts.Mode)),
+				Status:                  StatusRunning,
+				ClaimToken:              newClaimToken(now),
+				Runner:                  strings.ToLower(strings.TrimSpace(opts.Runner)),
+				Provider:                strings.TrimSpace(opts.Provider),
+				Model:                   strings.TrimSpace(opts.Model),
+				Effort:                  strings.ToLower(strings.TrimSpace(opts.Effort)),
+				TraceID:                 strings.ToLower(strings.TrimSpace(opts.TraceID)),
+				ConsumedForceEnqueueSeq: freshConsumedForceSeq,
+				CreatedAt:               nowUnix,
+				CreatedAtISO:            nowISO,
+				UpdatedAt:               nowUnix,
+				UpdatedAtISO:            nowISO,
 			}
 			payload, mErr := jsoncodec.Marshal(rec)
 			if mErr != nil {
@@ -930,6 +957,249 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 		}
 	}
 	return outcome, nil
+}
+
+// RecordCanceledIfAbsent directly inserts a terminal StatusSkipped cancellation
+// tombstone with OperatorCanceledError when no review record exists yet for
+// (repo, prNumber, headSHA), without writing an intermediate StatusRunning row.
+// If a record already exists, it returns (existing, false, nil) without flushing.
+func (s *Store) RecordCanceledIfAbsent(repo string, prNumber int, headSHA string, opts ClaimOptions) (ReviewRecord, bool, error) {
+	if s == nil {
+		return ReviewRecord{}, false, ErrStoreClosed
+	}
+	normRepo := NormalizeRepoPattern(repo)
+	if normRepo == "" {
+		return ReviewRecord{}, false, errors.New("autoreview: repo is required")
+	}
+	if prNumber <= 0 {
+		return ReviewRecord{}, false, fmt.Errorf("autoreview: pr_number must be > 0, got %d", prNumber)
+	}
+	sha := strings.ToLower(strings.TrimSpace(headSHA))
+	if sha == "" {
+		return ReviewRecord{}, false, errors.New("autoreview: head_sha is required")
+	}
+	now := opts.Now.UTC()
+	if opts.Now.IsZero() {
+		now = s.now()
+	}
+	nowUnix := now.Unix()
+	nowISO := now.Format(time.RFC3339Nano)
+	id := ReviewRecordID(normRepo, prNumber, sha)
+
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+
+	var (
+		outRec      ReviewRecord
+		insertedNew bool
+		err         error
+	)
+	func() {
+		unlock := s.lockWriteHoldingClose()
+		defer unlock()
+		if s.closed {
+			err = ErrStoreClosed
+			return
+		}
+		for attempt := 0; attempt < 4; attempt++ {
+			raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(id))
+			if gErr != nil {
+				err = fmt.Errorf("autoreview: read record %q: %w", id, gErr)
+				return
+			}
+			if len(raw) > 0 {
+				var existing ReviewRecord
+				if dErr := decodeReviewRecordJSON(raw, &existing); dErr != nil {
+					err = fmt.Errorf("autoreview: decode record %q: %w", id, dErr)
+					return
+				}
+				outRec = existing
+				return
+			}
+			rec := ReviewRecord{
+				ID:                      id,
+				Repo:                    normRepo,
+				PRNumber:                prNumber,
+				HeadSHA:                 sha,
+				BaseSHA:                 strings.ToLower(strings.TrimSpace(opts.BaseSHA)),
+				BaseRef:                 strings.TrimSpace(opts.BaseRef),
+				PRTitle:                 strings.TrimSpace(opts.PRTitle),
+				PRAuthor:                strings.TrimSpace(opts.PRAuthor),
+				PRURL:                   strings.TrimSpace(opts.PRURL),
+				Mode:                    strings.ToLower(strings.TrimSpace(opts.Mode)),
+				Status:                  StatusSkipped,
+				Error:                   OperatorCanceledError,
+				ConsumedForceEnqueueSeq: opts.ConsumedForceEnqueueSeq,
+				CreatedAt:               nowUnix,
+				CreatedAtISO:            nowISO,
+				UpdatedAt:               nowUnix,
+				UpdatedAtISO:            nowISO,
+				CompletedAt:             nowUnix,
+				CompletedAtISO:          nowISO,
+			}
+			payload, mErr := jsoncodec.Marshal(rec)
+			if mErr != nil {
+				err = fmt.Errorf("autoreview: encode canceled record %q: %w", id, mErr)
+				return
+			}
+			inserted, iErr := insertJSONIfAbsentWithRetry(s.reviewsCol, []byte(id), payload)
+			if iErr != nil {
+				err = fmt.Errorf("autoreview: persist canceled record %q: %w", id, iErr)
+				return
+			}
+			if inserted {
+				outRec = rec
+				insertedNew = true
+				return
+			}
+		}
+		err = fmt.Errorf("autoreview: concurrent cancel contention for %q", id)
+	}()
+	if err != nil {
+		return ReviewRecord{}, false, err
+	}
+	if insertedNew || (outRec.Status == StatusSkipped && outRec.Error == OperatorCanceledError) {
+		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
+			return ReviewRecord{}, false, fmt.Errorf("autoreview: flush canceled record %q: %w", id, fErr)
+		}
+	}
+	return outRec, insertedNew, nil
+}
+
+// RecordFailedIfAbsent directly inserts a terminal StatusFailed review record
+// (RetryAfter=0) when no record exists yet for (repo, prNumber, headSHA),
+// without writing an intermediate StatusRunning claim. If an identical terminal
+// failed record already exists (e.g., retry after a prior failed flush), it
+// confirms durability via flushHoldingCloseRLock before returning.
+func (s *Store) RecordFailedIfAbsent(repo string, prNumber int, headSHA string, opts ClaimOptions, errMsg string, retryCount int) (ReviewRecord, bool, error) {
+	if s == nil {
+		return ReviewRecord{}, false, ErrStoreClosed
+	}
+	normRepo := NormalizeRepoPattern(repo)
+	if normRepo == "" {
+		return ReviewRecord{}, false, errors.New("autoreview: repo is required")
+	}
+	if prNumber <= 0 {
+		return ReviewRecord{}, false, fmt.Errorf("autoreview: pr_number must be > 0, got %d", prNumber)
+	}
+	sha := strings.ToLower(strings.TrimSpace(headSHA))
+	if sha == "" {
+		return ReviewRecord{}, false, errors.New("autoreview: head_sha is required")
+	}
+	now := opts.Now.UTC()
+	if opts.Now.IsZero() {
+		now = s.now()
+	}
+	nowUnix := now.Unix()
+	nowISO := now.Format(time.RFC3339Nano)
+	id := ReviewRecordID(normRepo, prNumber, sha)
+
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+
+	var (
+		outRec      ReviewRecord
+		insertedNew bool
+		err         error
+	)
+	func() {
+		unlock := s.lockWriteHoldingClose()
+		defer unlock()
+		if s.closed {
+			err = ErrStoreClosed
+			return
+		}
+		for attempt := 0; attempt < 4; attempt++ {
+			raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(id))
+			if gErr != nil {
+				err = fmt.Errorf("autoreview: read record %q: %w", id, gErr)
+				return
+			}
+			if len(raw) > 0 {
+				var existing ReviewRecord
+				if dErr := decodeReviewRecordJSON(raw, &existing); dErr != nil {
+					err = fmt.Errorf("autoreview: decode record %q: %w", id, dErr)
+					return
+				}
+				outRec = existing
+				return
+			}
+			var consumedForceSeq uint64
+			if opts.ForceRetryFailed {
+				consumedForceSeq = opts.ConsumedForceEnqueueSeq
+			}
+			rec := ReviewRecord{
+				ID:                      id,
+				Repo:                    normRepo,
+				PRNumber:                prNumber,
+				HeadSHA:                 sha,
+				BaseSHA:                 strings.ToLower(strings.TrimSpace(opts.BaseSHA)),
+				BaseRef:                 strings.TrimSpace(opts.BaseRef),
+				PRTitle:                 strings.TrimSpace(opts.PRTitle),
+				PRAuthor:                strings.TrimSpace(opts.PRAuthor),
+				PRURL:                   strings.TrimSpace(opts.PRURL),
+				Mode:                    strings.ToLower(strings.TrimSpace(opts.Mode)),
+				Status:                  StatusFailed,
+				Runner:                  strings.ToLower(strings.TrimSpace(opts.Runner)),
+				Provider:                strings.TrimSpace(opts.Provider),
+				Model:                   strings.TrimSpace(opts.Model),
+				Effort:                  strings.ToLower(strings.TrimSpace(opts.Effort)),
+				Error:                   errMsg,
+				RetryCount:              retryCount,
+				RetryAfter:              0,
+				ConsumedForceEnqueueSeq: consumedForceSeq,
+				CreatedAt:               nowUnix,
+				CreatedAtISO:            nowISO,
+				UpdatedAt:               nowUnix,
+				UpdatedAtISO:            nowISO,
+				CompletedAt:             nowUnix,
+				CompletedAtISO:          nowISO,
+			}
+			payload, mErr := jsoncodec.Marshal(rec)
+			if mErr != nil {
+				err = fmt.Errorf("autoreview: encode failed record %q: %w", id, mErr)
+				return
+			}
+			inserted, iErr := insertJSONIfAbsentWithRetry(s.reviewsCol, []byte(id), payload)
+			if iErr != nil {
+				err = fmt.Errorf("autoreview: persist failed record %q: %w", id, iErr)
+				return
+			}
+			if inserted {
+				outRec = rec
+				insertedNew = true
+				return
+			}
+		}
+		err = fmt.Errorf("autoreview: concurrent failed-record contention for %q", id)
+	}()
+	if err != nil {
+		return ReviewRecord{}, false, err
+	}
+	if insertedNew || (outRec.Status == StatusFailed && outRec.RetryAfter == 0 && outRec.Error == errMsg) {
+		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
+			return ReviewRecord{}, false, fmt.Errorf("autoreview: flush failed record %q: %w", id, fErr)
+		}
+	}
+	return outRec, insertedNew, nil
+}
+
+// SyncDurable runs the store's durability boundary so callers retrying after an
+// indeterminate write/flush failure can confirm prior mutations are on disk
+// before proceeding with subsequent cleanup or eviction.
+func (s *Store) SyncDurable() error {
+	if s == nil {
+		return ErrStoreClosed
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		return ErrStoreClosed
+	}
+	return s.flushHoldingCloseRLock()
 }
 
 func isValidReviewStatus(status string) bool {
@@ -1038,6 +1308,10 @@ func (s *Store) MarkResult(id string, update ResultUpdate) (ReviewRecord, error)
 		rec.StaleReclaimed = update.StaleReclaimed
 		rec.RetryCount = update.RetryCount
 		rec.RetryAfter = update.RetryAfter
+		rec.MetadataFailureStreak = update.MetadataFailureStreak
+		if update.ConsumedForceEnqueueSeq > rec.ConsumedForceEnqueueSeq {
+			rec.ConsumedForceEnqueueSeq = update.ConsumedForceEnqueueSeq
+		}
 		rec.UpdatedAt = nowUnix
 		rec.UpdatedAtISO = nowISO
 		if status == StatusRunning {
@@ -1976,6 +2250,10 @@ func decodeReviewRecordJSON(data []byte, out *ReviewRecord) error {
 			out.RetryCount, err = jsoncodec.Int(val, dt)
 		case "retry_after":
 			out.RetryAfter, err = jsoncodec.Int64(val, dt)
+		case "metadata_failure_streak":
+			out.MetadataFailureStreak, err = jsoncodec.Int(val, dt)
+		case "consumed_force_enqueue_seq":
+			out.ConsumedForceEnqueueSeq, err = jsoncodec.Uint64(val, dt)
 		case "created_at":
 			out.CreatedAt, err = jsoncodec.Int64(val, dt)
 		case "created_at_iso":

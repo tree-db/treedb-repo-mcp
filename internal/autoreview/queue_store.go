@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/buger/jsonparser"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
@@ -21,6 +23,11 @@ var ErrQueueItemNotFound = errors.New("autoreview: queue item not found")
 // math.MaxUint64 and cannot be incremented without wrapping.
 var ErrQueueSeqExhausted = errors.New("autoreview: queue sequence exhausted")
 
+// ErrQueueSyncIndeterminate indicates a queue mutation was applied to the store
+// buffer before SyncDurable failed, so a subsequent flush may commit it (atomic
+// CollectionManager rollback on flush failure is tracked upstream in #1093).
+var ErrQueueSyncIndeterminate = errors.New("autoreview: queue durability sync indeterminate")
+
 func checkedNextSeq(cur uint64, name string) (uint64, error) {
 	if cur == math.MaxUint64 {
 		return 0, fmt.Errorf("%w (%s)", ErrQueueSeqExhausted, name)
@@ -32,32 +39,34 @@ func checkedNextSeq(cur uint64, name string) (uint64, error) {
 // TreeDB's auto_review_queue collection. PRBody is intentionally omitted so
 // queue documents stay compact and is refetched/hydrated on claim if empty.
 type QueueItem struct {
-	ID               string         `json:"id"`
-	Repo             string         `json:"repo"`
-	PRNumber         int            `json:"pr_number"`
-	HeadSHA          string         `json:"head_sha"`
-	BaseSHA          string         `json:"base_sha,omitempty"`
-	PRTitle          string         `json:"pr_title,omitempty"`
-	PRAuthor         string         `json:"pr_author,omitempty"`
-	PRURL            string         `json:"pr_url,omitempty"`
-	IsDraft          bool           `json:"is_draft,omitempty"`
-	IsBot            bool           `json:"is_bot,omitempty"`
-	PRCreatedAt      int64          `json:"pr_created_at,omitempty"`
-	PRUpdatedAt      int64          `json:"pr_updated_at,omitempty"`
-	Mode             string         `json:"mode,omitempty"`
-	Force            bool           `json:"force,omitempty"`
-	ForceRetryFailed bool           `json:"force_retry_failed,omitempty"`
-	PreClaimRetries  int            `json:"pre_claim_retries,omitempty"`
-	IsPersistedRetry bool           `json:"is_persisted_retry,omitempty"`
-	Priority         ReviewPriority `json:"priority"`
-	PriorityOverride bool           `json:"priority_override,omitempty"`
-	PinnedTop        bool           `json:"pinned_top,omitempty"`
-	PinSeq           uint64         `json:"pin_seq,omitempty"`
-	EnqueueSeq       uint64         `json:"enqueue_seq"`
-	Source           string         `json:"source,omitempty"`
-	EnqueuedAt       int64          `json:"enqueued_at"`
-	UpdatedAt        int64          `json:"updated_at"`
-	DeferredUntil    int64          `json:"deferred_until,omitempty"`
+	ID                    string         `json:"id"`
+	Repo                  string         `json:"repo"`
+	PRNumber              int            `json:"pr_number"`
+	HeadSHA               string         `json:"head_sha"`
+	BaseSHA               string         `json:"base_sha,omitempty"`
+	BaseRef               string         `json:"base_ref,omitempty"`
+	PRTitle               string         `json:"pr_title,omitempty"`
+	PRAuthor              string         `json:"pr_author,omitempty"`
+	PRURL                 string         `json:"pr_url,omitempty"`
+	IsDraft               bool           `json:"is_draft,omitempty"`
+	IsBot                 bool           `json:"is_bot,omitempty"`
+	PRCreatedAt           int64          `json:"pr_created_at,omitempty"`
+	PRUpdatedAt           int64          `json:"pr_updated_at,omitempty"`
+	Mode                  string         `json:"mode,omitempty"`
+	Force                 bool           `json:"force,omitempty"`
+	ForceRetryFailed      bool           `json:"force_retry_failed,omitempty"`
+	PreClaimRetries       int            `json:"pre_claim_retries,omitempty"`
+	MetadataFailureStreak int            `json:"metadata_failure_streak,omitempty"`
+	IsPersistedRetry      bool           `json:"is_persisted_retry,omitempty"`
+	Priority              ReviewPriority `json:"priority"`
+	PriorityOverride      bool           `json:"priority_override,omitempty"`
+	PinnedTop             bool           `json:"pinned_top,omitempty"`
+	PinSeq                uint64         `json:"pin_seq,omitempty"`
+	EnqueueSeq            uint64         `json:"enqueue_seq"`
+	Source                string         `json:"source,omitempty"`
+	EnqueuedAt            int64          `json:"enqueued_at"`
+	UpdatedAt             int64          `json:"updated_at"`
+	DeferredUntil         int64          `json:"deferred_until,omitempty"`
 }
 
 // QueueMeta persists durable auto-review queue control state and monotonic
@@ -127,6 +136,9 @@ func validateAndNormalizeQueueItem(item QueueItem, nowUnix int64) (QueueItem, er
 	if normRepo == "" {
 		return QueueItem{}, errors.New("autoreview: repo is required")
 	}
+	if _, err := config.ValidateGitHubRepoSlug(normRepo); err != nil {
+		return QueueItem{}, fmt.Errorf("autoreview: invalid repo %q: %w", item.Repo, err)
+	}
 	item.Repo = normRepo
 	if item.PRNumber <= 0 {
 		return QueueItem{}, fmt.Errorf("autoreview: pr_number must be > 0, got %d", item.PRNumber)
@@ -154,6 +166,7 @@ func validateAndNormalizeQueueItem(item QueueItem, nowUnix int64) (QueueItem, er
 		return QueueItem{}, err
 	}
 	item.Priority = prio
+	item.BaseRef = strings.TrimSpace(item.BaseRef)
 	item.PRTitle = strings.TrimSpace(item.PRTitle)
 	item.PRAuthor = strings.TrimSpace(item.PRAuthor)
 	item.PRURL = strings.TrimSpace(item.PRURL)
@@ -161,6 +174,9 @@ func validateAndNormalizeQueueItem(item QueueItem, nowUnix int64) (QueueItem, er
 	item.Source = strings.ToLower(strings.TrimSpace(item.Source))
 	if item.PreClaimRetries < 0 {
 		return QueueItem{}, fmt.Errorf("autoreview: pre_claim_retries must be >= 0, got %d", item.PreClaimRetries)
+	}
+	if item.MetadataFailureStreak < 0 {
+		return QueueItem{}, fmt.Errorf("autoreview: metadata_failure_streak must be >= 0, got %d", item.MetadataFailureStreak)
 	}
 	if item.EnqueuedAt < 0 {
 		return QueueItem{}, fmt.Errorf("autoreview: enqueued_at must be >= 0, got %d", item.EnqueuedAt)
@@ -236,6 +252,21 @@ func (s *Store) bumpQueueMetaSeqsLocked(enqSeq, pinSeq uint64, nowUnix int64) er
 	return nil
 }
 
+func extractRawQueueSeqs(raw []byte) (uint64, uint64) {
+	var enq, pin uint64
+	if val, dt, _, err := jsonparser.Get(raw, "enqueue_seq"); err == nil && dt == jsonparser.Number {
+		if u, pErr := strconv.ParseUint(strings.TrimSpace(string(val)), 10, 64); pErr == nil {
+			enq = u
+		}
+	}
+	if val, dt, _, err := jsonparser.Get(raw, "pin_seq"); err == nil && dt == jsonparser.Number {
+		if u, pErr := strconv.ParseUint(strings.TrimSpace(string(val)), 10, 64); pErr == nil {
+			pin = u
+		}
+	}
+	return enq, pin
+}
+
 // reconcileQueueMetaLocked ensures meta.EnqueueSeq and meta.PinSeq are at least
 // as large as any existing item persisted in auto_review_queue. Callers must
 // hold lockWriteHoldingClose().
@@ -251,7 +282,17 @@ func (s *Store) reconcileQueueMetaLocked() (QueueMeta, bool, error) {
 	scanErr := doccodec.ForEachJSON(s.queueCol, 4096, func(_, raw []byte) error {
 		var it QueueItem
 		if dErr := decodeQueueItemJSON(raw, &it); dErr != nil {
-			return fmt.Errorf("autoreview: decode queue item during seq reconcile: %w", dErr)
+			// Isolate undecodable queue rows so one corrupt document never blocks
+			// sequence allocation for healthy items; still extract uint64 seq
+			// high-water marks best-effort when present.
+			enq, pin := extractRawQueueSeqs(raw)
+			if enq > maxEnq {
+				maxEnq = enq
+			}
+			if pin > maxPin {
+				maxPin = pin
+			}
+			return nil
 		}
 		if it.EnqueueSeq > maxEnq {
 			maxEnq = it.EnqueueSeq
@@ -285,28 +326,54 @@ func (s *Store) resetQueueSeqReconciled() {
 	s.mu.Unlock()
 }
 
+// QueueUpsertOptions controls optional sequence allocation and optimistic
+// sequence ownership verification during UpsertQueueItemWithOptions.
+type QueueUpsertOptions struct {
+	// AllocateEnqueueSeq allocates a fresh monotonic EnqueueSeq under the
+	// store write lock and persists queue metadata + queue item in one flush.
+	AllocateEnqueueSeq bool
+	// OnlyIfSeqNotNewer skips overwriting (returning written=false, err=nil)
+	// when an existing row has EnqueueSeq > item.EnqueueSeq (for item.EnqueueSeq > 0).
+	OnlyIfSeqNotNewer bool
+}
+
 // UpsertQueueItem validates, normalizes, and durably persists item inside
 // auto_review_queue. If item carries EnqueueSeq or PinSeq higher than the
 // persisted high-water marks in auto_review_queue_meta, those marks are
 // advanced before writing the item so sequence allocation never regresses.
 func (s *Store) UpsertQueueItem(item QueueItem) (QueueItem, error) {
+	persisted, _, err := s.UpsertQueueItemWithOptions(item, QueueUpsertOptions{})
+	return persisted, err
+}
+
+// UpsertQueueItemWithOptions validates, normalizes, and durably persists item
+// inside auto_review_queue with optional single-flush EnqueueSeq allocation and
+// optimistic sequence ownership checking under the store write lock.
+func (s *Store) UpsertQueueItemWithOptions(item QueueItem, opts QueueUpsertOptions) (QueueItem, bool, error) {
 	if s == nil {
-		return QueueItem{}, ErrStoreClosed
+		return QueueItem{}, false, ErrStoreClosed
 	}
 	nowUnix := s.now().Unix()
 	norm, err := validateAndNormalizeQueueItem(item, nowUnix)
 	if err != nil {
-		return QueueItem{}, err
+		return QueueItem{}, false, err
 	}
-	payload, err := jsoncodec.Marshal(norm)
-	if err != nil {
-		return QueueItem{}, fmt.Errorf("autoreview: encode queue item %q: %w", norm.ID, err)
+	var payload []byte
+	if !opts.AllocateEnqueueSeq {
+		payload, err = jsoncodec.Marshal(norm)
+		if err != nil {
+			return QueueItem{}, false, fmt.Errorf("autoreview: encode queue item %q: %w", norm.ID, err)
+		}
 	}
 
 	s.closeMu.RLock()
 	defer s.closeMu.RUnlock()
 
-	var needFlush bool
+	var (
+		needFlush bool
+		written   bool
+		result    QueueItem
+	)
 	func() {
 		unlock := s.lockWriteHoldingClose()
 		defer unlock()
@@ -326,6 +393,10 @@ func (s *Store) UpsertQueueItem(item QueueItem) (QueueItem, error) {
 				err = fmt.Errorf("autoreview: decode existing queue item %q: %w", norm.ID, dErr)
 				return
 			}
+			if opts.OnlyIfSeqNotNewer && norm.EnqueueSeq > 0 && prev.EnqueueSeq > norm.EnqueueSeq {
+				result = prev
+				return
+			}
 			if prev.EnqueueSeq > maxEnq {
 				maxEnq = prev.EnqueueSeq
 			}
@@ -333,7 +404,39 @@ func (s *Store) UpsertQueueItem(item QueueItem) (QueueItem, error) {
 				maxPin = prev.PinSeq
 			}
 		}
-		if bErr := s.bumpQueueMetaSeqsLocked(maxEnq, maxPin, nowUnix); bErr != nil {
+		if opts.AllocateEnqueueSeq {
+			meta, _, rErr := s.reconcileQueueMetaLocked()
+			if rErr != nil {
+				err = rErr
+				return
+			}
+			if maxEnq > meta.EnqueueSeq {
+				meta.EnqueueSeq = maxEnq
+			}
+			nextSeq, seqErr := checkedNextSeq(meta.EnqueueSeq, "enqueue_seq")
+			if seqErr != nil {
+				err = seqErr
+				return
+			}
+			norm.EnqueueSeq = nextSeq
+			meta.EnqueueSeq = nextSeq
+			if maxPin > meta.PinSeq {
+				meta.PinSeq = maxPin
+			}
+			meta.UpdatedAt = nowUnix
+			p, mErr := jsoncodec.Marshal(norm)
+			if mErr != nil {
+				err = fmt.Errorf("autoreview: encode queue item %q: %w", norm.ID, mErr)
+				return
+			}
+			payload = p
+			if wErr := s.writeQueueMetaLocked(meta); wErr != nil {
+				s.queueSeqReconciled = false
+				err = wErr
+				return
+			}
+			s.queueSeqReconciled = true
+		} else if bErr := s.bumpQueueMetaSeqsLocked(maxEnq, maxPin, nowUnix); bErr != nil {
 			err = bErr
 			return
 		}
@@ -341,18 +444,23 @@ func (s *Store) UpsertQueueItem(item QueueItem) (QueueItem, error) {
 			err = fmt.Errorf("autoreview: persist queue item %q: %w", norm.ID, uErr)
 			return
 		}
+		result = norm
+		written = true
 		needFlush = true
 	}()
 	if err != nil {
-		return QueueItem{}, err
+		return QueueItem{}, false, err
 	}
 	if needFlush {
 		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
 			s.resetQueueSeqReconciled()
-			return QueueItem{}, fmt.Errorf("autoreview: flush queue item %q: %w", norm.ID, fErr)
+			// Consumer-side compensating rollback on SyncDurable failure is
+			// intentionally omitted per AGENTS.md; atomic CollectionManager
+			// mutate/sync/rollback belongs upstream in tree-db/treedb (#1093).
+			return QueueItem{}, false, fmt.Errorf("%w: flush queue item %q: %w", ErrQueueSyncIndeterminate, norm.ID, fErr)
 		}
 	}
-	return norm, nil
+	return result, written, nil
 }
 
 // GetQueueItem retrieves one persisted QueueItem by ID.
@@ -422,12 +530,17 @@ func (s *Store) DeleteQueueItem(id string) (bool, error) {
 		if len(existing) == 0 {
 			return
 		}
-		var prev QueueItem
-		if dErr := decodeQueueItemJSON(existing, &prev); dErr != nil {
-			err = fmt.Errorf("autoreview: decode queue item %q before delete: %w", id, dErr)
-			return
+		var (
+			prev   QueueItem
+			enqSeq uint64
+			pinSeq uint64
+		)
+		if dErr := decodeQueueItemJSON(existing, &prev); dErr == nil {
+			enqSeq, pinSeq = prev.EnqueueSeq, prev.PinSeq
+		} else {
+			enqSeq, pinSeq = extractRawQueueSeqs(existing)
 		}
-		if bErr := s.bumpQueueMetaSeqsLocked(prev.EnqueueSeq, prev.PinSeq, nowUnix); bErr != nil {
+		if bErr := s.bumpQueueMetaSeqsLocked(enqSeq, pinSeq, nowUnix); bErr != nil {
 			err = bErr
 			return
 		}
@@ -448,6 +561,71 @@ func (s *Store) DeleteQueueItem(id string) (bool, error) {
 		return false, fmt.Errorf("autoreview: flush delete queue item %q: %w", id, fErr)
 	}
 	return deleted, nil
+}
+
+// DeletePersistedRetryQueueItemIfMatch atomically deletes a persisted retry
+// queue row only when IsPersistedRetry is true and (if expectedSeq > 0)
+// EnqueueSeq matches expectedSeq under the store write lock.
+func (s *Store) DeletePersistedRetryQueueItemIfMatch(id string, expectedSeq uint64) (bool, error) {
+	if s == nil {
+		return false, ErrStoreClosed
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false, nil
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+
+	var (
+		deleted bool
+		err     error
+	)
+	nowUnix := s.now().Unix()
+	func() {
+		unlock := s.lockWriteHoldingClose()
+		defer unlock()
+		if s.closed {
+			err = ErrStoreClosed
+			return
+		}
+		existing, gErr := doccodec.GetJSON(s.queueCol, []byte(id))
+		if gErr != nil {
+			err = fmt.Errorf("autoreview: read queue item %q before conditional retry delete: %w", id, gErr)
+			return
+		}
+		if len(existing) == 0 {
+			return
+		}
+		var prev QueueItem
+		if dErr := decodeQueueItemJSON(existing, &prev); dErr != nil {
+			err = fmt.Errorf("autoreview: decode queue item %q before conditional retry delete: %w", id, dErr)
+			return
+		}
+		if !prev.IsPersistedRetry || (expectedSeq > 0 && prev.EnqueueSeq != expectedSeq) {
+			return
+		}
+		if bErr := s.bumpQueueMetaSeqsLocked(prev.EnqueueSeq, prev.PinSeq, nowUnix); bErr != nil {
+			err = bErr
+			return
+		}
+		if dErr := deleteDocumentWithRetry(s.queueCol, []byte(id)); dErr != nil {
+			err = fmt.Errorf("autoreview: conditional delete retry queue item %q: %w", id, dErr)
+			return
+		}
+		deleted = true
+	}()
+	if err != nil {
+		return false, err
+	}
+	if !deleted {
+		return false, nil
+	}
+	if fErr := s.flushHoldingCloseRLock(); fErr != nil {
+		s.resetQueueSeqReconciled()
+		return false, fmt.Errorf("autoreview: flush conditional delete retry queue item %q: %w", id, fErr)
+	}
+	return true, nil
 }
 
 // ListQueueItems returns all persisted queue items sorted via SortQueueItems.
@@ -480,6 +658,47 @@ func (s *Store) ListQueueItems() ([]QueueItem, error) {
 	}
 	SortQueueItems(items)
 	return items, nil
+}
+
+// ListQueueItemsTolerant returns all decodable persisted queue items sorted via
+// SortQueueItems alongside the sorted storage keys of any undecodable rows so
+// callers can hydrate/refill healthy items and isolate/clean corrupt rows
+// without failing the entire scan. Underlying storage scan errors are still
+// returned as errors.
+func (s *Store) ListQueueItemsTolerant() ([]QueueItem, []string, error) {
+	if s == nil {
+		return nil, nil, ErrStoreClosed
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.mgrMu != nil {
+		s.mgrMu.RLock()
+		defer s.mgrMu.RUnlock()
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, nil, ErrStoreClosed
+	}
+	var (
+		items      []QueueItem
+		corruptIDs []string
+	)
+	err := doccodec.ForEachJSON(s.queueCol, 4096, func(id, raw []byte) error {
+		var item QueueItem
+		if dErr := decodeQueueItemJSON(raw, &item); dErr != nil {
+			corruptIDs = append(corruptIDs, string(id))
+			return nil
+		}
+		items = append(items, item)
+		return nil
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("autoreview: list queue items: %w", err)
+	}
+	SortQueueItems(items)
+	sort.Strings(corruptIDs)
+	return items, corruptIDs, nil
 }
 
 // PromoteQueueItemTop pins id to the top of the queue with the next monotonic
@@ -560,7 +779,7 @@ func (s *Store) PromoteQueueItemTop(id string) (QueueItem, error) {
 	}
 	if fErr := s.flushHoldingCloseRLock(); fErr != nil {
 		s.resetQueueSeqReconciled()
-		return QueueItem{}, fmt.Errorf("autoreview: flush promoted queue item %q: %w", id, fErr)
+		return QueueItem{}, fmt.Errorf("autoreview: flush promoted queue item %q: %w: %w", id, ErrQueueSyncIndeterminate, fErr)
 	}
 	return updated, nil
 }
@@ -624,7 +843,7 @@ func (s *Store) UpdateQueueItemPriority(id string, p ReviewPriority, override bo
 		return QueueItem{}, err
 	}
 	if fErr := s.flushHoldingCloseRLock(); fErr != nil {
-		return QueueItem{}, fmt.Errorf("autoreview: flush queue item priority %q: %w", id, fErr)
+		return QueueItem{}, fmt.Errorf("autoreview: flush queue item priority %q: %w: %w", id, ErrQueueSyncIndeterminate, fErr)
 	}
 	return updated, nil
 }
@@ -807,9 +1026,11 @@ func (s *Store) SetQueuePaused(paused bool) error {
 	}
 	// Always establish durability even when paused already matches in memory so
 	// retries across concurrent or reattached Store handles cannot skip a failed
-	// prior flush.
+	// prior flush. Atomic CollectionManager flush-abort belongs upstream in
+	// tree-db/treedb (#1093); wrap with ErrQueueSyncIndeterminate so callers know
+	// the buffered pause mutation may persist on a later shared ControlStore sync.
 	if fErr := s.flushHoldingCloseRLock(); fErr != nil {
-		return fmt.Errorf("autoreview: flush queue paused: %w", fErr)
+		return fmt.Errorf("autoreview: flush queue paused: %w: %w", ErrQueueSyncIndeterminate, fErr)
 	}
 	return nil
 }
@@ -856,6 +1077,8 @@ func decodeQueueItemJSON(data []byte, out *QueueItem) error {
 			out.HeadSHA, err = jsoncodec.String(val, dt, &scratch)
 		case "base_sha":
 			out.BaseSHA, err = jsoncodec.String(val, dt, &scratch)
+		case "base_ref":
+			out.BaseRef, err = jsoncodec.String(val, dt, &scratch)
 		case "pr_title":
 			out.PRTitle, err = jsoncodec.String(val, dt, &scratch)
 		case "pr_author":
@@ -878,6 +1101,8 @@ func decodeQueueItemJSON(data []byte, out *QueueItem) error {
 			out.ForceRetryFailed, err = jsoncodec.Bool(val, dt)
 		case "pre_claim_retries":
 			out.PreClaimRetries, err = jsoncodec.Int(val, dt)
+		case "metadata_failure_streak":
+			out.MetadataFailureStreak, err = jsoncodec.Int(val, dt)
 		case "is_persisted_retry":
 			out.IsPersistedRetry, err = jsoncodec.Bool(val, dt)
 		case "priority":

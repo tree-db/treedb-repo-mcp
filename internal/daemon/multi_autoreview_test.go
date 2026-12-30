@@ -2,6 +2,9 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,8 +16,12 @@ import (
 	"testing"
 	"time"
 
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+
 	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/githubauth"
 )
 
 func TestDeriveAutoReviewMCPBaseURL(t *testing.T) {
@@ -457,6 +464,39 @@ func TestMultiDaemon_TriggerAutoReview_OmitsDefaultModeOverride(t *testing.T) {
 	if err != nil || bgDupStatus != http.StatusAccepted || bgDupRec.Mode != config.AutoReviewModeDryRun {
 		t.Fatalf("expected background-first retained mode=dry_run on dup trigger, got status=%d mode=%q err=%v", bgDupStatus, bgDupRec.Mode, err)
 	}
+
+	// Manual trigger omitting mode override against a persisted retry whose explicit mode
+	// differs from the configured default must report the effective mode retained by the manager.
+	headSHA4 := strings.Repeat("5", 40)
+	srv4 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"title":"t","body":"b","html_url":"https://github.com/tree-db/demo/pull/80","state":"open","draft":false,"user":{"login":"dev","type":"User"},"base":{"sha":%q},"head":{"sha":%q}}`, baseSHA, headSHA4)
+	}))
+	defer srv4.Close()
+	md.autoReviewAPIBase = srv4.URL
+	md.regMu.Lock()
+	md.regConfig.AutoReview.Mode = config.AutoReviewModeDryRun
+	md.regMu.Unlock()
+	recID80 := autoreview.ReviewRecordID("tree-db/demo", 80, headSHA4)
+	if _, err := st.UpsertQueueItem(autoreview.QueueItem{
+		ID:               recID80,
+		Repo:             "tree-db/demo",
+		PRNumber:         80,
+		BaseSHA:          baseSHA,
+		HeadSHA:          headSHA4,
+		Mode:             config.AutoReviewModeComment,
+		Priority:         autoreview.ReviewPriorityNormal,
+		EnqueueSeq:       99,
+		EnqueuedAt:       time.Now().UTC().Unix(),
+		IsPersistedRetry: true,
+		DeferredUntil:    time.Now().UTC().Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem #80: %v", err)
+	}
+	persistedRec, persistedStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 80, "", false)
+	if err != nil || persistedStatus != http.StatusAccepted || persistedRec.Status != "queued" || persistedRec.Mode != config.AutoReviewModeComment {
+		t.Fatalf("expected manual trigger without override to report persisted retry explicit mode=comment, got status=%d rec=%+v err=%v", persistedStatus, persistedRec, err)
+	}
 }
 
 func TestMultiDaemon_TriggerAutoReview_ForceRetry(t *testing.T) {
@@ -722,5 +762,431 @@ func TestMultiDaemon_IsManagedAutoReviewMirror(t *testing.T) {
 	}
 	if mdExplicit.isManagedAutoReviewMirror("tree-db/explicit", managedDefaultRepo) {
 		t.Fatalf("expected path outside explicit managed_mirrors_dir to return false")
+	}
+}
+
+func TestMultiDaemon_TriggerAutoReviewPausedRetryClosedAndModeRetention(t *testing.T) {
+	t.Parallel()
+	st, err := autoreview.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("autoreview.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	var liveState atomic.Value
+	liveState.Store("closed")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/tree-db/demo/pulls/42" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		stVal, _ := liveState.Load().(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"title":"closed retry","body":"b","html_url":"https://github.com/tree-db/demo/pull/42","state":%q,"draft":false,"user":{"login":"dev","type":"User"},"base":{"sha":%q},"head":{"sha":%q}}`, stVal, baseSHA, headSHA)
+	}))
+	defer srv.Close()
+
+	cfg := config.AutoReviewConfig{
+		Enabled:   true,
+		Mode:      config.AutoReviewModeComment,
+		Allowlist: []string{"tree-db/*"},
+	}
+	mgr, err := autoreview.NewManager(autoreview.ManagerConfig{
+		Store:           st,
+		Config:          cfg,
+		RepoDirResolver: func(context.Context, string) (string, error) { return "", nil },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	md := &MultiDaemon{
+		regConfig:            config.RegistryConfig{AutoReview: &cfg},
+		autoReviewStore:      st,
+		autoReviewMgr:        mgr,
+		autoReviewAPIBase:    srv.URL,
+		autoReviewHTTPClient: srv.Client(),
+	}
+
+	out, err := st.TryClaim("tree-db/demo", 42, headSHA, autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeShadow,
+	})
+	if err != nil || !out.Claimed {
+		t.Fatalf("TryClaim #42: claimed=%v err=%v", out.Claimed, err)
+	}
+	if _, err := st.MarkResult(out.Record.ID, autoreview.ResultUpdate{
+		ExpectedClaimToken: out.Record.ClaimToken,
+		Status:             autoreview.StatusFailed,
+		Mode:               config.AutoReviewModeShadow,
+		Error:              autoreview.ClosedPausedRetryError,
+		RetryCount:         1,
+		RetryAfter:         0,
+	}); err != nil {
+		t.Fatalf("MarkResult #42: %v", err)
+	}
+
+	// 1. Non-force manual run while PR is still closed MUST keep the retry paused (200 OK, not queued).
+	recClosed, stClosed, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 42, "", false)
+	if err != nil || stClosed != http.StatusOK || recClosed.Status != autoreview.StatusFailed {
+		t.Fatalf("non-force manual run on still-closed paused retry = (status=%d rec=%+v err=%v), want 200 failed", stClosed, recClosed, err)
+	}
+	if snap := mgr.QueueSnapshot(); len(snap.Queued) != 0 {
+		t.Fatalf("still-closed paused retry should not be queued: queued=%+v", snap.Queued)
+	}
+
+	// 2. Once PR reopens, non-force manual run queues AND reports retained restrictive mode (shadow < comment).
+	liveState.Store("open")
+	recOpen, stOpen, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 42, "", false)
+	if err != nil || stOpen != http.StatusAccepted || recOpen.Status != "queued" || recOpen.Mode != config.AutoReviewModeShadow {
+		t.Fatalf("non-force manual run on reopened paused retry = (status=%d rec=%+v err=%v), want 202 queued shadow", stOpen, recOpen, err)
+	}
+	if qItem, found, gErr := st.GetQueueItem(out.Record.ID); gErr != nil || !found || qItem.Mode != "" {
+		t.Fatalf("persisted QueueItem.Mode should remain unset (no explicit override): found=%v item=%+v err=%v", found, qItem, gErr)
+	}
+}
+
+type blockingInFlightPoster struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (p *blockingInFlightPoster) HasPostedReview(ctx context.Context, _ string, _ int, _ string) (bool, error) {
+	select {
+	case <-p.entered:
+	default:
+		close(p.entered)
+	}
+	select {
+	case <-p.release:
+		return false, fmt.Errorf("released")
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+func (p *blockingInFlightPoster) PostReview(context.Context, autoreview.PostRequest) (autoreview.PostResult, error) {
+	return autoreview.PostResult{}, nil
+}
+
+func TestMultiDaemon_TriggerAutoReview_OmittedOverrideDoesNotInheritInFlightExplicitMode(t *testing.T) {
+	st, err := autoreview.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"number":43,"state":"open","draft":false,"title":"In-flight mode isolation","html_url":"https://github.com/tree-db/demo/pull/43","user":{"login":"alice"},"base":{"ref":"main","sha":%q},"head":{"sha":%q}}`, baseSHA, headSHA)
+	}))
+	defer srv.Close()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	cfg := config.AutoReviewConfig{
+		Enabled:        true,
+		Mode:           config.AutoReviewModeDryRun,
+		Allowlist:      []string{"tree-db/*"},
+		MaxConcurrency: 1,
+	}
+	// Block comment-mode preflight HasPostedReview so the explicit comment request stays in flight
+	// with its durable row still on disk while a new TriggerAutoReview with omitted override arrives
+	// under dry_run default.
+	mgr, err := autoreview.NewManager(autoreview.ManagerConfig{
+		Store:           st,
+		Config:          cfg,
+		RepoDirResolver: func(context.Context, string) (string, error) { return "", fmt.Errorf("unused") },
+		Poster:          &blockingInFlightPoster{entered: entered, release: release},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	mgr.Start(ctx)
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		cancel()
+		mgr.Close()
+	}()
+
+	md := &MultiDaemon{
+		regConfig:            config.RegistryConfig{AutoReview: &cfg},
+		autoReviewStore:      st,
+		autoReviewMgr:        mgr,
+		autoReviewAPIBase:    srv.URL,
+		autoReviewHTTPClient: srv.Client(),
+	}
+
+	// 1. Trigger an explicit comment review and wait until worker has it in flight.
+	rec1, st1, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 43, config.AutoReviewModeComment, false)
+	if err != nil || st1 != http.StatusAccepted || rec1.Mode != config.AutoReviewModeComment {
+		t.Fatalf("TriggerAutoReview(explicit comment) = (status=%d rec=%+v err=%v)", st1, rec1, err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for explicit comment review to enter worker")
+	}
+
+	// 2. Trigger a new request with omitted mode override while the explicit comment request is in flight.
+	rec2, st2, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 43, "", false)
+	if err != nil || st2 != http.StatusAccepted || rec2.Mode != config.AutoReviewModeDryRun {
+		t.Fatalf("TriggerAutoReview(omitted override) = (status=%d rec=%+v err=%v), want 202 dry_run", st2, rec2, err)
+	}
+	recID := autoreview.ReviewRecordID("tree-db/demo", 43, headSHA)
+	if qItem, found, gErr := st.GetQueueItem(recID); gErr != nil || !found || qItem.Mode != "" {
+		t.Fatalf("new queued request inherited in-flight explicit comment mode: found=%v mode=%q err=%v", found, qItem.Mode, gErr)
+	}
+}
+
+func TestMultiDaemon_TriggerAutoReview_SyncIndeterminateReturnsRecordIDAndSnapshotExposure(t *testing.T) {
+	baseSHA := "1111111111111111111111111111111111111111"
+	headSHA := "2222222222222222222222222222222222222222"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/tree-db/demo/pulls/44" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"number":44,"title":"indeterminate test","state":"open","draft":false,"html_url":"https://github.com/tree-db/demo/pull/44","user":{"login":"alice"},"base":{"ref":"main","sha":%q},"head":{"sha":%q}}`, baseSHA, headSHA)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	var failSync atomic.Bool
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, filepath.Join(t.TempDir(), "db"))
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = closeDB() }()
+	cm := collections.NewCollectionManager(backend)
+	defer func() { _ = cm.Close() }()
+	st, err := autoreview.OpenOnManager(cm, func() error {
+		if failSync.Load() {
+			return errors.New("injected durability sync failure")
+		}
+		if err := cm.FlushAll(); err != nil {
+			return err
+		}
+		return backend.Checkpoint()
+	}, nil)
+	if err != nil {
+		t.Fatalf("OpenOnManager: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := config.AutoReviewConfig{
+		Enabled:        true,
+		Mode:           config.AutoReviewModeShadow,
+		Allowlist:      []string{"tree-db/*"},
+		MaxConcurrency: 1,
+	}
+	mgr, err := autoreview.NewManager(autoreview.ManagerConfig{
+		Store:           st,
+		Config:          cfg,
+		RepoDirResolver: func(context.Context, string) (string, error) { return "", fmt.Errorf("unused") },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	mgr.Start(ctx)
+	defer func() {
+		cancel()
+		mgr.Close()
+	}()
+
+	md := &MultiDaemon{
+		regConfig:            config.RegistryConfig{AutoReview: &cfg},
+		autoReviewStore:      st,
+		autoReviewMgr:        mgr,
+		autoReviewAPIBase:    srv.URL,
+		autoReviewHTTPClient: srv.Client(),
+	}
+
+	failSync.Store(true)
+	rec, status, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 44, config.AutoReviewModeShadow, false)
+	failSync.Store(false)
+	wantID := autoreview.ReviewRecordID("tree-db/demo", 44, headSHA)
+	if status != http.StatusServiceUnavailable || !errors.Is(err, autoreview.ErrQueueSyncIndeterminate) {
+		t.Fatalf("TriggerAutoReview(sync fail) = (status=%d err=%v), want 503 ErrQueueSyncIndeterminate", status, err)
+	}
+	if rec.ID != wantID || rec.Status != string(autoreview.SubmitSyncIndeterminate) {
+		t.Fatalf("expected structured indeterminate record with ID=%q status=%q, got %+v", wantID, autoreview.SubmitSyncIndeterminate, rec)
+	}
+	snap := mgr.QueueSnapshot()
+	if len(snap.Queued) != 0 {
+		t.Fatalf("indeterminate submission must not appear in Queued: %+v", snap.Queued)
+	}
+	if len(snap.Indeterminate) != 1 || snap.Indeterminate[0].ID != wantID {
+		t.Fatalf("expected %q in QueueSnapshot().Indeterminate, got %+v", wantID, snap.Indeterminate)
+	}
+	if err := mgr.CancelQueued(rec.ID); err != nil {
+		t.Fatalf("CancelQueued(%s): %v", rec.ID, err)
+	}
+	if snapAfter := mgr.QueueSnapshot(); len(snapAfter.Indeterminate) != 0 {
+		t.Fatalf("expected empty Indeterminate after cancel, got %+v", snapAfter.Indeterminate)
+	}
+}
+
+func TestDoGitHubGET_AppModeRefreshesRevokedTokenOnce(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	var tokenMints atomic.Int32
+	var getCalls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/app/installations/99/access_tokens" && r.Method == http.MethodPost {
+			n := tokenMints.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			exp := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+			_, _ = fmt.Fprintf(w, `{"token":"app-tok-%d","expires_at":%q}`, n, exp)
+			return
+		}
+		if r.URL.Path == "/repos/tree-db/demo/pulls/1" {
+			getCalls.Add(1)
+			if r.Header.Get("Authorization") != "Bearer app-tok-2" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"message":"Bad credentials"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"number":1,"state":"open"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	prov, err := githubauth.NewAppTokenProvider(githubauth.AppTokenConfig{
+		AppID:          123,
+		InstallationID: 99,
+		PrivateKey:     key,
+		APIBase:        srv.URL,
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewAppTokenProvider: %v", err)
+	}
+	cfg := config.AutoReviewConfig{
+		Enabled: true,
+	}
+	md := &MultiDaemon{
+		regConfig: config.RegistryConfig{
+			AutoReview: &cfg,
+			GitHubAuth: &config.GitHubAuthConfig{
+				Mode:           config.GitHubAuthModeGitHubApp,
+				AppID:          123,
+				InstallationID: 99,
+			},
+		},
+		autoReviewAPIBase:    srv.URL,
+		autoReviewHTTPClient: srv.Client(),
+		githubAppProvider:    prov,
+	}
+
+	body, status, err := md.doGitHubGET(context.Background(), srv.URL+"/repos/tree-db/demo/pulls/1")
+	if err != nil || status != http.StatusOK || !strings.Contains(string(body), `"number":1`) {
+		t.Fatalf("doGitHubGET(app mode) = (status=%d body=%q err=%v), want 200 after 401 refresh", status, string(body), err)
+	}
+	if tokenMints.Load() != 2 || getCalls.Load() != 2 {
+		t.Fatalf("expected 2 token mints and 2 GET calls, got mints=%d gets=%d", tokenMints.Load(), getCalls.Load())
+	}
+
+	// Static token mode must NOT retry on 401.
+	t.Setenv("GITHUB_TOKEN", "static-bad-token")
+	var staticGets atomic.Int32
+	srvStatic := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		staticGets.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srvStatic.Close()
+	mdStatic := &MultiDaemon{
+		regConfig:            config.RegistryConfig{AutoReview: &config.AutoReviewConfig{Enabled: true}},
+		autoReviewAPIBase:    srvStatic.URL,
+		autoReviewHTTPClient: srvStatic.Client(),
+	}
+	if _, st, err := mdStatic.doGitHubGET(context.Background(), srvStatic.URL+"/repos/tree-db/demo/pulls/1"); err == nil || st != http.StatusUnauthorized || staticGets.Load() != 1 {
+		t.Fatalf("static mode should fail immediately on 401 without retry: status=%d gets=%d err=%v", st, staticGets.Load(), err)
+	}
+}
+
+func TestDoGitHubGET_AppModeTokenExchangeRateLimitUpdatesGovernor(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	var tokenMints atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/app/installations/99/access_tokens" && r.Method == http.MethodPost {
+			n := tokenMints.Add(1)
+			if n == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				exp := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+				_, _ = fmt.Fprintf(w, `{"token":"app-tok-1","expires_at":%q}`, exp)
+				return
+			}
+			// Refresh after 401 hits rate limit 429 with Retry-After: 120!
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+			return
+		}
+		// Reject app-tok-1 with 401 to force invalidation + refresh exchange!
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	prov, err := githubauth.NewAppTokenProvider(githubauth.AppTokenConfig{
+		AppID:          123,
+		InstallationID: 99,
+		PrivateKey:     key,
+		APIBase:        srv.URL,
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewAppTokenProvider: %v", err)
+	}
+	cfg := config.AutoReviewConfig{Enabled: true}
+	md := &MultiDaemon{
+		regConfig: config.RegistryConfig{
+			AutoReview: &cfg,
+			GitHubAuth: &config.GitHubAuthConfig{
+				Mode:           config.GitHubAuthModeGitHubApp,
+				AppID:          123,
+				InstallationID: 99,
+			},
+		},
+		autoReviewAPIBase:    srv.URL,
+		autoReviewHTTPClient: srv.Client(),
+		githubAppProvider:    prov,
+	}
+
+	_, status, err := md.doGitHubGET(context.Background(), srv.URL+"/repos/tree-db/demo/pulls/1")
+	if err == nil || status != http.StatusTooManyRequests {
+		t.Fatalf("doGitHubGET after 401->429 refresh = (status=%d err=%v), want 429", status, err)
+	}
+	if _, limited := md.GitHubQuotaGovernor().BackoffUntil(); !limited {
+		t.Fatal("expected shared quota governor backoff active after 429 token exchange")
+	}
+	// Second GET MUST short-circuit on shared governor without attempting another token exchange!
+	_, status2, err2 := md.doGitHubGET(context.Background(), srv.URL+"/repos/tree-db/demo/pulls/1")
+	if err2 == nil || status2 != http.StatusTooManyRequests || tokenMints.Load() != 2 {
+		t.Fatalf("expected 2nd doGitHubGET to short-circuit on backoff (mints=2): status=%d mints=%d err=%v", status2, tokenMints.Load(), err2)
 	}
 }

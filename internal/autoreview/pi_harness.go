@@ -20,6 +20,7 @@ import (
 	backenddb "treedb.dev/engine/db"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/githubauth"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
@@ -2527,6 +2528,10 @@ func IsRetryableInfraError(err error) bool {
 	var ghErr *GitHubAPIError
 	if errors.As(err, &ghErr) && ghErr.IsRateLimited {
 		return true
+	}
+	var texErr *githubauth.TokenExchangeError
+	if errors.As(err, &texErr) {
+		return texErr.IsTransient()
 	}
 	if IsProviderQuotaExhaustedError(err) {
 		return true

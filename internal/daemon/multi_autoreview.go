@@ -118,6 +118,80 @@ func (m *MultiDaemon) AutoReviewManager() *autoreview.Manager {
 	return m.autoReviewMgr
 }
 
+// AutoReviewQueueSnapshot returns the live auto-review queue snapshot, or an
+// empty non-nil snapshot populated with configured caps when the manager is not running.
+func (m *MultiDaemon) AutoReviewQueueSnapshot() autoreview.QueueSnapshotResult {
+	if m == nil {
+		cfg := config.AutoReviewConfig{}
+		maxConc := cfg.EffectiveMaxConcurrency()
+		if maxConc <= 0 {
+			maxConc = config.DefaultAutoReviewMaxConcurrency
+		}
+		queueCap := max(64, maxConc*16)
+		return autoreview.QueueSnapshotResult{
+			MaxConcurrency:    maxConc,
+			LowMaxConcurrency: cfg.EffectiveLowPriorityMaxConcurrency(),
+			QueueCap:          queueCap,
+			LowPendingCap:     queueCap,
+			Running:           []autoreview.RunningEntrySnapshot{},
+			Queued:            []autoreview.QueueEntrySnapshot{},
+		}
+	}
+	if mgr := m.AutoReviewManager(); mgr != nil {
+		return mgr.QueueSnapshot()
+	}
+	cfg := m.AutoReviewConfig()
+	maxConc := cfg.EffectiveMaxConcurrency()
+	if maxConc <= 0 {
+		maxConc = config.DefaultAutoReviewMaxConcurrency
+	}
+	queueCap := max(64, maxConc*16)
+	return autoreview.QueueSnapshotResult{
+		MaxConcurrency:    maxConc,
+		LowMaxConcurrency: cfg.EffectiveLowPriorityMaxConcurrency(),
+		QueueCap:          queueCap,
+		LowPendingCap:     queueCap,
+		Running:           []autoreview.RunningEntrySnapshot{},
+		Queued:            []autoreview.QueueEntrySnapshot{},
+	}
+}
+
+// MoveAutoReviewToTop pins a queued auto-review item to the top of the queue.
+func (m *MultiDaemon) MoveAutoReviewToTop(recID string) (autoreview.QueueEntrySnapshot, error) {
+	mgr := m.AutoReviewManager()
+	if mgr == nil {
+		return autoreview.QueueEntrySnapshot{}, ErrAutoReviewUnavailable
+	}
+	return mgr.MoveToTop(recID)
+}
+
+// SetAutoReviewQueuePriority overrides the priority tier of a queued auto-review item.
+func (m *MultiDaemon) SetAutoReviewQueuePriority(recID string, p autoreview.ReviewPriority) (autoreview.QueueEntrySnapshot, error) {
+	mgr := m.AutoReviewManager()
+	if mgr == nil {
+		return autoreview.QueueEntrySnapshot{}, ErrAutoReviewUnavailable
+	}
+	return mgr.SetQueuePriority(recID, p)
+}
+
+// CancelAutoReviewQueued removes a pending auto-review item from the queue.
+func (m *MultiDaemon) CancelAutoReviewQueued(recID string) error {
+	mgr := m.AutoReviewManager()
+	if mgr == nil {
+		return ErrAutoReviewUnavailable
+	}
+	return mgr.CancelQueued(recID)
+}
+
+// SetAutoReviewQueuePaused durably pauses or resumes dispatch of queued auto-reviews.
+func (m *MultiDaemon) SetAutoReviewQueuePaused(paused bool) error {
+	mgr := m.AutoReviewManager()
+	if mgr == nil {
+		return ErrAutoReviewUnavailable
+	}
+	return mgr.SetQueuePaused(paused)
+}
+
 // SetAutoReviewTestHooks injects test doubles for GitHub API base, HTTP client,
 // Runner, and Poster before Serve/StartAutoReview is called.
 func (m *MultiDaemon) SetAutoReviewTestHooks(apiBase string, httpClient *http.Client, runner autoreview.Runner, poster autoreview.Poster) {
@@ -183,7 +257,9 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 
 	apiBase = m.effectiveGitHubAPIBase()
 	var token string
+	var tokenResolver func() string
 	var tokenProvider func(context.Context) (string, error)
+	var tokenInvalidator func(string)
 	var trustedAuthorsProvider func(context.Context) ([]string, error)
 	appProv, isAppMode, appErr := m.resolveGitHubAppProvider()
 	if isAppMode {
@@ -192,6 +268,7 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 			return appErr
 		}
 		tokenProvider = appProv.Token
+		tokenInvalidator = appProv.InvalidateToken
 		trustedAuthorsProvider = func(ctx context.Context) ([]string, error) {
 			login, err := appProv.BotLogin(ctx)
 			if err != nil {
@@ -200,7 +277,9 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 			return []string{login}, nil
 		}
 	} else {
-		token = resolveAutoReviewGitHubToken()
+		token = m.resolveStaticGitHubToken()
+		tokenProvider = m.resolveStaticGitHubTokenWithErr
+		tokenInvalidator = m.invalidateStaticGitHubToken
 	}
 
 	guardWriter := autoreview.GuardMemoryWriterFunc(func(wctx context.Context, cand autoreview.GuardMemoryCandidate) error {
@@ -293,7 +372,9 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 		Config:                 cfg,
 		MCPBaseURL:             mcpURL,
 		GitHubToken:            token,
+		GitHubTokenResolver:    tokenResolver,
 		GitHubTokenProvider:    tokenProvider,
+		GitHubTokenInvalidator: tokenInvalidator,
 		TrustedAuthorsProvider: trustedAuthorsProvider,
 		GitHubAPIBase:          apiBase,
 		GitHubHTTPClient:       httpClient,
@@ -581,7 +662,7 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 				if m.autoReviewShouldSkipPoll(cand, cfg) {
 					continue
 				}
-				if res, _ := mgr.TrySubmitWithDisplayMode(cand, m.resolveBackgroundDisplayMode(cand, cfg)); res == autoreview.SubmitQueued {
+				if res, _ := mgr.TrySubmitWithSource(cand, m.resolveBackgroundDisplayMode(cand, cfg), "poll"); res == autoreview.SubmitQueued {
 					submitted++
 				}
 			}
@@ -642,7 +723,7 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 				if m.autoReviewShouldSkipPoll(cand, cfg) {
 					continue
 				}
-				if res, _ := mgr.TrySubmitWithDisplayMode(cand, m.resolveBackgroundDisplayMode(cand, cfg)); res == autoreview.SubmitQueued {
+				if res, _ := mgr.TrySubmitWithSource(cand, m.resolveBackgroundDisplayMode(cand, cfg), "poll"); res == autoreview.SubmitQueued {
 					submitted++
 				}
 			}
@@ -673,7 +754,7 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	if (len(cfg.Allowlist) > 0 || len(cfg.Denylist) > 0) && !autoreview.MatchAllowlist(normRepo, cfg.Allowlist, cfg.Denylist) {
 		return autoreview.ReviewRecord{}, http.StatusForbidden, fmt.Errorf("repo %q is not permitted by auto_review allowlist/denylist", normRepo)
 	}
-	cand, statusCode, err := m.hydrateGitHubPR(ctx, normRepo, prNumber)
+	cand, prState, statusCode, err := m.hydrateGitHubPRWithState(ctx, normRepo, prNumber)
 	if err != nil {
 		if statusCode == http.StatusNotFound {
 			return autoreview.ReviewRecord{}, http.StatusNotFound, fmt.Errorf("%w: %s#%d", ErrAutoReviewPRNotFound, normRepo, prNumber)
@@ -689,11 +770,17 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	if st := m.AutoReviewStore(); st != nil && recID != "" {
 		if existing, ok, gErr := st.Get(recID); gErr == nil && ok {
 			canForceExisting := force && ((existing.Status == autoreview.StatusFailed && !existing.StaleReclaimed) || existing.Status == autoreview.StatusSkipped)
-			if !canForceExisting && m.autoReviewShouldSkipPoll(cand, cfg) {
-				return existing, http.StatusOK, nil
+			isReopenablePaused := autoreview.IsReopenablePausedFailedRecord(existing)
+			if !canForceExisting {
+				if isReopenablePaused && (!strings.EqualFold(strings.TrimSpace(prState), "open") || cand.IsDraft) {
+					return existing, http.StatusOK, nil
+				}
+				if m.autoReviewShouldSkipPoll(cand, cfg) {
+					return existing, http.StatusOK, nil
+				}
 			}
 			if explicitMode == "" && strings.TrimSpace(existing.Mode) != "" &&
-				(canForceExisting || autoreview.IsRetryableFailedRecord(existing, time.Now().UTC())) {
+				(canForceExisting || autoreview.IsRetryableFailedRecord(existing, time.Now().UTC()) || (isReopenablePaused && !cand.IsDraft)) {
 				mode = autoreview.MoreRestrictiveReviewMode(mode, existing.Mode)
 			}
 		}
@@ -702,10 +789,13 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	cand.Force = true
 	cand.ForceRetryFailed = force
 	statusLabel := "queued"
-	subRes, retainedMode := mgr.TrySubmitWithDisplayMode(cand, mode)
+	subRes, retainedMode := mgr.TrySubmitWithSource(cand, mode, "manual")
 	switch subRes {
 	case autoreview.SubmitQueued:
 		statusLabel = "queued"
+		if retainedMode != "" {
+			mode = retainedMode
+		}
 	case autoreview.SubmitDuplicate:
 		statusLabel = "already_queued"
 		if retainedMode != "" {
@@ -713,6 +803,21 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 		}
 	case autoreview.SubmitQueueFull:
 		return autoreview.ReviewRecord{}, http.StatusTooManyRequests, errors.New("auto-review queue is full; retry later")
+	case autoreview.SubmitStoreError:
+		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, errors.New("queue storage error")
+	case autoreview.SubmitSyncIndeterminate:
+		return autoreview.ReviewRecord{
+			ID:       recID,
+			Repo:     normRepo,
+			PRNumber: prNumber,
+			HeadSHA:  cand.HeadSHA,
+			BaseSHA:  cand.BaseSHA,
+			PRTitle:  cand.PRTitle,
+			PRAuthor: cand.PRAuthor,
+			PRURL:    cand.PRURL,
+			Mode:     mode,
+			Status:   string(autoreview.SubmitSyncIndeterminate),
+		}, http.StatusServiceUnavailable, fmt.Errorf("queue durability sync failed for %s; submission status is indeterminate — check review history for this head SHA before retrying or wait for storage recovery: %w", recID, autoreview.ErrQueueSyncIndeterminate)
 	case autoreview.SubmitClosed:
 		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, ErrAutoReviewUnavailable
 	default:
@@ -792,7 +897,54 @@ func (m *MultiDaemon) autoReviewAPIClient() (string, *http.Client, string) {
 	if reg.GitHubAuth != nil && reg.GitHubAuth.EffectiveMode() == config.GitHubAuthModeGitHubApp {
 		return apiBase, client, ""
 	}
-	return apiBase, client, resolveAutoReviewGitHubToken()
+	return apiBase, client, m.resolveStaticGitHubToken()
+}
+
+func (m *MultiDaemon) resolveStaticGitHubToken() string {
+	tok, _ := m.resolveStaticGitHubTokenWithErr(context.Background())
+	return tok
+}
+
+func (m *MultiDaemon) resolveStaticGitHubTokenWithErr(ctx context.Context) (string, error) {
+	for _, k := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v, nil
+		}
+	}
+	if m == nil {
+		return resolveAutoReviewGitHubTokenErr(ctx)
+	}
+	now := time.Now()
+	m.autoReviewMu.Lock()
+	if !m.autoReviewGHCLITokAt.IsZero() && now.Sub(m.autoReviewGHCLITokAt) < 30*time.Second {
+		tok := m.autoReviewGHCLITok
+		m.autoReviewMu.Unlock()
+		return tok, nil
+	}
+	m.autoReviewMu.Unlock()
+
+	tok, err := resolveAutoReviewGitHubTokenErr(ctx)
+	if err != nil {
+		return "", err
+	}
+	m.autoReviewMu.Lock()
+	m.autoReviewGHCLITok = tok
+	m.autoReviewGHCLITokAt = time.Now()
+	m.autoReviewMu.Unlock()
+	return tok, nil
+}
+
+func (m *MultiDaemon) invalidateStaticGitHubToken(rejected string) {
+	if m == nil {
+		return
+	}
+	rejected = strings.TrimSpace(rejected)
+	m.autoReviewMu.Lock()
+	if rejected == "" || m.autoReviewGHCLITok == rejected {
+		m.autoReviewGHCLITok = ""
+		m.autoReviewGHCLITokAt = time.Time{}
+	}
+	m.autoReviewMu.Unlock()
 }
 
 func (m *MultiDaemon) resolveGitHubAppProvider() (*githubauth.AppTokenProvider, bool, error) {
@@ -859,83 +1011,131 @@ func (m *MultiDaemon) autoReviewETags() *autoreview.ETagCache {
 
 func (m *MultiDaemon) doGitHubGET(ctx context.Context, rawURL string) ([]byte, int, error) {
 	gov := m.autoReviewQuotaGovernor()
-	if until, limited := gov.BackoffUntil(); limited {
-		return nil, http.StatusTooManyRequests, fmt.Errorf("github REST rate limit backoff active until %s", until.UTC().Format(time.RFC3339))
+	m.autoReviewMu.Lock()
+	baseClient := m.autoReviewHTTPClient
+	m.autoReviewMu.Unlock()
+	apiBase := m.effectiveGitHubAPIBase()
+	if baseClient == nil {
+		baseClient = &http.Client{Timeout: 20 * time.Second}
 	}
-	apiBase, baseClient, token := m.autoReviewAPIClient()
 	appProv, isAppMode, appErr := m.resolveGitHubAppProvider()
-	if isAppMode {
-		if appErr != nil {
-			return nil, http.StatusUnauthorized, appErr
-		}
-		appTok, err := appProv.Token(ctx)
-		if err != nil {
-			return nil, http.StatusUnauthorized, err
-		}
-		token = appTok
+	if isAppMode && appErr != nil {
+		return nil, http.StatusUnauthorized, appErr
 	}
 	originU, originErr := url.Parse(apiBase)
-	copied := *baseClient
-	origCheck := baseClient.CheckRedirect
-	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if token != "" && (req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https")) {
-			return errors.New("auto-review: refusing non-HTTPS redirect with GitHub token")
-		}
-		if originErr != nil || req.URL == nil ||
-			!strings.EqualFold(req.URL.Scheme, originU.Scheme) ||
-			!strings.EqualFold(req.URL.Host, originU.Host) {
-			return errors.New("auto-review: refusing cross-origin GitHub redirect")
-		}
-		if origCheck != nil {
-			return origCheck(req, via)
-		}
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		return nil
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "treedb-repo-mcp-autoreview")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
 	etagCache := m.autoReviewETags()
-	var cachedBody []byte
-	var hasCachedETag bool
-	if etag, prevBody, ok := etagCache.Get(token, rawURL); ok {
-		req.Header.Set("If-None-Match", etag)
-		cachedBody = prevBody
-		hasCachedETag = true
-	}
-	resp, err := copied.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusNotModified && hasCachedETag {
-		gov.Observe(resp.StatusCode, resp.Header, "")
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return cachedBody, http.StatusOK, nil
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAutoReviewGitHubRespBytes))
-	if err != nil {
-		return nil, resp.StatusCode, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		gov.Observe(resp.StatusCode, resp.Header, string(body))
-		return body, resp.StatusCode, fmt.Errorf("github GET %s returned HTTP %d", rawURL, resp.StatusCode)
-	}
-	gov.Observe(resp.StatusCode, resp.Header, "")
-	if resp.StatusCode == http.StatusOK {
-		if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
-			etagCache.Put(token, rawURL, etag, body)
+
+	var (
+		retriedAuthRefresh bool
+		prevRejectedToken  string
+	)
+	for {
+		if until, limited := gov.BackoffUntil(); limited {
+			return nil, http.StatusTooManyRequests, fmt.Errorf("github REST rate limit backoff active until %s", until.UTC().Format(time.RFC3339))
 		}
+		var token string
+		if isAppMode {
+			appTok, err := appProv.Token(ctx)
+			if err != nil {
+				if _, limited := autoreview.ObserveTokenExchangeRateLimit(gov, err); limited {
+					return nil, http.StatusTooManyRequests, err
+				}
+				return nil, http.StatusUnauthorized, err
+			}
+			token = strings.TrimSpace(appTok)
+			if retriedAuthRefresh && (token == "" || token == prevRejectedToken) {
+				return nil, http.StatusUnauthorized, fmt.Errorf("github GET %s returned HTTP 401 (refreshed GitHub App token unavailable or unchanged)", rawURL)
+			}
+		} else {
+			staticTok, err := m.resolveStaticGitHubTokenWithErr(ctx)
+			if err != nil {
+				return nil, 0, err
+			}
+			token = strings.TrimSpace(staticTok)
+			if retriedAuthRefresh && (token == "" || token == prevRejectedToken) {
+				return nil, http.StatusUnauthorized, fmt.Errorf("github GET %s returned HTTP 401 (refreshed GitHub token unavailable or unchanged)", rawURL)
+			}
+		}
+		copied := *baseClient
+		origCheck := baseClient.CheckRedirect
+		copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if token != "" && (req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https")) {
+				return errors.New("auto-review: refusing non-HTTPS redirect with GitHub token")
+			}
+			if originErr != nil || req.URL == nil ||
+				!strings.EqualFold(req.URL.Scheme, originU.Scheme) ||
+				!strings.EqualFold(req.URL.Host, originU.Host) {
+				return errors.New("auto-review: refusing cross-origin GitHub redirect")
+			}
+			if origCheck != nil {
+				return origCheck(req, via)
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "treedb-repo-mcp-autoreview")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		var cachedBody []byte
+		var hasCachedETag bool
+		if etag, prevBody, ok := etagCache.Get(token, rawURL); ok {
+			req.Header.Set("If-None-Match", etag)
+			cachedBody = prevBody
+			hasCachedETag = true
+		}
+		resp, err := copied.Do(req)
+		if err != nil {
+			return nil, 0, err
+		}
+		if resp.StatusCode == http.StatusUnauthorized && token != "" && !retriedAuthRefresh {
+			if isAppMode && appProv != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				appProv.InvalidateToken(token)
+				prevRejectedToken = token
+				retriedAuthRefresh = true
+				continue
+			}
+			if !isAppMode {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				m.invalidateStaticGitHubToken(token)
+				prevRejectedToken = token
+				retriedAuthRefresh = true
+				continue
+			}
+		}
+		if resp.StatusCode == http.StatusNotModified && hasCachedETag {
+			gov.Observe(resp.StatusCode, resp.Header, "")
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			return cachedBody, http.StatusOK, nil
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxAutoReviewGitHubRespBytes))
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, resp.StatusCode, err
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			gov.Observe(resp.StatusCode, resp.Header, string(body))
+			return body, resp.StatusCode, fmt.Errorf("github GET %s returned HTTP %d", rawURL, resp.StatusCode)
+		}
+		gov.Observe(resp.StatusCode, resp.Header, "")
+		if resp.StatusCode == http.StatusOK {
+			if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+				etagCache.Put(token, rawURL, etag, body)
+			}
+		}
+		return body, resp.StatusCode, nil
 	}
-	return body, resp.StatusCode, nil
 }
 
 func (m *MultiDaemon) discoverOrgOpenPRs(ctx context.Context, org string, cfg config.AutoReviewConfig, skipBefore time.Time) ([]autoreview.PRCandidate, error) {
@@ -1079,7 +1279,8 @@ func (m *MultiDaemon) resolveBackgroundDisplayMode(cand autoreview.PRCandidate, 
 	if st := m.AutoReviewStore(); st != nil {
 		recID := autoreview.ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
 		if existing, ok, err := st.Get(recID); err == nil && ok &&
-			autoreview.IsRetryableFailedRecord(existing, time.Now().UTC()) &&
+			(autoreview.IsRetryableFailedRecord(existing, time.Now().UTC()) ||
+				(!cand.IsDraft && autoreview.IsReopenablePausedFailedRecord(existing))) &&
 			strings.TrimSpace(existing.Mode) != "" {
 			return autoreview.MoreRestrictiveReviewMode(mode, existing.Mode)
 		}
@@ -1122,8 +1323,11 @@ func (m *MultiDaemon) autoReviewShouldSkipPoll(cand autoreview.PRCandidate, cfg 
 		return true
 	case autoreview.StatusFailed:
 		// Allow stale-reclaimed failed records through to worker reconciliation,
-		// and allow due bounded infrastructure retries through to TryClaim.
-		if rec.StaleReclaimed || autoreview.IsRetryableFailedRecord(rec, time.Now().UTC()) {
+		// allow due bounded infrastructure retries through to TryClaim, and allow
+		// non-draft PRs to resume previously draft-paused failed retries.
+		if rec.StaleReclaimed ||
+			autoreview.IsRetryableFailedRecord(rec, time.Now().UTC()) ||
+			(!cand.IsDraft && autoreview.IsReopenablePausedFailedRecord(rec)) {
 			return false
 		}
 		return true
@@ -1133,22 +1337,32 @@ func (m *MultiDaemon) autoReviewShouldSkipPoll(cand autoreview.PRCandidate, cfg 
 }
 
 func (m *MultiDaemon) hydrateGitHubPR(ctx context.Context, normRepo string, prNumber int) (autoreview.PRCandidate, int, error) {
+	cand, _, status, err := m.hydrateGitHubPRWithState(ctx, normRepo, prNumber)
+	return cand, status, err
+}
+
+func (m *MultiDaemon) hydrateGitHubPRWithState(ctx context.Context, normRepo string, prNumber int) (autoreview.PRCandidate, string, int, error) {
 	owner, name, ok := strings.Cut(normRepo, "/")
 	if !ok || owner == "" || name == "" {
-		return autoreview.PRCandidate{}, http.StatusBadRequest, fmt.Errorf("invalid repo %q", normRepo)
+		return autoreview.PRCandidate{}, "", http.StatusBadRequest, fmt.Errorf("invalid repo %q", normRepo)
 	}
 	apiBase, _, _ := m.autoReviewAPIClient()
 	prURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", apiBase, url.PathEscape(owner), url.PathEscape(name), prNumber)
 	body, status, err := m.doGitHubGET(ctx, prURL)
 	if err != nil {
-		return autoreview.PRCandidate{}, status, err
+		return autoreview.PRCandidate{}, "", status, err
 	}
-	var cand autoreview.PRCandidate
+	var (
+		cand    autoreview.PRCandidate
+		prState string
+	)
 	cand.Repo = normRepo
 	cand.PRNumber = prNumber
 	var scratch []byte
 	_ = jsoncodec.DecodeObject(body, func(key, val []byte, dt jsonparser.ValueType) error {
 		switch string(key) {
+		case "state":
+			prState, _ = jsoncodec.String(val, dt, &scratch)
 		case "title":
 			cand.PRTitle, _ = jsoncodec.String(val, dt, &scratch)
 		case "body":
@@ -1194,9 +1408,9 @@ func (m *MultiDaemon) hydrateGitHubPR(ctx context.Context, normRepo string, prNu
 		cand.IsBot = true
 	}
 	if cand.HeadSHA == "" {
-		return autoreview.PRCandidate{}, http.StatusBadGateway, fmt.Errorf("github PR %s#%d missing head.sha", normRepo, prNumber)
+		return autoreview.PRCandidate{}, "", http.StatusBadGateway, fmt.Errorf("github PR %s#%d missing head.sha", normRepo, prNumber)
 	}
-	return cand, http.StatusOK, nil
+	return cand, strings.ToLower(strings.TrimSpace(prState)), http.StatusOK, nil
 }
 
 func repoSlugFromAPIURL(raw string) string {
@@ -1229,18 +1443,49 @@ func parseRFC3339Loose(s string) time.Time {
 }
 
 func resolveAutoReviewGitHubToken() string {
+	tok, _ := resolveAutoReviewGitHubTokenErr(context.Background())
+	return tok
+}
+
+func resolveAutoReviewGitHubTokenErr(ctx context.Context) (string, error) {
 	for _, k := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
 		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-			return v
+			return v, nil
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "gh", "auth", "token").Output()
+	out, err := exec.CommandContext(cmdCtx, "gh", "auth", "token").Output()
 	if err == nil {
-		if tok := strings.TrimSpace(string(out)); tok != "" {
-			return tok
+		return strings.TrimSpace(string(out)), nil
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if errors.Is(err, exec.ErrNotFound) {
+		return "", nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		stderr := strings.ToLower(strings.TrimSpace(string(exitErr.Stderr)))
+		if strings.Contains(stderr, "not logged in") ||
+			strings.Contains(stderr, "no oauth token") ||
+			strings.Contains(stderr, "no token found") ||
+			strings.Contains(stderr, "not authenticated") ||
+			strings.Contains(stderr, "gh auth login") {
+			return "", nil
 		}
 	}
-	return ""
+	statusCode := http.StatusServiceUnavailable
+	if errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
+		statusCode = http.StatusRequestTimeout
+	}
+	return "", &githubauth.TokenExchangeError{
+		Endpoint:   "gh auth token",
+		StatusCode: statusCode,
+		Body:       err.Error(),
+	}
 }

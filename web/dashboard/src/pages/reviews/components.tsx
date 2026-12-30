@@ -52,6 +52,11 @@ export function ReviewSetup({
           <code className="mono">[auto_review] enabled = true</code> in <code className="mono">repos.toml</code>.
         </div>
       )}
+      {data.paused && (
+        <div className="repos-hint-banner" role="status">
+          <strong>Auto Reviews queue paused.</strong> Queued reviews are held until an operator resumes dispatch.
+        </div>
+      )}
       {data.quota_paused && (
         <div className="repos-hint-banner reviews-quota-banner" role="status">
           <strong>Auto Reviews quota paused.</strong>{' '}
@@ -65,6 +70,7 @@ export function ReviewSetup({
         <span className={data.running_manager ? 'badge badge-info' : 'badge'}>
           {data.running_manager ? 'Manager active' : 'Manager idle'}
         </span>
+        {data.paused && <span className="badge badge-warn">Queue paused</span>}
         {data.quota_paused && (
           <span className="badge badge-warn">
             {cooldownLabel ? `Quota paused (${cooldownLabel})` : 'Quota paused'}

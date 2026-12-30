@@ -94,6 +94,41 @@ type AppTokenConfig struct {
 	HTTPClient     *http.Client
 }
 
+// TokenExchangeError reports a non-2xx HTTP response from GitHub App auth
+// endpoints (installation token exchange or GET /app) while preserving status
+// and rate-limit metadata.
+type TokenExchangeError struct {
+	Endpoint       string
+	StatusCode     int
+	RateLimited    bool
+	RetryAfter     string
+	RateLimitReset string
+	Body           string
+}
+
+func (e *TokenExchangeError) Error() string {
+	if e == nil {
+		return ""
+	}
+	op := strings.TrimSpace(e.Endpoint)
+	if op == "" {
+		op = "installation token exchange"
+	}
+	return fmt.Sprintf("githubauth: %s returned HTTP %d: %s", op, e.StatusCode, e.Body)
+}
+
+// IsTransient reports whether the token exchange error is temporary (5xx, 429,
+// 408, or rate-limited 403) rather than a permanent credential/installation error.
+func (e *TokenExchangeError) IsTransient() bool {
+	if e == nil {
+		return false
+	}
+	return e.RateLimited ||
+		e.StatusCode == http.StatusTooManyRequests ||
+		e.StatusCode == http.StatusRequestTimeout ||
+		e.StatusCode >= 500
+}
+
 // AppTokenProvider mints and caches GitHub App installation access tokens with
 // proactive refresh before expiry and serialized refresh concurrency.
 type AppTokenProvider struct {
@@ -207,7 +242,25 @@ func (p *AppTokenProvider) Token(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("githubauth: read token response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("githubauth: installation token exchange returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		trimmedBody := strings.TrimSpace(string(body))
+		lowerBody := strings.ToLower(trimmedBody)
+		retryAfter := strings.TrimSpace(resp.Header.Get("Retry-After"))
+		rateLimited := resp.StatusCode == http.StatusTooManyRequests ||
+			(resp.StatusCode == http.StatusForbidden && (strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0" ||
+				retryAfter != "" ||
+				strings.Contains(lowerBody, "rate limit") ||
+				strings.Contains(lowerBody, "abuse detection")))
+		var rateLimitReset string
+		if rateLimited {
+			rateLimitReset = strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset"))
+		}
+		return "", &TokenExchangeError{
+			StatusCode:     resp.StatusCode,
+			RateLimited:    rateLimited,
+			RetryAfter:     retryAfter,
+			RateLimitReset: rateLimitReset,
+			Body:           trimmedBody,
+		}
 	}
 	var parsed struct {
 		Token     string
@@ -238,6 +291,24 @@ func (p *AppTokenProvider) Token(ctx context.Context) (string, error) {
 	p.token = strings.TrimSpace(parsed.Token)
 	p.expiresAt = exp
 	return p.token, nil
+}
+
+// InvalidateToken clears the cached installation access token only when it
+// still equals rejected, so a concurrently refreshed token is never evicted.
+func (p *AppTokenProvider) InvalidateToken(rejected string) {
+	if p == nil {
+		return
+	}
+	rejected = strings.TrimSpace(rejected)
+	if rejected == "" {
+		return
+	}
+	p.mu.Lock()
+	if p.token == rejected {
+		p.token = ""
+		p.expiresAt = time.Time{}
+	}
+	p.mu.Unlock()
 }
 
 // BotLogin resolves and caches the GitHub App's bot login ("<slug>[bot]") by
@@ -279,7 +350,26 @@ func (p *AppTokenProvider) BotLogin(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("githubauth: read /app response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("githubauth: GET /app returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		trimmedBody := strings.TrimSpace(string(body))
+		lowerBody := strings.ToLower(trimmedBody)
+		retryAfter := strings.TrimSpace(resp.Header.Get("Retry-After"))
+		rateLimited := resp.StatusCode == http.StatusTooManyRequests ||
+			(resp.StatusCode == http.StatusForbidden && (strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0" ||
+				retryAfter != "" ||
+				strings.Contains(lowerBody, "rate limit") ||
+				strings.Contains(lowerBody, "abuse detection")))
+		var rateLimitReset string
+		if rateLimited {
+			rateLimitReset = strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset"))
+		}
+		return "", &TokenExchangeError{
+			Endpoint:       "GET /app",
+			StatusCode:     resp.StatusCode,
+			RateLimited:    rateLimited,
+			RetryAfter:     retryAfter,
+			RateLimitReset: rateLimitReset,
+			Body:           trimmedBody,
+		}
 	}
 	var slug string
 	var scratch []byte

@@ -64,6 +64,7 @@ func (h *Handler) autoReviewSummary() map[string]any {
 	if h == nil || h.md == nil {
 		return map[string]any{
 			"enabled":                      false,
+			"paused":                       false,
 			"quota_paused":                 false,
 			"quota_cooldown_until":         "",
 			"high_priority_repos":          []string{},
@@ -72,6 +73,8 @@ func (h *Handler) autoReviewSummary() map[string]any {
 			"queued_high":                  0,
 			"queued_normal":                0,
 			"queued_low":                   0,
+			"parked_count":                 0,
+			"indeterminate_count":          0,
 			"running_low":                  0,
 			"counts":                       autoreview.ReviewCounts{},
 			"rollups":                      autoreview.ReviewSummary{ByRunnerModel: []autoreview.RunnerModelRollup{}},
@@ -109,6 +112,7 @@ func (h *Handler) autoReviewSummary() map[string]any {
 	out := map[string]any{
 		"enabled":                      cfg.Enabled,
 		"running_manager":              mgr != nil,
+		"paused":                       quotaSnap.Paused,
 		"quota_paused":                 quotaSnap.QuotaPaused,
 		"quota_cooldown_until":         quotaSnap.QuotaCooldownUntil,
 		"mode":                         cfg.EffectiveMode(),
@@ -120,6 +124,8 @@ func (h *Handler) autoReviewSummary() map[string]any {
 		"queued_high":                  quotaSnap.QueuedHigh,
 		"queued_normal":                quotaSnap.QueuedNormal,
 		"queued_low":                   quotaSnap.QueuedLow,
+		"parked_count":                 quotaSnap.ParkedCount,
+		"indeterminate_count":          quotaSnap.IndeterminateCount,
 		"running_low":                  quotaSnap.RunningLow,
 		"runner":                       cfg.EffectiveRunner(),
 		"runner_provider":              cfg.RunnerProvider,
@@ -241,6 +247,7 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"enabled":                      false,
+			"paused":                       false,
 			"quota_paused":                 false,
 			"quota_cooldown_until":         "",
 			"mode":                         config.DefaultAutoReviewMode,
@@ -252,6 +259,8 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			"queued_high":                  0,
 			"queued_normal":                0,
 			"queued_low":                   0,
+			"parked_count":                 0,
+			"indeterminate_count":          0,
 			"running_low":                  0,
 			"runner":                       config.DefaultAutoReviewRunner,
 			"runner_provider":              "",
@@ -391,6 +400,7 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"enabled":                      cfg.Enabled,
 		"running_manager":              mgr != nil,
+		"paused":                       quotaSnap.Paused,
 		"quota_paused":                 quotaSnap.QuotaPaused,
 		"quota_cooldown_until":         quotaSnap.QuotaCooldownUntil,
 		"mode":                         cfg.EffectiveMode(),
@@ -402,6 +412,8 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		"queued_high":                  quotaSnap.QueuedHigh,
 		"queued_normal":                quotaSnap.QueuedNormal,
 		"queued_low":                   quotaSnap.QueuedLow,
+		"parked_count":                 quotaSnap.ParkedCount,
+		"indeterminate_count":          quotaSnap.IndeterminateCount,
 		"running_low":                  quotaSnap.RunningLow,
 		"runner":                       cfg.EffectiveRunner(),
 		"runner_provider":              cfg.RunnerProvider,
@@ -500,6 +512,22 @@ func (h *Handler) handleAutoReviewsRun(w http.ResponseWriter, r *http.Request) {
 
 	rec, status, err := h.md.TriggerAutoReview(r.Context(), normRepo, prNum, mode, force)
 	if err != nil {
+		if errors.Is(err, autoreview.ErrQueueSyncIndeterminate) {
+			if status <= 0 {
+				status = http.StatusServiceUnavailable
+			}
+			writeJSON(w, status, map[string]any{
+				"error":         err.Error(),
+				"indeterminate": true,
+				"id":            rec.ID,
+				"status":        rec.Status,
+				"repo":          rec.Repo,
+				"pr":            rec.PRNumber,
+				"head_sha":      rec.HeadSHA,
+				"mode":          rec.Mode,
+			})
+			return
+		}
 		if errors.Is(err, daemon.ErrAutoReviewUnavailable) {
 			writeAutoReviewError(w, http.StatusServiceUnavailable, err.Error())
 			return
