@@ -17550,5 +17550,105 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}
 		cancelSnap()
 		mgrSnap.Close()
+
+		// (7) PRRT_kwDOV7_xSs7Kh7C8: MoveToTop & SetQueuePriority post-write flush failures
+		// return ErrQueueSyncIndeterminate and annotate the live entry with SyncIndeterminate
+		// until a subsequent durable write clears it.
+		stMut, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stMut): %v", err)
+		}
+		defer func() { _ = stMut.Close() }()
+		stMut.nowFn = clock.Now
+		if err := stMut.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(stMut): %v", err)
+		}
+		mgrMut, err := NewManager(ManagerConfig{
+			Store: stMut,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(mut): %v", err)
+		}
+		ctxMut, cancelMut := context.WithCancel(context.Background())
+		mgrMut.Start(ctxMut)
+		cMut := fxR.Cands[1]
+		cMut.Repo = "tree-db/demo"
+		idMut := ReviewRecordID(cMut.Repo, cMut.PRNumber, cMut.HeadSHA)
+		if res, _ := mgrMut.TrySubmitWithSource(cMut, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(cMut): %q", res)
+		}
+		origMutSync := stMut.syncDurable
+		stMut.syncDurable = func() error { return errors.New("injected pin flush failure") }
+		if _, mErr := mgrMut.MoveToTop(idMut); !errors.Is(mErr, ErrQueueSyncIndeterminate) {
+			t.Fatalf("MoveToTop on flush failure = %v, want ErrQueueSyncIndeterminate", mErr)
+		}
+		stMut.syncDurable = origMutSync
+		if s := mgrMut.QueueSnapshot(); len(s.Queued) != 1 || !s.Queued[0].SyncIndeterminate || s.Queued[0].PinnedTop {
+			t.Fatalf("expected SyncIndeterminate=true and unpinned live entry after MoveToTop flush fail, got %+v", s.Queued)
+		}
+		if _, mErr := mgrMut.MoveToTop(idMut); mErr != nil {
+			t.Fatalf("MoveToTop retry: %v", mErr)
+		}
+		if s := mgrMut.QueueSnapshot(); len(s.Queued) != 1 || s.Queued[0].SyncIndeterminate || !s.Queued[0].PinnedTop {
+			t.Fatalf("expected SyncIndeterminate=false and PinnedTop=true after MoveToTop recovery, got %+v", s.Queued)
+		}
+		stMut.syncDurable = func() error { return errors.New("injected priority flush failure") }
+		if _, pErr := mgrMut.SetQueuePriority(idMut, ReviewPriorityHigh); !errors.Is(pErr, ErrQueueSyncIndeterminate) {
+			t.Fatalf("SetQueuePriority on flush failure = %v, want ErrQueueSyncIndeterminate", pErr)
+		}
+		stMut.syncDurable = origMutSync
+		if s := mgrMut.QueueSnapshot(); len(s.Queued) != 1 || !s.Queued[0].SyncIndeterminate || s.Queued[0].Priority != ReviewPriorityNormal {
+			t.Fatalf("expected SyncIndeterminate=true and unchanged live priority after SetQueuePriority flush fail, got %+v", s.Queued)
+		}
+		if _, pErr := mgrMut.SetQueuePriority(idMut, ReviewPriorityHigh); pErr != nil {
+			t.Fatalf("SetQueuePriority retry: %v", pErr)
+		}
+		if s := mgrMut.QueueSnapshot(); len(s.Queued) != 1 || s.Queued[0].SyncIndeterminate || s.Queued[0].Priority != ReviewPriorityHigh {
+			t.Fatalf("expected SyncIndeterminate=false and High priority after recovery, got %+v", s.Queued)
+		}
+
+		// (8) PRRT_kwDOV7_xSs7Kh7C2: Submission durably committed right as shutdown begins
+		// MUST return SubmitQueued + effective mode (not SubmitClosed) without inserting into
+		// the stopping manager's live queue.
+		cShut := fxR.Cands[2]
+		cShut.Repo = "tree-db/demo"
+		idShut := ReviewRecordID(cShut.Repo, cShut.PRNumber, cShut.HeadSHA)
+		var shutOnce atomic.Bool
+		stMut.syncDurable = func() error {
+			if origMutSync != nil {
+				if err := origMutSync(); err != nil {
+					return err
+				}
+			}
+			if shutOnce.CompareAndSwap(false, true) {
+				cancelMut()
+			}
+			return nil
+		}
+		subRes, subMode := mgrMut.TrySubmitWithSource(cShut, config.AutoReviewModeShadow, "manual")
+		stMut.syncDurable = origMutSync
+		if subRes != SubmitQueued || subMode != config.AutoReviewModeShadow {
+			t.Fatalf("committed submission during shutdown = (%q, %q), want (queued, shadow)", subRes, subMode)
+		}
+		if _, okPers, gErr := stMut.GetQueueItem(idShut); gErr != nil || !okPers {
+			t.Fatalf("expected committed item present in store for next restart: ok=%v err=%v", okPers, gErr)
+		}
+		mgrMut.mu.Lock()
+		_, inLive := mgrMut.inQueued[idShut]
+		mgrMut.mu.Unlock()
+		if inLive {
+			t.Fatal("shutdown-committed submission must not be added to stopping manager's live queue")
+		}
+		mgrMut.Close()
 	})
 }

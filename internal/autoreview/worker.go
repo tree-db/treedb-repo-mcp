@@ -2161,6 +2161,9 @@ func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
 			updated, err = m.store.UpsertQueueItem(qItem)
 		}
 		if err != nil {
+			if errors.Is(err, ErrQueueSyncIndeterminate) {
+				m.markIndeterminateQueueID(recID)
+			}
 			return QueueEntrySnapshot{}, m.mapStoreNotFoundErr(recID, err)
 		}
 		newPinSeq = updated.PinSeq
@@ -2272,6 +2275,9 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 			_, err = m.store.UpsertQueueItem(qItem)
 		}
 		if err != nil {
+			if errors.Is(err, ErrQueueSyncIndeterminate) {
+				m.markIndeterminateQueueID(recID)
+			}
 			return QueueEntrySnapshot{}, m.mapStoreNotFoundErr(recID, err)
 		}
 	}
@@ -5054,7 +5060,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			delete(m.indeterminateQueueIDs, recID)
 			if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 				m.mu.Unlock()
-				return SubmitClosed, "", false
+				return SubmitDuplicate, retMode, false
 			}
 			if persisted.EnqueueSeq > m.enqueueSeq {
 				m.enqueueSeq = persisted.EnqueueSeq
@@ -5468,7 +5474,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	delete(m.overflowFailedOmittedIDs, recID)
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 		m.mu.Unlock()
-		return SubmitClosed, "", false
+		return SubmitQueued, effMode, false
 	}
 	if existingMode, exists := m.inQueued[recID]; exists {
 		if cand.ForceRetryFailed {

@@ -707,7 +707,7 @@ func (s *Store) PromoteQueueItemTop(id string) (QueueItem, error) {
 	}
 	if fErr := s.flushHoldingCloseRLock(); fErr != nil {
 		s.resetQueueSeqReconciled()
-		return QueueItem{}, fmt.Errorf("autoreview: flush promoted queue item %q: %w", id, fErr)
+		return QueueItem{}, fmt.Errorf("autoreview: flush promoted queue item %q: %w: %w", id, ErrQueueSyncIndeterminate, fErr)
 	}
 	return updated, nil
 }
@@ -771,7 +771,7 @@ func (s *Store) UpdateQueueItemPriority(id string, p ReviewPriority, override bo
 		return QueueItem{}, err
 	}
 	if fErr := s.flushHoldingCloseRLock(); fErr != nil {
-		return QueueItem{}, fmt.Errorf("autoreview: flush queue item priority %q: %w", id, fErr)
+		return QueueItem{}, fmt.Errorf("autoreview: flush queue item priority %q: %w: %w", id, ErrQueueSyncIndeterminate, fErr)
 	}
 	return updated, nil
 }
