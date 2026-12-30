@@ -4660,16 +4660,7 @@ func (m *Manager) disarmPersistedForceRetryBeforeResult(recID string, expectedEn
 	if stillQueued || stillDeferred || hasFallback {
 		return
 	}
-	cur, ok, err := m.store.GetQueueItem(recID)
-	if err != nil || !ok || !cur.ForceRetryFailed {
-		return
-	}
-	if expectedEnqueueSeq > 0 && cur.EnqueueSeq != expectedEnqueueSeq {
-		return
-	}
-	cur.ForceRetryFailed = false
-	cur.UpdatedAt = m.now().Unix()
-	if _, err := m.store.UpsertQueueItem(cur); err != nil && !errors.Is(err, ErrStoreClosed) {
+	if _, err := m.store.DisarmQueueItemForceRetryIfMatch(recID, expectedEnqueueSeq); err != nil && !errors.Is(err, ErrStoreClosed) {
 		m.log("autoreview: failed to disarm force_retry_failed for %s: %v", recID, err)
 	}
 }
@@ -5590,22 +5581,23 @@ func (m *Manager) deletePersistedQueueItemOnDispatch(ctx context.Context, recID 
 		return
 	}
 	if expectedEnqueueSeq > 0 {
-		cur, ok, gErr := m.store.GetQueueItem(recID)
-		if gErr != nil {
-			if !errors.Is(gErr, ErrStoreClosed) {
-				m.log("autoreview: failed to verify queue item %s before delete: %v", recID, gErr)
+		deleted, err := m.store.DeleteQueueItemIfSeqMatch(recID, expectedEnqueueSeq)
+		if err != nil {
+			if !errors.Is(err, ErrStoreClosed) {
+				m.log("autoreview: failed to delete dispatched queue item %s: %v", recID, err)
 			}
 			return
 		}
-		if !ok || cur.EnqueueSeq != expectedEnqueueSeq {
+		if !deleted {
 			return
 		}
-	}
-	if _, err := m.store.DeleteQueueItem(recID); err != nil {
-		if !errors.Is(err, ErrStoreClosed) {
-			m.log("autoreview: failed to delete dispatched queue item %s: %v", recID, err)
+	} else {
+		if _, err := m.store.DeleteQueueItem(recID); err != nil {
+			if !errors.Is(err, ErrStoreClosed) {
+				m.log("autoreview: failed to delete dispatched queue item %s: %v", recID, err)
+			}
+			return
 		}
-		return
 	}
 	m.mu.Lock()
 	m.clearIndeterminateQueueIDLocked(recID)
@@ -9919,14 +9911,14 @@ func (m *Manager) deleteStaleQueueRowBySeq(recID string, expectedSeq, callbackSe
 	if closing || canceled || queued || deferred || armed || inFlight {
 		return
 	}
-	cur, ok, err := m.store.GetQueueItem(recID)
-	if err != nil || !ok || cur.EnqueueSeq != expectedSeq {
-		return
-	}
-	if _, dErr := m.store.DeleteQueueItem(recID); dErr != nil {
+	deleted, dErr := m.store.DeleteQueueItemIfSeqMatch(recID, expectedSeq)
+	if dErr != nil {
 		if !errors.Is(dErr, ErrStoreClosed) {
 			m.log("autoreview: failed to delete terminal queue row %s: %v", recID, dErr)
 		}
+		return
+	}
+	if !deleted {
 		return
 	}
 	m.mu.Lock()

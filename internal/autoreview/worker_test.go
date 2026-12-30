@@ -22203,4 +22203,57 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 			})
 		}
 	})
+
+	// (42) PRRT_kwDOV7_xSs7KojJ9 + PRRT_kwDOV7_xSs7KojKE: Store-level conditional delete
+	// (DeleteQueueItemIfSeqMatch) and force-retry disarm (DisarmQueueItemForceRetryIfMatch)
+	// compare EnqueueSeq atomically under the shared write lock so stale workers leave newer
+	// enqueues untouched (both row and flags).
+	t.Run("atomic_conditional_queue_delete_and_force_disarm", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id, Repo: c.Repo, PRNumber: c.PRNumber, BaseSHA: c.BaseSHA, HeadSHA: c.HeadSHA,
+			Priority: ReviewPriorityHigh, PriorityOverride: true, PinnedTop: true, PinSeq: 7,
+			EnqueueSeq: 5, EnqueuedAt: clock.Now().Unix(), ForceRetryFailed: true, Source: "manual",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem: %v", err)
+		}
+
+		// Mismatched expectedSeq MUST leave the row and ForceRetryFailed untouched!
+		if disarmed, err := st.DisarmQueueItemForceRetryIfMatch(id, 4); err != nil || disarmed {
+			t.Fatalf("DisarmQueueItemForceRetryIfMatch(mismatch): disarmed=%v err=%v", disarmed, err)
+		}
+		if deleted, err := st.DeleteQueueItemIfSeqMatch(id, 4); err != nil || deleted {
+			t.Fatalf("DeleteQueueItemIfSeqMatch(mismatch): deleted=%v err=%v", deleted, err)
+		}
+		cur, ok, err := st.GetQueueItem(id)
+		if err != nil || !ok || !cur.ForceRetryFailed || cur.EnqueueSeq != 5 || !cur.PinnedTop || cur.Priority != ReviewPriorityHigh {
+			t.Fatalf("mismatched conditional ops mutated row: ok=%v err=%v item=%+v", ok, err, cur)
+		}
+
+		// Matching expectedSeq disarms ONLY ForceRetryFailed (preserving pin/priority/seq).
+		if disarmed, err := st.DisarmQueueItemForceRetryIfMatch(id, 5); err != nil || !disarmed {
+			t.Fatalf("DisarmQueueItemForceRetryIfMatch(match): disarmed=%v err=%v", disarmed, err)
+		}
+		cur2, ok2, err := st.GetQueueItem(id)
+		if err != nil || !ok2 || cur2.ForceRetryFailed || cur2.EnqueueSeq != 5 || !cur2.PinnedTop || cur2.PinSeq != 7 || cur2.Priority != ReviewPriorityHigh {
+			t.Fatalf("matching disarm corrupted row fields: ok=%v err=%v item=%+v", ok2, err, cur2)
+		}
+
+		// Matching expectedSeq deletes the row cleanly.
+		if deleted, err := st.DeleteQueueItemIfSeqMatch(id, 5); err != nil || !deleted {
+			t.Fatalf("DeleteQueueItemIfSeqMatch(match): deleted=%v err=%v", deleted, err)
+		}
+		if _, ok3, err := st.GetQueueItem(id); err != nil || ok3 {
+			t.Fatalf("row still present after matching DeleteQueueItemIfSeqMatch: ok=%v err=%v", ok3, err)
+		}
+	})
 }
