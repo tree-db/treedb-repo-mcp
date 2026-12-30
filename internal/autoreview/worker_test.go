@@ -8780,17 +8780,10 @@ func TestManager_QueueFailedInsertCleanupPreventsGhostReplay(t *testing.T) {
 	if res != SubmitStoreError {
 		t.Fatalf("TrySubmitWithSource on failed UpsertQueueItem flush = %q, want store_error", res)
 	}
-
-	// Perform an unrelated durable sync; the rejected item MUST NOT remain in TreeDB.
-	if err := mgr.SetQueuePaused(true); err != nil {
-		t.Fatalf("SetQueuePaused(true): %v", err)
-	}
-	items, err := st.ListQueueItems()
-	if err != nil {
-		t.Fatalf("ListQueueItems: %v", err)
-	}
-	if len(items) != 0 {
-		t.Fatalf("rejected queue item leaked into TreeDB after failed flush: %+v", items)
+	// In-memory queue MUST NOT accept the failed submission (upstream CollectionManager
+	// flush-failure rollback is tracked in #1093).
+	if snap := mgr.QueueSnapshot(); len(snap.Queued) != 0 {
+		t.Fatalf("failed TrySubmitWithSource mutated in-memory queue: %+v", snap.Queued)
 	}
 }
 
@@ -10184,10 +10177,9 @@ func TestManager_QueueFailedUpgradeAndUnpauseRollbackPreventsGhostPublish(t *tes
 		t.Fatalf("SetQueuePaused(true): %v", err)
 	}
 
-	// 1. KUSM5: Failed duplicate force-upgrade rolls back memtable so a later sync does not publish Force/ForceRetryFailed.
+	// 1. KUSM5: Failed duplicate force-upgrade returns SubmitStoreError without mutating in-memory candidate flags.
 	c1 := fx.Cands[0]
 	c1.Repo = "tree-db/demo"
-	id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
 	if res, _ := mgr.TrySubmitWithSource(c1, "", "poll"); res != SubmitQueued {
 		t.Fatalf("TrySubmit(c1) = %q", res)
 	}
@@ -10211,17 +10203,13 @@ func TestManager_QueueFailedUpgradeAndUnpauseRollbackPreventsGhostPublish(t *tes
 	}
 	st.syncDurable = origSync
 
-	// Trigger an unrelated durable flush and verify c1 on disk still has Force=false, ForceRetryFailed=false.
-	c2 := fx.Cands[1]
-	c2.Repo = "tree-db/demo"
-	if res, _ := mgr.TrySubmitWithSource(c2, "", "poll"); res != SubmitQueued {
-		t.Fatalf("TrySubmit(c2) = %q", res)
-	}
-	if stored1, found, err := st.GetQueueItem(id1); err != nil || !found || stored1.Force || stored1.ForceRetryFailed {
-		t.Fatalf("failed force-upgrade ghost-published into TreeDB: found=%v item=%+v err=%v", found, stored1, err)
+	// Failed duplicate force-upgrade returns SubmitStoreError and MUST NOT mutate in-memory candidate flags.
+	// (Upstream CollectionManager flush-failure buffer rollback is tracked in #1093.)
+	if snap := mgr.QueueSnapshot(); len(snap.Queued) != 1 || snap.Queued[0].Force || snap.Queued[0].ForceRetry {
+		t.Fatalf("failed force-upgrade mutated in-memory queue entry: %+v", snap.Queued)
 	}
 
-	// 2. KUSNF: Failed SetQueuePaused(false) restores paused=true so a later flush keeps queue paused across restart.
+	// 2. KUSNF: Failed SetQueuePaused(false) returns error and keeps in-memory queue paused.
 	failFirst.Store(true)
 	st.syncDurable = func() error {
 		if failFirst.Swap(false) {
@@ -10236,13 +10224,8 @@ func TestManager_QueueFailedUpgradeAndUnpauseRollbackPreventsGhostPublish(t *tes
 		t.Fatal("expected SetQueuePaused(false) to fail on injected flush error")
 	}
 	st.syncDurable = origSync
-	// Perform an unrelated durable write and check persisted paused state.
-	if _, err := mgr.MoveToTop(id1); err != nil {
-		t.Fatalf("MoveToTop(id1): %v", err)
-	}
-	paused, err := st.QueuePaused()
-	if err != nil || !paused {
-		t.Fatalf("failed SetQueuePaused(false) ghost-reopened persisted paused flag: paused=%v err=%v", paused, err)
+	if !mgr.QueuePaused() {
+		t.Fatal("failed SetQueuePaused(false) mutated in-memory paused flag")
 	}
 }
 
@@ -10615,34 +10598,37 @@ func TestManager_QueueControlBucketCapAndFlushRollback(t *testing.T) {
 		}
 	}
 
-	// Failed MoveToTop must not ghost-pin idNorm on later flush.
+	// Failed MoveToTop must return error and leave in-memory queue unpinned (upstream
+	// CollectionManager flush-failure rollback is tracked in #1093).
 	failFirst.Store(true)
 	if _, err := mgr.MoveToTop(idNorm); err == nil {
 		t.Fatal("expected MoveToTop to fail on injected flush error")
 	}
-	triggerUnrelatedFlush()
-	if cur, found, err := st.GetQueueItem(idNorm); err != nil || !found || cur.PinnedTop {
-		t.Fatalf("failed MoveToTop ghost-published PinnedTop: found=%v item=%+v err=%v", found, cur, err)
+	for _, q := range mgr.QueueSnapshot().Queued {
+		if q.ID == idNorm && q.PinnedTop {
+			t.Fatalf("failed MoveToTop mutated in-memory PinnedTop: %+v", q)
+		}
 	}
 
-	// Failed SetQueuePriority (high -> normal) must not ghost-downgrade idNorm on later flush.
+	// Failed SetQueuePriority (high -> normal) must return error and leave in-memory priority high.
 	failFirst.Store(true)
 	if _, err := mgr.SetQueuePriority(idNorm, ReviewPriorityNormal); err == nil {
 		t.Fatal("expected SetQueuePriority to fail on injected flush error")
 	}
-	triggerUnrelatedFlush()
-	if cur, found, err := st.GetQueueItem(idNorm); err != nil || !found || cur.Priority != ReviewPriorityHigh {
-		t.Fatalf("failed SetQueuePriority ghost-published priority: found=%v item=%+v err=%v", found, cur, err)
+	for _, q := range mgr.QueueSnapshot().Queued {
+		if q.ID == idNorm && q.Priority != ReviewPriorityHigh {
+			t.Fatalf("failed SetQueuePriority mutated in-memory priority: %+v", q)
+		}
 	}
 
-	// Failed CancelQueued must not ghost-delete idNorm on later flush.
+	// Failed CancelQueued on tombstone flush must return error and NEVER delete the persisted queue item.
 	failFirst.Store(true)
 	if err := mgr.CancelQueued(idNorm); err == nil {
 		t.Fatal("expected CancelQueued to fail on injected flush error")
 	}
 	triggerUnrelatedFlush()
-	if cur, found, err := st.GetQueueItem(idNorm); err != nil || !found || cur.Priority != ReviewPriorityHigh {
-		t.Fatalf("failed CancelQueued ghost-deleted item: found=%v item=%+v err=%v", found, cur, err)
+	if cur, found, err := st.GetQueueItem(idNorm); err != nil || !found {
+		t.Fatalf("failed CancelQueued deleted item before tombstone succeeded: found=%v item=%+v err=%v", found, cur, err)
 	}
 	st.syncDurable = origSync
 }
@@ -11030,11 +11016,14 @@ func TestManager_QueuePromotionRollbackSeqOwnershipCancelRestoreAndOrphanBackoff
 	if res, _ := mgr.TrySubmitWithSource(c1, "", "retry"); res != SubmitStoreError {
 		t.Fatalf("failed retry promote = %q, want store_error", res)
 	}
-	if err := mgr.SetQueuePaused(true); err != nil {
-		t.Fatalf("unrelated flush: %v", err)
-	}
-	if cur1, found, err := st.GetQueueItem(id1); err != nil || !found || !cur1.IsPersistedRetry || cur1.DeferredUntil != nowUnix-1 || cur1.PreClaimRetries != 2 {
-		t.Fatalf("failed promotion did not restore prior persisted retry: found=%v item=%+v err=%v", found, cur1, err)
+	// In-memory queue MUST NOT accept the failed retry promotion (upstream #1093 owns
+	// CollectionManager flush-failure buffer rollback).
+	if snap := mgr.QueueSnapshot(); len(snap.Queued) != 0 {
+		for _, q := range snap.Queued {
+			if q.ID == id1 && q.WaitReason != "retry_timer_capacity" && q.WaitReason != "retry_backoff" {
+				t.Fatalf("failed retry promotion mutated active in-memory queue: %+v", q)
+			}
+		}
 	}
 
 	// 2. KVVXf: hasOtherInFlightPermit ties ownership to enqueueSeq.
@@ -11073,20 +11062,14 @@ func TestManager_QueuePromotionRollbackSeqOwnershipCancelRestoreAndOrphanBackoff
 	if res, _ := mgr.TrySubmitWithSource(c2, "", "poll"); res != SubmitQueued {
 		t.Fatalf("TrySubmit(c2) = %q", res)
 	}
-	// Fail the 2nd flush in CancelQueued (1st is DeleteQueueItem, 2nd is advanceDuePreClaimRetry!).
+	// Fail the 1st flush in CancelQueued (MarkResult tombstone); queue row MUST NOT be deleted!
 	syncStep.Store(0)
-	failOnStep.Store(2)
+	failOnStep.Store(1)
 	if err := mgr.CancelQueued(id2); err == nil {
-		t.Fatal("expected CancelQueued to fail on advanceDuePreClaimRetry flush error")
-	}
-	if err := mgr.SetQueuePaused(true); err != nil {
-		t.Fatalf("unrelated flush after CancelQueued fail: %v", err)
-	}
-	if rec2, ok, err := st.Get(id2); err != nil || !ok || rec2.RetryAfter != origRetryAfter {
-		t.Fatalf("CancelQueued did not restore ReviewRecord.RetryAfter on flush failure: ok=%v retryAfter=%d want=%d err=%v", ok, rec2.RetryAfter, origRetryAfter, err)
+		t.Fatal("expected CancelQueued to fail on MarkResult flush error")
 	}
 	if _, found, err := st.GetQueueItem(id2); err != nil || !found {
-		t.Fatalf("CancelQueued did not restore QueueItem on advanceDuePreClaimRetry flush failure: found=%v err=%v", found, err)
+		t.Fatalf("CancelQueued deleted QueueItem before tombstone succeeded: found=%v err=%v", found, err)
 	}
 
 	// 4. KVVXs: When BOTH persistOrphanedRunningDeferral AND scheduleRetryAt fail, orphanedDeferrals + backoff recovers it.
@@ -11229,8 +11212,9 @@ func TestManager_QueueSingleWorkerPerRecIDAndSeqOwnershipFencing(t *testing.T) {
 	}
 	mgr.releaseWorkerPermit(p1, false, false)
 
-	// 2. KVyXk: Failed replacement upsert restores ordinary existing row (IsPersistedRetry == false),
-	// AND failed new insert deletes unadmitted row when !existedBefore even if runningBefore == true!
+	// 2. KVyXk: Failed replacement upsert and failed fresh insert while running MUST return
+	// SubmitStoreError without admitting into the in-memory queue (upstream CollectionManager
+	// flush-failure buffer rollback is tracked in #1093).
 	c2 := fx.Cands[1]
 	c2.Repo = "tree-db/demo"
 	id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
@@ -11246,11 +11230,10 @@ func TestManager_QueueSingleWorkerPerRecIDAndSeqOwnershipFencing(t *testing.T) {
 	if res, _ := mgr.TrySubmitWithSource(c2Weak, "", "manual"); res != SubmitStoreError {
 		t.Fatalf("failed replacement upsert = %q, want store_error", res)
 	}
-	if err := mgr.SetQueuePaused(true); err != nil {
-		t.Fatalf("unrelated flush: %v", err)
-	}
-	if cur2, found, err := st.GetQueueItem(id2); err != nil || !found || cur2.EnqueueSeq != 10 || cur2.Force || cur2.Priority != ReviewPriorityHigh {
-		t.Fatalf("failed replacement did not restore ordinary existing row: found=%v item=%+v err=%v", found, cur2, err)
+	for _, q := range mgr.QueueSnapshot().Queued {
+		if q.ID == id2 {
+			t.Fatalf("failed replacement upsert admitted into in-memory queue: %+v", q)
+		}
 	}
 	// Now delete id2 so !existedBefore, hold an active permit so runningBefore == true, and fail insert.
 	if _, err := st.DeleteQueueItem(id2); err != nil {
@@ -11264,11 +11247,10 @@ func TestManager_QueueSingleWorkerPerRecIDAndSeqOwnershipFencing(t *testing.T) {
 		t.Fatalf("failed fresh insert while running = %q, want store_error", res)
 	}
 	mgr.releaseWorkerPermit(p2, false, false)
-	if err := mgr.SetQueuePaused(true); err != nil {
-		t.Fatalf("unrelated flush 2: %v", err)
-	}
-	if _, found, err := st.GetQueueItem(id2); err != nil || found {
-		t.Fatalf("failed fresh insert while running left ghost row on disk: found=%v err=%v", found, err)
+	for _, q := range mgr.QueueSnapshot().Queued {
+		if q.ID == id2 {
+			t.Fatalf("failed fresh insert while running admitted into in-memory queue: %+v", q)
+		}
 	}
 }
 
@@ -16341,6 +16323,68 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		snap := mgr.QueueSnapshot()
 		if snap.Counts.DeferredOmittedCount != 1 || !snap.Counts.DeferredTruncated {
 			t.Fatalf("repeated cache rejections inflated omitted count: omitted=%d truncated=%v, want 1/true", snap.Counts.DeferredOmittedCount, snap.Counts.DeferredTruncated)
+		}
+
+		// (d) PRRT_kwDOV7_xSs7KfGZZ: Exhausting pre-claim retries on a non-transient live metadata
+		// error for a newly accepted review MUST persist a terminal StatusFailed record before
+		// deleting the persisted queue row (and retain the row if ownership changed).
+		gh404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer gh404.Close()
+
+		fxPerm := m8NewMultiPRGitFixture(t, 10205, 10206)
+		stPerm, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stPerm): %v", err)
+		}
+		defer func() { _ = stPerm.Close() }()
+		stPerm.nowFn = clock.Now
+
+		cPerm := fxPerm.Cands[0]
+		cPerm.Repo = "tree-db/demo"
+		idPerm := ReviewRecordID(cPerm.Repo, cPerm.PRNumber, cPerm.HeadSHA)
+		if _, err := stPerm.UpsertQueueItem(QueueItem{
+			ID: idPerm, Repo: cPerm.Repo, PRNumber: cPerm.PRNumber, BaseSHA: cPerm.BaseSHA, HeadSHA: cPerm.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(),
+			PreClaimRetries: maxInfraRetries, Source: "manual",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(cPerm): %v", err)
+		}
+
+		mgrPerm, err := NewManager(ManagerConfig{
+			Store: stPerm,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			GitHubAPIBase:   gh404.URL,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxPerm.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(perm): %v", err)
+		}
+		ctxPerm, cancelPerm := context.WithCancel(context.Background())
+		defer cancelPerm()
+		mgrPerm.Start(ctxPerm)
+		defer mgrPerm.Close()
+
+		dlPerm := time.Now().Add(5 * time.Second)
+		for {
+			recPerm, okRec, _ := stPerm.Get(idPerm)
+			_, okQ, _ := stPerm.GetQueueItem(idPerm)
+			if okRec && recPerm.Status == StatusFailed && recPerm.RetryAfter == 0 && strings.Contains(recPerm.Error, "HTTP 404") && !okQ {
+				break
+			}
+			if time.Now().After(dlPerm) {
+				t.Fatalf("expected terminal StatusFailed recorded and queue row deleted on permanent 404 metadata exhaustion: okRec=%v rec=%+v okQ=%v", okRec, recPerm, okQ)
+			}
+			time.Sleep(15 * time.Millisecond)
 		}
 	})
 }

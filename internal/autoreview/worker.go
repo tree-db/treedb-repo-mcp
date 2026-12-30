@@ -1854,7 +1854,6 @@ func (m *Manager) SetQueuePaused(paused bool) error {
 		m.mu.Unlock()
 		return ErrStoreClosed
 	}
-	prevPaused := m.queuePaused
 	needRetryHydrate := !paused && m.hydrationFailed && m.store != nil
 	m.mu.Unlock()
 
@@ -1873,9 +1872,6 @@ func (m *Manager) SetQueuePaused(paused bool) error {
 
 	if m.store != nil {
 		if err := m.store.SetQueuePaused(paused); err != nil {
-			if !errors.Is(err, ErrStoreClosed) && prevPaused != paused {
-				_ = m.store.SetQueuePaused(prevPaused)
-			}
 			return err
 		}
 	}
@@ -2027,10 +2023,6 @@ func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
 	defer m.releaseMutatingQueueID(recID)
 	var newPinSeq uint64
 	if m.store != nil {
-		prevItem := qItem
-		if cur, ok, gErr := m.store.GetQueueItem(recID); gErr == nil && ok {
-			prevItem = cur
-		}
 		updated, err := m.store.PromoteQueueItemTop(recID)
 		if errors.Is(err, ErrQueueItemNotFound) && inQuotaDeferred {
 			seq, sErr := m.store.NextPinSeq()
@@ -2041,9 +2033,6 @@ func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
 			updated, err = m.store.UpsertQueueItem(qItem)
 		}
 		if err != nil {
-			if !errors.Is(err, ErrStoreClosed) && !errors.Is(err, ErrQueueItemNotFound) {
-				_, _ = m.store.UpsertQueueItem(prevItem)
-			}
 			return QueueEntrySnapshot{}, m.mapStoreNotFoundErr(recID, err)
 		}
 		newPinSeq = updated.PinSeq
@@ -2148,19 +2137,12 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 		}
 	}
 	if m.store != nil {
-		prevItem := qItem
-		if cur, ok, gErr := m.store.GetQueueItem(recID); gErr == nil && ok {
-			prevItem = cur
-		}
 		_, err := m.store.UpdateQueueItemPriority(recID, normPrio, true)
 		if errors.Is(err, ErrQueueItemNotFound) && inQuotaDeferred {
 			qItem.Priority, qItem.PriorityOverride = normPrio, true
 			_, err = m.store.UpsertQueueItem(qItem)
 		}
 		if err != nil {
-			if !errors.Is(err, ErrStoreClosed) && !errors.Is(err, ErrQueueItemNotFound) {
-				_, _ = m.store.UpsertQueueItem(prevItem)
-			}
 			return QueueEntrySnapshot{}, m.mapStoreNotFoundErr(recID, err)
 		}
 	}
@@ -2422,30 +2404,17 @@ func (m *Manager) CancelQueued(recID string) error {
 				return ErrQueueItemRunning
 			}
 		}
-		restorePrevItem := func() {
-			if hadPersistedRow {
-				_, _ = m.store.UpsertQueueItem(prevItem)
-			}
-		}
-		if hadPersistedRow {
-			if _, err := m.store.DeleteQueueItem(recID); err != nil {
-				if !errors.Is(err, ErrStoreClosed) {
-					restorePrevItem()
-				}
-				return err
-			}
-		}
+		// Write the cancellation tombstone in auto_reviews BEFORE deleting the
+		// queue row so a failed cancellation never strands the head without its
+		// queue item, and a subsequent queue-delete failure cannot execute the PR.
+		// Atomic multi-collection rollback belongs upstream in tree-db/treedb (#1093).
 		if isOrphanedStaleRunning {
 			curRec, matched, cErr := cancelStaleRunningViaStore(m.store, existing, leaseTimeout, m.now())
 			if cErr != nil {
-				if !errors.Is(cErr, ErrStoreClosed) {
-					restorePrevItem()
-				}
 				return cErr
 			}
 			if !matched {
 				if curRec.Status == StatusRunning {
-					restorePrevItem()
 					return ErrQueueItemRunning
 				}
 				if curRec.ID == "" {
@@ -2465,14 +2434,7 @@ func (m *Manager) CancelQueued(recID string) error {
 		if !isOrphanedStaleRunning && isCancelableFailed {
 			if _, mErr := m.store.MarkResult(recID, resultUpdateFromRecord(existing, StatusSkipped, 0, OperatorCanceledError, false)); mErr != nil {
 				if errors.Is(mErr, ErrClaimSuperseded) {
-					restorePrevItem()
 					return ErrQueueItemRunning
-				}
-				if !errors.Is(mErr, ErrStoreClosed) {
-					if cur, cOk, cErr := m.store.Get(recID); cErr == nil && cOk && cur.Status == StatusSkipped && cur.Error == OperatorCanceledError {
-						_, _ = m.store.MarkResult(recID, resultUpdateFromRecord(existing, existing.Status, existing.RetryAfter, existing.Error, existing.StaleReclaimed))
-					}
-					restorePrevItem()
 				}
 				return mErr
 			}
@@ -2492,14 +2454,10 @@ func (m *Manager) CancelQueued(recID string) error {
 				Mode:     cancelMode,
 			})
 			if cErr != nil {
-				if !errors.Is(cErr, ErrStoreClosed) {
-					restorePrevItem()
-				}
 				return cErr
 			}
 			if !outcome.Claimed {
 				if outcome.Record.Status == StatusRunning {
-					restorePrevItem()
 					return ErrQueueItemRunning
 				}
 			} else if _, mErr := m.store.MarkResult(recID, ResultUpdate{
@@ -2508,20 +2466,12 @@ func (m *Manager) CancelQueued(recID string) error {
 				Mode:               outcome.Record.Mode,
 				Error:              OperatorCanceledError,
 			}); mErr != nil {
-				if !errors.Is(mErr, ErrStoreClosed) {
-					if cur, cOk, cErr := m.store.Get(recID); cErr == nil && cOk && cur.ClaimToken == outcome.Record.ClaimToken {
-						if cur.Status == StatusSkipped && cur.Error == OperatorCanceledError {
-							_, _ = m.store.MarkResult(recID, ResultUpdate{
-								ExpectedClaimToken: outcome.Record.ClaimToken,
-								Status:             StatusRunning,
-								Mode:               outcome.Record.Mode,
-							})
-						}
-						_, _ = releaseRunningClaim(m.store, outcome.Record)
-					}
-					restorePrevItem()
-				}
 				return mErr
+			}
+		}
+		if hadPersistedRow {
+			if _, err := m.store.DeleteQueueItem(recID); err != nil {
+				return err
 			}
 		}
 	}
@@ -3834,12 +3784,7 @@ func (m *Manager) markRetryOverflow() {
 	m.mu.Unlock()
 }
 
-func (m *Manager) hasOtherInFlightPermit(recID string, self *inFlightWorkerPermit, minSeq uint64) bool {
-	if m == nil || recID == "" {
-		return false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *Manager) hasOtherInFlightPermitLocked(recID string, self *inFlightWorkerPermit, minSeq uint64) bool {
 	if self != nil && minSeq == 0 {
 		minSeq = self.enqueueSeq
 	}
@@ -3849,6 +3794,15 @@ func (m *Manager) hasOtherInFlightPermit(recID string, self *inFlightWorkerPermi
 		}
 	}
 	return false
+}
+
+func (m *Manager) hasOtherInFlightPermit(recID string, self *inFlightWorkerPermit, minSeq uint64) bool {
+	if m == nil || recID == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hasOtherInFlightPermitLocked(recID, self, minSeq)
 }
 
 func (m *Manager) checkOrphanedPermitOwnership(recID string, self *inFlightWorkerPermit) (uint64, bool) {
@@ -4646,7 +4600,6 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				if errors.Is(err, ErrStoreClosed) {
 					return SubmitClosed, "", false
 				}
-				_, _ = m.store.UpsertQueueItem(prevItem)
 				m.log("autoreview: failed to persist duplicate upgrade for %s: %v", recID, err)
 				return SubmitStoreError, "", false
 			}
@@ -4718,7 +4671,6 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				if errors.Is(err, ErrStoreClosed) {
 					return SubmitClosed, "", false
 				}
-				_, _ = m.store.UpsertQueueItem(prevItem)
 				m.log("autoreview: failed to persist quota-deferred upgrade for %s: %v", recID, err)
 				return SubmitStoreError, "", false
 			}
@@ -4827,11 +4779,6 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				if errors.Is(uErr, ErrStoreClosed) {
 					return SubmitClosed, "", false
 				}
-				if existedBefore {
-					_, _ = m.store.UpsertQueueItem(existingItem)
-				} else {
-					_, _ = m.store.DeleteQueueItem(recID)
-				}
 				m.log("autoreview: failed to persist quota-winding upgrade for %s: %v", recID, uErr)
 				return SubmitStoreError, "", false
 			}
@@ -4839,11 +4786,6 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			m.mu.Lock()
 			if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 				m.mu.Unlock()
-				if existedBefore {
-					_, _ = m.store.UpsertQueueItem(existingItem)
-				} else {
-					_, _ = m.store.DeleteQueueItem(recID)
-				}
 				return SubmitClosed, "", false
 			}
 			if persisted.EnqueueSeq > m.enqueueSeq {
@@ -5223,11 +5165,6 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		if errors.Is(uErr, ErrStoreClosed) {
 			return SubmitClosed, "", false
 		}
-		if existedBefore {
-			_, _ = m.store.UpsertQueueItem(existingItem)
-		} else {
-			_, _ = m.store.DeleteQueueItem(recID)
-		}
 		m.log("autoreview: failed to persist queue item %s: %v", recID, uErr)
 		return SubmitStoreError, "", false
 	}
@@ -5235,11 +5172,6 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	m.mu.Lock()
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 		m.mu.Unlock()
-		if existedBefore {
-			_, _ = m.store.UpsertQueueItem(existingItem)
-		} else {
-			_, _ = m.store.DeleteQueueItem(recID)
-		}
 		return SubmitClosed, "", false
 	}
 	if existingMode, exists := m.inQueued[recID]; exists {
@@ -5813,6 +5745,12 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			}
 			rearmed, retainedRow, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, refreshErr, wctx.queueEnqueueSeq)
 			if persistErr == nil && !retainedRow && (isDueRetryableExisting || !rearmed) {
+				if !isDueRetryableExisting && !rearmed && !hasExistingRecord && m.store != nil && wctx.deleteQueueOnClaim && ctx.Err() == nil {
+					if m.recordTerminalPreClaimMetadataFailure(normRepo, baseNorm, headNorm, recKey, mode, runnerName, providerName, modelName, effortName, leaseTimeout, cand, refreshErr, wctx) {
+						deleteQueueOnTerminal(recKey)
+					}
+					return ReviewRecord{}, false, refreshErr
+				}
 				deleteQueueOnTerminal(recKey)
 			}
 			return ReviewRecord{}, false, refreshErr
@@ -7044,6 +6982,82 @@ func (m *Manager) rearmPreClaimRetry(
 	return false, false, nil
 }
 
+func (m *Manager) recordTerminalPreClaimMetadataFailure(
+	normRepo, baseNorm, headNorm, recKey, mode, runnerName, providerName, modelName, effortName string,
+	leaseTimeout time.Duration,
+	cand PRCandidate,
+	refreshErr error,
+	wctx workerRunContext,
+) bool {
+	if m == nil || m.store == nil || recKey == "" || refreshErr == nil {
+		return false
+	}
+	if wctx.queueEnqueueSeq > 0 {
+		curItem, ok, gErr := m.store.GetQueueItem(recKey)
+		if gErr != nil || !ok || curItem.EnqueueSeq != wctx.queueEnqueueSeq {
+			return false
+		}
+	}
+	m.mu.Lock()
+	owned := !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil)
+	if owned {
+		if _, inQ := m.inQueued[recKey]; inQ {
+			owned = false
+		} else if _, inDef := m.quotaDeferredModes[recKey]; inDef {
+			owned = false
+		} else if m.hasOtherInFlightPermitLocked(recKey, wctx.inFlight, wctx.queueEnqueueSeq) {
+			owned = false
+		}
+	}
+	m.mu.Unlock()
+	if !owned {
+		return false
+	}
+
+	unlockClaim := m.lockRecord(recKey)
+	defer unlockClaim()
+	if wctx.queueEnqueueSeq > 0 {
+		curItem, ok, gErr := m.store.GetQueueItem(recKey)
+		if gErr != nil || !ok || curItem.EnqueueSeq != wctx.queueEnqueueSeq {
+			return false
+		}
+	}
+	outcome, cErr := m.store.TryClaim(normRepo, cand.PRNumber, headNorm, ClaimOptions{
+		BaseSHA:  baseNorm,
+		BaseRef:  cand.BaseRef,
+		PRTitle:  cand.PRTitle,
+		PRAuthor: cand.PRAuthor,
+		PRURL:    cand.PRURL,
+		Mode:     mode,
+		Runner:   runnerName,
+		Provider: providerName,
+		Model:    modelName,
+		Effort:   effortName,
+		Timeout:  leaseTimeout,
+	})
+	if cErr != nil {
+		return false
+	}
+	if !outcome.Claimed {
+		return outcome.Record.Status != StatusRunning
+	}
+	if _, mErr := m.store.MarkResult(recKey, ResultUpdate{
+		ExpectedClaimToken: outcome.Record.ClaimToken,
+		Status:             StatusFailed,
+		Mode:               mode,
+		Runner:             runnerName,
+		Provider:           providerName,
+		Model:              modelName,
+		Effort:             effortName,
+		Error:              refreshErr.Error(),
+		RetryCount:         cand.preClaimRetries,
+		RetryAfter:         0,
+	}); mErr != nil {
+		return false
+	}
+	return true
+}
+
 func cancelStaleRunningViaStore(s *Store, existing ReviewRecord, leaseTimeout time.Duration, now time.Time) (ReviewRecord, bool, error) {
 	if s == nil {
 		return ReviewRecord{}, false, ErrStoreClosed
@@ -7067,11 +7081,6 @@ func cancelStaleRunningViaStore(s *Store, existing ReviewRecord, leaseTimeout ti
 	if reclaim.StaleReclaimed {
 		canceled, mErr := s.MarkResult(reclaim.Record.ID, resultUpdateFromRecord(reclaim.Record, StatusSkipped, 0, OperatorCanceledError, false))
 		if mErr != nil {
-			if !errors.Is(mErr, ErrStoreClosed) {
-				if cur, cOk, cErr := s.Get(reclaim.Record.ID); cErr == nil && cOk && cur.ClaimToken == reclaim.Record.ClaimToken && cur.Status == StatusSkipped && cur.Error == OperatorCanceledError {
-					_, _ = s.MarkResult(reclaim.Record.ID, resultUpdateFromRecord(reclaim.Record, reclaim.Record.Status, reclaim.Record.RetryAfter, reclaim.Record.Error, reclaim.Record.StaleReclaimed))
-				}
-			}
 			return reclaim.Record, true, mErr
 		}
 		return canceled, true, nil
@@ -7084,14 +7093,6 @@ func cancelStaleRunningViaStore(s *Store, existing ReviewRecord, leaseTimeout ti
 			Error:              OperatorCanceledError,
 		})
 		if mErr != nil {
-			if !errors.Is(mErr, ErrStoreClosed) {
-				_, _ = s.MarkResult(reclaim.Record.ID, ResultUpdate{
-					ExpectedClaimToken: reclaim.Record.ClaimToken,
-					Status:             StatusRunning,
-					Mode:               reclaim.Record.Mode,
-				})
-				_, _ = releaseRunningClaim(s, reclaim.Record)
-			}
 			return reclaim.Record, true, mErr
 		}
 		return canceled, true, nil
