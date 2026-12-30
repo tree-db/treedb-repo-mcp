@@ -1595,13 +1595,13 @@ func (m *Manager) CancelQueued(recID string) error {
 		if gErr != nil {
 			return gErr
 		}
+		if _, err := m.store.DeleteQueueItem(recID); err != nil {
+			return err
+		}
 		if ok && existing.Status == StatusFailed && !existing.StaleReclaimed && existing.RetryAfter > 0 {
 			if _, _, aErr := advanceDuePreClaimRetry(m.store, existing, existing.Mode, existing.RetryCount, 0, existing.Error); aErr != nil {
 				return aErr
 			}
-		}
-		if _, err := m.store.DeleteQueueItem(recID); err != nil {
-			return err
 		}
 	}
 
@@ -3268,7 +3268,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	}
 	m.mu.Unlock()
 
-	_, existedBefore, gErr := m.store.GetQueueItem(recID)
+	existingItem, existedBefore, gErr := m.store.GetQueueItem(recID)
 	if gErr != nil {
 		if errors.Is(gErr, ErrStoreClosed) {
 			return SubmitClosed, "", false
@@ -3284,7 +3284,32 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		m.log("autoreview: failed to allocate queue sequence for %s: %v", recID, sErr)
 		return SubmitQueueFull, "", false
 	}
+	if existedBefore && !cand.Force && !cand.ForceRetryFailed && existingItem.PreClaimRetries > cand.preClaimRetries {
+		cand.preClaimRetries = existingItem.PreClaimRetries
+	}
 	qItem := buildQueueItemFromCandidate(cand, recID, prio, false, false, 0, seq, normSource, enqueuedAt, enqueuedAt)
+	if existedBefore {
+		m.mu.Lock()
+		runningBefore := m.isRunningLocked(recID)
+		m.mu.Unlock()
+		if runningBefore {
+			qItem.Force = qItem.Force || existingItem.Force
+			qItem.ForceRetryFailed = qItem.ForceRetryFailed || existingItem.ForceRetryFailed
+			if existingItem.PinnedTop {
+				qItem.PinnedTop = true
+				if existingItem.PinSeq > qItem.PinSeq {
+					qItem.PinSeq = existingItem.PinSeq
+				}
+			}
+			if existingItem.PriorityOverride {
+				qItem.Priority = existingItem.Priority
+				qItem.PriorityOverride = true
+			}
+			if existingItem.PreClaimRetries > qItem.PreClaimRetries {
+				qItem.PreClaimRetries = existingItem.PreClaimRetries
+			}
+		}
+	}
 	persisted, uErr := m.store.UpsertQueueItem(qItem)
 	if uErr != nil {
 		if errors.Is(uErr, ErrStoreClosed) {
@@ -3488,6 +3513,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			mode = ovMode
 			hasExplicitMode = true
 		default:
+			deleteQueueOnTerminal(recKey)
 			return ReviewRecord{}, false, fmt.Errorf("autoreview: invalid mode override %q", cand.Mode)
 		}
 	}
@@ -3608,7 +3634,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			if ctx.Err() == nil {
 				if IsRetryableInfraError(pErr) {
 					rearmed, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, pErr)
-					if !rearmed && persistErr == nil {
+					if persistErr == nil && (isDueRetryableExisting || !rearmed) {
 						deleteQueueOnTerminal(recKey)
 					}
 				} else if isDueRetryableExisting {
@@ -4384,6 +4410,12 @@ func (m *Manager) persistPreClaimRetryProgress(cand PRCandidate, recKey string, 
 		m.mu.Unlock()
 		return ErrStoreClosed
 	}
+	_, inQ := m.inQueued[recKey]
+	_, inDef := m.quotaDeferredModes[recKey]
+	if !m.started || inQ || inDef {
+		m.mu.Unlock()
+		return nil
+	}
 	prio := m.repoPriorityLocked(cand.Repo)
 	nowUnix := m.now().Unix()
 	m.mu.Unlock()
@@ -4459,6 +4491,12 @@ func (m *Manager) rearmPreClaimRetry(
 	}
 
 	if !hasExistingRecord && cand.preClaimRetries < maxInfraRetries {
+		m.mu.Lock()
+		started := m.started && !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil)
+		m.mu.Unlock()
+		if !started {
+			return false, nil
+		}
 		retryCand.preClaimRetries = cand.preClaimRetries + 1
 		retryAt, _ := m.computeNextRetryDeadline(retryCand.preClaimRetries, preErr)
 		var persistErr error
@@ -4470,11 +4508,12 @@ func (m *Manager) rearmPreClaimRetry(
 				}
 			}
 		}
-		if delay, inserted, _ := m.scheduleRetryAt(retryCand, recKey, headNorm, retryAt, 0, true, true, false); inserted {
+		delay, inserted, _ := m.scheduleRetryAt(retryCand, recKey, headNorm, retryAt, 0, true, true, false)
+		if inserted {
 			m.log("autoreview: scheduled pre-claim retry %d/%d for %s#%d@%s in %s: %v",
 				retryCand.preClaimRetries, maxInfraRetries, normRepo, cand.PRNumber, shortSHA(headNorm), delay.Round(time.Millisecond), preErr)
 		}
-		return true, persistErr
+		return inserted, persistErr
 	}
 	return false, nil
 }

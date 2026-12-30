@@ -9245,3 +9245,165 @@ func TestManager_QueuePreClaimRetryProgressPersistsAndRestartsAsBackoff(t *testi
 		t.Fatal("persisted pre-claim retry dispatched immediately before DeferredUntil deadline")
 	}
 }
+
+func TestManager_QueuePreservesExistingMetadataAndCleansStaleRows(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9999, 10000, 10001, 10002)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowUnix := time.Now().UTC().Unix()
+
+	// 1. Periodic poll must NOT reset persisted PreClaimRetries back to 0.
+	c1 := fx.Cands[0]
+	c1.Repo = "tree-db/demo"
+	id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: id1, Repo: c1.Repo, PRNumber: c1.PRNumber, HeadSHA: c1.HeadSHA, BaseSHA: c1.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: nowUnix,
+		PreClaimRetries: 2, IsPersistedRetry: true, DeferredUntil: nowUnix + 60,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(c1): %v", err)
+	}
+
+	// 2. Weak concurrent submit while Worker 1 is running a pinned+forced item preserves stronger flags on disk.
+	c2 := fx.Cands[1]
+	c2.Repo = "tree-db/demo"
+	id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: id2, Repo: c2.Repo, PRNumber: c2.PRNumber, HeadSHA: c2.HeadSHA, BaseSHA: c2.BaseSHA,
+		Priority: ReviewPriorityHigh, PriorityOverride: true, PinnedTop: true, PinSeq: 7,
+		Force: true, ForceRetryFailed: true, EnqueueSeq: 2, EnqueuedAt: nowUnix,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(c2): %v", err)
+	}
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster:          nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Unstarted manager rearmPreClaimRetry must NOT persist an orphaned QueueItem.
+	cUnstarted := fx.Cands[2]
+	cUnstarted.Repo = "tree-db/demo"
+	idUnstarted := ReviewRecordID(cUnstarted.Repo, cUnstarted.PRNumber, cUnstarted.HeadSHA)
+	if rearmed, pErr := mgr.rearmPreClaimRetry(cUnstarted, cUnstarted.Repo, cUnstarted.BaseSHA, cUnstarted.HeadSHA, idUnstarted, config.AutoReviewModeComment, ReviewRecord{}, false, false, &GitHubAPIError{StatusCode: http.StatusBadGateway, Message: "502"}); rearmed || pErr != nil {
+		t.Fatalf("unstarted rearmPreClaimRetry = (%v, %v), want (false, nil)", rearmed, pErr)
+	}
+	if _, found, err := st.GetQueueItem(idUnstarted); err != nil || found {
+		t.Fatalf("unstarted rearmPreClaimRetry persisted orphaned QueueItem: found=%v err=%v", found, err)
+	}
+
+	// Periodic poll submit preserves PreClaimRetries=2.
+	if res, _ := mgr.TrySubmitWithSource(c1, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(c1) = %q, want queued", res)
+	}
+	if stored1, found, err := st.GetQueueItem(id1); err != nil || !found || stored1.PreClaimRetries != 2 {
+		t.Fatalf("poll submit reset PreClaimRetries: found=%v retries=%d err=%v", found, stored1.PreClaimRetries, err)
+	}
+
+	// Simulate active running permit for c2, then submit a weaker poll for c2.
+	mgr.mu.Lock()
+	p2 := mgr.newWorkerPermitLocked(c2, id2, config.AutoReviewModeShadow, ReviewPriorityHigh, queuedMeta{pinnedTop: true, pinSeq: 7, priorityOverride: true}, false, 1, time.Now().UTC())
+	mgr.mu.Unlock()
+	if res, _ := mgr.TrySubmitWithSource(c2, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(c2 while running) = %q, want queued", res)
+	}
+	stored2, found, err := st.GetQueueItem(id2)
+	mgr.releaseWorkerPermit(p2, false, false)
+	if err != nil || !found || !stored2.Force || !stored2.ForceRetryFailed || !stored2.PinnedTop || stored2.PinSeq != 7 || !stored2.PriorityOverride || stored2.Priority != ReviewPriorityHigh {
+		t.Fatalf("weaker concurrent submit downgraded running worker row: found=%v item=%+v err=%v", found, stored2, err)
+	}
+
+	// 3. Due retryable StatusFailed hitting retryable 502 on HasPostedReview advances ReviewRecord.RetryAfter AND deletes stale QueueItem.
+	// 4. Invalid cand.Mode override deletes its durable QueueItem.
+	cDue := fx.Cands[2]
+	cDue.Repo = "tree-db/demo"
+	idDue := ReviewRecordID(cDue.Repo, cDue.PRNumber, cDue.HeadSHA)
+	claimOut, err := st.TryClaim(cDue.Repo, cDue.PRNumber, cDue.HeadSHA, ClaimOptions{BaseSHA: cDue.BaseSHA, Mode: config.AutoReviewModeComment})
+	if err != nil || !claimOut.Claimed {
+		t.Fatalf("TryClaim(cDue): claimed=%v err=%v", claimOut.Claimed, err)
+	}
+	if _, err := st.MarkResult(idDue, ResultUpdate{
+		ExpectedClaimToken: claimOut.Record.ClaimToken,
+		Status:             StatusFailed,
+		Mode:               config.AutoReviewModeComment,
+		Error:              "prior 502",
+		RetryCount:         1,
+		RetryAfter:         time.Now().UTC().Add(-time.Second).Unix(),
+	}); err != nil {
+		t.Fatalf("MarkResult(cDue): %v", err)
+	}
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: idDue, Repo: cDue.Repo, PRNumber: cDue.PRNumber, HeadSHA: cDue.HeadSHA, BaseSHA: cDue.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 10, EnqueuedAt: nowUnix,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(cDue): %v", err)
+	}
+
+	cBadMode := fx.Cands[3]
+	cBadMode.Repo = "tree-db/demo"
+	cBadMode.Mode = "bogus_mode"
+	idBadMode := ReviewRecordID(cBadMode.Repo, cBadMode.PRNumber, cBadMode.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: idBadMode, Repo: cBadMode.Repo, PRNumber: cBadMode.PRNumber, HeadSHA: cBadMode.HeadSHA, BaseSHA: cBadMode.BaseSHA,
+		Mode: "bogus_mode", Priority: ReviewPriorityNormal, EnqueueSeq: 11, EnqueuedAt: nowUnix,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(cBadMode): %v", err)
+	}
+
+	// Clean c1/c2 before starting mgr2 on the same store so only cDue + cBadMode hydrate.
+	_, _ = st.DeleteQueueItem(id1)
+	_, _ = st.DeleteQueueItem(id2)
+
+	mgr2, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeComment,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster: preflightErrPoster{
+			hasPostedFn: func(context.Context, string, int, string) (bool, error) {
+				return false, &GitHubAPIError{StatusCode: http.StatusBadGateway, Message: "502 bad gateway"}
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(2): %v", err)
+	}
+	mgr2.retryBackoffFn = func(int, error) time.Duration { return 5 * time.Minute }
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	mgr2.Start(ctx2)
+	defer mgr2.Close()
+
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		_, foundDue, err1 := st.GetQueueItem(idDue)
+		_, foundBad, err2 := st.GetQueueItem(idBadMode)
+		recDue, okDue, err3 := st.Get(idDue)
+		if err1 == nil && !foundDue && err2 == nil && !foundBad && err3 == nil && okDue && recDue.RetryCount == 2 && recDue.RetryAfter > nowUnix {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("expected stale QueueItems deleted and due retry advanced: foundDue=%v foundBad=%v recDue=%+v", foundDue, foundBad, recDue)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
