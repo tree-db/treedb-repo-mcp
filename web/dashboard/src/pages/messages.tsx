@@ -30,6 +30,7 @@ import {
   type BoardAgent,
   type BoardMessage,
   type BoardThread,
+  buildCanonicalRepoDisplay,
   buildMessagesPath,
   buildChannels,
   buildRepoResolver,
@@ -37,6 +38,7 @@ import {
   COMPACT_BODY_PREVIEW_MAX,
   composerTargetFor,
   type DensityMode,
+  describeSearchScope,
   displayRepoForChannel,
   draftKeyFor,
   parseChannelDraftKey,
@@ -44,11 +46,14 @@ import {
   groupThreads,
   isBroadcastMessage,
   isSpecialChannel,
+  isUnfilteredMessageScope,
   loadDensity,
   loadPinnedMap,
+  mergeMessagesById,
   mountedRepoKeys,
   overviewReposSignature,
   parseChannelSelection,
+  parseMessagesPage,
   pinCanonicalKey,
   pinnedMetaOf,
   type PinnedThreadMeta,
@@ -72,8 +77,33 @@ import { copyToClipboard, fmtLocalTime, relTime } from '../shared/format';
 import { definePage, type Frame, type Loaded, type Loading, type PageProps, useFrame, withoutSearch } from '../shared/page';
 import { EmptyState, ErrorBar, ErrorState, RefLink, Skeleton } from '../shared/parts';
 
+interface OlderPagesState {
+  path: string;
+  messages: BoardMessage[];
+  total: number;
+  hasExplicitTotal: boolean;
+  hasMore: boolean;
+  nextOffset: number;
+  nextBeforeCreatedAt: number;
+  nextBeforeId: string;
+}
+
+interface LoadMoreState {
+  path: string;
+  controller: AbortController;
+}
+
 interface FeedData {
+  path: string;
+  feedGen: number;
   messages: BoardMessage[] | null;
+  total: number;
+  hasExplicitTotal: boolean;
+  hasMore: boolean;
+  nextOffset: number;
+  nextBeforeCreatedAt: number;
+  nextBeforeId: string;
+  unfiltered: boolean;
   agents: BoardAgent[];
   error: string;
 }
@@ -99,23 +129,54 @@ const EMPTY_DRAFT: DraftState = {
   taskRef: '',
 };
 
-const DEFAULT_FILTERS: MessageFilters = { priority: 'all', includeExpired: false };
+const DEFAULT_FILTERS: MessageFilters = {
+  channel: '#all',
+  dmAgent: '',
+  sender: '',
+  priority: 'all',
+  includeExpired: false,
+};
 
-let filters: MessageFilters = DEFAULT_FILTERS;
+let filters: MessageFilters = { ...DEFAULT_FILTERS };
 let currentFrame: Frame;
 let lastLink = { to: '', thread: '', agent: '' };
+let lastRepoScope = '';
 let pendingOpenThread: string | null = null;
-let pendingDmAgent: string | null = null;
+let olderPages: OlderPagesState | null = null;
+let latestFeedData: FeedData | null = null;
+let loadMoreState: LoadMoreState | null = null;
+let nextFeedGen = 1;
+let forceRecountNext = false;
+let knownRepoCache: { scopeRepo: string; repos: string[] } = { scopeRepo: '', repos: [] };
+
+function recordKnownRepos(scopeRepo: string, msgs: readonly BoardMessage[], replaceList: boolean) {
+  const seen = new Set<string>(
+    !replaceList && knownRepoCache.scopeRepo === scopeRepo ? knownRepoCache.repos : [],
+  );
+  for (const m of msgs) {
+    const r = String(m?.repo || '').trim();
+    if (r) seen.add(r);
+  }
+  knownRepoCache = { scopeRepo, repos: [...seen] };
+}
 
 function followParams(frame: Frame) {
   currentFrame = frame;
+  const nextRepo = (frame.state.repo || '').trim();
+  if (nextRepo !== lastRepoScope) {
+    lastRepoScope = nextRepo;
+    if (!isSpecialChannel(filters.channel || '#all')) {
+      filters = { ...filters, channel: nextRepo ? repoChannelId(nextRepo) : '#all', repoName: nextRepo };
+    }
+  }
   const { to = '', thread_id: thread = '', agent = '', agent_id = '' } = frame.state.params || {};
   const next = { to: to.trim(), thread: thread.trim(), agent: (agent || agent_id).trim() };
   if (next.thread !== lastLink.thread) {
     pendingOpenThread = next.thread;
   }
   if (next.agent !== lastLink.agent || next.to !== lastLink.to) {
-    pendingDmAgent = next.agent || (next.to && next.to !== '*' ? next.to : '');
+    const dm = next.agent || (next.to && next.to !== '*' ? next.to : '');
+    filters = { ...filters, dmAgent: dm };
   }
   lastLink = next;
 }
@@ -123,34 +184,253 @@ function followParams(frame: Frame) {
 const keyOf = (frame: Frame): string => buildMessagesPath(frame, filters);
 
 function still(loaded: Loaded<FeedData> | null, frame: Frame): FeedData {
-  const same = loaded !== null && withoutSearch(loaded.key) === withoutSearch(keyOf(frame));
+  const path = keyOf(frame);
+  const sameBase = loaded !== null && withoutSearch(loaded.key) === withoutSearch(path);
   return {
-    messages: same ? loaded.data.messages : null,
+    path: sameBase ? loaded.data.path : '',
+    feedGen: sameBase ? loaded.data.feedGen : 0,
+    messages: sameBase ? loaded.data.messages : null,
+    total: sameBase ? loaded.data.total : 0,
+    hasExplicitTotal: sameBase ? loaded.data.hasExplicitTotal : false,
+    hasMore: sameBase ? loaded.data.hasMore : false,
+    nextOffset: sameBase ? loaded.data.nextOffset : 0,
+    nextBeforeCreatedAt: sameBase ? loaded.data.nextBeforeCreatedAt : 0,
+    nextBeforeId: sameBase ? loaded.data.nextBeforeId : '',
+    unfiltered: sameBase ? loaded.data.unfiltered : false,
     agents: loaded?.frame.state.repo === frame.state.repo ? loaded.data.agents : [],
-    error: same ? loaded.data.error : '',
+    error: loaded !== null && loaded.key === path ? loaded.data.error : '',
   };
 }
 
-async function load(frame: Frame, { signal, shown }: Loading<FeedData>): Promise<FeedData> {
-  const path = keyOf(frame);
-  const { messages: kept, agents } = still(shown, frame);
+async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData> {
+  const { signal } = loading;
+  const snapshotFilters: MessageFilters = { ...filters };
+  const path = buildMessagesPath(frame, snapshotFilters, 0);
+  const unfiltered = isUnfilteredMessageScope(frame.state.search, snapshotFilters);
+  const scopeRepo = (frame.state.repo || '').trim();
+  if (olderPages && olderPages.path !== path) {
+    olderPages = null;
+  }
+  if (loadMoreState && loadMoreState.path !== path) {
+    loadMoreState.controller.abort();
+    loadMoreState = null;
+  }
+  const prevShown = still(loading.shown, frame);
+  const needTotal = !unfiltered && (forceRecountNext || prevShown.path !== path || prevShown.messages === null);
+  forceRecountNext = false;
+  const reqPath = buildMessagesPath(frame, snapshotFilters, { includeTotal: needTotal });
+  let usedNoTotalFallback = false;
   try {
     const { results } = await frame.api.batch(
       [
-        { id: 'messages', path },
+        { id: 'messages', path: reqPath },
         { id: 'agents', path: buildAgentsPath(frame) },
       ],
       { signal },
     );
+    if (signal?.aborted) {
+      return { ...still(loading.shown, frame), error: '' };
+    }
     const [found, people] = [results.messages, results.agents];
     const read = isSubOK(found);
-    return {
-      messages: read ? found.body?.messages || [] : kept,
-      agents: isSubOK(people) ? people.body?.agents || [] : agents,
-      error: read ? '' : found?.body?.error || `HTTP ${found?.status || 503}`,
+    const liveAtResult = still(loading.shown, frame);
+    const nextAgents = isSubOK(people) ? people.body?.agents || [] : liveAtResult.agents;
+    let pageBody = found?.body;
+    if (!read) {
+      const canFallback = needTotal && Number(found?.status || 0) >= 500 && !signal?.aborted;
+      if (canFallback) {
+        try {
+          const fallbackPath = buildMessagesPath(frame, snapshotFilters, { includeTotal: false });
+          const fallbackBody = await frame.api.get(fallbackPath, { signal });
+          if (signal?.aborted) {
+            return { ...still(loading.shown, frame), error: '' };
+          }
+          pageBody = fallbackBody;
+          usedNoTotalFallback = true;
+        } catch (fallbackErr) {
+          const liveOnFail = still(loading.shown, frame);
+          return {
+            ...liveOnFail,
+            agents: nextAgents,
+            error: (fallbackErr as Error)?.message || found?.body?.error || `HTTP ${found?.status || 503}`,
+          };
+        }
+      } else {
+        return {
+          ...liveAtResult,
+          agents: nextAgents,
+          error: found?.body?.error || `HTTP ${found?.status || 503}`,
+        };
+      }
+    }
+    const page0 = parseMessagesPage(pageBody, 0);
+    let messages = page0.messages;
+    // Mark totals exact ONLY when the current response supplies one; never carry forward
+    // a cached count or use a stale count to suppress server-reported has_more.
+    let hasExplicitTotal = !usedNoTotalFallback && page0.hasExplicitTotal;
+    let total = hasExplicitTotal ? Math.max(page0.total, messages.length) : messages.length;
+    let hasMore = page0.hasMore;
+    let nextOffset = page0.nextOffset;
+    let nextBeforeCreatedAt = page0.nextBeforeCreatedAt;
+    let nextBeforeId = page0.nextBeforeId;
+
+    const retained = olderPages && olderPages.path === path ? olderPages : null;
+    if (retained && retained.messages.length > 0 && page0.hasMore && page0.messages.length > 0) {
+      // Always revalidate retained older pages up to the oldest displayed row's sort boundary
+      // (created_at DESC, id DESC) so mutable fields (e.g. ack_count, delivery state) stay fresh
+      // even on all-time/include_expired feeds, while leaving strictly older rows for Load older.
+      // Head-first out-of-band refresh budgeting is tracked in #1097.
+      const pageSize = Math.max(page0.limit || 200, 1);
+      const targetLen = retained.messages.length;
+      const maxPages = Math.max(Math.ceil((targetLen - page0.messages.length) / pageSize), 1) + 4;
+      const lastRetained = retained.messages[retained.messages.length - 1];
+      const boundaryAt = Number(lastRetained.created_at || 0);
+      const boundaryId = String(lastRetained.id || '');
+      const hasBoundary = boundaryAt > 0 && boundaryId !== '';
+      const isStrictlyOlder = (m: BoardMessage): boolean => {
+        if (!hasBoundary) return false;
+        const at = Number(m.created_at || 0);
+        const id = String(m.id || '');
+        return at < boundaryAt || (at === boundaryAt && id < boundaryId);
+      };
+      const isAtOrOlder = (at: number, id: string): boolean => {
+        if (!hasBoundary || at <= 0 || !id) return false;
+        return at < boundaryAt || (at === boundaryAt && id <= boundaryId);
+      };
+      const seenIds = new Set<string>();
+      const acc: BoardMessage[] = [];
+      let crossedBoundary = false;
+      const pushCapped = (rows: readonly BoardMessage[]) => {
+        for (const m of rows) {
+          if (!m || !m.id || seenIds.has(m.id)) continue;
+          if (isStrictlyOlder(m)) {
+            crossedBoundary = true;
+            continue;
+          }
+          seenIds.add(m.id);
+          acc.push(m);
+        }
+      };
+      pushCapped(page0.messages);
+      if (crossedBoundary && acc.length === 0) {
+        // Every row in the fresh first page sorts strictly older than the retained boundary
+        // (e.g., newer rows expired/deleted). Discard the obsolete boundary and keep page 0.
+        olderPages = null;
+      } else {
+        let curHasMore: boolean = page0.hasMore || crossedBoundary;
+        let curOffset = crossedBoundary ? acc.length : page0.nextOffset;
+        let curBeforeAt = page0.nextBeforeCreatedAt;
+        let curBeforeId = page0.nextBeforeId;
+        if (crossedBoundary) {
+          const lastKept = acc[acc.length - 1];
+          curBeforeAt = Number(lastKept.created_at || 0);
+          curBeforeId = String(lastKept.id || '');
+        }
+        const isDone = (): boolean => {
+          if (crossedBoundary || !curHasMore) return true;
+          if (hasBoundary) return isAtOrOlder(curBeforeAt, curBeforeId);
+          return acc.length >= targetLen;
+        };
+        for (let i = 0; i < maxPages && !isDone(); i += 1) {
+          if (signal?.aborted || olderPages !== retained) {
+            return { ...still(loading.shown, frame), error: '' };
+          }
+          const useCursor = curBeforeAt > 0 && curBeforeId !== '';
+          const contPath = buildMessagesPath(
+            frame,
+            snapshotFilters,
+            useCursor
+              ? { beforeCreatedAt: curBeforeAt, beforeId: curBeforeId, includeTotal: false }
+              : { offset: curOffset, includeTotal: false },
+          );
+          try {
+            const contBody = await frame.api.get(contPath, { signal });
+            if (signal?.aborted || olderPages !== retained) {
+              return { ...still(loading.shown, frame), error: '' };
+            }
+            const contPage = parseMessagesPage(contBody, curOffset);
+            const prevLen = acc.length;
+            pushCapped(contPage.messages);
+            if (crossedBoundary) {
+              curHasMore = true;
+              curOffset = acc.length;
+              const lastKept = acc.length > 0 ? acc[acc.length - 1] : null;
+              curBeforeAt = lastKept ? Number(lastKept.created_at || 0) : 0;
+              curBeforeId = lastKept ? String(lastKept.id || '') : '';
+              break;
+            }
+            curOffset = useCursor ? curOffset + contPage.messages.length : contPage.nextOffset;
+            curBeforeAt = contPage.nextBeforeCreatedAt;
+            curBeforeId = contPage.nextBeforeId;
+            curHasMore = contPage.hasMore && contPage.messages.length > 0;
+            if (contPage.messages.length === 0 || (acc.length === prevLen && !curHasMore)) break;
+          } catch (contErr) {
+            if (signal?.aborted || olderPages !== retained) {
+              return { ...still(loading.shown, frame), error: '' };
+            }
+            // Preserve the displayed paginated feed and continuation boundary; report the error.
+            return {
+              ...still(loading.shown, frame),
+              agents: nextAgents,
+              error: (contErr as Error)?.message || 'Unable to refresh older messages',
+            };
+          }
+        }
+        if (signal?.aborted || olderPages !== retained) {
+          return { ...still(loading.shown, frame), error: '' };
+        }
+        // Commit the freshly validated contiguous prefix even when maxPages expires so
+        // subsequent polls make forward progress instead of livelocking on the old boundary.
+        messages = acc;
+        hasMore = curHasMore;
+        nextOffset = curOffset;
+        nextBeforeCreatedAt = curBeforeAt;
+        nextBeforeId = curBeforeId;
+        total = hasExplicitTotal ? Math.max(total, messages.length) : messages.length;
+        olderPages = { path, messages, total, hasExplicitTotal, hasMore, nextOffset, nextBeforeCreatedAt, nextBeforeId };
+      }
+    } else if (retained) {
+      olderPages = null;
+    }
+
+    const liveBeforeCommit = still(loading.shown, frame);
+    const sameBoundary = liveBeforeCommit.path === path
+      && liveBeforeCommit.feedGen > 0
+      && liveBeforeCommit.nextOffset === nextOffset
+      && liveBeforeCommit.nextBeforeCreatedAt === nextBeforeCreatedAt
+      && liveBeforeCommit.nextBeforeId === nextBeforeId
+      && liveBeforeCommit.hasMore === hasMore;
+    // Preserve in-flight Load older and feedGen across quiet unchanged background polls;
+    // invalidate only when the refreshed page actually changes the continuation boundary.
+    if (!sameBoundary && loadMoreState) {
+      loadMoreState.controller.abort();
+      loadMoreState = null;
+    }
+    const feedGen = sameBoundary ? liveBeforeCommit.feedGen : nextFeedGen++;
+
+    if (unfiltered) {
+      recordKnownRepos(scopeRepo, messages, true);
+    } else if (messages.length > 0) {
+      recordKnownRepos(scopeRepo, messages, false);
+    }
+    const nextData: FeedData = {
+      path,
+      feedGen,
+      messages,
+      total,
+      hasExplicitTotal,
+      hasMore,
+      nextOffset,
+      nextBeforeCreatedAt,
+      nextBeforeId,
+      unfiltered,
+      agents: nextAgents,
+      error: '',
     };
+    latestFeedData = nextData;
+    return nextData;
   } catch (err) {
-    return { messages: kept, agents, error: (err as Error)?.message || 'Unable to load messages' };
+    return { ...still(loading.shown, frame), error: (err as Error)?.message || 'Unable to load messages' };
   }
 }
 
@@ -890,15 +1170,60 @@ type ThreadRepoScope =
   | { kind: 'empty' }
   | { kind: 'repo'; repo: string };
 
-function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
+function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
   const frame = useFrame();
   const { api, ui, state } = frame;
-  const { messages, agents: rawAgents, error } = still(loaded, frame);
+  const currentPath = keyOf(frame);
+  const {
+    path: feedPath,
+    messages,
+    total,
+    hasExplicitTotal,
+    hasMore,
+    agents: rawAgents,
+    error,
+  } = still(loaded, frame);
+  const isCurrentFeed = Boolean(loaded && feedPath === currentPath && messages !== null);
 
-  const [activeChannel, setActiveChannel] = useState('#all');
-  const [dmAgent, setDmAgent] = useState(() => pendingDmAgent ?? '');
-  const [senderFilter, setSenderFilter] = useState('');
-  const [inlineQuery, setInlineQuery] = useState('');
+  const activeChannel = filters.channel || '#all';
+  const dmAgent = filters.dmAgent || '';
+  const senderFilter = filters.sender || '';
+  const routeSearch = state.search || '';
+  const activeSearch = routeSearch.trim();
+  const [searchInput, setSearchInput] = useState(routeSearch);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState('');
+  const [, setFilterRev] = useState(0);
+  const loadedRef = useRef<Loaded<FeedData> | null>(loaded);
+  loadedRef.current = loaded;
+  const activeLoadMoreCtrlRef = useRef<AbortController | null>(null);
+  const loadMoreBusyRef = useRef(false);
+
+  const setActiveChannelSilent = (next: string | ((cur: string) => string), repoName?: string) => {
+    const resolved = typeof next === 'function' ? next(filters.channel || '#all') : next;
+    const nextRepoName = repoName !== undefined ? repoName : (isSpecialChannel(resolved) ? '' : (filters.repoName || ''));
+    if (resolved !== (filters.channel || '#all') || nextRepoName !== (filters.repoName || '')) {
+      filters = { ...filters, channel: resolved, repoName: nextRepoName };
+      setFilterRev((n) => n + 1);
+    }
+  };
+  useEffect(() => {
+    setSearchInput(routeSearch);
+  }, [routeSearch]);
+  useEffect(() => {
+    setLoadMoreError('');
+    setLoadingMore(false);
+    loadMoreBusyRef.current = false;
+    activeLoadMoreCtrlRef.current?.abort();
+    activeLoadMoreCtrlRef.current = null;
+  }, [currentPath]);
+  useEffect(() => {
+    if (!hasMore) setLoadMoreError('');
+  }, [hasMore]);
+  useEffect(() => () => {
+    activeLoadMoreCtrlRef.current?.abort();
+    activeLoadMoreCtrlRef.current = null;
+  }, []);
   const [activeThreadId, setActiveThreadId] = useState(() => pendingOpenThread ?? '');
   const [activeThreadScope, setActiveThreadScope] = useState<ThreadRepoScope>({ kind: 'unspecified' });
   const [lockedUnscoped, setLockedUnscoped] = useState<{ threadKey: string; rawRepo: string; canonicalRepoKey: string; hadOverview: boolean; overviewKey: string } | null>(null);
@@ -968,7 +1293,10 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
       setDiscoveryCompletedToken((prev) => (prev.size ? new Map() : prev));
       setLockedUnscoped(null);
     }
-    setActiveChannel((cur) => (isSpecialChannel(cur) ? cur : (nextRepo ? repoChannelId(nextRepo) : '#all')));
+    const curChan = filters.channel || '#all';
+    if (!isSpecialChannel(curChan)) {
+      setActiveChannelSilent(nextRepo ? repoChannelId(nextRepo) : '#all', nextRepo);
+    }
   }, [state.repo]);
 
   // Capture pending deep-link navigation during render (before effects clear it) so
@@ -985,10 +1313,6 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
       setLockedUnscoped(null);
       setResolvingLegacyPinKey('');
       pendingOpenThread = null;
-    }
-    if (pendingDmAgent !== null) {
-      setDmAgent(pendingDmAgent);
-      pendingDmAgent = null;
     }
   });
 
@@ -1007,6 +1331,7 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
   const overviewRef = useRef(state.overview);
   overviewRef.current = state.overview;
   const resolveRepo = useMemo(() => buildRepoResolver(overviewRef.current), [overviewKey]);
+  const resolveRepoDisplay = useMemo(() => buildCanonicalRepoDisplay(overviewRef.current), [overviewKey]);
   const resolveRepoRef = useRef(resolveRepo);
   resolveRepoRef.current = resolveRepo;
   const mountedRepos = useMemo(() => mountedRepoKeys(overviewRef.current), [overviewKey]);
@@ -1077,7 +1402,21 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
     return null;
   }, [hasOverview, confirmedOrphanedOwner, activeThreadScope, activeThreadId, pinnedMap, canonicalRepos]);
   const isResolvingOrphanedPin = Boolean((resolvingPinItem && isOrphanedConfirmedPin(resolvingPinItem)) || openOrphanedPinEntry);
-  const channels = useMemo(() => buildChannels(allMessages, state.repo || '', resolveRepo), [allMessages, state.repo, resolveRepo]);
+  const extraChannelRepos = useMemo(() => {
+    const out: string[] = [];
+    if (knownRepoCache.scopeRepo === (state.repo || '').trim()) {
+      out.push(...knownRepoCache.repos);
+    }
+    const sel = parseChannelSelection(activeChannel);
+    if (sel.kind === 'repo') {
+      out.push(sel.repo);
+    }
+    return out;
+  }, [state.repo, activeChannel, messages]);
+  const channels = useMemo(
+    () => buildChannels(allMessages, state.repo || '', resolveRepoDisplay, extraChannelRepos),
+    [allMessages, state.repo, resolveRepoDisplay, extraChannelRepos],
+  );
   const availableRepoChoices = useMemo(() => {
     const out = new Map<string, string>();
     for (const c of channels) {
@@ -1101,9 +1440,17 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
     composerHydratedRef.current = true;
     const parsed = parseChannelSelection(activeChannel);
     if (parsed.kind === 'repo') {
-      const canon = displayRepoForChannel(parsed.repo, resolveRepo);
+      const canon = resolveRepoDisplay(parsed.repo);
       if (canon && threadKeyOf(canon) !== threadKeyOf(parsed.repo)) {
-        setActiveChannel(repoChannelId(canon));
+        const prevPath = buildMessagesPath(frame, filters);
+        const nextChan = repoChannelId(canon);
+        setActiveChannelSilent(nextChan, canon);
+        const nextPath = buildMessagesPath(frame, { ...filters, channel: nextChan, repoName: canon });
+        if (nextPath !== prevPath) {
+          queueMicrotask(() => {
+            if (here.current) again();
+          });
+        }
       }
     }
     setDraftsByKey((prev) => {
@@ -1848,29 +2195,30 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
     });
   }, [hasOverview, mountedRepos, canonicalRepos, threadsByRepoAndKey, activeThread, activeLock, pendingUnscopedLock, resolvingLegacyPinKey, fetchThreadScope, effectiveThreadScope, resolvedThreadScope, repoScopeKey, resolveRepo]);
 
-  const globalQuery = (state.search || '').trim();
-  const quickQuery = inlineQuery.trim();
-  const visibleThreads = useMemo(() => {
-    const base = filterThreads(allThreads, {
-      channel: activeChannel,
-      dmAgent,
-      sender: senderFilter,
-      priority: filters.priority,
-      query: globalQuery,
-    }, resolveRepo);
-    if (!quickQuery) return base;
-    return filterThreads(base, {
-      channel: '#all',
-      dmAgent: '',
-      sender: '',
-      priority: 'all',
-      query: quickQuery,
-    }, resolveRepo);
-  }, [allThreads, activeChannel, dmAgent, senderFilter, filters.priority, globalQuery, quickQuery, resolveRepo]);
+  // Trust the server's repository, broadcast, sender, participant, and Unicode query matching
+  // once the current feed has loaded (coord's resolver knows aliases before overview loads and
+  // Go/JS lowercase rules differ); apply local filtering only to stale rows while pending.
+  const visibleThreads = useMemo(() => filterThreads(allThreads, {
+    channel: isCurrentFeed ? '#all' : activeChannel,
+    dmAgent: isCurrentFeed ? '' : dmAgent,
+    sender: isCurrentFeed ? '' : senderFilter,
+    priority: filters.priority,
+    query: isCurrentFeed ? '' : activeSearch,
+  }, resolveRepo), [allThreads, activeChannel, dmAgent, senderFilter, filters.priority, isCurrentFeed, activeSearch, resolveRepo]);
 
   useLayoutEffect(() => {
-    if (messages) ui.setSearchSummary(visibleThreads.length, allThreads.length, 'threads');
-    else if (error) ui.setSearchSummary(0, null);
+    if (messages) {
+      if (isCurrentFeed && hasExplicitTotal) {
+        ui.setSearchSummary(allMessages.length, total, 'messages');
+      } else if (isCurrentFeed) {
+        ui.setSearchSummary(allMessages.length, hasMore ? null : allMessages.length, 'messages');
+      } else {
+        const shownMsgs = visibleThreads.reduce((sum, t) => sum + t.all.length, 0);
+        ui.setSearchSummary(shownMsgs, allMessages.length, 'messages');
+      }
+    } else {
+      ui.setSearchSummary(0, null);
+    }
   });
 
   // Always fetch thread replies scoped to the active/locked repository scope (repo,
@@ -2072,6 +2420,125 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
     again();
   };
 
+  const activeWindow = (state.window || '').trim();
+  const isWindowNarrow = Boolean(activeWindow && activeWindow.toLowerCase() !== 'all');
+  const showScopeWidenBar = Boolean(activeSearch) && (isWindowNarrow || !filters.includeExpired);
+  const scopeNoticeText = showScopeWidenBar
+    ? describeSearchScope(activeWindow, filters.includeExpired)
+    : '';
+
+  const widenSearchScope = () => {
+    filters = { ...filters, includeExpired: true };
+    if (isWindowNarrow) {
+      frame.ui.patchRoute('messages', (cur) => ({
+        repo: cur.repo,
+        search: cur.search,
+        window: 'all',
+        params: cur.params,
+      }));
+    } else {
+      again();
+    }
+  };
+
+  const loadOlderMessages = async () => {
+    const base = loadedRef.current;
+    if (loadMoreBusyRef.current || !base || base.data.path !== currentPath || !base.data.hasMore) return;
+    const targetPath = currentPath;
+    const reqFeedGen = base.data.feedGen;
+    const reqOffset = base.data.nextOffset;
+    const reqBeforeCreatedAt = base.data.nextBeforeCreatedAt;
+    const reqBeforeId = base.data.nextBeforeId;
+    const scopeRepo = (frame.state.repo || '').trim();
+    const useCursor = reqBeforeCreatedAt > 0 && reqBeforeId !== '';
+    const reqPath = buildMessagesPath(
+      frame,
+      filters,
+      useCursor
+        ? {
+            beforeCreatedAt: reqBeforeCreatedAt,
+            beforeId: reqBeforeId,
+            includeTotal: false,
+          }
+        : {
+            offset: reqOffset,
+            includeTotal: false,
+          },
+    );
+    const ctrl = new AbortController();
+    activeLoadMoreCtrlRef.current?.abort();
+    activeLoadMoreCtrlRef.current = ctrl;
+    loadMoreState?.controller.abort();
+    loadMoreState = { path: targetPath, controller: ctrl };
+    loadMoreBusyRef.current = true;
+    setLoadingMore(true);
+    setLoadMoreError('');
+    try {
+      const res = await api.get(reqPath, { signal: ctrl.signal });
+      if (ctrl.signal.aborted || !here.current || keyOf(currentFrame) !== targetPath) return;
+      const latestRendered = loadedRef.current;
+      const latest = latestFeedData;
+      if (
+        !latestRendered
+        || !latest
+        || latest.path !== targetPath
+        || latest.messages === null
+        || latest.feedGen !== reqFeedGen
+        || latest.nextOffset !== reqOffset
+        || latest.nextBeforeCreatedAt !== reqBeforeCreatedAt
+        || latest.nextBeforeId !== reqBeforeId
+      ) {
+        return;
+      }
+      const nextPage = parseMessagesPage(res, reqOffset);
+      const merged = mergeMessagesById(latest.messages, nextPage.messages);
+      const hasExplicit = latest.hasExplicitTotal || nextPage.hasExplicitTotal;
+      const nextTotal = hasExplicit ? Math.max(latest.total, nextPage.total, merged.length) : merged.length;
+      const nextHasMore = nextPage.hasMore && nextPage.messages.length > 0;
+      const nextOffsetVal = useCursor ? latest.nextOffset + nextPage.messages.length : nextPage.nextOffset;
+      const nextBeforeCreatedAtVal = nextPage.nextBeforeCreatedAt;
+      const nextBeforeIdVal = nextPage.nextBeforeId;
+      olderPages = {
+        path: targetPath,
+        messages: merged,
+        total: nextTotal,
+        hasExplicitTotal: hasExplicit,
+        hasMore: nextHasMore,
+        nextOffset: nextOffsetVal,
+        nextBeforeCreatedAt: nextBeforeCreatedAtVal,
+        nextBeforeId: nextBeforeIdVal,
+      };
+      if (latest.unfiltered) {
+        recordKnownRepos(scopeRepo, merged, false);
+      }
+      const updated: FeedData = {
+        ...latest,
+        messages: merged,
+        total: nextTotal,
+        hasExplicitTotal: hasExplicit,
+        hasMore: nextHasMore,
+        nextOffset: nextOffsetVal,
+        nextBeforeCreatedAt: nextBeforeCreatedAtVal,
+        nextBeforeId: nextBeforeIdVal,
+        error: '',
+      };
+      latestFeedData = updated;
+      replace(latestRendered, updated, true);
+    } catch (err) {
+      if (ctrl.signal.aborted || !here.current || keyOf(currentFrame) !== targetPath) return;
+      setLoadMoreError((err as Error)?.message || 'Unable to load older messages');
+    } finally {
+      if (loadMoreState?.controller === ctrl) {
+        loadMoreState = null;
+      }
+      if (activeLoadMoreCtrlRef.current === ctrl) {
+        activeLoadMoreCtrlRef.current = null;
+        loadMoreBusyRef.current = false;
+        if (here.current) setLoadingMore(false);
+      }
+    }
+  };
+
   const copyId = async (id: string) => {
     const ok = await copyToClipboard(id);
     ui.emitToast(ok ? `Copied ${id}` : 'Copy failed', ok ? 'ok' : 'danger');
@@ -2093,6 +2560,8 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
       ui.emitToast(`Could not acknowledge ${m.id} (missing or session-pinned).`, 'warn');
       return;
     }
+    // Rely on everything() to authoritatively revalidate all displayed rows (including
+    // older pages and mutable ack fields) rather than mutating cached ack counts locally.
     ui.emitToast(`Acknowledged message as ${agent}`, 'ok');
     refreshActiveThread();
     await everything();
@@ -2266,13 +2735,27 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
         : (activeSel.repo.startsWith('#') ? activeSel.repo : `#${activeSel.repo}`))
       : activeChannel;
 
+  const feedCountLabel = useMemo(() => {
+    if (!isCurrentFeed) return activeSearch && !error ? 'Searching…' : '';
+    if (hasExplicitTotal && total > allMessages.length) {
+      return `Showing ${allMessages.length} of ${total} messages`;
+    }
+    if (!hasExplicitTotal && hasMore) {
+      return `Showing ${allMessages.length}+ messages`;
+    }
+    if (activeSearch && hasExplicitTotal) {
+      return `${total} matching ${total === 1 ? 'message' : 'messages'}`;
+    }
+    return '';
+  }, [isCurrentFeed, hasExplicitTotal, hasMore, total, allMessages.length, activeSearch, error]);
+
   let feedContent: ReactNode;
   if (failure || (error && !messages)) {
     feedContent = <ErrorState message={failure?.message || error} retry={again} />;
   } else if (!messages) {
     feedContent = <Skeleton rows={4} />;
   } else if (!visibleThreads.length) {
-    const hasFilter = Boolean(dmAgent || senderFilter || inlineQuery || state.search || activeChannel !== '#all' || filters.priority !== 'all' || filters.includeExpired);
+    const hasFilter = Boolean(dmAgent || senderFilter || activeSearch || activeChannel !== '#all' || filters.priority !== 'all' || filters.includeExpired);
     feedContent = (
       <EmptyState
         title="No matching conversations"
@@ -2281,11 +2764,8 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
             type="button"
             className="btn btn-sm btn-ghost"
             onClick={() => {
-              setActiveChannel('#all');
-              setDmAgent('');
-              setSenderFilter('');
-              setInlineQuery('');
-              filters = DEFAULT_FILTERS;
+              filters = { ...DEFAULT_FILTERS };
+              setSearchInput('');
               if (state.search) {
                 ui.navigate('messages', { repo: state.repo || '', search: '', params: state.params || {} });
               } else {
@@ -2297,7 +2777,9 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
           </button>
         ) : undefined}
       >
-        No conversations match in the latest 200 loaded messages for this scope. Adjust filters or use the composer below.
+        {activeSearch
+          ? `No messages matched "${activeSearch}" in this scope. Adjust filters or widen the time/expiry scope above.`
+          : 'No conversations match in this scope. Adjust filters or use the composer below.'}
       </EmptyState>
     );
   } else {
@@ -2325,11 +2807,11 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
                 openThread(t.id, resolved ? { kind: 'repo', repo: resolved } : { kind: 'empty' });
               }}
               onTogglePin={(t) => togglePin(t.id, pinnedMetaOf(t))}
-              onFilterSender={(s) => setSenderFilter((prev) => (prev === s ? '' : s))}
+              onFilterSender={(s) => changeFilters({ sender: filters.sender === s ? '' : s })}
               onSelectRepo={(repo) => {
-                setDmAgent('');
+                const display = resolveRepoDisplay(repo) || repo.trim();
                 const key = threadKeyOf(resolveRepo(repo)) || repo.trim();
-                setActiveChannel(repoChannelId(key));
+                changeFilters({ dmAgent: '', channel: repoChannelId(key), repoName: display });
               }}
               onCopyId={(id) => void copyId(id)}
             />
@@ -2371,10 +2853,7 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
                       className="msgb-rail-item"
                       data-channel={ch.id}
                       aria-pressed={active}
-                      onClick={() => {
-                        setDmAgent('');
-                        setActiveChannel(ch.id);
-                      }}
+                      onClick={() => changeFilters({ dmAgent: '', channel: ch.id, repoName: ch.kind === 'repo' ? (resolveRepoDisplay(ch.repo || '') || ch.repo || '') : '' })}
                     >
                       <span className="msgb-rail-item-label" title={display}>{display}</span>
                       <span className="msgb-rail-badge">{ch.count}</span>
@@ -2443,7 +2922,7 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
                         data-dm-agent={a.agent_id}
                         aria-pressed={active}
                         title={a.active_repo || a.repo ? `${a.agent_id} · ${a.active_repo || a.repo}` : a.agent_id}
-                        onClick={() => setDmAgent((prev) => (prev === a.agent_id ? '' : a.agent_id))}
+                        onClick={() => changeFilters({ dmAgent: filters.dmAgent === a.agent_id ? '' : a.agent_id })}
                       >
                         <span className={presenceDotClass(pres)} aria-hidden="true" />
                         <span className="msgb-rail-item-label mono">{a.agent_id}</span>
@@ -2466,16 +2945,19 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
               <div className="msgb-feed-title-group">
                 <h2 className="msgb-feed-title">{activeTitle}</h2>
                 <span className="badge">{`${visibleThreads.length} ${visibleThreads.length === 1 ? 'thread' : 'threads'}`}</span>
+                {feedCountLabel && (
+                  <span id="msgFeedCount" className="msgb-feed-count">{feedCountLabel}</span>
+                )}
                 {dmAgent && (
                   <span className="msgb-active-chip">
                     {`DM: ${dmAgent}`}
-                    <button type="button" aria-label="Clear DM filter" onClick={() => setDmAgent('')}>×</button>
+                    <button type="button" aria-label="Clear DM filter" onClick={() => changeFilters({ dmAgent: '' })}>×</button>
                   </span>
                 )}
                 {senderFilter && (
                   <span className="msgb-active-chip">
                     {`from: ${senderFilter}`}
-                    <button type="button" aria-label="Clear sender filter" onClick={() => setSenderFilter('')}>×</button>
+                    <button type="button" aria-label="Clear sender filter" onClick={() => changeFilters({ sender: '' })}>×</button>
                   </span>
                 )}
               </div>
@@ -2507,10 +2989,26 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
                 id="msgQuickFilter"
                 className="msgb-quick-filter"
                 type="search"
-                placeholder="Quick filter threads…"
-                aria-label="Quick filter threads"
-                value={inlineQuery}
-                onChange={(ev) => setInlineQuery(ev.target.value)}
+                placeholder="Search all messages…"
+                aria-label="Search all messages"
+                value={searchInput}
+                onChange={(ev) => {
+                  const next = ev.target.value;
+                  setSearchInput(next);
+                  ui.setSearch(next);
+                }}
+                onBlur={() => {
+                  if (searchInput !== routeSearch) {
+                    setSearchInput(routeSearch);
+                  }
+                }}
+                onKeyDown={(ev) => {
+                  if (ev.key === 'Escape' && ev.currentTarget.value) {
+                    ev.preventDefault();
+                    setSearchInput('');
+                    ui.setSearch('');
+                  }
+                }}
               />
               <select
                 id="msgPriorityFilter"
@@ -2537,6 +3035,8 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
                 className="btn btn-sm btn-ghost"
                 id="msgRefreshBtn"
                 onClick={() => {
+                  olderPages = null;
+                  forceRecountNext = true;
                   refreshActiveThread();
                   again();
                 }}
@@ -2550,7 +3050,54 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
             {error && messages && (
               <ErrorBar retry={again}>{`Refresh failed: ${error}`}</ErrorBar>
             )}
+            {showScopeWidenBar && (
+              <div id="msgScopeNotice" className="msgb-scope-notice" role="status">
+                <span className="msgb-scope-notice-text">{scopeNoticeText}</span>
+                <button
+                  id="msgWidenScopeBtn"
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={widenSearchScope}
+                >
+                  Search all time &amp; expired
+                </button>
+              </div>
+            )}
             {feedContent}
+            {isCurrentFeed && !failure && hasMore && (
+              <div id="msgLoadMore" className="msgb-load-more">
+                {loadMoreError && (
+                  <div className="msgb-load-more-error" role="alert">
+                    <span>{`Could not load older messages: ${loadMoreError}`}</span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={loadingMore}
+                      onClick={() => void loadOlderMessages()}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+                <div className="msgb-load-more-row">
+                  <span className="msgb-load-more-meta">
+                    {hasExplicitTotal
+                      ? `Showing ${allMessages.length} of ${total} messages`
+                      : `Showing ${allMessages.length}+ messages`}
+                  </span>
+                  <button
+                    id="msgLoadMoreBtn"
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={loadingMore}
+                    aria-disabled={loadingMore || undefined}
+                    onClick={() => void loadOlderMessages()}
+                  >
+                    {loadingMore ? 'Loading older messages…' : 'Load older messages'}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Docked Bottom Composer */}
@@ -2828,7 +3375,7 @@ function MessagesPage({ loaded, failure }: PageProps<FeedData>) {
 const page = definePage<FeedData>({
   id: 'messages',
   title: 'Messages',
-  searchPlaceholder: 'Search latest 200 loaded messages by sender, subject, body, repo, or task…',
+  searchPlaceholder: 'Search all messages by sender, subject, body, repo, task, or ID…',
   Page: MessagesPage,
   keyOf,
   load,
@@ -2843,16 +3390,25 @@ const everything = async () => {
 export default {
   ...page,
   mount(frame: Frame) {
-    filters = DEFAULT_FILTERS;
+    filters = { ...DEFAULT_FILTERS };
+    olderPages = null;
+    loadMoreState?.controller.abort();
+    loadMoreState = null;
+    forceRecountNext = false;
+    knownRepoCache = { scopeRepo: '', repos: [] };
     lastLink = { to: '', thread: '', agent: '' };
+    lastRepoScope = (frame.state.repo || '').trim();
     pendingOpenThread = null;
-    pendingDmAgent = null;
     followParams(frame);
     page.mount(frame);
   },
   refresh(frame: Frame, signal?: AbortSignal) {
     followParams(frame);
     return page.refresh(frame, signal);
+  },
+  look(frame: Frame) {
+    currentFrame = frame;
+    page.look(frame);
   },
   onSearch(frame: Frame) {
     currentFrame = frame;
@@ -2861,5 +3417,12 @@ export default {
   onOverview(frame: Frame) {
     currentFrame = frame;
     page.onOverview(frame);
+  },
+  unmount() {
+    loadMoreState?.controller.abort();
+    loadMoreState = null;
+    olderPages = null;
+    knownRepoCache = { scopeRepo: '', repos: [] };
+    page.unmount();
   },
 };

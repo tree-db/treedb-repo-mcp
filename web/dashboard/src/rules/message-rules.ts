@@ -81,8 +81,31 @@ export interface PinnedThreadMeta {
 }
 
 export interface MessageFilters {
+  channel?: string;
+  repoName?: string;
+  dmAgent?: string;
+  sender?: string;
   priority: string;
   includeExpired: boolean;
+}
+
+export interface MessagesQueryCursor {
+  offset?: number;
+  beforeCreatedAt?: number;
+  beforeId?: string;
+  includeTotal?: boolean;
+}
+
+export interface MessagesPageResponse {
+  messages: BoardMessage[];
+  total: number;
+  hasExplicitTotal: boolean;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  nextOffset: number;
+  nextBeforeCreatedAt: number;
+  nextBeforeId: string;
 }
 
 export interface ThreadFilterOpts {
@@ -179,18 +202,145 @@ export function presenceDotClass(kind: PresenceKind): string {
   return 'sdot';
 }
 
+const SEARCH_WINDOW_LABELS: Record<string, string> = {
+  '15m': 'past 15m',
+  '1h': 'past 1h',
+  '24h': 'past 24h',
+  '7d': 'past 7d',
+  '30d': 'past 30d',
+  all: 'all time',
+};
+
+export function isUnfilteredMessageScope(
+  search: string | undefined,
+  filters: Partial<MessageFilters>,
+): boolean {
+  const q = String(search || '').trim();
+  const sel = parseChannelSelection(filters.channel);
+  const dm = String(filters.dmAgent || '').trim();
+  const sender = String(filters.sender || '').trim();
+  const prio = String(filters.priority || 'all').trim().toLowerCase();
+  return !q && sel.kind === 'all' && !dm && !sender && (!prio || prio === 'all');
+}
+
+export function describeSearchScope(window: string | undefined, includeExpired: boolean): string {
+  const win = String(window || '').trim().toLowerCase();
+  const winLabel = !win || win === 'all'
+    ? SEARCH_WINDOW_LABELS.all
+    : (SEARCH_WINDOW_LABELS[win] || `past ${win}`);
+  const expLabel = includeExpired ? 'including expired' : 'active messages only (expired excluded)';
+  return `Searching ${winLabel} · ${expLabel}.`;
+}
+
 export function buildMessagesPath(
   ctx: { state?: { repo?: string; window?: string; search?: string } },
-  filters: MessageFilters,
+  filters: Partial<MessageFilters> = {},
+  cursorOrOffset: number | MessagesQueryCursor = 0,
 ): string {
   const st = ctx?.state || {};
   const params = new URLSearchParams();
   params.set('limit', MESSAGES_FETCH_LIMIT);
-  params.set('include_total', 'false');
-  if (st.repo) params.set('repo', st.repo);
-  if (st.window && st.window !== 'all') params.set('window', st.window);
+
+  const cursor: MessagesQueryCursor = typeof cursorOrOffset === 'number'
+    ? { offset: cursorOrOffset }
+    : (cursorOrOffset || {});
+  const beforeCreatedAt = Number.isFinite(Number(cursor.beforeCreatedAt)) && Number(cursor.beforeCreatedAt) > 0
+    ? Math.floor(Number(cursor.beforeCreatedAt))
+    : 0;
+  const beforeId = String(cursor.beforeId || '').trim();
+  const safeOffset = Number.isFinite(Number(cursor.offset)) && Number(cursor.offset) > 0
+    ? Math.floor(Number(cursor.offset))
+    : 0;
+  const isContinuation = (beforeCreatedAt > 0 && beforeId !== '') || safeOffset > 0;
+  if (beforeCreatedAt > 0 && beforeId !== '') {
+    params.set('before_created_at', String(beforeCreatedAt));
+    params.set('before_id', beforeId);
+  } else if (safeOffset > 0) {
+    params.set('offset', String(safeOffset));
+  }
+
+  const dm = String(filters.dmAgent || '').trim();
+  const sel = parseChannelSelection(filters.channel);
+  const stateRepo = String(st.repo || '').trim();
+  const filterRepo = String(filters.repoName || '').trim();
+  const repo = stateRepo || (!dm && sel.kind === 'repo' ? (filterRepo || sel.repo) : '');
+  if (repo) params.set('repo', repo);
+  if (!dm && sel.kind === 'broadcasts') params.set('broadcast', 'true');
+  if (dm) params.set('participant', dm);
+
+  const sender = String(filters.sender || '').trim();
+  if (sender) params.set('sender', sender);
+
+  const prio = String(filters.priority || '').trim().toLowerCase();
+  if (prio && prio !== 'all') params.set('priority', prio);
+
+  const q = String(st.search || '').trim();
+  if (q) params.set('q', q);
+
+  const win = String(st.window || '').trim();
+  if (win && win.toLowerCase() !== 'all') params.set('window', win);
   if (filters.includeExpired) params.set('include_expired', 'true');
+
+  const wantTotal = typeof cursor.includeTotal === 'boolean'
+    ? cursor.includeTotal
+    : (!isContinuation && !isUnfilteredMessageScope(q, filters));
+  params.set('include_total', wantTotal ? 'true' : 'false');
+
   return '/api/messages?' + params.toString();
+}
+
+export function parseMessagesPage(body: any, requestedOffset = 0): MessagesPageResponse {
+  const rawMessages: BoardMessage[] = Array.isArray(body?.messages) ? body.messages : [];
+  const messages = rawMessages.filter((m): m is BoardMessage => Boolean(m && m.id));
+  const fallbackOffset = Number.isFinite(requestedOffset) && requestedOffset > 0 ? Math.floor(requestedOffset) : 0;
+  const parsedOffset = Number(body?.offset);
+  const offset = body?.offset !== undefined && body?.offset !== null && Number.isFinite(parsedOffset) && parsedOffset >= 0
+    ? Math.floor(parsedOffset)
+    : fallbackOffset;
+  const parsedLimit = Number(body?.limit);
+  const limit = body?.limit !== undefined && body?.limit !== null && Number.isFinite(parsedLimit) && parsedLimit >= 0
+    ? Math.floor(parsedLimit)
+    : Number(MESSAGES_FETCH_LIMIT);
+  const parsedTotal = Number(body?.total);
+  const hasExplicitTotal = body?.total !== undefined && body?.total !== null && Number.isFinite(parsedTotal) && parsedTotal >= 0;
+  const total = hasExplicitTotal ? Math.floor(parsedTotal) : messages.length;
+  const nextOffset = offset + messages.length;
+  const hasMore = typeof body?.has_more === 'boolean'
+    ? body.has_more
+    : (hasExplicitTotal ? nextOffset < total : false);
+  const parsedBefore = Number(body?.next_before_created_at);
+  const nextBeforeCreatedAt = Number.isFinite(parsedBefore) && parsedBefore > 0 ? Math.floor(parsedBefore) : 0;
+  const nextBeforeId = String(body?.next_before_id || '').trim();
+  return {
+    messages,
+    total,
+    hasExplicitTotal,
+    offset,
+    limit,
+    hasMore,
+    nextOffset,
+    nextBeforeCreatedAt,
+    nextBeforeId,
+  };
+}
+
+export function mergeMessagesById(
+  primary: readonly BoardMessage[],
+  secondary: readonly BoardMessage[],
+): BoardMessage[] {
+  const seen = new Set<string>();
+  const out: BoardMessage[] = [];
+  for (const m of primary) {
+    if (!m || !m.id || seen.has(m.id)) continue;
+    seen.add(m.id);
+    out.push(m);
+  }
+  for (const m of secondary) {
+    if (!m || !m.id || seen.has(m.id)) continue;
+    seen.add(m.id);
+    out.push(m);
+  }
+  return out;
 }
 
 export function repoChannelId(repoKey: string): string {
@@ -297,6 +447,7 @@ export function buildChannels(
   messages: BoardMessage[],
   scopeRepo = '',
   resolveRepo: (raw: string) => string = (r) => r,
+  extraRepos: readonly string[] = [],
 ): BoardChannel[] {
   let broadcastCount = 0;
   const repoBuckets = new Map<string, { id: string; label: string; count: number }>();
@@ -333,6 +484,14 @@ export function buildChannels(
     const scopeKey = threadKeyOf(resolveRepo(cleanScope));
     if (scopeKey && !repoBuckets.has(scopeKey)) {
       addRepo(cleanScope, 0);
+    }
+  }
+  for (const extra of extraRepos) {
+    const clean = String(extra || '').trim();
+    if (!clean) continue;
+    const key = threadKeyOf(resolveRepo(clean));
+    if (key && !repoBuckets.has(key)) {
+      addRepo(clean, 0);
     }
   }
 
@@ -467,6 +626,31 @@ export function buildRepoResolver(overview: any): (raw: string) => string {
     const k = String(raw || '').trim().toLowerCase();
     if (!k) return '';
     return resolved.get(k) || k;
+  };
+}
+
+/**
+ * Maps a raw repository name or alias (e.g. 'legacy/a' or 'team/istanbul') to the
+ * server's original canonical `repos_list[].name` spelling (e.g. 'team/İstanbul')
+ * for API filter requests, preserving non-ASCII case rules that JS toLowerCase() alters.
+ */
+export function buildCanonicalRepoDisplay(overview: any): (raw: string) => string {
+  const byKey = new Map<string, string>();
+  const reposList = overview?.repos_list;
+  if (Array.isArray(reposList)) {
+    for (const r of reposList) {
+      if (!r || typeof r !== 'object') continue;
+      const rawName = String(r.name || r.github_repo || '').trim();
+      const key = rawName.toLowerCase();
+      if (key && !byKey.has(key)) byKey.set(key, rawName);
+    }
+  }
+  const resolve = buildRepoResolver(overview);
+  return (raw: string) => {
+    const clean = String(raw || '').trim();
+    if (!clean) return '';
+    const resolvedKey = resolve(clean);
+    return byKey.get(resolvedKey) || clean;
   };
 }
 
