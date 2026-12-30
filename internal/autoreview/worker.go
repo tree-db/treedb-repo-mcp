@@ -4399,8 +4399,17 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 			m.rejectedStaticToken = token
 			m.mu.Unlock()
 		}
+		lowerBody := strings.ToLower(string(rawBody))
+		isRateLimited403 := resp.StatusCode == http.StatusForbidden && (
+			!quotaUntil.IsZero() ||
+				strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0" ||
+				strings.TrimSpace(resp.Header.Get("Retry-After")) != "" ||
+				strings.Contains(lowerBody, "rate limit") ||
+				strings.Contains(lowerBody, "abuse detection"))
+		staticForbiddenPermission := m.githubTokenProvider == nil && token != "" &&
+			resp.StatusCode == http.StatusForbidden && !isRateLimited403
 		authOrAccessError := anonymousAuthError ||
-			resp.StatusCode == http.StatusForbidden ||
+			(resp.StatusCode == http.StatusForbidden && !staticForbiddenPermission) ||
 			(resp.StatusCode == http.StatusUnauthorized && !staticUnauthorized)
 		transient := authOrAccessError ||
 			resp.StatusCode == http.StatusTooManyRequests ||
@@ -4411,6 +4420,8 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 			errMsg = fmt.Errorf("HTTP %d without GitHub REST credentials", resp.StatusCode)
 		} else if staticUnauthorized {
 			errMsg = fmt.Errorf("HTTP 401: static GitHub token rejected")
+		} else if staticForbiddenPermission {
+			errMsg = fmt.Errorf("HTTP 403: static GitHub token lacks PR access")
 		}
 		return prMetadataRefreshResult{
 			quotaUntil: quotaUntil,
@@ -5985,7 +5996,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		requireLiveNonDraft := resumeDraftPaused && !cand.ForceRetryFailed
 		checkLiveDraft := enforceLivePRState && (arCfg.EffectiveSkipDrafts() || requireLiveNonDraft)
 		requireLiveBase := needsLiveRefresh || requireLiveNonDraft
-		requireLiveHead := requireLiveNonDraft && dueExisting.Error == SupersededPausedRetryError
+		requireLiveHead := needsLiveRefresh || (requireLiveNonDraft && dueExisting.Error == SupersededPausedRetryError)
 		metaRes := m.rehydratePersistedPRMetadata(ctx, normRepo, &cand, true)
 		rehydratedMetadata = true
 		if cErr := ctx.Err(); cErr != nil {
@@ -6122,8 +6133,30 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			rearmed, retainedRow, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, refreshErr, wctx.queueEnqueueSeq)
 			if persistErr == nil && !retainedRow && (isDueRetryableExisting || !rearmed) {
 				if !isDueRetryableExisting && !rearmed && !hasExistingRecord && m.store != nil && wctx.deleteQueueOnClaim && ctx.Err() == nil {
-					if m.recordTerminalPreClaimMetadataFailure(normRepo, baseNorm, headNorm, recKey, mode, runnerName, providerName, modelName, effortName, leaseTimeout, cand, refreshErr, wctx) {
+					recorded, recErr := m.recordTerminalPreClaimMetadataFailure(normRepo, baseNorm, headNorm, recKey, mode, runnerName, providerName, modelName, effortName, cand, refreshErr, wctx)
+					if recorded {
 						deleteQueueOnTerminal(recKey)
+					} else if recErr != nil {
+						// Storage failed before confirming the terminal record; schedule a
+						// persisted/in-memory retry so the retained queue row is not stranded.
+						retryCand := cand
+						retryCand.Repo = normRepo
+						retryCand.BaseSHA = baseNorm
+						retryCand.HeadSHA = headNorm
+						deferUntil, deferredUntil := m.computeNextRetryDeadline(1, recErr)
+						persistedSeq, pErr := m.persistPreClaimRetryProgress(retryCand, recKey, deferredUntil, wctx.queueEnqueueSeq)
+						if !errors.Is(pErr, errStaleQueueOwner) {
+							if pErr == nil && persistedSeq > 0 {
+								retryCand.persistedRetrySeq = persistedSeq
+							}
+							if _, _, armed := m.scheduleRetryAt(retryCand, recKey, headNorm, deferUntil, 0, true, true, false); !armed {
+								if m.store != nil && pErr != nil {
+									m.recordPreClaimRetryFallback(recKey, retryCand, deferUntil, wctx.queueEnqueueSeq)
+								} else {
+									m.markRetryOverflow()
+								}
+							}
+						}
 					}
 					return ReviewRecord{}, false, refreshErr
 				}
@@ -6192,7 +6225,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		return ReviewRecord{}, true, ErrProviderQuotaPaused
 	}
 
-	if !preAlreadyPosted && !rehydratedMetadata {
+	if !preAlreadyPosted && !rehydratedMetadata && !isExistingStaleRunning {
 		if isDueRetryableExisting && strings.TrimSpace(cand.BaseRef) == "" && strings.TrimSpace(dueExisting.BaseRef) != "" &&
 			strings.EqualFold(strings.TrimSpace(dueExisting.BaseSHA), baseNorm) {
 			cand.BaseRef = strings.TrimSpace(dueExisting.BaseRef)
@@ -6200,13 +6233,30 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		if (cand.fromPersistedQueue && (strings.TrimSpace(cand.PRBody) == "" || strings.TrimSpace(cand.BaseRef) == "")) ||
 			(isDueRetryableExisting && strings.TrimSpace(cand.BaseRef) == "") {
 			metaRes := m.rehydratePersistedPRMetadata(ctx, normRepo, &cand, false)
+			if cErr := ctx.Err(); cErr != nil {
+				return ReviewRecord{}, false, cErr
+			}
+			if metaRes.headMismatch {
+				if isDueRetryableExisting || resumeDraftPaused {
+					if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, SupersededPausedRetryError); aErr != nil {
+						return ReviewRecord{}, false, aErr
+					}
+				}
+				deleteQueueOnTerminal(recKey)
+				return ReviewRecord{
+					ID:       recKey,
+					Repo:     normRepo,
+					PRNumber: cand.PRNumber,
+					HeadSHA:  headNorm,
+					BaseSHA:  baseNorm,
+					Status:   StatusSkipped,
+					Error:    "PR head SHA changed while queued",
+				}, false, nil
+			}
 			if metaRes.baseMismatch {
 				cand.BaseSHA = metaRes.liveBaseSHA
 				baseNorm = metaRes.liveBaseSHA
 				cand.BaseRef = metaRes.liveBaseRef
-			}
-			if cErr := ctx.Err(); cErr != nil {
-				return ReviewRecord{}, false, cErr
 			}
 			if !m.allowRunnerInvoke(activeProbe, probeEpoch) {
 				return ReviewRecord{}, true, ErrProviderQuotaPaused
@@ -7364,18 +7414,20 @@ func (m *Manager) rearmPreClaimRetry(
 
 func (m *Manager) recordTerminalPreClaimMetadataFailure(
 	normRepo, baseNorm, headNorm, recKey, mode, runnerName, providerName, modelName, effortName string,
-	leaseTimeout time.Duration,
 	cand PRCandidate,
 	refreshErr error,
 	wctx workerRunContext,
-) bool {
+) (bool, error) {
 	if m == nil || m.store == nil || recKey == "" || refreshErr == nil {
-		return false
+		return false, nil
 	}
 	if wctx.queueEnqueueSeq > 0 {
 		curItem, ok, gErr := m.store.GetQueueItem(recKey)
-		if gErr != nil || !ok || curItem.EnqueueSeq != wctx.queueEnqueueSeq {
-			return false
+		if gErr != nil {
+			return false, gErr
+		}
+		if !ok || curItem.EnqueueSeq != wctx.queueEnqueueSeq {
+			return false, nil
 		}
 	}
 	m.mu.Lock()
@@ -7391,22 +7443,25 @@ func (m *Manager) recordTerminalPreClaimMetadataFailure(
 	}
 	m.mu.Unlock()
 	if !owned {
-		return false
+		return false, nil
 	}
 
 	unlockClaim := m.lockRecord(recKey)
 	defer unlockClaim()
 	if wctx.queueEnqueueSeq > 0 {
 		curItem, ok, gErr := m.store.GetQueueItem(recKey)
-		if gErr != nil || !ok || curItem.EnqueueSeq != wctx.queueEnqueueSeq {
-			return false
+		if gErr != nil {
+			return false, gErr
+		}
+		if !ok || curItem.EnqueueSeq != wctx.queueEnqueueSeq {
+			return false, nil
 		}
 	}
 	var preClaimConsumedForceSeq uint64
 	if cand.ForceRetryFailed && wctx.queueEnqueueSeq > 0 {
 		preClaimConsumedForceSeq = wctx.queueEnqueueSeq
 	}
-	outcome, cErr := m.store.TryClaim(normRepo, cand.PRNumber, headNorm, ClaimOptions{
+	rec, inserted, fErr := m.store.RecordFailedIfAbsent(normRepo, cand.PRNumber, headNorm, ClaimOptions{
 		BaseSHA:                 baseNorm,
 		BaseRef:                 cand.BaseRef,
 		PRTitle:                 cand.PRTitle,
@@ -7417,32 +7472,16 @@ func (m *Manager) recordTerminalPreClaimMetadataFailure(
 		Provider:                providerName,
 		Model:                   modelName,
 		Effort:                  effortName,
-		Timeout:                 leaseTimeout,
 		ForceRetryFailed:        cand.ForceRetryFailed,
 		ConsumedForceEnqueueSeq: preClaimConsumedForceSeq,
-	})
-	if cErr != nil {
-		return false
+	}, refreshErr.Error(), cand.preClaimRetries)
+	if fErr != nil {
+		return false, fErr
 	}
-	if !outcome.Claimed {
-		return outcome.Record.Status != StatusRunning
+	if !inserted {
+		return rec.Status != StatusRunning, nil
 	}
-	if _, mErr := m.store.MarkResult(recKey, ResultUpdate{
-		ExpectedClaimToken:      outcome.Record.ClaimToken,
-		Status:                  StatusFailed,
-		Mode:                    mode,
-		Runner:                  runnerName,
-		Provider:                providerName,
-		Model:                   modelName,
-		Effort:                  effortName,
-		Error:                   refreshErr.Error(),
-		RetryCount:              cand.preClaimRetries,
-		RetryAfter:              0,
-		ConsumedForceEnqueueSeq: preClaimConsumedForceSeq,
-	}); mErr != nil {
-		return false
-	}
-	return true
+	return true, nil
 }
 
 func cancelStaleRunningViaStore(s *Store, existing ReviewRecord, leaseTimeout time.Duration, now time.Time) (ReviewRecord, bool, error) {

@@ -1065,6 +1065,124 @@ func (s *Store) RecordCanceledIfAbsent(repo string, prNumber int, headSHA string
 	return outRec, insertedNew, nil
 }
 
+// RecordFailedIfAbsent directly inserts a terminal StatusFailed review record
+// (RetryAfter=0) when no record exists yet for (repo, prNumber, headSHA),
+// without writing an intermediate StatusRunning claim. If an identical terminal
+// failed record already exists (e.g., retry after a prior failed flush), it
+// confirms durability via flushHoldingCloseRLock before returning.
+func (s *Store) RecordFailedIfAbsent(repo string, prNumber int, headSHA string, opts ClaimOptions, errMsg string, retryCount int) (ReviewRecord, bool, error) {
+	if s == nil {
+		return ReviewRecord{}, false, ErrStoreClosed
+	}
+	normRepo := NormalizeRepoPattern(repo)
+	if normRepo == "" {
+		return ReviewRecord{}, false, errors.New("autoreview: repo is required")
+	}
+	if prNumber <= 0 {
+		return ReviewRecord{}, false, fmt.Errorf("autoreview: pr_number must be > 0, got %d", prNumber)
+	}
+	sha := strings.ToLower(strings.TrimSpace(headSHA))
+	if sha == "" {
+		return ReviewRecord{}, false, errors.New("autoreview: head_sha is required")
+	}
+	now := opts.Now.UTC()
+	if opts.Now.IsZero() {
+		now = s.now()
+	}
+	nowUnix := now.Unix()
+	nowISO := now.Format(time.RFC3339Nano)
+	id := ReviewRecordID(normRepo, prNumber, sha)
+
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+
+	var (
+		outRec      ReviewRecord
+		insertedNew bool
+		err         error
+	)
+	func() {
+		unlock := s.lockWriteHoldingClose()
+		defer unlock()
+		if s.closed {
+			err = ErrStoreClosed
+			return
+		}
+		for attempt := 0; attempt < 4; attempt++ {
+			raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(id))
+			if gErr != nil {
+				err = fmt.Errorf("autoreview: read record %q: %w", id, gErr)
+				return
+			}
+			if len(raw) > 0 {
+				var existing ReviewRecord
+				if dErr := decodeReviewRecordJSON(raw, &existing); dErr != nil {
+					err = fmt.Errorf("autoreview: decode record %q: %w", id, dErr)
+					return
+				}
+				outRec = existing
+				return
+			}
+			var consumedForceSeq uint64
+			if opts.ForceRetryFailed {
+				consumedForceSeq = opts.ConsumedForceEnqueueSeq
+			}
+			rec := ReviewRecord{
+				ID:                      id,
+				Repo:                    normRepo,
+				PRNumber:                prNumber,
+				HeadSHA:                 sha,
+				BaseSHA:                 strings.ToLower(strings.TrimSpace(opts.BaseSHA)),
+				BaseRef:                 strings.TrimSpace(opts.BaseRef),
+				PRTitle:                 strings.TrimSpace(opts.PRTitle),
+				PRAuthor:                strings.TrimSpace(opts.PRAuthor),
+				PRURL:                   strings.TrimSpace(opts.PRURL),
+				Mode:                    strings.ToLower(strings.TrimSpace(opts.Mode)),
+				Status:                  StatusFailed,
+				Runner:                  strings.ToLower(strings.TrimSpace(opts.Runner)),
+				Provider:                strings.TrimSpace(opts.Provider),
+				Model:                   strings.TrimSpace(opts.Model),
+				Effort:                  strings.ToLower(strings.TrimSpace(opts.Effort)),
+				Error:                   errMsg,
+				RetryCount:              retryCount,
+				RetryAfter:              0,
+				ConsumedForceEnqueueSeq: consumedForceSeq,
+				CreatedAt:               nowUnix,
+				CreatedAtISO:            nowISO,
+				UpdatedAt:               nowUnix,
+				UpdatedAtISO:            nowISO,
+				CompletedAt:             nowUnix,
+				CompletedAtISO:          nowISO,
+			}
+			payload, mErr := jsoncodec.Marshal(rec)
+			if mErr != nil {
+				err = fmt.Errorf("autoreview: encode failed record %q: %w", id, mErr)
+				return
+			}
+			inserted, iErr := insertJSONIfAbsentWithRetry(s.reviewsCol, []byte(id), payload)
+			if iErr != nil {
+				err = fmt.Errorf("autoreview: persist failed record %q: %w", id, iErr)
+				return
+			}
+			if inserted {
+				outRec = rec
+				insertedNew = true
+				return
+			}
+		}
+		err = fmt.Errorf("autoreview: concurrent failed-record contention for %q", id)
+	}()
+	if err != nil {
+		return ReviewRecord{}, false, err
+	}
+	if insertedNew || (outRec.Status == StatusFailed && outRec.RetryAfter == 0 && outRec.Error == errMsg) {
+		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
+			return ReviewRecord{}, false, fmt.Errorf("autoreview: flush failed record %q: %w", id, fErr)
+		}
+	}
+	return outRec, insertedNew, nil
+}
+
 // SyncDurable runs the store's durability boundary so callers retrying after an
 // indeterminate write/flush failure can confirm prior mutations are on disk
 // before proceeding with subsequent cleanup or eviction.

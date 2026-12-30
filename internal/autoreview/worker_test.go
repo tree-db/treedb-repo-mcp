@@ -7790,7 +7790,7 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 				reqCount.Add(1)
 				gotAuth.Store(r.Header.Get("Authorization"))
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(fmt.Sprintf(`{"state":"open","body":"Restored PR body\nline 2","title":"Restored Title","html_url":"https://github.com/tree-db/demo/pull/9971","draft":false,"base":{"ref":"main","sha":%q}}`, c.BaseSHA)))
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"state":"open","body":"Restored PR body\nline 2","title":"Restored Title","html_url":"https://github.com/tree-db/demo/pull/9971","draft":false,"base":{"ref":"main","sha":%q},"head":{"sha":%q}}`, c.BaseSHA, c.HeadSHA)))
 				return
 			}
 			w.WriteHeader(http.StatusNotFound)
@@ -10468,7 +10468,7 @@ func TestManager_QueueRehydratesBaseRefBeforeTryClaim(t *testing.T) {
 	recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
 	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","body":"recovered body","title":"recovered title","draft":false,"base":{"ref":"release/v2","sha":%q}}`, c.BaseSHA))
+		_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","body":"recovered body","title":"recovered title","draft":false,"base":{"ref":"release/v2","sha":%q},"head":{"sha":%q}}`, c.BaseSHA, c.HeadSHA))
 	}))
 	defer ghSrv.Close()
 	if _, err := st.UpsertQueueItem(QueueItem{
@@ -10732,7 +10732,7 @@ func TestManager_QueueBaseRefRoundtripAndOfflineDraftRecheck(t *testing.T) {
 	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		draftFetches.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":true,"body":"converted to draft","base":{"ref":"main","sha":%q}}`, c2.BaseSHA))
+		_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":true,"body":"converted to draft","base":{"ref":"main","sha":%q},"head":{"sha":%q}}`, c2.BaseSHA, c2.HeadSHA))
 	}))
 	defer ghSrv.Close()
 	if _, err := st.UpsertQueueItem(QueueItem{
@@ -11272,7 +11272,7 @@ func TestManager_QueueRestoredCachedDraftReadyOfflineQuotaBackoffAndDueRetry(t *
 	idReady := ReviewRecordID(cReady.Repo, cReady.PRNumber, cReady.HeadSHA)
 	readySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"ready now","base":{"ref":"main","sha":%q}}`, cReady.BaseSHA))
+		_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"ready now","base":{"ref":"main","sha":%q},"head":{"sha":%q}}`, cReady.BaseSHA, cReady.HeadSHA))
 	}))
 	defer readySrv.Close()
 	if _, err := st.UpsertQueueItem(QueueItem{
@@ -11392,7 +11392,7 @@ func TestManager_QueueRestoredCachedDraftReadyOfflineQuotaBackoffAndDueRetry(t *
 		if liveClosed.Load() {
 			state = "closed"
 		}
-		_, _ = io.WriteString(w, fmt.Sprintf(`{"state":%q,"draft":%t,"body":"live body","base":{"ref":"main","sha":%q}}`, state, liveDraft.Load(), cDue.BaseSHA))
+		_, _ = io.WriteString(w, fmt.Sprintf(`{"state":%q,"draft":%t,"body":"live body","base":{"ref":"main","sha":%q},"head":{"sha":%q}}`, state, liveDraft.Load(), cDue.BaseSHA, cDue.HeadSHA))
 	}))
 	defer draftSrv.Close()
 	clDue, err := st.TryClaim(cDue.Repo, cDue.PRNumber, cDue.HeadSHA, ClaimOptions{BaseSHA: cDue.BaseSHA, Mode: config.AutoReviewModeShadow})
@@ -14405,7 +14405,7 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 
 		ghOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"ready","base":{"ref":"main","sha":%q}}`, cPre.BaseSHA))
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"ready","base":{"ref":"main","sha":%q},"head":{"sha":%q}}`, cPre.BaseSHA, cPre.HeadSHA))
 		}))
 		defer ghOK.Close()
 
@@ -15298,7 +15298,7 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 
 		ghNewBase := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"retargeted","base":{"ref":"new-branch","sha":%q}}`, c2.BaseSHA))
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"retargeted","base":{"ref":"new-branch","sha":%q},"head":{"sha":%q}}`, c2.BaseSHA, c2.HeadSHA))
 		}))
 		defer ghNewBase.Close()
 
@@ -17815,5 +17815,220 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		_ = origRecSync
 		cancelRec()
 		mgrRec.Close()
+
+		// (11) PRRT_kwDOV7_xSs7Ki_bb: Static-token non-rate-limit HTTP 403 permission denial
+		// is NOT treated as infinite transient deferral (while rate-limited 403 IS transient).
+		var perm403Mode atomic.Int32 // 0=plain permission denial, 1=rate-limit 403
+		gh403 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if perm403Mode.Load() == 1 {
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, `{"message":"API rate limit exceeded"}`)
+				return
+			}
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"message":"Resource not accessible by personal access token"}`)
+		}))
+		defer gh403.Close()
+		st403, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(st403): %v", err)
+		}
+		defer func() { _ = st403.Close() }()
+		mgr403, err := NewManager(ManagerConfig{
+			Store: st403,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    gh403.URL,
+			GitHubToken:      "static-no-access-pat",
+			GitHubHTTPClient: gh403.Client(),
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
+			Runner:           fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:           nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(403): %v", err)
+		}
+		c403 := fxR.Cands[0]
+		c403.Repo = "tree-db/demo"
+		c403.fromPersistedQueue = true
+		rPerm := mgr403.rehydratePersistedPRMetadata(context.Background(), c403.Repo, &c403, true)
+		if rPerm.transient || rPerm.err == nil {
+			t.Fatalf("static non-rate-limit 403 = (transient=%v err=%v), want non-transient", rPerm.transient, rPerm.err)
+		}
+		perm403Mode.Store(1)
+		rQuota := mgr403.rehydratePersistedPRMetadata(context.Background(), c403.Repo, &c403, true)
+		if !rQuota.transient {
+			t.Fatalf("rate-limited 403 = (transient=%v err=%v), want transient", rQuota.transient, rQuota.err)
+		}
+
+		// (12) PRRT_kwDOV7_xSs7Ki_bh + PRRT_kwDOV7_xSs7Ki_bq:
+		// (a) Delayed review (needsLiveRefresh) with missing head.sha in 2xx REST response MUST NOT claim.
+		// (b) Fresh due-retry submission whose secondary metadata lookup observes headMismatch MUST pause as superseded without claiming.
+		cHead := fxR.Cands[0]
+		cHead.Repo = "tree-db/demo"
+		idHead := ReviewRecordID(cHead.Repo, cHead.PRNumber, cHead.HeadSHA)
+		var headRespMode atomic.Int32 // 0=missing head, 1=mismatched head
+		ghHead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if headRespMode.Load() == 0 {
+				_, _ = fmt.Fprintf(w, `{"state":"open","draft":false,"body":"missing head","base":{"ref":"main","sha":%q}}`, cHead.BaseSHA)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"state":"open","draft":false,"body":"superseded","base":{"ref":"main","sha":%q},"head":{"sha":%q}}`, cHead.BaseSHA, fxR.Cands[1].HeadSHA)
+		}))
+		defer ghHead.Close()
+		stHead, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stHead): %v", err)
+		}
+		defer func() { _ = stHead.Close() }()
+		stHead.nowFn = clock.Now
+		var headRuns atomic.Int32
+		mgrHead, err := NewManager(ManagerConfig{
+			Store: stHead,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			GitHubAPIBase:   ghHead.URL,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				headRuns.Add(1)
+				return ReviewOutput{Summary: "should not claim"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(head): %v", err)
+		}
+		ctxHead, cancelHead := context.WithCancel(context.Background())
+		mgrHead.Start(ctxHead)
+		cDelayed := cHead
+		cDelayed.fromPersistedQueue = true
+		if _, _, err := mgrHead.runOnceInternal(ctxHead, cDelayed, workerRunContext{fromWorker: true}); err == nil {
+			t.Fatal("expected error when delayed live metadata omits head.sha")
+		}
+		if headRuns.Load() != 0 {
+			t.Fatalf("delayed review claimed without verified head.sha (runs=%d)", headRuns.Load())
+		}
+		// Seed a due failed record with empty BaseRef and submit a fresh candidate (needsLiveRefresh=false)
+		// so secondary metadata lookup runs and sees headMismatch.
+		outDue, err := stHead.TryClaim(cHead.Repo, cHead.PRNumber, cHead.HeadSHA, ClaimOptions{
+			BaseSHA: cHead.BaseSHA, Mode: config.AutoReviewModeShadow,
+		})
+		if err != nil || !outDue.Claimed {
+			t.Fatalf("TryClaim(due): claimed=%v err=%v", outDue.Claimed, err)
+		}
+		if _, err := stHead.MarkResult(idHead, ResultUpdate{
+			ExpectedClaimToken: outDue.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeShadow,
+			Error:              "transient prior",
+			RetryCount:         1,
+			RetryAfter:         clock.Now().Unix() - 10,
+		}); err != nil {
+			t.Fatalf("MarkResult(due): %v", err)
+		}
+		headRespMode.Store(1)
+		cFreshDue := cHead
+		cFreshDue.BaseRef = ""
+		cFreshDue.fromPersistedQueue = false
+		recSup, _, err := mgrHead.runOnceInternal(ctxHead, cFreshDue, workerRunContext{fromWorker: true})
+		if err != nil || recSup.Status != StatusSkipped {
+			t.Fatalf("secondary lookup headMismatch = (status=%q err=%v), want skipped/nil", recSup.Status, err)
+		}
+		if storedDue, okD, _ := stHead.Get(idHead); !okD || storedDue.Error != SupersededPausedRetryError || storedDue.RetryAfter != 0 {
+			t.Fatalf("expected due retry paused as superseded: ok=%v rec=%+v", okD, storedDue)
+		}
+		if headRuns.Load() != 0 {
+			t.Fatalf("secondary lookup headMismatch still ran runner (runs=%d)", headRuns.Load())
+		}
+		cancelHead()
+		mgrHead.Close()
+
+		// (13) PRRT_kwDOV7_xSs7Ki_bP: Direct terminal failed insert (RecordFailedIfAbsent) never
+		// writes StatusRunning, and if its flush fails, runOnceInternal schedules retry recovery
+		// instead of stranding the queue row.
+		stTermF, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stTermF): %v", err)
+		}
+		defer func() { _ = stTermF.Close() }()
+		stTermF.nowFn = clock.Now
+		setTermFSync, _ := installSyncHook(stTermF)
+		ghTerm404 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer ghTerm404.Close()
+		mgrTermF, err := NewManager(ManagerConfig{
+			Store: stTermF,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    ghTerm404.URL,
+			GitHubToken:      "valid-static-pat",
+			GitHubHTTPClient: ghTerm404.Client(),
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
+			Runner:           fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:           nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(termF): %v", err)
+		}
+		ctxTF, cancelTF := context.WithCancel(context.Background())
+		mgrTermF.Start(ctxTF)
+		cTF := fxR.Cands[1]
+		cTF.Repo = "tree-db/demo"
+		idTF := ReviewRecordID(cTF.Repo, cTF.PRNumber, cTF.HeadSHA)
+		if _, err := stTermF.UpsertQueueItem(QueueItem{
+			ID: idTF, Repo: cTF.Repo, PRNumber: cTF.PRNumber, BaseSHA: cTF.BaseSHA, HeadSHA: cTF.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(), Source: "manual",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(tf): %v", err)
+		}
+		cTFExhaust := cTF
+		cTFExhaust.fromPersistedQueue = true
+		cTFExhaust.preClaimRetries = maxInfraRetries
+		setTermFSync(func() error { return errors.New("injected terminal failed flush failure") })
+		if _, _, err := mgrTermF.runOnceInternal(ctxTF, cTFExhaust, workerRunContext{fromWorker: true, deleteQueueOnClaim: true, queueEnqueueSeq: 1}); err == nil {
+			t.Fatal("expected metadata 404 error")
+		}
+		setTermFSync(nil)
+		// Must NOT leave StatusRunning, and MUST arm a retry timer so the retained row recovers!
+		if rTF, okTF, _ := stTermF.Get(idTF); okTF && rTF.Status == StatusRunning {
+			t.Fatalf("RecordFailedIfAbsent must never leave StatusRunning: %+v", rTF)
+		}
+		mgrTermF.mu.Lock()
+		_, hasRecoveryTimer := mgrTermF.retryTimers[idTF]
+		mgrTermF.mu.Unlock()
+		if !hasRecoveryTimer {
+			t.Fatal("expected retry recovery timer armed when terminal failed flush failed")
+		}
+		// Retry once storage recovers: existing terminal StatusFailed is flushed durably with queue cleanup!
+		recRetry, _, rErr := mgrTermF.runOnceInternal(ctxTF, cTFExhaust, workerRunContext{fromWorker: true, deleteQueueOnClaim: true, queueEnqueueSeq: 1})
+		if rErr != nil || recRetry.Status != StatusFailed {
+			t.Fatalf("expected clean terminal StatusFailed completion on retry, got status=%q err=%v", recRetry.Status, rErr)
+		}
+		if rTF2, okTF2, _ := stTermF.Get(idTF); !okTF2 || rTF2.Status != StatusFailed || rTF2.RetryAfter != 0 {
+			t.Fatalf("expected durable terminal StatusFailed after recovery: ok=%v rec=%+v", okTF2, rTF2)
+		}
+		if _, okQ, _ := stTermF.GetQueueItem(idTF); okQ {
+			t.Fatal("expected queue row deleted once terminal StatusFailed became durable")
+		}
+		cancelTF()
+		mgrTermF.Close()
 	})
 }
