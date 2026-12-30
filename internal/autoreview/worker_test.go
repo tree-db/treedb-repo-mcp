@@ -3752,15 +3752,29 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 		mgr.retryBackoffFn = func(int, error) time.Duration {
 			return time.Duration(backoffNs.Load())
 		}
+		var failQueuePersistOnce atomic.Bool
+		origSync := st.syncDurable
+		st.syncDurable = func() error {
+			if failQueuePersistOnce.Swap(false) {
+				return errors.New("injected transient queue flush error")
+			}
+			if origSync != nil {
+				return origSync()
+			}
+			return nil
+		}
+		defer func() { st.syncDurable = origSync }()
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		mgr.Start(ctx)
 		defer mgr.Close()
 
-		// Step A: PR 1231 fails pre-claim 502 (no persisted Store record, allowUnclaimed=true, 15s timer).
+		// Step A: PR 1231 fails pre-claim 502 while durable queue persistence fails transiently
+		// (non-durable allowUnclaimed timer with persistedRetrySeq=0, 15s timer).
 		cand1231 := PRCandidate{Repo: "tree-db/demo", PRNumber: 1231, BaseSHA: fix1.BaseSHA, HeadSHA: fix1.HeadSHA}
 		rec1231ID := ReviewRecordID(cand1231.Repo, cand1231.PRNumber, cand1231.HeadSHA)
+		failQueuePersistOnce.Store(true)
 		if _, err := mgr.RunOnce(ctx, cand1231); err == nil {
 			t.Fatal("expected initial pre-claim 502 on PR 1231")
 		}
@@ -3768,8 +3782,8 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 			t.Fatal("expected PR 1231 to have no persisted record after pre-claim 502")
 		}
 
-		// Step B: PR 1232 fails post-claim with a SOONER backoff (15ms) while cap=1 is held by PR 1231.
-		// PR 1231's allowUnclaimed timer must NOT be evicted; PR 1232 spills to Store overflow.
+		// Step B: PR 1232 fails post-claim with a SOONER backoff (15ms) while cap=1 is held by non-durable PR 1231.
+		// PR 1231's non-durable allowUnclaimed timer must NOT be evicted; PR 1232 spills to Store overflow.
 		backoffNs.Store(int64(15 * time.Millisecond))
 		cand1232 := PRCandidate{Repo: "tree-db/demo", PRNumber: 1232, BaseSHA: fix2.BaseSHA, HeadSHA: fix2.HeadSHA}
 		rec1232ID := ReviewRecordID(cand1232.Repo, cand1232.PRNumber, cand1232.HeadSHA)
@@ -14781,8 +14795,8 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			time.Sleep(10 * time.Millisecond)
 		}
 
-		// (b) Newly deferred earlier persisted retry wakes via overflow recovery at its deadline
-		// and enters the ready queue EVEN WHILE the single timer slot stays occupied by a later unclaimed timer!
+		// (b) Newly deferred earlier persisted retry evicts the later durable persisted timer from the 1-slot pool,
+		// while a non-durable unclaimed timer stays protected and allows earlier persisted retries to wake via overflow!
 		earlierDeadline := clock.Now().Add(40 * time.Millisecond)
 		if _, err := st.UpsertQueueItem(QueueItem{
 			ID: idEarlier, Repo: cEarlier.Repo, PRNumber: cEarlier.PRNumber, BaseSHA: cEarlier.BaseSHA, HeadSHA: cEarlier.HeadSHA,
@@ -14793,22 +14807,46 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}
 		cEarlierRetry := cEarlier
 		cEarlierRetry.persistedRetrySeq = 3
-		if _, _, armed := mgr1.scheduleRetryAt(cEarlierRetry, idEarlier, cEarlier.HeadSHA, earlierDeadline, 0, true, false, false); armed {
-			t.Fatal("expected single unclaimed timer slot to stay protected while earlier persisted retry uses overflow wake")
+		if _, _, armed := mgr1.scheduleRetryAt(cEarlierRetry, idEarlier, cEarlier.HeadSHA, earlierDeadline, 0, true, false, false); !armed {
+			t.Fatal("expected earlier persisted retry to evict later durable pre-claim timer from 1-slot pool")
 		}
-		// Advance manual clock past earlierDeadline so DeferredUntil <= nowUnix when the overflow wake fires.
+		mgr1.mu.Lock()
+		_, armedEarlier := mgr1.retryTimers[idEarlier]
+		_, armedSoonAfter := mgr1.retryTimers[idSoon]
+		mgr1.mu.Unlock()
+		if !armedEarlier || armedSoonAfter {
+			t.Fatalf("expected idEarlier to displace durable idSoon: armedEarlier=%v armedSoonAfter=%v", armedEarlier, armedSoonAfter)
+		}
+		// Now replace the single slot with a NON-DURABLE unclaimed timer (persistedRetrySeq=0) due in 1h,
+		// and verify an earlier durable retry wakes via overflow recovery without evicting the non-durable slot!
+		mgr1.mu.Lock()
+		for id, e := range mgr1.retryTimers {
+			if e != nil && e.timer != nil && e.timer.Stop() {
+				mgr1.wg.Done()
+			}
+			delete(mgr1.retryTimers, id)
+		}
+		mgr1.mu.Unlock()
+		cNonDurable := cPinnedLate
+		cNonDurable.persistedRetrySeq = 0
+		if _, _, armedND := mgr1.scheduleRetryAt(cNonDurable, idPinnedLate, cPinnedLate.HeadSHA, clock.Now().Add(time.Hour), 0, true, true, false); !armedND {
+			t.Fatal("expected non-durable timer to arm")
+		}
+		if _, _, armedE2 := mgr1.scheduleRetryAt(cEarlierRetry, idEarlier, cEarlier.HeadSHA, earlierDeadline, 0, true, false, false); armedE2 {
+			t.Fatal("non-durable timer should remain protected while earlier durable retry uses overflow wakeup")
+		}
 		clock.Advance(2 * time.Second)
 		dlWake := time.Now().Add(5 * time.Second)
 		for {
 			mgr1.mu.Lock()
 			_, queuedEarlier := mgr1.inQueued[idEarlier]
-			_, stillArmedSoon := mgr1.retryTimers[idSoon]
+			_, stillArmedND := mgr1.retryTimers[idPinnedLate]
 			mgr1.mu.Unlock()
-			if queuedEarlier && stillArmedSoon {
+			if queuedEarlier && stillArmedND {
 				break
 			}
 			if time.Now().After(dlWake) {
-				t.Fatalf("earlier persisted retry did not wake and submit while 1-slot timer pool was occupied: queuedEarlier=%v stillArmedSoon=%v", queuedEarlier, stillArmedSoon)
+				t.Fatalf("earlier persisted retry did not wake behind non-durable timer: queuedEarlier=%v stillArmedND=%v", queuedEarlier, stillArmedND)
 			}
 			time.Sleep(15 * time.Millisecond)
 		}
@@ -15280,6 +15318,105 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		rec2, rErr := mgr2.RunOnce(context.Background(), c2Retarget)
 		if rErr != nil || rec2.Status != StatusShadow || rec2.BaseRef != "new-branch" {
 			t.Fatalf("due retry reused stale BaseRef or failed to refresh new BaseRef: rec=%+v err=%v", rec2, rErr)
+		}
+	})
+
+	// 15. Review 6560453770: Non-forced manual resume (Force=true, ForceRetryFailed=false) of a paused
+	// failure honors live closed/draft PR state, and overflow retry promotion revalidates DeferredUntil
+	// under queueOpMu even when the persisted row carries Force/ForceRetryFailed.
+	t.Run("NonForcedManualPausedResumeHonorsLiveStateAndOverflowRevalidatesDeadline", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		// (a) PRRT_kwDOV7_xSs7KdMQv: Paused failure + non-forced manual run (Force=true, ForceRetryFailed=false)
+		// when PR closes while queued MUST skip without claiming and keep the record paused!
+		c1 := fx.Cands[0]
+		c1.Repo = "tree-db/demo"
+		id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+		cl1, err := st.TryClaim(c1.Repo, c1.PRNumber, c1.HeadSHA, ClaimOptions{
+			BaseSHA: c1.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !cl1.Claimed {
+			t.Fatalf("TryClaim(c1): claimed=%v err=%v", cl1.Claimed, err)
+		}
+		if _, err := st.MarkResult(id1, ResultUpdate{
+			ExpectedClaimToken: cl1.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeShadow,
+			Error:              ClosedPausedRetryError,
+			RetryCount:         1,
+			RetryAfter:         0,
+		}); err != nil {
+			t.Fatalf("MarkResult(c1): %v", err)
+		}
+
+		ghClosed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"closed","draft":false,"body":"closed while queued","base":{"ref":"main","sha":%q}}`, c1.BaseSHA))
+		}))
+		defer ghClosed.Close()
+
+		var ranClosed atomic.Bool
+		mgr1, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			GitHubAPIBase:   ghClosed.URL,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				ranClosed.Store(true)
+				return ReviewOutput{Summary: "should not run"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(1): %v", err)
+		}
+		defer mgr1.Close()
+
+		manualNonForce := c1
+		manualNonForce.Force = true
+		manualNonForce.ForceRetryFailed = false
+		rec1, rErr1 := mgr1.RunOnce(context.Background(), manualNonForce)
+		if rErr1 != nil || rec1.Status != StatusSkipped || ranClosed.Load() {
+			t.Fatalf("non-forced manual paused resume ran on closed PR: rec=%+v err=%v ran=%v", rec1, rErr1, ranClosed.Load())
+		}
+		if cur1, ok1, gErr1 := st.Get(id1); gErr1 != nil || !ok1 || !IsReopenablePausedFailedRecord(cur1) {
+			t.Fatalf("paused record should stay paused after closed-PR skip: ok=%v rec=%+v err=%v", ok1, cur1, gErr1)
+		}
+
+		// (b) PRRT_kwDOV7_xSs7KdMQ1: Overflow retry submission with Force=true, ForceRetryFailed=true
+		// MUST be rejected when the durable row's DeferredUntil was pushed into the future under the same EnqueueSeq!
+		c2 := fx.Cands[1]
+		c2.Repo = "tree-db/demo"
+		id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id2, Repo: c2.Repo, PRNumber: c2.PRNumber, BaseSHA: c2.BaseSHA, HeadSHA: c2.HeadSHA,
+			Force: true, ForceRetryFailed: true, PreClaimRetries: 1,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 77, EnqueuedAt: clock.Now().Unix(),
+			IsPersistedRetry: true, DeferredUntil: clock.Now().Add(time.Hour).Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(c2): %v", err)
+		}
+		c2Forced := c2
+		c2Forced.Force = true
+		c2Forced.ForceRetryFailed = true
+		if res, _, _ := mgr1.trySubmitWithSource(c2Forced, config.AutoReviewModeShadow, "retry", 0, 77); res != SubmitDuplicate {
+			t.Fatalf("stale overflow forced retry promoted future DeferredUntil: res=%q, want duplicate", res)
+		}
+		// Explicit manual submission still bypasses DeferredUntil as expected!
+		if res, _ := mgr1.TrySubmitWithSource(c2Forced, config.AutoReviewModeShadow, "manual"); res != SubmitQueued {
+			t.Fatalf("explicit manual submit did not bypass DeferredUntil: res=%q, want queued", res)
 		}
 	})
 }

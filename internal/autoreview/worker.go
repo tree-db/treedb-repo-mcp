@@ -4370,7 +4370,8 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			m.log("autoreview: failed to verify persisted retry %s: %v", recID, gErr)
 			return SubmitStoreError, "", false
 		}
-		if !ok || !cur.IsPersistedRetry || cur.EnqueueSeq != requirePersistedRetrySeq {
+		if !ok || !cur.IsPersistedRetry || cur.EnqueueSeq != requirePersistedRetrySeq ||
+			(retrySeqGuard == 0 && normSource == "retry" && cur.DeferredUntil > m.now().Unix()) {
 			return SubmitDuplicate, "", false
 		}
 		m.mu.Lock()
@@ -4805,7 +4806,8 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		return SubmitStoreError, "", false
 	}
 	if requirePersistedRetrySeq > 0 {
-		if !existedBefore || !existingItem.IsPersistedRetry || existingItem.EnqueueSeq != requirePersistedRetrySeq {
+		if !existedBefore || !existingItem.IsPersistedRetry || existingItem.EnqueueSeq != requirePersistedRetrySeq ||
+			(retrySeqGuard == 0 && normSource == "retry" && existingItem.DeferredUntil > m.now().Unix()) {
 			return SubmitDuplicate, "", false
 		}
 	}
@@ -5415,12 +5417,13 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	}
 
 	if (needsLiveRefresh || resumeDraftPaused) && !isExistingStaleRunning {
+		enforceLivePRState := !cand.Force || (resumeDraftPaused && !cand.ForceRetryFailed)
 		metaRes := m.rehydratePersistedPRMetadata(ctx, normRepo, &cand, true)
 		rehydratedMetadata = true
 		if cErr := ctx.Err(); cErr != nil {
 			return ReviewRecord{}, false, cErr
 		}
-		if !cand.Force && metaRes.stateKnown && metaRes.isClosed {
+		if enforceLivePRState && metaRes.stateKnown && metaRes.isClosed {
 			if isDueRetryableExisting {
 				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, ClosedPausedRetryError); aErr != nil {
 					return ReviewRecord{}, false, aErr
@@ -5454,7 +5457,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				Error:    "PR head SHA changed while queued",
 			}, false, nil
 		}
-		missingMetadata := !cand.Force && (!metaRes.stateKnown || !metaRes.baseKnown || (arCfg.EffectiveSkipDrafts() && !metaRes.draftKnown))
+		missingMetadata := enforceLivePRState && (!metaRes.stateKnown || !metaRes.baseKnown || (arCfg.EffectiveSkipDrafts() && !metaRes.draftKnown))
 		if missingMetadata {
 			if !metaRes.quotaUntil.IsZero() {
 				refreshErr := fmt.Errorf("autoreview: GitHub quota backoff active until %s while verifying PR state for %s#%d",
@@ -5535,7 +5538,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			baseNorm = metaRes.liveBaseSHA
 			cand.BaseRef = metaRes.liveBaseRef
 		}
-		if !cand.Force && arCfg.EffectiveSkipDrafts() && cand.IsDraft {
+		if enforceLivePRState && arCfg.EffectiveSkipDrafts() && cand.IsDraft {
 			if isDueRetryableExisting {
 				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, DraftPausedRetryError); aErr != nil {
 					return ReviewRecord{}, false, aErr
@@ -7046,7 +7049,7 @@ func (m *Manager) scheduleRetryAtLocked(cand PRCandidate, recID, expectedHeadSHA
 			victimEntry *retryTimerEntry
 		)
 		for id, entry := range m.retryTimers {
-			if entry == nil || entry.allowUnclaimed {
+			if entry == nil || (entry.allowUnclaimed && entry.cand.persistedRetrySeq == 0) {
 				continue
 			}
 			if victimEntry == nil || entry.fireAt.After(victimEntry.fireAt) || (entry.fireAt.Equal(victimEntry.fireAt) && entry.seq > victimEntry.seq) {
@@ -7756,7 +7759,7 @@ func (m *Manager) latestEvictableRetryFireAtLocked() (time.Time, bool) {
 		ok     bool
 	)
 	for _, entry := range m.retryTimers {
-		if entry == nil || entry.allowUnclaimed {
+		if entry == nil || (entry.allowUnclaimed && entry.cand.persistedRetrySeq == 0) {
 			continue
 		}
 		if !ok || entry.fireAt.After(latest) {
