@@ -894,7 +894,7 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 			shaDeepenRejected.Store(true)
 			return nil, errors.New("git fetch: server does not allow request for unadvertised object")
 		}
-		if len(args) >= 5 && args[0] == "fetch" && args[4] == "refs/heads/release/1.0" {
+		if len(args) >= 5 && args[0] == "fetch" && strings.HasPrefix(args[4], "refs/heads/release/1.0:") {
 			fetchedNamedRef.Store(true)
 		}
 		return origFetchFn(fctx, dir, args...)
@@ -1161,23 +1161,48 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 		t.Fatalf("seed fetch must use named remote origin without leaking URL credentials (sawOrigin=%v sawSecret=%v)", sawOriginArg.Load(), sawSecretInArg.Load())
 	}
 
-	// Verify fallback deepen issues a single combined fetch per step (target branch +
-	// PR ref together) instead of two separate --deepen=N fetches that double the budget.
+	// Verify inherited multi-valued http.extraHeader from GIT_CONFIG_GLOBAL is
+	// applied ONLY ONCE (not duplicated across seed config + global config)
+	// during seedBoundedRefsIntoShallowRepo.
+	var authHeaderCount atomic.Int32
+	srvHdr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHeaderCount.Store(int32(len(r.Header.Values("X-Test-Auth"))))
+		http.Error(w, "stop", http.StatusNotFound)
+	}))
+	defer srvHdr.Close()
+	globalCfgPath := filepath.Join(tmp, "global.gitconfig")
+	if err := os.WriteFile(globalCfgPath, []byte("[http]\n\textraHeader = X-Test-Auth: token-once\n"), 0o600); err != nil {
+		t.Fatalf("write global.gitconfig: %v", err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfgPath)
+	hdrDir := filepath.Join(tmp, "managed-hdr-dedup")
+	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", originURL, hdrDir)
+	runGitTest(t, hdrDir, "remote", "set-url", "origin", srvHdr.URL+"/repo.git")
+	runGitTest(t, hdrDir, "config", "--local", "protocol.http.allow", "always")
+	runGitFetchFn = origFetchFn
+	_ = seedBoundedRefsIntoShallowRepo(ctx, hdrDir, 50, "refs/heads/main")
+	if got := authHeaderCount.Load(); got != 1 {
+		t.Fatalf("expected X-Test-Auth header exactly once in seed fetch, got %d", got)
+	}
+
+	// Verify fallback deepen issues a single combined bounded --depth=N seed
+	// fetch per step (target branch + PR ref together) instead of unbounded
+	// --deepen or two separate fetches.
 	comboDir := filepath.Join(tmp, "managed-combined-deepen")
 	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", originURL, comboDir)
 	runGitTest(t, comboDir, "fetch", "--no-tags", "--depth=1", "origin", "refs/pull/606/head:refs/treedb-pr/606")
 	runGitTest(t, comboDir, "fetch", "--no-tags", "--depth=1", "origin", "refs/heads/release/1.0")
-	var combinedDeepenCalls atomic.Int32
-	var separateDeepenCalls atomic.Int32
+	var combinedSeedCalls atomic.Int32
+	var separateSeedCalls atomic.Int32
 	runGitFetchFn = func(fctx context.Context, dir string, args ...string) ([]byte, error) {
 		if len(args) >= 6 && args[0] == "fetch" && args[4] == targetTip && args[5] == prHead {
 			return nil, errors.New("git fetch: exit status 128: error: Server does not allow request for unadvertised object")
 		}
-		if len(args) >= 5 && args[0] == "fetch" && strings.HasPrefix(args[2], "--deepen=") {
-			if len(args) == 6 && args[3] == "origin" && args[4] == "refs/heads/release/1.0" && args[5] == "refs/pull/606/head" {
-				combinedDeepenCalls.Add(1)
+		if len(args) >= 5 && args[0] == "fetch" && strings.HasPrefix(args[2], "--depth=") {
+			if len(args) == 6 && args[3] == "origin" && strings.HasPrefix(args[4], "refs/heads/release/1.0:") && strings.HasPrefix(args[5], "refs/pull/606/head:") {
+				combinedSeedCalls.Add(1)
 			} else {
-				separateDeepenCalls.Add(1)
+				separateSeedCalls.Add(1)
 			}
 		}
 		return origFetchFn(fctx, dir, args...)
@@ -1189,35 +1214,37 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 	if mbCombo != m0 {
 		t.Fatalf("deepenManagedMirrorForMergeBase combined merge-base = %s, want %s", mbCombo, m0)
 	}
-	if combinedDeepenCalls.Load() != 1 || separateDeepenCalls.Load() != 0 {
-		t.Fatalf("expected 1 combined deepen fetch and 0 separate fetches, got combined=%d separate=%d", combinedDeepenCalls.Load(), separateDeepenCalls.Load())
+	if combinedSeedCalls.Load() != 1 || separateSeedCalls.Load() != 0 {
+		t.Fatalf("expected 1 combined bounded seed fetch and 0 separate fetches, got combined=%d separate=%d", combinedSeedCalls.Load(), separateSeedCalls.Load())
 	}
 
-	// Verify missing-ref fallback in combined deepen:
-	// (a) missing refs/pull/606/head still deepens surviving refs/heads/release/1.0
+	// Verify missing-ref fallback in combined bounded seed fetch:
+	// (a) missing refs/pull/606/head still fetches surviving refs/heads/release/1.0
 	//     (not short-circuited by IsRetryableInfraError);
-	// (b) missing refs/heads/release/1.0 still deepens surviving refs/pull/606/head.
+	// (b) missing refs/heads/release/1.0 still fetches surviving refs/pull/606/head.
 	for _, tc := range []struct {
-		name           string
-		missingRef     string
-		wantSurviving  string
+		name          string
+		missingRef    string
+		wantSurviving string
+		prDepth       string
+		targetDepth   string
 	}{
-		{"missing_pr_ref", "refs/pull/606/head", "refs/heads/release/1.0"},
-		{"missing_target_ref", "refs/heads/release/1.0", "refs/pull/606/head"},
+		{"missing_pr_ref", "refs/pull/606/head", "refs/heads/release/1.0", "--depth=2", "--depth=1"},
+		{"missing_target_ref", "refs/heads/release/1.0", "refs/pull/606/head", "--depth=1", "--depth=6"},
 	} {
 		survDir := filepath.Join(tmp, "managed-surviving-"+tc.name)
 		runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", originURL, survDir)
-		runGitTest(t, survDir, "fetch", "--no-tags", "--depth=1", "origin", "refs/pull/606/head:refs/treedb-pr/606")
-		runGitTest(t, survDir, "fetch", "--no-tags", "--depth=1", "origin", "refs/heads/release/1.0")
+		runGitTest(t, survDir, "fetch", "--no-tags", tc.prDepth, "origin", "refs/pull/606/head:refs/treedb-pr/606")
+		runGitTest(t, survDir, "fetch", "--no-tags", tc.targetDepth, "origin", "refs/heads/release/1.0")
 		var survivingCalls atomic.Int32
 		runGitFetchFn = func(fctx context.Context, dir string, args ...string) ([]byte, error) {
 			if len(args) >= 6 && args[0] == "fetch" && args[4] == targetTip && args[5] == prHead {
 				return nil, errors.New("git fetch: exit status 128: error: Server does not allow request for unadvertised object")
 			}
-			if len(args) == 6 && args[0] == "fetch" && strings.HasPrefix(args[2], "--deepen=") && args[4] == "refs/heads/release/1.0" && args[5] == "refs/pull/606/head" {
-				return nil, fmt.Errorf("git fetch --no-tags %s origin refs/heads/release/1.0 refs/pull/606/head: exit status 128: fatal: couldn't find remote ref %s", args[2], tc.missingRef)
+			if len(args) == 6 && args[0] == "fetch" && strings.HasPrefix(args[2], "--depth=") && strings.HasPrefix(args[4], "refs/heads/release/1.0:") && strings.HasPrefix(args[5], "refs/pull/606/head:") {
+				return nil, fmt.Errorf("git fetch --no-tags %s origin %s %s: exit status 128: fatal: couldn't find remote ref %s:refs/heads/seed-1", args[2], args[4], args[5], tc.missingRef)
 			}
-			if len(args) == 5 && args[0] == "fetch" && strings.HasPrefix(args[2], "--deepen=") && args[4] == tc.wantSurviving {
+			if len(args) == 5 && args[0] == "fetch" && strings.HasPrefix(args[2], "--depth=") && strings.HasPrefix(args[4], tc.wantSurviving+":") {
 				survivingCalls.Add(1)
 			}
 			return origFetchFn(fctx, dir, args...)
@@ -1230,7 +1257,7 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 			t.Fatalf("%s: merge-base = %s, want %s", tc.name, mbSurv, m0)
 		}
 		if survivingCalls.Load() < 1 {
-			t.Fatalf("%s: expected surviving ref %s to be deepened, got calls=%d", tc.name, tc.wantSurviving, survivingCalls.Load())
+			t.Fatalf("%s: expected surviving ref %s to be fetched via bounded seed, got calls=%d", tc.name, tc.wantSurviving, survivingCalls.Load())
 		}
 	}
 	runGitFetchFn = origFetchFn

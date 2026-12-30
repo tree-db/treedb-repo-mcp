@@ -207,7 +207,31 @@ func copyGitConfigForBareSeed(ctx context.Context, srcRepoDir, seedDir string) e
 	return os.WriteFile(filepath.Join(seedDir, "config"), []byte(buf.String()), 0o600)
 }
 
+type gitIsolatedSeedConfigCtxKey struct{}
+
+func withIsolatedSeedGitConfig(ctx context.Context) context.Context {
+	return context.WithValue(ctx, gitIsolatedSeedConfigCtxKey{}, true)
+}
+
+func isIsolatedSeedGitConfig(ctx context.Context) bool {
+	v, _ := ctx.Value(gitIsolatedSeedConfigCtxKey{}).(bool)
+	return v
+}
+
 func seedBoundedTargetBranchIntoShallowRepo(ctx context.Context, repoDir, targetRef string, depth int) error {
+	return seedBoundedRefsIntoShallowRepo(ctx, repoDir, depth, targetRef)
+}
+
+// seedBoundedRefsIntoShallowRepo fetches moving remote refs with an absolute
+// --depth=<depth> bound into a fresh bare temp repo using a flattened 0600
+// snapshot of repoDir's effective Git config (with system/global/command-scope
+// config suppressed so multi-valued auth settings like http.extraHeader and
+// credential.helper are applied only once), then imports the fetched commits
+// into repoDir via --update-shallow without shortening repoDir's existing history.
+func seedBoundedRefsIntoShallowRepo(ctx context.Context, repoDir string, depth int, refs ...string) error {
+	if depth <= 0 || len(refs) == 0 {
+		return nil
+	}
 	seedDir, err := os.MkdirTemp("", "treedb-base-seed-*")
 	if err != nil {
 		return err
@@ -221,14 +245,61 @@ func seedBoundedTargetBranchIntoShallowRepo(ctx context.Context, repoDir, target
 		return err
 	}
 	depthFlag := fmt.Sprintf("--depth=%d", depth)
-	// Fetch through the copied named remote "origin" so mirror-local transport/auth
-	// config (http.extraHeader, core.sshCommand, credential helpers) is preserved
-	// and raw credential-bearing URLs never appear in command arguments or errors.
-	if _, err := runGitFetchFn(ctx, seedDir, "fetch", "--no-tags", depthFlag, "origin", targetRef+":refs/heads/seed"); err != nil {
+	seedRefs := make([]string, 0, len(refs))
+	fetchArgs := make([]string, 0, 4+len(refs))
+	fetchArgs = append(fetchArgs, "fetch", "--no-tags", depthFlag, "origin")
+	for i, ref := range refs {
+		seedRef := fmt.Sprintf("refs/heads/seed-%d", i)
+		seedRefs = append(seedRefs, seedRef)
+		fetchArgs = append(fetchArgs, ref+":"+seedRef)
+	}
+	seedCtx := withIsolatedSeedGitConfig(ctx)
+	if _, err := runGitFetchFn(seedCtx, seedDir, fetchArgs...); err != nil {
 		return err
 	}
-	if _, err := runGitCommand(ctx, repoDir, "fetch", "--no-tags", "--update-shallow", seedDir, "refs/heads/seed"); err != nil {
+	seedURL := "file://" + filepath.ToSlash(seedDir)
+	importArgs := make([]string, 0, 4+len(seedRefs))
+	importArgs = append(importArgs, "fetch", "--no-tags", "--update-shallow", seedURL)
+	importArgs = append(importArgs, seedRefs...)
+	if _, err := runGitCommand(ctx, repoDir, importArgs...); err != nil {
 		return err
+	}
+	// If repoDir already held a fetched tip at a shallower boundary, plain
+	// --update-shallow treats the tip as already present without importing its
+	// older parents from seedDir. Compare reachable history depth for each
+	// fetched tip in seedDir vs repoDir; if repoDir is still shallower than
+	// seedDir, deepen from the bounded local seedDir (never touching origin and
+	// never shortening existing history on other refs).
+	needsDeepen := false
+	for _, sr := range seedRefs {
+		tipOut, tErr := runGitCommand(ctx, seedDir, "rev-parse", "--verify", sr+"^{commit}")
+		if tErr != nil {
+			continue
+		}
+		tip := strings.TrimSpace(string(tipOut))
+		if !IsValidCommitSHA(tip) {
+			continue
+		}
+		seedCntOut, sErr := runGitCommand(ctx, seedDir, "rev-list", "--count", tip)
+		repoCntOut, rErr := runGitCommand(ctx, repoDir, "rev-list", "--count", tip)
+		if sErr != nil || rErr != nil {
+			needsDeepen = true
+			break
+		}
+		seedCnt, sParseErr := strconv.Atoi(strings.TrimSpace(string(seedCntOut)))
+		repoCnt, rParseErr := strconv.Atoi(strings.TrimSpace(string(repoCntOut)))
+		if sParseErr != nil || rParseErr != nil || repoCnt < seedCnt {
+			needsDeepen = true
+			break
+		}
+	}
+	if needsDeepen {
+		deepenImportArgs := make([]string, 0, 5+len(seedRefs))
+		deepenImportArgs = append(deepenImportArgs, "fetch", "--no-tags", "--update-shallow", fmt.Sprintf("--deepen=%d", depth), seedURL)
+		deepenImportArgs = append(deepenImportArgs, seedRefs...)
+		if _, err := runGitCommand(ctx, repoDir, deepenImportArgs...); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -261,31 +332,26 @@ func ensureBaseCommitAvailableWithRef(ctx context.Context, repoDir, baseNorm, ba
 							return fmt.Errorf("autoreview: base commit %s not available locally: %w (branch fetch failed: %w)", baseNorm, vErr2, refErr)
 						}
 					} else {
-						// Seed an unseen target branch with an isolated --depth=50 fetch and
-						// import via --update-shallow so both invariants hold simultaneously:
-						// (1) an untracked target branch never triggers an unbounded history
-						// transfer, and (2) the shared mirror's existing deepened history is
-						// never shortened. Then deepen relative to that boundary if needed.
-						if seedErr := seedBoundedTargetBranchIntoShallowRepo(ctx, repoDir, targetRef, 50); seedErr != nil {
+						// Always fetch moving target refs through an isolated bare seed repo
+						// with absolute --depth limits and import via --update-shallow so:
+						// (1) neither an unseen branch nor a mid-loop force-push can trigger
+						// an unbounded history transfer, and (2) the shared mirror's existing
+						// deepened history is never shortened.
+						for _, absDepth := range []int{50, 250, 1250} {
 							if cErr := ctx.Err(); cErr != nil {
 								return cErr
 							}
-							if IsRetryableInfraError(seedErr) {
-								return fmt.Errorf("autoreview: base commit %s not available locally: %w (branch seed failed: %w)", baseNorm, vErr, seedErr)
-							}
-						} else if _, vErr2 := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr2 == nil {
-							return nil
-						} else {
-							for _, depthFlag := range []string{"--deepen=200", "--deepen=1000"} {
+							if seedErr := seedBoundedRefsIntoShallowRepo(ctx, repoDir, absDepth, targetRef); seedErr != nil {
 								if cErr := ctx.Err(); cErr != nil {
 									return cErr
 								}
-								_, refErr := runGitFetchFn(ctx, repoDir, "fetch", "--no-tags", depthFlag, "origin", targetRef)
-								if _, vErr3 := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr3 == nil {
-									return nil
-								} else if refErr != nil && IsRetryableInfraError(refErr) {
-									return fmt.Errorf("autoreview: base commit %s not available locally: %w (branch fetch failed: %w)", baseNorm, vErr3, refErr)
+								if IsRetryableInfraError(seedErr) {
+									return fmt.Errorf("autoreview: base commit %s not available locally: %w (branch seed failed: %w)", baseNorm, vErr, seedErr)
 								}
+								break
+							}
+							if _, vErr2 := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr2 == nil {
+								return nil
 							}
 						}
 					}
@@ -392,6 +458,30 @@ func gitEnvNonInteractive() []string {
 	return append(out, "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1")
 }
 
+func gitEnvForIsolatedSeedConfig() []string {
+	base := gitEnvNonInteractive()
+	out := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		key, _, hasEq := strings.Cut(kv, "=")
+		if !hasEq {
+			continue
+		}
+		upper := strings.ToUpper(strings.TrimSpace(key))
+		if upper == "GIT_CONFIG" ||
+			upper == "GIT_CONFIG_GLOBAL" ||
+			upper == "GIT_CONFIG_SYSTEM" ||
+			upper == "GIT_CONFIG_NOSYSTEM" ||
+			upper == "GIT_CONFIG_PARAMETERS" ||
+			upper == "GIT_CONFIG_COUNT" ||
+			strings.HasPrefix(upper, "GIT_CONFIG_KEY_") ||
+			strings.HasPrefix(upper, "GIT_CONFIG_VALUE_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+}
+
 func runGitCommand(ctx context.Context, repoDir string, args ...string) ([]byte, error) {
 	runCtx, cancel := withDefaultTimeout(ctx, defaultGitCommandTimeout)
 	defer cancel()
@@ -401,7 +491,11 @@ func runGitCommand(ctx context.Context, repoDir string, args ...string) ([]byte,
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
-	cmd.Env = gitEnvNonInteractive()
+	if isIsolatedSeedGitConfig(ctx) {
+		cmd.Env = gitEnvForIsolatedSeedConfig()
+	} else {
+		cmd.Env = gitEnvNonInteractive()
+	}
 	configureProcessGroup(cmd)
 
 	var stdout bytes.Buffer
@@ -626,7 +720,11 @@ func missingRemoteRefFromError(msg string) (string, bool) {
 	if idx := strings.LastIndex(lower, marker); idx >= 0 {
 		rest := strings.TrimSpace(msg[idx+len(marker):])
 		if fields := strings.Fields(rest); len(fields) > 0 {
-			return strings.Trim(fields[0], "'\""), true
+			ref := strings.Trim(fields[0], "'\"")
+			if src, _, ok := strings.Cut(ref, ":"); ok {
+				ref = strings.TrimPrefix(src, "+")
+			}
+			return ref, true
 		}
 		return "", true
 	}
@@ -655,6 +753,7 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 	}
 	shallowPath := resolveGitShallowFilePath(ctx, cleanDir)
 	var lastErr error
+	cumulativeDepth := 0
 	for _, step := range managedMirrorDeepenSteps {
 		if cErr := ctx.Err(); cErr != nil {
 			return "", cErr
@@ -662,6 +761,7 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 		if step <= 0 {
 			continue
 		}
+		cumulativeDepth += step
 		var (
 			beforeShallow []byte
 			beforeErr     error
@@ -675,6 +775,7 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 
 		deepenFlag := fmt.Sprintf("--deepen=%d", step)
 		var retryableFetchErr error
+		usedSeedFallback := false
 		if _, fErr := runGitFetchFn(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", baseNorm, headNorm); fErr != nil {
 			if cErr := ctx.Err(); cErr != nil {
 				return "", cErr
@@ -682,17 +783,17 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 			if IsRetryableInfraError(fErr) {
 				return "", fmt.Errorf("autoreview: deepen managed mirror %s: %w", cleanDir, fErr)
 			}
-			// Fall back to deepening via a single combined fetch of the PR's explicit
-			// target branch + remote PR ref (so shared shallow boundaries are only
-			// deepened once per step, never twice) when the remote forbids direct SHA wants.
+			// Fall back to fetching moving refs with an absolute --depth bound in an
+			// isolated bare seed repo (imported via --update-shallow without
+			// shortening existing mirror history) so a force-push or diverged tip
+			// can never bypass the depth budget when the remote forbids direct SHA wants.
+			usedSeedFallback = true
 			prRef := fmt.Sprintf("refs/pull/%d/head", prNumber)
-			fallbackArgs := []string{"fetch", "--no-tags", deepenFlag, "origin"}
+			fallbackRefs := []string{prRef}
 			if hasTargetBranchRef {
-				fallbackArgs = append(fallbackArgs, targetBranchRef, prRef)
-			} else {
-				fallbackArgs = append(fallbackArgs, prRef)
+				fallbackRefs = []string{targetBranchRef, prRef}
 			}
-			if _, dErr := runGitFetchFn(ctx, cleanDir, fallbackArgs...); dErr != nil {
+			if dErr := seedBoundedRefsIntoShallowRepo(ctx, cleanDir, cumulativeDepth, fallbackRefs...); dErr != nil {
 				if cErr := ctx.Err(); cErr != nil {
 					return "", cErr
 				}
@@ -700,18 +801,18 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 				if missingRef, isMissing := missingRemoteRefFromError(errMsg); hasTargetBranchRef && isMissing {
 					// One of the combined refs is missing on origin; extract the
 					// missing ref from the git diagnostic (not the full wrapped
-					// command string) and deepen only the surviving ref once within
-					// this step's depth budget before generic retry classification.
+					// command string) and fetch only the surviving ref within the
+					// same absolute depth bound before generic retry classification.
 					survivingRef := targetBranchRef
 					if missingRef == targetBranchRef {
 						survivingRef = prRef
 					}
-					if _, sErr := runGitFetchFn(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", survivingRef); sErr != nil {
+					if sErr := seedBoundedRefsIntoShallowRepo(ctx, cleanDir, cumulativeDepth, survivingRef); sErr != nil {
 						if cErr := ctx.Err(); cErr != nil {
 							return "", cErr
 						}
 						if missingRef == "" && survivingRef == targetBranchRef {
-							if _, s2Err := runGitFetchFn(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", prRef); s2Err != nil {
+							if s2Err := seedBoundedRefsIntoShallowRepo(ctx, cleanDir, cumulativeDepth, prRef); s2Err != nil {
 								if cErr := ctx.Err(); cErr != nil {
 									return "", cErr
 								}
@@ -727,7 +828,7 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 					retryableFetchErr = dErr
 				} else if hasTargetBranchRef {
 					// Non-retryable combined failure: try target branch once on its own.
-					if _, tErr := runGitFetchFn(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", targetBranchRef); tErr != nil {
+					if tErr := seedBoundedRefsIntoShallowRepo(ctx, cleanDir, cumulativeDepth, targetBranchRef); tErr != nil {
 						if cErr := ctx.Err(); cErr != nil {
 							return "", cErr
 						}
@@ -762,7 +863,7 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 					return "", retryErr
 				}
 			}
-			if beforeErr == nil && afterErr == nil && bytes.Equal(beforeShallow, afterShallow) {
+			if !usedSeedFallback && beforeErr == nil && afterErr == nil && bytes.Equal(beforeShallow, afterShallow) {
 				if retryableFetchErr != nil {
 					return "", fmt.Errorf("autoreview: deepen managed mirror %s: %w", cleanDir, retryableFetchErr)
 				}
