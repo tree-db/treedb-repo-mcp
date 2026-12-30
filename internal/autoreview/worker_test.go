@@ -3072,7 +3072,17 @@ func TestManager_ScheduledRetryTimer_MergedAndWebhookPRs(t *testing.T) {
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for all 3 overflowed PRs to recover; completed=%d/%d", doneCount, len(cands))
+				var states []string
+				for _, c := range cands {
+					id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+					rec, ok, _ := st.Get(id)
+					states = append(states, fmt.Sprintf("pr=%d ok=%v st=%s rc=%d ra=%d err=%q", c.PRNumber, ok, rec.Status, rec.RetryCount, rec.RetryAfter, rec.Error))
+				}
+				mgr.mu.Lock()
+				ovf, refilling, rTimers, qLen := mgr.retryOverflowPending, mgr.retryRefilling, len(mgr.retryTimers), len(mgr.inQueued)
+				mgr.mu.Unlock()
+				t.Fatalf("timed out waiting for all 3 overflowed PRs to recover; completed=%d/%d ovf=%v refilling=%v timers=%d q=%d states=%v",
+					doneCount, len(cands), ovf, refilling, rTimers, qLen, states)
 			}
 			time.Sleep(15 * time.Millisecond)
 		}
@@ -21617,10 +21627,11 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 		}
 	})
 
-	// (36) PRRT_kwDOV7_xSs7Knfz7: With queueCap=1, when an in-flight review hits a credential
-	// failure after a second submission filled the 1-slot pending queue, parking enforces queueCap
-	// on the existing-row path too so parked count never exceeds queueCap and explicit retry succeeds.
-	t.Run("in_flight_parking_enforces_queue_cap_on_existing_row", func(t *testing.T) {
+	// (36) PRRT_kwDOV7_xSs7KnzMg + PRRT_kwDOV7_xSs7Knfz7: With queueCap=1, when an in-flight
+	// review hits a credential failure after a second submission filled the 1-slot pending queue,
+	// BOTH accepted reviews retain their durable parked queue rows (never lost on restart), new
+	// admissions are rejected with SubmitQueueFull, and explicit retry of EITHER parked row succeeds!
+	t.Run("in_flight_parking_preserves_accepted_rows_and_allows_explicit_retry", func(t *testing.T) {
 		st, err := Open(t.TempDir())
 		if err != nil {
 			t.Fatalf("Open: %v", err)
@@ -21666,10 +21677,11 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 		mgr.Start(ctx)
 		defer mgr.Close()
 
-		c0, c1 := fx.Cands[0], fx.Cands[1]
-		c0.Repo, c1.Repo = "tree-db/demo", "tree-db/demo"
+		c0, c1, c2 := fx.Cands[0], fx.Cands[1], fx.Cands[2]
+		c0.Repo, c1.Repo, c2.Repo = "tree-db/demo", "tree-db/demo", "tree-db/demo"
 		c0.fromPersistedQueue = true
 		c1.fromPersistedQueue = true
+		id0 := ReviewRecordID(c0.Repo, c0.PRNumber, c0.HeadSHA)
 		id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
 
 		if res, _ := mgr.TrySubmitWithSource(c0, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
@@ -21682,33 +21694,40 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 		}
 		close(releaseFirst)
 
-		// Wait until c1 finishes and parks, with total parked count strictly <= queueCap (1)!
+		// Wait until BOTH c0 and c1 park with durable queue rows preserved!
 		dl := time.Now().Add(5 * time.Second)
 		for {
 			mgr.mu.Lock()
+			_, c0Parked := mgr.parkedCredQueueIDs[id0]
 			_, c1Parked := mgr.parkedCredQueueIDs[id1]
 			inFlight := len(mgr.inFlightPermits)
-			parkedTotal := mgr.parkedUnqueuedCountLocked("")
 			mgr.mu.Unlock()
-			if c1Parked && inFlight == 0 {
-				if parkedTotal != 1 {
-					t.Fatalf("parked total = %d, want capped at queueCap=1", parkedTotal)
-				}
+			if c0Parked && c1Parked && inFlight == 0 {
 				break
 			}
 			if time.Now().After(dl) {
-				t.Fatalf("timed out waiting for c1 to park cleanly: snap=%+v", mgr.QueueSnapshot())
+				t.Fatalf("timed out waiting for both c0 and c1 to park cleanly: snap=%+v", mgr.QueueSnapshot())
 			}
 			time.Sleep(15 * time.Millisecond)
 		}
-		// Explicit retry of parked c1 MUST succeed without SubmitQueueFull!
+		if _, okQ0, _ := st.GetQueueItem(id0); !okQ0 {
+			t.Fatalf("c0 durable queue row lost when slot filled during in-flight check")
+		}
+		if _, okQ1, _ := st.GetQueueItem(id1); !okQ1 {
+			t.Fatalf("c1 durable queue row missing")
+		}
+		// New unrelated admission c2 MUST still be rejected with SubmitQueueFull.
+		if res, _ := mgr.TrySubmitWithSource(c2, config.AutoReviewModeShadow, "poll"); res != SubmitQueueFull {
+			t.Fatalf("new submission c2 while parked >= queueCap=1: got %s, want queue_full", res)
+		}
+		// Explicit retry of parked c0 MUST succeed (1-for-1 swap from parked -> live pending)!
 		if err := mgr.SetQueuePaused(true); err != nil {
 			t.Fatalf("SetQueuePaused: %v", err)
 		}
-		c1Retry := c1
-		c1Retry.ForceRetryFailed = true
-		if res, _ := mgr.TrySubmitWithSource(c1Retry, config.AutoReviewModeShadow, "manual"); res != SubmitQueued {
-			t.Fatalf("explicit retry of parked c1 at queueCap=1: got %s, want queued", res)
+		c0Retry := c0
+		c0Retry.ForceRetryFailed = true
+		if res, _ := mgr.TrySubmitWithSource(c0Retry, config.AutoReviewModeShadow, "manual"); res != SubmitQueued {
+			t.Fatalf("explicit retry of parked c0 when 2 rows parked at queueCap=1: got %s, want queued", res)
 		}
 	})
 
@@ -21797,6 +21816,96 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 		snap1 := mgr.QueueSnapshot()
 		if snap1.Counts.IndeterminateCount != 1 || len(snap1.Indeterminate) != 1 || snap1.Indeterminate[0].ID != id1 {
 			t.Fatalf("existing-row park flush failure not visible in Indeterminate: snap=%+v", snap1)
+		}
+	})
+
+	// (38) PRRT_kwDOV7_xSs7KnzMi: On restart, when a credential-blocked review refreshes PR
+	// metadata and gets HTTP 404 while the repo /pulls probe returns HTTP 200 (accessConfirmed),
+	// terminate the failed record (clearing CredentialBlockedPausedRetryError) and delete the
+	// queue row instead of retrying or re-parking forever.
+	t.Run("restart_credential_blocked_confirmed_missing_pr_404_terminates_and_deletes_row", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		// Seed a parked credential-blocked record + persisted queue row as if before restart.
+		cl, err := st.TryClaim(c.Repo, c.PRNumber, c.HeadSHA, ClaimOptions{
+			BaseSHA: c.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !cl.Claimed {
+			t.Fatalf("TryClaim: claimed=%v err=%v", cl.Claimed, err)
+		}
+		if _, err := st.MarkResult(id, ResultUpdate{
+			ExpectedClaimToken: cl.Record.ClaimToken, Status: StatusFailed,
+			Mode: config.AutoReviewModeShadow, Error: CredentialBlockedPausedRetryError + " (HTTP 401)",
+		}); err != nil {
+			t.Fatalf("MarkResult: %v", err)
+		}
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id, Repo: c.Repo, PRNumber: c.PRNumber, BaseSHA: c.BaseSHA, HeadSHA: c.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(), Source: "poll",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem: %v", err)
+		}
+
+		// After restart with valid credentials: /pulls probe returns 200, /pulls/N returns 404!
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/repos/tree-db/demo/pulls" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[]`)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"Not Found"}`)
+		}))
+		defer gh.Close()
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    gh.URL,
+			GitHubHTTPClient: gh.Client(),
+			GitHubToken:      "valid-tok",
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:           fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{Summary: "ok"}, nil }),
+			Poster:           nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			rec, okRec, _ := st.Get(id)
+			_, okQ, _ := st.GetQueueItem(id)
+			if okRec && !IsCredentialBlockedFailedRecord(rec) && rec.RetryAfter == 0 && !okQ {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("confirmed-missing PR 404 did not terminate/delete queue row on restart: okRec=%v rec=%+v okQ=%v snap=%+v",
+					okRec, rec, okQ, mgr.QueueSnapshot())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		snap := mgr.QueueSnapshot()
+		if snap.Counts.ParkedCount != 0 || snap.Counts.QueuedTotal != 0 {
+			t.Fatalf("expected 0 parked/queued after confirmed-missing PR 404, got counts=%+v", snap.Counts)
 		}
 	})
 }

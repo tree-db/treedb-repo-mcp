@@ -6477,7 +6477,39 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		effPrio = m.repoPriorityLocked(normRepo)
 	}
 	isLow := effPrio == ReviewPriorityLow
-	tierFull := m.tierOccupiedCountLocked(isLow, recID) >= m.queueCap
+	var tierFull bool
+	wasParkedSameTier := false
+	if meta, ok := m.parkedCredQueueIDs[recID]; ok {
+		if !explicitForce && !explicitForceRetry && normSource != "manual" && normSource != "retry" && retrySeqGuard == 0 {
+			cfgMode := m.cfg.EffectiveMode()
+			m.mu.Unlock()
+			dupCand := cand
+			if existedBefore {
+				if mStr := strings.ToLower(strings.TrimSpace(existingItem.Mode)); mStr != "" {
+					dupCand.Mode = mStr
+				}
+				dupCand.IsDraft = existingItem.IsDraft
+			}
+			return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, dupCand, false, cfgMode, effMode), false
+		}
+		pPrio := meta.priority
+		if !meta.priorityOverride {
+			pPrio = m.repoPriorityLocked(meta.repo)
+		}
+		wasParkedSameTier = (pPrio == ReviewPriorityLow) == isLow && !m.isParkedIDActiveLocked(recID)
+	}
+	if wasParkedSameTier {
+		// Re-queueing an already-parked row in the same tier is a 1-for-1 swap
+		// (parked -> queued) and never increases retained backlog; only require
+		// room in the live pending queue itself.
+		liveBase := m.queuedNonLowCountLocked()
+		if isLow {
+			liveBase = m.queuedLowCountLocked()
+		}
+		tierFull = liveBase+m.indeterminateUnqueuedCountLocked(recID)+m.indeterminateTierReserveCountLocked(isLow, recID) >= m.queueCap
+	} else {
+		tierFull = m.tierOccupiedCountLocked(isLow, recID) >= m.queueCap
+	}
 	m.mu.Unlock()
 	if tierFull {
 		return SubmitQueueFull, "", false
@@ -7150,6 +7182,63 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				} else if wctx.deleteQueueOnClaim {
 					m.parkCredentialBlockedQueueRow(cand, normRepo, baseNorm, headNorm, recKey, mode, wctx.queueEnqueueSeq, false)
 				}
+				return ReviewRecord{}, false, refreshErr
+			}
+			if metaRes.accessConfirmed {
+				// GitHub confirmed repository access succeeded while the PR lookup
+				// returned HTTP 404: the PR is genuinely missing, so terminate the
+				// failed record and delete the queue row instead of retrying or re-parking.
+				if isDueRetryableExisting || resumeDraftPaused {
+					preAdvanceSeq := m.currentRetryTimerSeq()
+					if _, matched, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, refreshErr.Error()); aErr == nil {
+						if matched {
+							m.cancelRetryTimerMaxSeq(recKey, preAdvanceSeq)
+						}
+						deleteQueueOnTerminal(recKey)
+					} else if !errors.Is(aErr, ErrStoreClosed) {
+						m.log("autoreview: warning: persist confirmed-missing PR %s failed: %v", recKey, aErr)
+						if resumingCredBlocked {
+							m.parkCredentialBlockedQueueRow(cand, normRepo, baseNorm, headNorm, recKey, mode, wctx.queueEnqueueSeq, isDueRetryableExisting)
+						} else if isDueRetryableExisting {
+							retryCand := cand
+							retryCand.Repo = normRepo
+							retryCand.BaseSHA = baseNorm
+							retryCand.HeadSHA = headNorm
+							deferUntil, _ := m.computeNextRetryDeadline(1, aErr)
+							if _, _, armed := m.scheduleRetryAt(retryCand, recKey, headNorm, deferUntil, 0, false, true, false); !armed {
+								m.markRetryOverflow()
+							}
+						}
+					}
+					return ReviewRecord{}, false, refreshErr
+				}
+				if !hasExistingRecord && m.store != nil && wctx.deleteQueueOnClaim && ctx.Err() == nil {
+					recorded, recErr := m.recordTerminalPreClaimMetadataFailure(normRepo, baseNorm, headNorm, recKey, mode, runnerName, providerName, modelName, effortName, cand, refreshErr, wctx)
+					if recorded {
+						deleteQueueOnTerminal(recKey)
+					} else if recErr != nil {
+						retryCand := cand
+						retryCand.Repo = normRepo
+						retryCand.BaseSHA = baseNorm
+						retryCand.HeadSHA = headNorm
+						deferUntil, deferredUntil := m.computeNextRetryDeadline(1, recErr)
+						persistedSeq, pErr := m.persistPreClaimRetryProgress(retryCand, recKey, deferredUntil, wctx.queueEnqueueSeq)
+						if !errors.Is(pErr, errStaleQueueOwner) {
+							if pErr == nil && persistedSeq > 0 {
+								retryCand.persistedRetrySeq = persistedSeq
+							}
+							if _, _, armed := m.scheduleRetryAt(retryCand, recKey, headNorm, deferUntil, 0, true, true, false); !armed {
+								if m.store != nil && pErr != nil {
+									m.recordPreClaimRetryFallback(recKey, retryCand, deferUntil, wctx.queueEnqueueSeq)
+								} else {
+									m.markRetryOverflow()
+								}
+							}
+						}
+					}
+					return ReviewRecord{}, false, refreshErr
+				}
+				deleteQueueOnTerminal(recKey)
 				return ReviewRecord{}, false, refreshErr
 			}
 			rearmed, retainedRow, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, refreshErr, wctx.queueEnqueueSeq)
@@ -8524,12 +8613,7 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 			m.mu.Unlock()
 			return
 		}
-		isLow := effPrio == ReviewPriorityLow
-		parkedAtCap := m.tierOccupiedCountLocked(isLow, recKey) >= m.queueCap
 		m.mu.Unlock()
-		if parkedAtCap {
-			return
-		}
 		parkCand := cand
 		parkCand.Repo = normRepo
 		parkCand.BaseSHA = baseNorm
@@ -8564,27 +8648,6 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 			effPrio = normPrio
 			effPrioOverride = true
 		}
-	}
-	m.mu.Lock()
-	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
-		m.mu.Unlock()
-		return
-	}
-	isLow := effPrio == ReviewPriorityLow
-	parkedAtCap := m.tierOccupiedCountLocked(isLow, recKey) >= m.queueCap
-	m.mu.Unlock()
-	if parkedAtCap {
-		if _, dErr := m.store.DeleteQueueItem(recKey); dErr != nil {
-			if !errors.Is(dErr, ErrStoreClosed) {
-				m.log("autoreview: warning: delete over-cap credential-blocked queue item %s failed: %v", recKey, dErr)
-			}
-			return
-		}
-		m.mu.Lock()
-		m.clearIndeterminateQueueIDLocked(recKey)
-		delete(m.parkedCredQueueIDs, recKey)
-		m.mu.Unlock()
-		return
 	}
 	if !item.IsPersistedRetry && item.DeferredUntil == 0 && item.PreClaimRetries == 0 && item.MetadataFailureStreak == 0 {
 		markParked(effPrio, effPrioOverride, false)
@@ -9177,6 +9240,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 			m.retryRefillFireAt = time.Time{}
 		}
 		var candidates []ReviewRecord
+		skippedInFlight := false
 		for _, rec := range failedRecs {
 			if rec.Status != StatusFailed || rec.StaleReclaimed || rec.RetryAfter <= 0 || rec.RetryCount > maxInfraRetries {
 				continue
@@ -9205,6 +9269,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 				continue
 			}
 			if m.inFlightRetries[rec.ID] > 0 {
+				skippedInFlight = true
 				continue
 			}
 			candidates = append(candidates, rec)
@@ -9366,6 +9431,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 					continue
 				}
 				if m.inFlightRetries[recID] > 0 {
+					skippedInFlight = true
 					continue
 				}
 				deferredQueueItems = append(deferredQueueItems, item)
@@ -9629,7 +9695,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 			m.mu.Unlock()
 			return
 		}
-		hasPending := unscheduled > 0 || m.retryOverflowGen != gen || m.retryRefillRequested
+		hasPending := unscheduled > 0 || skippedInFlight || m.retryOverflowGen != gen || m.retryRefillRequested
 		if !hasPending {
 			m.retryRefillFailures = 0
 			m.retryOverflowPending = false
@@ -9640,7 +9706,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 		}
 		m.retryOverflowPending = true
 		if len(m.retryTimers) < limit && hasPending {
-			if madeProgress || m.retryOverflowGen != gen || m.retryRefillRequested {
+			if madeProgress || m.retryOverflowGen != gen || m.retryRefillRequested || (skippedInFlight && len(m.inFlightRetries) == 0) {
 				m.retryRefillFailures = 0
 				m.retryRefillRequested = false
 				m.mu.Unlock()
