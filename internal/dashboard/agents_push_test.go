@@ -2846,7 +2846,12 @@ func TestHandleMessageStream_BacklogWakeAfterSnapshotOverflow(t *testing.T) {
 		defer mu.Unlock()
 		return msg33.ID != "" && strings.Contains(buf.String(), "id: "+msg33.ID)
 	}
-	deadline := time.Now().Add(4 * time.Second)
+	// Under -race CI shards running multiple heavy packages concurrently,
+	// 32 synchronous SendMessage flushes (doSend32) + draining m1..m32 + m33
+	// can exceed 4s even though BacklogWakeCh works (~0.4s idle). Use a 15s
+	// bound and report stream progress if the test ever times out.
+	start := time.Now()
+	deadline := start.Add(15 * time.Second)
 	for !seenMsg33() && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -2854,14 +2859,21 @@ func TestHandleMessageStream_BacklogWakeAfterSnapshotOverflow(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for SSE exit")
 	}
 	if sendErr != nil {
 		t.Fatalf("SendMessage failed: %v", sendErr)
 	}
 	if !got33 {
-		t.Fatalf("expected 33rd overflow message %s to arrive via BacklogWakeCh without further traffic", msg33.ID)
+		mu.Lock()
+		raw := buf.String()
+		gotSent32, gotSent33, gotMsg33ID := sent32, sent33, msg33.ID
+		mu.Unlock()
+		t.Fatalf(
+			"expected 33rd overflow message %s to arrive via BacklogWakeCh without further traffic (elapsed=%s connected=%v sent32=%v sent33=%v msgEvents=%d)",
+			gotMsg33ID, time.Since(start), strings.Contains(raw, "event: connected"), gotSent32, gotSent33, strings.Count(raw, "event: message"),
+		)
 	}
 }
 
