@@ -159,12 +159,45 @@ func (p *GitHubPoster) getETagCache() *ETagCache {
 	return p.etagCache
 }
 
+// ReviewSeverityCounts tracks per-severity finding totals embedded inside the
+// <!-- treedb-code-review:v1 {...} --> marker for machine-readable CI gates.
+type ReviewSeverityCounts struct {
+	Critical int `json:"critical"`
+	High     int `json:"high"`
+	Medium   int `json:"medium"`
+	Low      int `json:"low"`
+}
+
 type reviewMarkerPayload struct {
-	CommitSHA string `json:"commit_sha"`
-	Status    string `json:"status"`
-	Findings  int    `json:"findings"`
-	Runner    string `json:"runner,omitempty"`
-	Model     string `json:"model,omitempty"`
+	CommitSHA        string                `json:"commit_sha"`
+	Status           string                `json:"status"`
+	Findings         int                   `json:"findings"`
+	BlockingFindings *int                  `json:"blocking_findings,omitempty"`
+	SeverityCounts   *ReviewSeverityCounts `json:"severity_counts,omitempty"`
+	Runner           string                `json:"runner,omitempty"`
+	Model            string                `json:"model,omitempty"`
+}
+
+// CountFindingsBySeverity tallies critical/high/medium/low counts across
+// findings and returns the blocking count (critical + high). Unrecognized
+// severity values fail closed by counting as high (blocking).
+func CountFindingsBySeverity(findings []ReviewFinding) (int, ReviewSeverityCounts) {
+	var counts ReviewSeverityCounts
+	for _, f := range findings {
+		switch normalizeFindingSeverity(f.Severity) {
+		case config.AutoReviewSeverityCritical:
+			counts.Critical++
+		case config.AutoReviewSeverityHigh:
+			counts.High++
+		case config.AutoReviewSeverityMedium:
+			counts.Medium++
+		case config.AutoReviewSeverityLow:
+			counts.Low++
+		default:
+			counts.High++
+		}
+	}
+	return counts.Critical + counts.High, counts
 }
 
 // FormatReviewMarker builds the hidden HTML idempotency marker embedded in every
@@ -183,6 +216,31 @@ func FormatReviewMarker(headSHA, status string, findings int, runner, model stri
 	raw, err := jsoncodec.Marshal(p)
 	if err != nil {
 		return fmt.Sprintf(`%s{"commit_sha":%q,"status":%q,"findings":%d}%s`, ReviewMarkerPrefix, p.CommitSHA, p.Status, p.Findings, ReviewMarkerSuffix)
+	}
+	return ReviewMarkerPrefix + string(raw) + ReviewMarkerSuffix
+}
+
+// FormatReviewMarkerWithFindings builds the hidden HTML idempotency marker
+// including machine-readable blocking_findings (critical+high) and
+// severity_counts breakdowns.
+func FormatReviewMarkerWithFindings(headSHA, status string, findings []ReviewFinding, runner, model string) string {
+	if strings.TrimSpace(status) == "" {
+		status = StatusCompleted
+	}
+	blocking, counts := CountFindingsBySeverity(findings)
+	p := reviewMarkerPayload{
+		CommitSHA:        strings.ToLower(strings.TrimSpace(headSHA)),
+		Status:           strings.ToLower(strings.TrimSpace(status)),
+		Findings:         len(findings),
+		BlockingFindings: &blocking,
+		SeverityCounts:   &counts,
+		Runner:           strings.ToLower(strings.TrimSpace(runner)),
+		Model:            strings.TrimSpace(model),
+	}
+	raw, err := jsoncodec.Marshal(p)
+	if err != nil {
+		return fmt.Sprintf(`%s{"commit_sha":%q,"status":%q,"findings":%d,"blocking_findings":%d}%s`,
+			ReviewMarkerPrefix, p.CommitSHA, p.Status, p.Findings, blocking, ReviewMarkerSuffix)
 	}
 	return ReviewMarkerPrefix + string(raw) + ReviewMarkerSuffix
 }
@@ -539,7 +597,9 @@ func FormatReviewComment(req PostRequest) (string, []InlineReviewComment, []Revi
 	}
 	filtered := FilterFindingsBySeverity(rawFindings, req.MinSeverity)
 	filtered, _ = capMissingBoundaryTests(filtered, MaxMissingBoundaryTestFindings)
-	marker := FormatReviewMarker(req.HeadSHA, StatusCompleted, len(filtered), req.Runner, req.Model)
+	blockingCount, _ := CountFindingsBySeverity(filtered)
+	nonBlockingCount := len(filtered) - blockingCount
+	marker := FormatReviewMarkerWithFindings(req.HeadSHA, StatusCompleted, filtered, req.Runner, req.Model)
 
 	if len(filtered) == 0 {
 		var b strings.Builder
@@ -581,8 +641,8 @@ func FormatReviewComment(req PostRequest) (string, []InlineReviewComment, []Revi
 
 	var b strings.Builder
 	b.WriteString("## TreeDB Automated Code Review\n\n")
-	fmt.Fprintf(&b, "Reviewed commit `%s` — found **%d** actionable finding(s) (%d inline, %d cross-file/body).\n",
-		shortSHA(req.HeadSHA), len(filtered), len(inline), len(bodyOnly))
+	fmt.Fprintf(&b, "Reviewed commit `%s` — found **%d** actionable finding(s) (**%d** blocking [CRITICAL/HIGH], **%d** non-blocking [MEDIUM/LOW]; %d inline, %d cross-file/body).\n",
+		shortSHA(req.HeadSHA), len(filtered), blockingCount, nonBlockingCount, len(inline), len(bodyOnly))
 	writeReviewSummaryMarkdown(&b, req, summary)
 	if mermaid := RenderMermaidArchitectureDiff(req.PackageGraphDiff, filtered); mermaid != "" {
 		b.WriteByte('\n')
@@ -607,10 +667,13 @@ func formatAllFindingsInBody(req PostRequest, filtered []ReviewFinding) string {
 	if strings.TrimSpace(summary) == "" && req.ReportV2 != nil {
 		summary = req.ReportV2.Summary
 	}
-	marker := FormatReviewMarker(req.HeadSHA, StatusCompleted, len(filtered), req.Runner, req.Model)
+	blockingCount, _ := CountFindingsBySeverity(filtered)
+	nonBlockingCount := len(filtered) - blockingCount
+	marker := FormatReviewMarkerWithFindings(req.HeadSHA, StatusCompleted, filtered, req.Runner, req.Model)
 	var b strings.Builder
 	b.WriteString("## TreeDB Automated Code Review\n\n")
-	fmt.Fprintf(&b, "Reviewed commit `%s` — found **%d** actionable finding(s).\n", shortSHA(req.HeadSHA), len(filtered))
+	fmt.Fprintf(&b, "Reviewed commit `%s` — found **%d** actionable finding(s) (**%d** blocking [CRITICAL/HIGH], **%d** non-blocking [MEDIUM/LOW]).\n",
+		shortSHA(req.HeadSHA), len(filtered), blockingCount, nonBlockingCount)
 	writeReviewSummaryMarkdown(&b, req, summary)
 	if mermaid := RenderMermaidArchitectureDiff(req.PackageGraphDiff, filtered); mermaid != "" {
 		b.WriteByte('\n')
