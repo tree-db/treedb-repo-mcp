@@ -723,8 +723,20 @@ test('resolves repository aliases in channel construction and channel filtering'
   }, resolveRepo);
   expect(filtered.map((th) => th.id)).toEqual(['alias-root']);
 
-  // Page integration: selecting the canonical repo channel retains the alias-only thread.
-  await show(answer(msgs), { overview, repo: '', params: {} });
+  // Page integration: selecting the canonical repo channel sends repo=... to the server
+  // and retains the alias-only thread returned by the resolver.
+  const mockRepoFeed = (source: typeof msgs) => (reqs: Array<{ id: string; path: string }>) => {
+    const req = reqs.find((r) => r.id === 'messages');
+    const url = new URL(req?.path || '/api/messages', 'http://localhost');
+    const wantRepo = url.searchParams.get('repo') || '';
+    const matched = wantRepo
+      ? source.filter((m) => resolveRepo(String((m as Record<string, unknown>).repo || '')).toLowerCase() === resolveRepo(wantRepo).toLowerCase())
+      : source;
+    return Promise.resolve(answer(matched));
+  };
+  api.batch.mockImplementation(mockRepoFeed(msgs));
+  await page.refresh(at({ overview, repo: '', params: {} }));
+  await tick();
   const chanBtn = $('[data-channel="tree-db/treedb-strategy"]');
   expect(chanBtn).toBeTruthy();
   chanBtn.click();
@@ -994,13 +1006,22 @@ test('gives literal #all repository distinct channel ID, filtering, composer tar
   expect(composerTargetFor('repo:#all', '', '')).toEqual({ to: '*', repo: '#all', label: '#all' });
 
   // 3. Page integration: clicking the repo channel filters strictly to '#all' repo and sends repo:'#all' in fleet view.
-  await show(answer([literalMsg, otherMsg]), { overview, repo: '', params: {} });
+  api.batch.mockImplementation((reqs: Array<{ id: string; path: string }>) => {
+    const req = reqs.find((r) => r.id === 'messages');
+    const url = new URL(req?.path || '/api/messages', 'http://localhost');
+    const wantRepo = url.searchParams.get('repo') || '';
+    const matched = wantRepo
+      ? [literalMsg, otherMsg].filter((m) => (String((m as Record<string, unknown>).repo || '')) === wantRepo)
+      : [literalMsg, otherMsg];
+    return Promise.resolve(answer(matched));
+  });
+  await page.refresh(at({ overview, repo: '', params: {} }));
+  await tick();
   $('[data-channel="repo:#all"]').click();
   await tick();
   expect($$('[data-thread-card]').map((el) => el.dataset.threadCard)).toEqual(['m-lit']);
   await setVal('msgBody', 'Message for literal #all repo');
   api.post.mockResolvedValueOnce({ delivery_mode: 'queued' });
-  api.batch.mockResolvedValueOnce(answer([literalMsg, otherMsg]));
   $('#msgComposer').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
   await tick();
   expect(api.post).toHaveBeenLastCalledWith('/api/messages', expect.objectContaining({
@@ -3646,4 +3667,175 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
   await tick();
   const repoURL = new URL((api.batch.mock.calls.at(-1)![0] as Array<{ id: string; path: string }>).find((x) => x.id === 'messages')!.path, 'http://localhost');
   expect(repoURL.searchParams.get('repo')).toBe('team/İstanbul');
+
+  // 18. Moving-cutoff refresh caps at oldest retained row (leaving strictly older rows for Load older).
+  page.unmount();
+  at({ overview: undefined, repo: '', window: '1h', search: '' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('cap-1', { subject: 'Kept boundary head', created_at: NOW - 100 })],
+          has_more: true,
+          next_before_created_at: NOW - 100,
+          next_before_id: 'cap-1',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  await page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
+  await tick();
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [message('cap-2', { subject: 'Kept boundary tail', created_at: NOW - 200 })],
+    has_more: false,
+  });
+  $('#msgLoadMoreBtn').click();
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Kept boundary tail'));
+  // Poll returns cap-2 plus an unrequested older row cap-3; cap-3 must stay behind Load older.
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('cap-0', { subject: 'Fresh cap arrival', created_at: NOW - 5 })],
+          has_more: true,
+          next_before_created_at: NOW - 5,
+          next_before_id: 'cap-0',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [
+      message('cap-2', { subject: 'Kept boundary tail', created_at: NOW - 200 }),
+      message('cap-3', { subject: 'Unrequested older row', created_at: NOW - 300 }),
+    ],
+    has_more: false,
+  });
+  await page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
+  await tick();
+  expect($('#msgFeed').textContent).toContain('Fresh cap arrival');
+  expect($('#msgFeed').textContent).toContain('Kept boundary tail');
+  expect($('#msgFeed').textContent).not.toContain('Unrequested older row');
+  expect($('#msgLoadMoreBtn')).not.toBeNull();
+
+  // 19. Exhausting refresh page budget preserves previously loaded history instead of truncating it.
+  page.unmount();
+  at({ overview: undefined, repo: '', window: '1h', search: '' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('bgt-1', { subject: 'Retained budget row 1', created_at: NOW - 100 })],
+          has_more: true,
+          next_before_created_at: NOW - 100,
+          next_before_id: 'bgt-1',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  await page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
+  await tick();
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [message('bgt-2', { subject: 'Retained budget row 2', created_at: NOW - 200 })],
+    has_more: false,
+  });
+  $('#msgLoadMoreBtn').click();
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Retained budget row 2'));
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('bgt-new', { subject: 'Too many new rows', created_at: NOW - 1 })],
+          has_more: true,
+          next_before_created_at: NOW - 1,
+          next_before_id: 'bgt-new',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  api.get.mockReset();
+  let seq = 2;
+  api.get.mockImplementation(async () => ({
+    messages: [message(`bgt-mid-${seq}`, { subject: `Mid ${seq}`, created_at: NOW - seq })],
+    has_more: true,
+    next_before_created_at: NOW - seq,
+    next_before_id: `bgt-mid-${seq++}`,
+  }));
+  await page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
+  await tick();
+  expect($('#msgFeed').textContent).toContain('Retained budget row 2');
+  expect($('#msgFeed').textContent).not.toContain('Too many new rows');
+
+  // 20. Pre-overview server-matched alias repo row is not hidden by local filterThreads.
+  page.unmount();
+  at({ overview: undefined, repo: 'org/canon-repo', window: 'all', search: '' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue(answer([
+    message('srv-alias-1', { repo: 'legacy/old-alias', subject: 'Matched by server resolver', created_at: NOW - 10 }),
+  ]));
+  await page.refresh(at({ overview: undefined, repo: 'org/canon-repo', window: 'all', search: '' }));
+  await tick();
+  expect($('#msgFeed').textContent).toContain('Matched by server resolver');
+
+  // 21. Idempotent ack on an older cached row uses authoritative server ack_count (no speculative +1).
+  page.unmount();
+  at({ overview: undefined, repo: '', window: 'all', search: '' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('ak-head', { subject: 'Ack head', created_at: NOW - 10 })],
+          has_more: true,
+          next_before_created_at: NOW - 10,
+          next_before_id: 'ak-head',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  await page.refresh(at({ overview: undefined, repo: '', window: 'all', search: '' }));
+  await tick();
+  const olderAckRow = message('ak-old', {
+    subject: 'Ack older row',
+    to_agent_id: 'Worker-Alpha',
+    created_at: NOW - 200,
+    ack_count: 1,
+    ack_by: { 'worker-alpha': NOW - 150 },
+  });
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({ messages: [olderAckRow], has_more: false });
+  $('#msgLoadMoreBtn').click();
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Ack older row'));
+  api.get.mockReset();
+  api.get.mockResolvedValue({ messages: [olderAckRow], has_more: false });
+  $('[data-open-thread="ak-old"]').click();
+  await vi.waitFor(() => {
+    const btn = $$('#msgThread .msgb-act-btn').find((el) => el.textContent?.trim() === 'Ack');
+    expect(btn).toBeTruthy();
+  });
+  api.post.mockReset();
+  api.post.mockResolvedValueOnce({ acked: ['ak-old'] });
+  api.get.mockClear();
+  const ackBtn = $$('#msgThread .msgb-act-btn').find((el) => el.textContent?.trim() === 'Ack')!;
+  ackBtn.click();
+  await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith('/api/messages/ack', expect.objectContaining({ message_id: 'ak-old' })));
+  await vi.waitFor(() => expect(api.get.mock.calls.some((c) => String(c[0]).includes('thread_id=ak-old'))).toBe(true));
+  await tick();
+  expect($('[data-thread-card="ak-old"]').textContent).toContain('1 ack');
+  expect($('[data-thread-card="ak-old"]').textContent).not.toContain('2 ack');
 });

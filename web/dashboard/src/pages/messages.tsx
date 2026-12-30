@@ -277,37 +277,55 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
       const winLower = String(frame.state.window || '').trim().toLowerCase();
       const hasMovingCutoff = !snapshotFilters.includeExpired || (winLower !== '' && winLower !== 'all');
       if (hasMovingCutoff) {
-        // Re-fetch retained older pages through the previously loaded continuation boundary
-        // (with O(N) Set dedupe, no row-count truncation, and no Date.now() clock comparisons).
+        // Re-fetch retained older pages up to the oldest displayed row's sort boundary
+        // (created_at DESC, id DESC) with O(N) Set dedupe, leaving older rows for Load older.
         const pageSize = Math.max(page0.limit || 200, 1);
         const targetLen = retained.messages.length;
         const maxPages = Math.max(Math.ceil((targetLen - page0.messages.length) / pageSize), 1) + 4;
-        const hasBoundary = retained.nextBeforeCreatedAt > 0 && retained.nextBeforeId !== '';
+        const lastRetained = retained.messages[retained.messages.length - 1];
+        const boundaryAt = Number(lastRetained.created_at || 0);
+        const boundaryId = String(lastRetained.id || '');
+        const hasBoundary = boundaryAt > 0 && boundaryId !== '';
+        const isStrictlyOlder = (m: BoardMessage): boolean => {
+          if (!hasBoundary) return false;
+          const at = Number(m.created_at || 0);
+          const id = String(m.id || '');
+          return at < boundaryAt || (at === boundaryAt && id < boundaryId);
+        };
+        const isAtOrOlder = (at: number, id: string): boolean => {
+          if (!hasBoundary || at <= 0 || !id) return false;
+          return at < boundaryAt || (at === boundaryAt && id <= boundaryId);
+        };
         const seenIds = new Set<string>();
         const acc: BoardMessage[] = [];
-        const pushUnique = (rows: readonly BoardMessage[]) => {
+        let crossedBoundary = false;
+        const pushCapped = (rows: readonly BoardMessage[]) => {
           for (const m of rows) {
             if (!m || !m.id || seenIds.has(m.id)) continue;
+            if (isStrictlyOlder(m)) {
+              crossedBoundary = true;
+              continue;
+            }
             seenIds.add(m.id);
             acc.push(m);
           }
         };
-        pushUnique(page0.messages);
-        let curHasMore: boolean = page0.hasMore;
-        let curOffset = page0.nextOffset;
+        pushCapped(page0.messages);
+        let curHasMore: boolean = page0.hasMore || crossedBoundary;
+        let curOffset = crossedBoundary ? acc.length : page0.nextOffset;
         let curBeforeAt = page0.nextBeforeCreatedAt;
         let curBeforeId = page0.nextBeforeId;
-        const reachedBoundary = (): boolean => {
-          if (!curHasMore) return true;
-          if (!retained.hasMore) return false;
-          if (hasBoundary) {
-            if (curBeforeAt <= 0 || !curBeforeId) return false;
-            return curBeforeAt < retained.nextBeforeCreatedAt
-              || (curBeforeAt === retained.nextBeforeCreatedAt && curBeforeId <= retained.nextBeforeId);
-          }
+        if (crossedBoundary) {
+          const lastKept = acc.length > 0 ? acc[acc.length - 1] : null;
+          curBeforeAt = lastKept ? Number(lastKept.created_at || 0) : 0;
+          curBeforeId = lastKept ? String(lastKept.id || '') : '';
+        }
+        const isDone = (): boolean => {
+          if (crossedBoundary || !curHasMore) return true;
+          if (hasBoundary) return isAtOrOlder(curBeforeAt, curBeforeId);
           return acc.length >= targetLen;
         };
-        for (let i = 0; i < maxPages && !reachedBoundary(); i += 1) {
+        for (let i = 0; i < maxPages && !isDone(); i += 1) {
           if (signal?.aborted || olderPages !== retained) {
             return { ...still(loading.shown, frame), error: '' };
           }
@@ -325,12 +343,21 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
               return { ...still(loading.shown, frame), error: '' };
             }
             const contPage = parseMessagesPage(contBody, curOffset);
-            pushUnique(contPage.messages);
+            const prevLen = acc.length;
+            pushCapped(contPage.messages);
+            if (crossedBoundary) {
+              curHasMore = true;
+              curOffset = acc.length;
+              const lastKept = acc.length > 0 ? acc[acc.length - 1] : null;
+              curBeforeAt = lastKept ? Number(lastKept.created_at || 0) : 0;
+              curBeforeId = lastKept ? String(lastKept.id || '') : '';
+              break;
+            }
             curOffset = useCursor ? curOffset + contPage.messages.length : contPage.nextOffset;
             curBeforeAt = contPage.nextBeforeCreatedAt;
             curBeforeId = contPage.nextBeforeId;
             curHasMore = contPage.hasMore && contPage.messages.length > 0;
-            if (contPage.messages.length === 0) break;
+            if (contPage.messages.length === 0 || (acc.length === prevLen && !curHasMore)) break;
           } catch (contErr) {
             if (signal?.aborted || olderPages !== retained) {
               return { ...still(loading.shown, frame), error: '' };
@@ -345,6 +372,15 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
         }
         if (signal?.aborted || olderPages !== retained) {
           return { ...still(loading.shown, frame), error: '' };
+        }
+        if (!isDone()) {
+          // Request budget exhausted before reaching the retained boundary or server end:
+          // preserve the displayed history and its cursor instead of committing a partial refresh.
+          return {
+            ...still(loading.shown, frame),
+            agents: nextAgents,
+            error: 'Unable to refresh all loaded older messages; keeping previous view.',
+          };
         }
         messages = acc;
         hasMore = curHasMore;
@@ -2174,11 +2210,11 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
     });
   }, [hasOverview, mountedRepos, canonicalRepos, threadsByRepoAndKey, activeThread, activeLock, pendingUnscopedLock, resolvingLegacyPinKey, fetchThreadScope, effectiveThreadScope, resolvedThreadScope, repoScopeKey, resolveRepo]);
 
-  // Trust the server's Unicode matching for query, sender, and participant once the
-  // current feed has loaded (Go and JS lowercase rules differ, e.g. 'istanbul' vs 'İstanbul');
-  // apply local text/sender/participant matching only to stale rows while a request is pending.
+  // Trust the server's repository, broadcast, sender, participant, and Unicode query matching
+  // once the current feed has loaded (coord's resolver knows aliases before overview loads and
+  // Go/JS lowercase rules differ); apply local filtering only to stale rows while pending.
   const visibleThreads = useMemo(() => filterThreads(allThreads, {
-    channel: isCurrentFeed && dmAgent ? '#all' : activeChannel,
+    channel: isCurrentFeed ? '#all' : activeChannel,
     dmAgent: isCurrentFeed ? '' : dmAgent,
     sender: isCurrentFeed ? '' : senderFilter,
     priority: filters.priority,
@@ -2539,21 +2575,39 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
       ui.emitToast(`Could not acknowledge ${m.id} (missing or session-pinned).`, 'warn');
       return;
     }
-    // Update cached older page row so acknowledgement counts stay fresh across background polls.
-    if (olderPages) {
-      let patched = false;
-      const updatedMsgs = olderPages.messages.map((row) => {
-        if (row.id !== m.id) return row;
-        const prevBy = row.ack_by && typeof row.ack_by === 'object' ? row.ack_by : {};
-        if (Object.hasOwn(prevBy, agent)) return row;
-        patched = true;
-        return {
-          ...row,
-          ack_count: Number(row.ack_count || 0) + 1,
-          ack_by: { ...prevBy, [agent]: Math.floor(Date.now() / 1000) },
-        };
-      });
-      if (patched) olderPages = { ...olderPages, messages: updatedMsgs };
+    // Never infer ack_count increments from acked membership: AckMessages is idempotent,
+    // lowercases bare agent keys, and may write ack_by_session. If the row is cached in
+    // olderPages, refresh its authoritative record from the server.
+    if (olderPages && olderPages.messages.some((row) => row.id === m.id)) {
+      const snapOlder = olderPages;
+      const tid = String(m.thread_id || m.id || '').trim();
+      if (tid) {
+        try {
+          const params = new URLSearchParams();
+          params.set('thread_id', tid);
+          if (m.repo && m.repo.trim()) {
+            params.set('repo', m.repo.trim());
+          } else {
+            params.set('discover_repos', 'true');
+          }
+          params.set('window', 'all');
+          params.set('include_expired', 'true');
+          params.set('include_total', 'false');
+          params.set('limit', '200');
+          const freshBody = await currentFrame.api.get(`/api/messages?${params.toString()}`);
+          if (!here.current) return;
+          const freshRows: BoardMessage[] = Array.isArray(freshBody?.messages) ? freshBody.messages : [];
+          const freshRow = freshRows.find((r) => r && r.id === m.id);
+          if (freshRow && olderPages === snapOlder) {
+            olderPages = {
+              ...olderPages,
+              messages: olderPages.messages.map((row) => (row.id === m.id ? freshRow : row)),
+            };
+          }
+        } catch {
+          // Leave cached row untouched rather than guessing an unverified count.
+        }
+      }
     }
     ui.emitToast(`Acknowledged message as ${agent}`, 'ok');
     refreshActiveThread();
