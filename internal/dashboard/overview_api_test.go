@@ -1089,3 +1089,416 @@ func TestHandleTurns_RepoFallbackDeterministic(t *testing.T) {
 		}
 	})
 }
+
+func TestOverviewAPI_RepoAliasesUnambiguous(t *testing.T) {
+	tmp := t.TempDir()
+	noGH := true
+	noWatch := true
+
+	makeRepo := func(dirName string) string {
+		dir := filepath.Join(tmp, dirName)
+		initOverviewTestGitRepo(t, dir)
+		return dir
+	}
+
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo:    "tree-db/alpha",
+		ControlDBDir:   filepath.Join(tmp, "control-db"),
+		AllowRepoAdmin: true,
+		RepoIdleTTL:    "14d",
+		Defaults:       config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{
+			{
+				Name:       "tree-db/alpha",
+				GitHubRepo: "Tree-DB/Alpha-GH",
+				Aliases:    []string{"snissn/alpha-legacy", "shared-alias", "global", "tree-db/alpha", "tree-db/alpha-gh"},
+				Path:       makeRepo("alpha"),
+				DataDir:    filepath.Join(tmp, "data", "alpha"),
+				Pinned:     true,
+			},
+			{
+				Name:    "org-a/shared",
+				Aliases: []string{"shared-alias", "unique-a"},
+				Path:    makeRepo("shared-a"),
+				DataDir: filepath.Join(tmp, "data", "shared-a"),
+				Pinned:  true,
+			},
+			{
+				Name:    "org-b/shared",
+				Aliases: []string{"unique-b"},
+				Path:    makeRepo("shared-b"),
+				DataDir: filepath.Join(tmp, "data", "shared-b"),
+				Pinned:  true,
+			},
+			{
+				Name:    "team/global",
+				Path:    makeRepo("team-global"),
+				DataDir: filepath.Join(tmp, "data", "team-global"),
+				Pinned:  true,
+			},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = md.Close() }()
+
+	h := New(md)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/overview?fresh=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/overview status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var raw struct {
+		ReposList []map[string]any `json:"repos_list"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode raw /api/overview: %v", err)
+	}
+	rawByName := make(map[string]map[string]any, len(raw.ReposList))
+	for _, item := range raw.ReposList {
+		if name, ok := item["name"].(string); ok {
+			rawByName[name] = item
+		}
+	}
+
+	var parsed overviewResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode overviewResponse: %v", err)
+	}
+	byName := make(map[string]overviewRepoItem, len(parsed.ReposList))
+	for _, item := range parsed.ReposList {
+		byName[item.Name] = item
+	}
+
+	// tree-db/alpha: Aliases excludes both Name and GitHubRepo (case-insensitively),
+	// "global", and colliding "shared-alias", while LookupKeys carries the full
+	// daemon-authoritative lookup key set (including Name and owned GitHubRepo).
+	alpha, ok := byName["tree-db/alpha"]
+	if !ok {
+		t.Fatalf("expected tree-db/alpha in overview repos_list, got keys: %#v", byName)
+	}
+	wantAlphaAliases := []string{"alpha", "snissn/alpha-legacy", "alpha-legacy", "alpha-gh"}
+	if strings.Join(alpha.Aliases, ",") != strings.Join(wantAlphaAliases, ",") {
+		t.Fatalf("tree-db/alpha aliases = %q, want %q", alpha.Aliases, wantAlphaAliases)
+	}
+	wantAlphaLookup := []string{"tree-db/alpha", "alpha", "snissn/alpha-legacy", "alpha-legacy", "tree-db/alpha-gh", "alpha-gh"}
+	if strings.Join(alpha.LookupKeys, ",") != strings.Join(wantAlphaLookup, ",") {
+		t.Fatalf("tree-db/alpha lookup_keys = %q, want %q", alpha.LookupKeys, wantAlphaLookup)
+	}
+
+	// org-a/shared and org-b/shared: colliding suffix "shared" and colliding alias "shared-alias" excluded;
+	// each keeps only its unambiguous alias in Aliases and adds Name in LookupKeys.
+	sharedA, ok := byName["org-a/shared"]
+	if !ok {
+		t.Fatalf("expected org-a/shared in overview repos_list, got keys: %#v", byName)
+	}
+	if strings.Join(sharedA.Aliases, ",") != "unique-a" {
+		t.Fatalf("org-a/shared aliases = %q, want [unique-a]", sharedA.Aliases)
+	}
+	if strings.Join(sharedA.LookupKeys, ",") != "org-a/shared,unique-a" {
+		t.Fatalf("org-a/shared lookup_keys = %q, want [org-a/shared unique-a]", sharedA.LookupKeys)
+	}
+	sharedB, ok := byName["org-b/shared"]
+	if !ok {
+		t.Fatalf("expected org-b/shared in overview repos_list, got keys: %#v", byName)
+	}
+	if strings.Join(sharedB.Aliases, ",") != "unique-b" {
+		t.Fatalf("org-b/shared aliases = %q, want [unique-b]", sharedB.Aliases)
+	}
+	if strings.Join(sharedB.LookupKeys, ",") != "org-b/shared,unique-b" {
+		t.Fatalf("org-b/shared lookup_keys = %q, want [org-b/shared unique-b]", sharedB.LookupKeys)
+	}
+
+	// team/global: "global" suffix is excluded so Aliases is omitted via omitempty,
+	// while LookupKeys still carries primary Name ["team/global"].
+	teamGlobal, ok := byName["team/global"]
+	if !ok {
+		t.Fatalf("expected team/global in overview repos_list, got keys: %#v", byName)
+	}
+	if len(teamGlobal.Aliases) != 0 {
+		t.Fatalf("team/global aliases = %q, want empty", teamGlobal.Aliases)
+	}
+	if strings.Join(teamGlobal.LookupKeys, ",") != "team/global" {
+		t.Fatalf("team/global lookup_keys = %q, want [team/global]", teamGlobal.LookupKeys)
+	}
+	rawTeamGlobal, ok := rawByName["team/global"]
+	if !ok {
+		t.Fatalf("expected team/global in raw overview repos_list, got keys: %#v", rawByName)
+	}
+	if _, hasAliases := rawTeamGlobal["aliases"]; hasAliases {
+		t.Fatalf("expected team/global to omit empty aliases field, got %#v", rawTeamGlobal["aliases"])
+	}
+	rawLookup, ok := rawTeamGlobal["lookup_keys"].([]any)
+	if !ok || len(rawLookup) != 1 || rawLookup[0] != "team/global" {
+		t.Fatalf("expected team/global lookup_keys JSON [\"team/global\"], got %#v", rawTeamGlobal["lookup_keys"])
+	}
+}
+
+func TestOverviewAPI_RepoAliasesDoNotCollideWithOtherRepoIdentities(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		aFirst            bool
+		clearRepoBAliases bool
+	}{
+		{name: "alias_beats_github_repo_a_first", aFirst: true, clearRepoBAliases: true},
+		{name: "alias_beats_github_repo_b_first", aFirst: false, clearRepoBAliases: true},
+		{name: "resolved_config_ambiguous_a_first", aFirst: true, clearRepoBAliases: false},
+		{name: "resolved_config_ambiguous_b_first", aFirst: false, clearRepoBAliases: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			noGH := true
+			noWatch := true
+
+			makeRepo := func(dirName string) string {
+				dir := filepath.Join(tmp, dirName)
+				initOverviewTestGitRepo(t, dir)
+				return dir
+			}
+
+			repoA := config.RepoEntry{
+				Name:       "team/repo-a",
+				GitHubRepo: "team/repo-a",
+				Aliases:    []string{"org/b", "legacy-a"},
+				Path:       makeRepo("repo-a"),
+				DataDir:    filepath.Join(tmp, "data", "repo-a"),
+				Pinned:     true,
+			}
+			repoB := config.RepoEntry{
+				Name:       "team/repo-b",
+				GitHubRepo: "org/b",
+				Path:       makeRepo("repo-b"),
+				DataDir:    filepath.Join(tmp, "data", "repo-b"),
+				Pinned:     true,
+			}
+			repos := []config.RepoEntry{repoA, repoB}
+			if !tc.aFirst {
+				repos = []config.RepoEntry{repoB, repoA}
+			}
+
+			regPath := filepath.Join(tmp, "repos.toml")
+			reg := config.RegistryConfig{
+				DefaultRepo:    "team/repo-a",
+				ControlDBDir:   filepath.Join(tmp, "control-db"),
+				AllowRepoAdmin: true,
+				RepoIdleTTL:    "14d",
+				Defaults:       config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+				Repos:          repos,
+			}
+			if err := config.SaveRegistry(regPath, reg); err != nil {
+				t.Fatal(err)
+			}
+			resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.clearRepoBAliases {
+				// Simulate a mounted repo whose GitHubRepo ("org/b") is not
+				// duplicated into its explicit Aliases list so tier-2 alias
+				// precedence on team/repo-a beats tier-3 github_repo on team/repo-b.
+				for i := range resolved {
+					if resolved[i].Name == "team/repo-b" {
+						resolved[i].Aliases = nil
+					}
+				}
+			}
+			md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = md.Close() }()
+
+			h := New(md)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/overview?fresh=1", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/overview status=%d body=%s", rec.Code, rec.Body.String())
+			}
+
+			var parsed overviewResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+				t.Fatalf("decode overviewResponse: %v", err)
+			}
+			byName := make(map[string]overviewRepoItem, len(parsed.ReposList))
+			for _, item := range parsed.ReposList {
+				byName[item.Name] = item
+			}
+
+			gotA, ok := byName["team/repo-a"]
+			if !ok {
+				t.Fatalf("missing team/repo-a in repos_list: %#v", byName)
+			}
+			gotB, ok := byName["team/repo-b"]
+			if !ok {
+				t.Fatalf("missing team/repo-b in repos_list: %#v", byName)
+			}
+			if gotB.GitHubRepo != "org/b" {
+				t.Fatalf("team/repo-b github_repo=%q, want org/b", gotB.GitHubRepo)
+			}
+			hasAlias := func(list []string, target string) bool {
+				for _, a := range list {
+					if strings.EqualFold(a, target) {
+						return true
+					}
+				}
+				return false
+			}
+			if !hasAlias(gotA.Aliases, "legacy-a") || !hasAlias(gotA.LookupKeys, "legacy-a") {
+				t.Fatalf("expected team/repo-a to retain non-colliding alias legacy-a in aliases=%q lookup_keys=%q", gotA.Aliases, gotA.LookupKeys)
+			}
+			if !hasAlias(gotA.LookupKeys, "team/repo-a") {
+				t.Fatalf("expected team/repo-a lookup_keys to include primary name, got %q", gotA.LookupKeys)
+			}
+			if !hasAlias(gotB.LookupKeys, "team/repo-b") {
+				t.Fatalf("expected team/repo-b lookup_keys to include primary name, got %q", gotB.LookupKeys)
+			}
+			if hasAlias(gotB.Aliases, "org/b") || hasAlias(gotB.LookupKeys, "org/b") {
+				t.Fatalf("team/repo-b must NOT export org/b in aliases=%q or lookup_keys=%q", gotB.Aliases, gotB.LookupKeys)
+			}
+			if tc.clearRepoBAliases {
+				// Daemon routes explicit alias "org/b" to team/repo-a (tier 2 before tier 3 github_repo),
+				// so overview aliases and lookup_keys must match daemon ownership in BOTH row orders.
+				if canon := md.CanonicalRepoName("org/b"); canon != "team/repo-a" {
+					t.Fatalf("daemon CanonicalRepoName(org/b) = %q, want team/repo-a", canon)
+				}
+				if !hasAlias(gotA.Aliases, "org/b") || !hasAlias(gotA.LookupKeys, "org/b") {
+					t.Fatalf("expected team/repo-a to export daemon-owned alias org/b in aliases=%q lookup_keys=%q", gotA.Aliases, gotA.LookupKeys)
+				}
+			} else {
+				// ResolveRepoConfigs adds repoB's github_repo ("org/b") to repoB's alias list,
+				// making "org/b" ambiguous across both repos; neither may export it in aliases or lookup_keys.
+				if canon := md.CanonicalRepoName("org/b"); canon != "org/b" {
+					t.Fatalf("daemon CanonicalRepoName(org/b) = %q, want org/b (ambiguous)", canon)
+				}
+				if hasAlias(gotA.Aliases, "org/b") || hasAlias(gotA.LookupKeys, "org/b") {
+					t.Fatalf("ambiguous org/b must NOT be exported in team/repo-a aliases=%q lookup_keys=%q", gotA.Aliases, gotA.LookupKeys)
+				}
+			}
+		})
+	}
+}
+
+func TestDashboardOverviewAndMessagesIntermediateAliasSuffix(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "widget")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc Main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		SocketPath:      filepath.Join(tmp, "multi.sock"),
+		ControlDBDir:    filepath.Join(tmp, "control-db"),
+		DisableTracesDB: true,
+		Defaults: config.RepoSettings{
+			DisableGitHub: &noGH,
+			DisableWatch:  &noWatch,
+		},
+		Repos: []config.RepoEntry{{
+			Name:    "tree-db/widget",
+			Aliases: []string{"legacy/team/widget"},
+			Path:    repoDir,
+			DataDir: filepath.Join(tmp, "data", "widget"),
+			Pinned:  true,
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{
+		DisableTracesDB: true,
+		Logf:            func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
+
+	// Seed a legacy message stored directly under the intermediate suffix "team/widget"
+	// (simulating pre-canonicalization storage by writing through a raw coord insert or uncanonicalized repo).
+	cs := md.ControlStore().Coord()
+	if cs == nil {
+		t.Fatal("expected Coord service")
+	}
+	// Bypass canonicalizer briefly so the stored record keeps the legacy intermediate spelling "team/widget".
+	cs.SetRepoCanonicalizer(nil)
+	sent, err := cs.SendMessage(context.Background(), coord.SendMessageInput{
+		FromAgentID: "alice",
+		ToAgentID:   "bob",
+		Repo:        "team/widget",
+		Subject:     "Legacy intermediate suffix msg",
+		Body:        "stored under team/widget",
+	})
+	cs.SetRepoCanonicalizer(md.CanonicalRepoName)
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	if sent.Repo != "team/widget" {
+		t.Fatalf("seeded repo = %q, want team/widget", sent.Repo)
+	}
+
+	h := New(md)
+
+	// 1. /api/overview lookup_keys must include the intermediate suffix "team/widget".
+	recOv := httptest.NewRecorder()
+	h.ServeHTTP(recOv, httptest.NewRequest(http.MethodGet, "/api/overview", nil))
+	if recOv.Code != http.StatusOK {
+		t.Fatalf("/api/overview status=%d body=%s", recOv.Code, recOv.Body.String())
+	}
+	var ov overviewResponse
+	if err := json.Unmarshal(recOv.Body.Bytes(), &ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if len(ov.ReposList) != 1 {
+		t.Fatalf("repos_list len=%d, want 1", len(ov.ReposList))
+	}
+	hasKey := func(list []string, want string) bool {
+		for _, v := range list {
+			if strings.EqualFold(v, want) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{"tree-db/widget", "legacy/team/widget", "team/widget", "widget"} {
+		if !hasKey(ov.ReposList[0].LookupKeys, want) {
+			t.Fatalf("overview lookup_keys = %q, missing %q", ov.ReposList[0].LookupKeys, want)
+		}
+	}
+
+	// 2. Indexed /api/messages?repo=tree-db/widget must match the legacy "team/widget" record.
+	recMsg := httptest.NewRecorder()
+	h.ServeHTTP(recMsg, httptest.NewRequest(http.MethodGet, "/api/messages?repo=tree-db/widget&limit=10&include_total=true", nil))
+	if recMsg.Code != http.StatusOK {
+		t.Fatalf("/api/messages status=%d body=%s", recMsg.Code, recMsg.Body.String())
+	}
+	var msgResp struct {
+		Total    int                   `json:"total"`
+		Messages []coord.MessageRecord `json:"messages"`
+	}
+	if err := json.Unmarshal(recMsg.Body.Bytes(), &msgResp); err != nil {
+		t.Fatalf("decode messages: %v", err)
+	}
+	if msgResp.Total != 1 || len(msgResp.Messages) != 1 || msgResp.Messages[0].ID != sent.ID {
+		t.Fatalf("/api/messages?repo=tree-db/widget = %+v, want [%s]", msgResp, sent.ID)
+	}
+}

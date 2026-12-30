@@ -2938,23 +2938,38 @@ func (h *Handler) handleReleaseLease(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func parseTruthyQueryParam(raw string) bool {
+	v := strings.TrimSpace(raw)
+	return strings.EqualFold(v, "true") || v == "1"
+}
+
 func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	coordSvc := h.coordService()
 	if coordSvc == nil {
-		writeJSON(w, http.StatusOK, map[string]any{
+		includeTotal := true
+		if raw := strings.TrimSpace(r.URL.Query().Get("include_total")); raw != "" {
+			includeTotal = parseTruthyQueryParam(raw)
+		}
+		discoverRepos := parseTruthyQueryParam(r.URL.Query().Get("discover_repos"))
+		resp := map[string]any{
 			"messages": []any{},
 			"summary":  messageSummary{},
-		})
+			"offset":   0,
+			"limit":    0,
+			"has_more": false,
+		}
+		if includeTotal {
+			resp["total"] = 0
+		}
+		if discoverRepos {
+			resp["repo_samples"] = []any{}
+			resp["repo_discovery_complete"] = true
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	now := time.Now().UTC()
 	q := r.URL.Query()
-	limit := 100
-	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 500 {
-			limit = n
-		}
-	}
 	includeExpired := strings.EqualFold(q.Get("include_expired"), "true")
 	sinceUnix := parseSinceMinutesParam(q.Get("since_minutes"), now)
 	if sinceUnix == 0 && strings.TrimSpace(q.Get("window")) != "" {
@@ -2963,7 +2978,47 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	agentID := strings.TrimSpace(q.Get("agent_id"))
+	noRepo := parseTruthyQueryParam(q.Get("no_repo"))
+	discoverRepos := parseTruthyQueryParam(q.Get("discover_repos"))
+	var beforeCreatedAt int64
+	if raw := strings.TrimSpace(q.Get("before_created_at")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "before_created_at must be a positive unix timestamp"})
+			return
+		}
+		beforeCreatedAt = v
+	}
+	beforeID := strings.TrimSpace(q.Get("before_id"))
+	if beforeID != "" && beforeCreatedAt <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "before_id requires before_created_at"})
+		return
+	}
+	excludeRoot := parseTruthyQueryParam(q.Get("exclude_root"))
+	repoParam := q.Get("repo")
+	if noRepo && strings.TrimSpace(repoParam) != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo and no_repo cannot both be specified"})
+		return
+	}
 	if agentID != "" && strings.EqualFold(q.Get("inbox"), "true") {
+		if noRepo {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no_repo is not supported with inbox=true"})
+			return
+		}
+		if discoverRepos {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "discover_repos is not supported with inbox=true"})
+			return
+		}
+		if beforeCreatedAt > 0 || excludeRoot {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "before_created_at and exclude_root are not supported with inbox=true"})
+			return
+		}
+		limit := 100
+		if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 500 {
+				limit = n
+			}
+		}
 		var unreadOnly *bool
 		if raw := strings.TrimSpace(q.Get("unread_only")); raw != "" {
 			v := strings.EqualFold(raw, "true")
@@ -2972,7 +3027,7 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		inbox, err := coordSvc.Inbox(r.Context(), coord.InboxOptions{
 			AgentID:        agentID,
 			SessionID:      strings.TrimSpace(q.Get("session_id")),
-			Repo:           h.canonicalRepoFilter(q.Get("repo")),
+			Repo:           h.canonicalRepoFilter(repoParam),
 			TaskRef:        q.Get("task_ref"),
 			ThreadID:       q.Get("thread_id"),
 			Priority:       q.Get("priority"),
@@ -2997,24 +3052,159 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msgs := coordSvc.ListMessages(r.Context(), coord.MessageListOptions{
-		AgentID:        agentID,
-		Repo:           q.Get("repo"),
-		TaskRef:        q.Get("task_ref"),
-		ThreadID:       q.Get("thread_id"),
-		Priority:       q.Get("priority"),
-		Query:          q.Get("q"),
-		SinceUnix:      sinceUnix,
-		IncludeExpired: includeExpired,
-		Limit:          limit,
-	})
+	limit := 100
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			if n > 200 {
+				n = 200
+			}
+			limit = n
+		}
+	}
+	offset := 0
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			offset = n
+		}
+	}
+	threadID := strings.TrimSpace(q.Get("thread_id"))
+	if excludeRoot && threadID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "exclude_root requires thread_id"})
+		return
+	}
+	preserveRoot := threadID != ""
+	if raw := strings.TrimSpace(q.Get("preserve_root")); raw != "" {
+		preserveRoot = parseTruthyQueryParam(raw)
+	}
+	includeTotal := false
+	strictIncludeTotal := false
+	if raw := strings.TrimSpace(q.Get("include_total")); raw != "" {
+		includeTotal = parseTruthyQueryParam(raw)
+		strictIncludeTotal = includeTotal
+	}
+	listOpts := coord.MessageListOptions{
+		AgentID:         agentID,
+		Sender:          strings.TrimSpace(q.Get("sender")),
+		Participant:     strings.TrimSpace(q.Get("participant")),
+		BroadcastOnly:   parseTruthyQueryParam(q.Get("broadcast")),
+		Repo:            repoParam,
+		RepoEmptyOnly:   noRepo,
+		TaskRef:         q.Get("task_ref"),
+		ThreadID:        threadID,
+		Priority:        q.Get("priority"),
+		Query:           q.Get("q"),
+		SinceUnix:       sinceUnix,
+		IncludeExpired:  includeExpired,
+		PreserveRoot:    preserveRoot,
+		ExcludeRoot:     excludeRoot,
+		BeforeCreatedAt: beforeCreatedAt,
+		BeforeID:        beforeID,
+		Offset:          offset,
+		Limit:           limit,
+	}
+	if discoverRepos {
+		if threadID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "thread_id is required when discover_repos=true"})
+			return
+		}
+		if strings.TrimSpace(repoParam) != "" || noRepo {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "discover_repos cannot be combined with repo or no_repo"})
+			return
+		}
+		if offset > 0 || beforeCreatedAt > 0 || excludeRoot {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "offset, exclude_root, and before_created_at are not supported with discover_repos=true"})
+			return
+		}
+	}
+	var (
+		page coord.MessageListPage
+		err  error
+	)
+	if discoverRepos {
+		page, err = coordSvc.DiscoverThreadMessages(r.Context(), listOpts)
+	} else if strictIncludeTotal {
+		page, err = coordSvc.ListMessagesPage(r.Context(), listOpts)
+	} else if includeTotal {
+		page, err = coordSvc.ListMessagesPageBestEffort(r.Context(), listOpts)
+	} else {
+		page, err = coordSvc.ListMessagesFeed(r.Context(), listOpts)
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, coord.ErrDeepOffsetBudgetExceeded), errors.Is(err, coord.ErrInvalidThreadDiscovery):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		case errors.Is(err, context.DeadlineExceeded):
+			writeJSON(w, http.StatusGatewayTimeout, map[string]string{"error": err.Error()})
+		case errors.Is(err, context.Canceled):
+			writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		return
+	}
+	msgs := page.Messages
 	if msgs == nil {
 		msgs = []coord.MessageRecord{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"messages": msgs,
 		"summary":  summarizeMessages(msgs),
-	})
+		"offset":   page.Offset,
+		"limit":    page.Limit,
+		"has_more": page.HasMore,
+	}
+	if discoverRepos {
+		samples := page.RepoSamples
+		if samples == nil {
+			samples = []coord.MessageRecord{}
+		}
+		complete := page.RepoDiscoveryComplete != nil && *page.RepoDiscoveryComplete
+		resp["repo_samples"] = samples
+		resp["repo_discovery_complete"] = complete
+		if includeTotal && complete {
+			resp["total"] = page.Total
+		}
+	} else {
+		if includeTotal {
+			resp["total"] = page.Total
+		}
+		if page.HasMore && len(msgs) > 0 {
+			// Emit a filter-preserving keyset continuation cursor from the oldest
+			// non-root row on this page so callers can always advance past deep
+			// offset budgets in a single pass (offset=0&before_created_at=...&before_id=...).
+			// For root-preserving thread pagination, also emit next_exclude_root=true
+			// (including on a limit=1 root-only first page without a timestamp cutoff)
+			// so continuation pages never duplicate an older root or skip newer replies.
+			emittedRoot := false
+			foundNonRoot := false
+			var (
+				cursorCreatedAt int64
+				cursorID        string
+			)
+			for i := len(msgs) - 1; i >= 0; i-- {
+				if (preserveRoot || excludeRoot) && threadID != "" && strings.EqualFold(strings.TrimSpace(msgs[i].ID), threadID) {
+					emittedRoot = true
+					continue
+				}
+				if msgs[i].CreatedAt > 0 {
+					cursorCreatedAt = msgs[i].CreatedAt
+					cursorID = msgs[i].ID
+					foundNonRoot = true
+				}
+				break
+			}
+			if foundNonRoot {
+				resp["next_before_created_at"] = cursorCreatedAt
+				resp["next_before_id"] = cursorID
+				if (preserveRoot || excludeRoot) && threadID != "" {
+					resp["next_exclude_root"] = true
+				}
+			} else if emittedRoot && preserveRoot && threadID != "" {
+				resp["next_exclude_root"] = true
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) handleSendMessage(w http.ResponseWriter, r *http.Request) {

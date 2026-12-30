@@ -10,6 +10,11 @@ export type DensityMode = 'comfortable' | 'compact';
 export type PresenceKind = 'live_push' | 'watch' | 'offline';
 export type SenderKind = 'human' | 'agent';
 
+export type ChannelSelection =
+  | { kind: 'all' }
+  | { kind: 'broadcasts' }
+  | { kind: 'repo'; repo: string };
+
 export interface BoardMessage {
   id: string;
   from_agent_id?: string;
@@ -57,6 +62,7 @@ export interface BoardThread {
   all: BoardMessage[];
   replyCount: number;
   lastAt: number;
+  repo: string;
   channel: string;
   participants: string[];
   isBroadcast: boolean;
@@ -66,6 +72,8 @@ export interface BoardThread {
 export interface PinnedThreadMeta {
   id: string;
   subject: string;
+  repo?: string;
+  repoConfirmed?: boolean;
   channel: string;
   replyCount: number;
   lastAt: number;
@@ -110,8 +118,19 @@ export function isBroadcastMessage(msg: Partial<BoardMessage>): boolean {
   return Boolean(msg.broadcast || msg.to_agent_id === '*');
 }
 
-export function channelOfMessage(msg: Partial<BoardMessage>): string {
-  const repo = String(msg.repo || '').trim();
+export function displayRepoForChannel(raw: string, resolveRepo: (raw: string) => string): string {
+  const clean = String(raw || '').trim();
+  if (!clean) return '';
+  const resolved = String(resolveRepo(clean) || '').trim();
+  if (resolved && resolved.toLowerCase() !== clean.toLowerCase()) return resolved;
+  return clean;
+}
+
+export function channelOfMessage(
+  msg: Partial<BoardMessage>,
+  resolveRepo: (raw: string) => string = (r) => r,
+): string {
+  const repo = displayRepoForChannel(String(msg.repo || ''), resolveRepo);
   if (repo) return repo;
   return isBroadcastMessage(msg) ? '#broadcasts' : '#all';
 }
@@ -166,34 +185,163 @@ export function buildBetaMessagesPath(
   const st = ctx?.state || {};
   const params = new URLSearchParams();
   params.set('limit', BETA_FETCH_LIMIT);
+  params.set('include_total', 'false');
   if (st.repo) params.set('repo', st.repo);
   if (st.window && st.window !== 'all') params.set('window', st.window);
   if (filters.includeExpired) params.set('include_expired', 'true');
   return '/api/messages?' + params.toString();
 }
 
-export function buildChannels(messages: BoardMessage[], scopeRepo = ''): BoardChannel[] {
+export function repoChannelId(repoKey: string): string {
+  const clean = String(repoKey || '').trim();
+  if (!clean) return '#all';
+  // Bijectively separate repository channels from synthetic '#all'/'#broadcasts' channels
+  // (and any literal 'repo:'-prefixed repo names) while preserving clean IDs for normal repos.
+  return isSpecialChannel(clean) || clean.startsWith('repo:') ? `repo:${clean}` : clean;
+}
+
+export function parseChannelSelection(channel: string | undefined): ChannelSelection {
+  const clean = String(channel || '').trim();
+  if (!clean || clean === '#all') return { kind: 'all' };
+  if (clean === '#broadcasts') return { kind: 'broadcasts' };
+  if (clean.startsWith('repo:')) {
+    const repo = clean.slice('repo:'.length);
+    return repo ? { kind: 'repo', repo } : { kind: 'all' };
+  }
+  return { kind: 'repo', repo: clean };
+}
+
+export function mountedRepoKeys(overview: any): Set<string> {
+  const keys = new Set<string>();
+  const reposList = overview?.repos_list;
+  if (!Array.isArray(reposList)) return keys;
+  for (const r of reposList) {
+    if (!r || typeof r !== 'object') continue;
+    const add = (raw: unknown) => {
+      const k = String(raw || '').trim().toLowerCase();
+      if (k) keys.add(k);
+    };
+    add(r.name);
+    add(r.github_repo);
+    if (Array.isArray(r.lookup_keys)) {
+      for (const k of r.lookup_keys) add(k);
+    }
+    if (Array.isArray(r.aliases)) {
+      for (const a of r.aliases) add(a);
+    }
+  }
+  return keys;
+}
+
+// Returns strictly the canonical repository identities (name || github_repo, matching
+// buildRepoResolver) mounted in overview, excluding aliases/lookup_keys so an alias
+// claimed by another repository is never mistaken for the original canonical owner
+// still being mounted.
+export function canonicalRepoNames(overview: any): Set<string> {
+  const names = new Set<string>();
+  const reposList = overview?.repos_list;
+  if (!Array.isArray(reposList)) return names;
+  for (const r of reposList) {
+    if (!r || typeof r !== 'object') continue;
+    const canonical = String(r.name || r.github_repo || '').trim().toLowerCase();
+    if (canonical) names.add(canonical);
+  }
+  return names;
+}
+
+// Returns a deterministic signature of all alias/lookup keys belonging to the given
+// repository in overview (using buildRepoResolver's canonical name || github_repo
+// identity) so scoped history fetches rerun when a repository's alias membership
+// changes without changing its canonical name.
+export function repoAliasSignatureFor(overview: any, repo: string): string {
+  const clean = String(repo || '').trim();
+  if (!clean) return '';
+  const reposList = overview?.repos_list;
+  if (!Array.isArray(reposList)) return '';
+  const resolver = buildRepoResolver(overview);
+  const target = String(resolver(clean) || clean).trim().toLowerCase();
+  if (!target) return '';
+  const members = new Set<string>();
+  for (const r of reposList) {
+    if (!r || typeof r !== 'object') continue;
+    const name = String(r.name || '').trim().toLowerCase();
+    const gh = String(r.github_repo || '').trim().toLowerCase();
+    const canonical = name || gh;
+    if (canonical !== target) continue;
+    if (Array.isArray(r.lookup_keys)) {
+      // Authoritative daemon lookup ownership: do not add github_repo or legacy
+      // aliases independently when lookup_keys is present so ownership moves of a
+      // github_repo or alias key into/out of lookup_keys invalidate scoped caches.
+      if (name) members.add(name);
+      for (const k of r.lookup_keys) {
+        const s = String(k || '').trim().toLowerCase();
+        if (s) members.add(s);
+      }
+    } else {
+      if (canonical) members.add(canonical);
+      if (name) members.add(name);
+      if (gh && resolver(gh) === target) members.add(gh);
+      if (Array.isArray(r.aliases)) {
+        for (const a of r.aliases) {
+          const k = String(a || '').trim().toLowerCase();
+          if (k && resolver(k) === target) members.add(k);
+        }
+      }
+    }
+  }
+  return JSON.stringify([...members].sort());
+}
+
+export function buildChannels(
+  messages: BoardMessage[],
+  scopeRepo = '',
+  resolveRepo: (raw: string) => string = (r) => r,
+): BoardChannel[] {
   let broadcastCount = 0;
-  const repoCounts = new Map<string, number>();
+  const repoBuckets = new Map<string, { id: string; label: string; count: number }>();
+
+  const addRepo = (raw: string, delta: number) => {
+    const clean = String(raw || '').trim();
+    if (!clean) return;
+    const key = threadKeyOf(resolveRepo(clean));
+    if (!key) return;
+    const display = displayRepoForChannel(clean, resolveRepo);
+    const existing = repoBuckets.get(key);
+    if (existing) {
+      existing.count += delta;
+      // Prefer canonical display label (preserving mixed casing over all-lowercase).
+      const existingMatchesKey = existing.label.toLowerCase() === key;
+      const displayMatchesKey = display.toLowerCase() === key;
+      if (!existingMatchesKey && displayMatchesKey) {
+        existing.label = display;
+      } else if (existingMatchesKey && displayMatchesKey && existing.label === key && display !== key) {
+        existing.label = display;
+      }
+    } else {
+      repoBuckets.set(key, { id: repoChannelId(key), label: display, count: delta });
+    }
+  };
 
   for (const m of messages) {
     if (isBroadcastMessage(m)) broadcastCount += 1;
-    const repo = String(m.repo || '').trim();
-    if (repo) repoCounts.set(repo, (repoCounts.get(repo) || 0) + 1);
+    addRepo(String(m.repo || ''), 1);
   }
 
   const cleanScope = scopeRepo.trim();
-  if (cleanScope && !repoCounts.has(cleanScope)) {
-    repoCounts.set(cleanScope, 0);
+  if (cleanScope) {
+    const scopeKey = threadKeyOf(resolveRepo(cleanScope));
+    if (scopeKey && !repoBuckets.has(scopeKey)) {
+      addRepo(cleanScope, 0);
+    }
   }
 
-  const repoChannels: BoardChannel[] = [...repoCounts.entries()]
-    .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
-    .map(([repo, count]) => ({
-      id: repo,
-      label: repo,
+  const repoChannels: BoardChannel[] = [...repoBuckets.values()]
+    .sort((a, b) => (b.count - a.count) || a.id.localeCompare(b.id))
+    .map(({ id, label, count }) => ({
+      id,
+      label,
       kind: 'repo',
-      repo,
+      repo: label,
       count,
     }));
 
@@ -204,29 +352,120 @@ export function buildChannels(messages: BoardMessage[], scopeRepo = ''): BoardCh
   ];
 }
 
+const AMBIGUOUS = Symbol('ambiguous');
+
+export function overviewReposSignature(overview: any): string {
+  const reposList = overview?.repos_list;
+  if (!Array.isArray(reposList)) return '';
+  const rows = reposList
+    .filter((r: any) => r && typeof r === 'object')
+    .map((r: any) => {
+      const name = String(r.name || '').trim().toLowerCase();
+      const gh = String(r.github_repo || '').trim().toLowerCase();
+      const aliases = Array.isArray(r.aliases)
+        ? r.aliases.map((a: unknown) => String(a || '').trim().toLowerCase()).filter(Boolean).sort()
+        : [];
+      const hasKeys = Array.isArray(r.lookup_keys);
+      const keys = hasKeys
+        ? r.lookup_keys.map((k: unknown) => String(k || '').trim().toLowerCase()).filter(Boolean).sort()
+        : [];
+      return JSON.stringify([name, gh, aliases, hasKeys, keys]);
+    })
+    .sort();
+  return JSON.stringify(rows);
+}
+
 export function buildRepoResolver(overview: any): (raw: string) => string {
-  const aliases = new Map<string, string>();
+  const resolved = new Map<string, string>();
   const reposList = overview?.repos_list;
   if (Array.isArray(reposList)) {
+    const rows: Array<{
+      canonical: string;
+      name: string;
+      gh: string;
+      hasLookupKeys: boolean;
+      lookupKeys: string[];
+      aliasKeys: string[];
+    }> = [];
     for (const r of reposList) {
       if (!r || typeof r !== 'object') continue;
-      const canonical = String(r.github_repo || r.name || '').trim().toLowerCase();
-      if (!canonical) continue;
-      aliases.set(canonical, canonical);
       const name = String(r.name || '').trim().toLowerCase();
-      if (name) aliases.set(name, canonical);
+      const gh = String(r.github_repo || '').trim().toLowerCase();
+      const canonical = name || gh;
+      if (!canonical) continue;
+      const hasLookupKeys = Array.isArray(r.lookup_keys);
+      const lookupKeys: string[] = [];
+      if (hasLookupKeys) {
+        for (const key of r.lookup_keys) {
+          const k = String(key || '').trim().toLowerCase();
+          if (k) lookupKeys.push(k);
+        }
+      }
+      const aliasKeys: string[] = [];
       if (Array.isArray(r.aliases)) {
         for (const a of r.aliases) {
           const k = String(a || '').trim().toLowerCase();
-          if (k) aliases.set(k, canonical);
+          if (k) aliasKeys.push(k);
         }
+      }
+      rows.push({ canonical, name, gh, hasLookupKeys, lookupKeys, aliasKeys });
+    }
+
+    // Pass 1: mounted primary names take top precedence (matching daemon tier 1).
+    for (const row of rows) {
+      if (row.name) resolved.set(row.name, row.canonical);
+    }
+
+    // Pass 2: daemon-authoritative lookup_keys (matching MultiDaemon.RepoAliasesFor).
+    const lookupOwners = new Map<string, string | typeof AMBIGUOUS>();
+    for (const row of rows) {
+      if (!row.hasLookupKeys) continue;
+      for (const k of row.lookupKeys) {
+        if (resolved.has(k)) continue;
+        const prev = lookupOwners.get(k);
+        if (prev === undefined) lookupOwners.set(k, row.canonical);
+        else if (prev !== row.canonical) lookupOwners.set(k, AMBIGUOUS);
+      }
+    }
+    for (const [k, owner] of lookupOwners.entries()) {
+      if (owner !== AMBIGUOUS) resolved.set(k, owner);
+    }
+
+    // Pass 3: legacy/mock fixtures omitting r.lookup_keys fall back to unambiguous
+    // r.aliases, then unambiguous unclaimed r.github_repo.
+    const aliasOwners = new Map<string, string | typeof AMBIGUOUS>();
+    for (const row of rows) {
+      if (row.hasLookupKeys) continue;
+      for (const k of row.aliasKeys) {
+        if (resolved.has(k)) continue;
+        const prev = aliasOwners.get(k);
+        if (prev === undefined) aliasOwners.set(k, row.canonical);
+        else if (prev !== row.canonical) aliasOwners.set(k, AMBIGUOUS);
+      }
+    }
+    for (const [k, owner] of aliasOwners.entries()) {
+      if (owner !== AMBIGUOUS) resolved.set(k, owner);
+    }
+
+    const ghOwners = new Map<string, string | typeof AMBIGUOUS>();
+    for (const row of rows) {
+      if (!row.gh) continue;
+      const prev = ghOwners.get(row.gh);
+      if (prev === undefined) ghOwners.set(row.gh, row.canonical);
+      else if (prev !== row.canonical) ghOwners.set(row.gh, AMBIGUOUS);
+    }
+    for (const row of rows) {
+      if (row.hasLookupKeys || !row.gh) continue;
+      if (resolved.has(row.gh)) continue;
+      if (ghOwners.get(row.gh) === row.canonical) {
+        resolved.set(row.gh, row.canonical);
       }
     }
   }
   return (raw: string) => {
     const k = String(raw || '').trim().toLowerCase();
     if (!k) return '';
-    return aliases.get(k) || k;
+    return resolved.get(k) || k;
   };
 }
 
@@ -282,6 +521,7 @@ export function groupThreads(messages: BoardMessage[], resolveRepo: (raw: string
       if (isBroadcastMessage(m)) isBroadcast = true;
     }
 
+    const resolvedRepo = displayRepoForChannel(String(root.repo || ''), resolveRepo);
     threads.push({
       id,
       root,
@@ -289,7 +529,8 @@ export function groupThreads(messages: BoardMessage[], resolveRepo: (raw: string
       all: sorted,
       replyCount: replies.length,
       lastAt,
-      channel: channelOfMessage(root),
+      repo: resolvedRepo,
+      channel: resolvedRepo || (isBroadcastMessage(root) ? '#broadcasts' : '#all'),
       participants: [...participantsSet],
       isBroadcast,
       hasUrgent,
@@ -299,8 +540,13 @@ export function groupThreads(messages: BoardMessage[], resolveRepo: (raw: string
   return threads.sort((a, b) => (b.lastAt - a.lastAt) || b.id.localeCompare(a.id));
 }
 
-export function filterThreads(threads: BoardThread[], opts: ThreadFilterOpts): BoardThread[] {
-  const channel = (opts.channel || '#all').trim();
+export function filterThreads(
+  threads: BoardThread[],
+  opts: ThreadFilterOpts,
+  resolveRepo: (raw: string) => string = (r) => r,
+): BoardThread[] {
+  const sel = parseChannelSelection(opts.channel);
+  const channelRepoKey = sel.kind === 'repo' ? threadKeyOf(resolveRepo(sel.repo)) : '';
   const dm = opts.dmAgent.trim().toLowerCase();
   const sender = opts.sender.trim().toLowerCase();
   const prio = (opts.priority || 'all').trim().toLowerCase();
@@ -314,10 +560,13 @@ export function filterThreads(threads: BoardThread[], opts: ThreadFilterOpts): B
         return from === dm || to === dm;
       });
       if (!involved) return false;
-    } else if (channel === '#broadcasts') {
+    } else if (sel.kind === 'broadcasts') {
       if (!t.isBroadcast) return false;
-    } else if (channel && channel !== '#all') {
-      const hasRepo = t.all.some((m) => String(m.repo || '').trim() === channel);
+    } else if (sel.kind === 'repo') {
+      const hasRepo = t.all.some((m) => {
+        const rawRepo = String(m.repo || '').trim();
+        return rawRepo !== '' && threadKeyOf(resolveRepo(rawRepo)) === channelRepoKey;
+      });
       if (!hasRepo) return false;
     }
 
@@ -347,16 +596,69 @@ export function pinnedMetaOf(thread: BoardThread): PinnedThreadMeta {
   return {
     id: thread.id,
     subject,
+    repo: thread.repo,
     channel: thread.channel,
     replyCount: thread.replyCount,
     lastAt: thread.lastAt,
   };
 }
 
-export function savedThreadKey(id: string, repoOrChannel = ''): string {
+export function isSpecialChannel(channel: string | undefined): boolean {
+  const clean = String(channel || '').trim();
+  return clean === '#all' || clean === '#broadcasts';
+}
+
+export function repoOfPin(
+  meta: Pick<PinnedThreadMeta, 'repo' | 'channel'>,
+  resolveRepo: (raw: string) => string = (r) => r,
+): string {
+  // Explicit repo (including empty string '') keeps repository identity strictly
+  // separate from synthetic channels even if a repo or alias is named '#all' / '#broadcasts'.
+  if (typeof meta.repo === 'string') {
+    const cleanRepo = meta.repo.trim();
+    if (!cleanRepo) return '';
+    return displayRepoForChannel(cleanRepo, resolveRepo);
+  }
+  // Legacy pin without explicit repo: resolve known aliases BEFORE interpreting
+  // reserved synthetic channel names.
+  const cleanChan = String(meta.channel || '').trim();
+  if (!cleanChan) return '';
+  const resolved = String(resolveRepo(cleanChan) || '').trim();
+  if (resolved && resolved.toLowerCase() !== cleanChan.toLowerCase()) {
+    return resolved;
+  }
+  return isSpecialChannel(cleanChan) ? '' : cleanChan;
+}
+
+export function repoThreadKey(
+  id: string,
+  repo = '',
+  resolveRepo: (raw: string) => string = (r) => r,
+): string {
+  const clean = String(repo || '').trim();
+  const repoKey = clean ? threadKeyOf(resolveRepo(clean)) : '';
+  return `${repoKey}\0${threadKeyOf(id)}`;
+}
+
+export function savedThreadKey(
+  id: string,
+  repoOrChannel = '',
+  resolveRepo: (raw: string) => string = (r) => r,
+): string {
   const clean = String(repoOrChannel || '').trim();
-  const repo = clean && !clean.startsWith('#') ? threadKeyOf(clean) : '';
+  if (!clean) return `\0${threadKeyOf(id)}`;
+  const resolved = threadKeyOf(resolveRepo(clean));
+  const repo = resolved !== clean.toLowerCase()
+    ? resolved
+    : (isSpecialChannel(clean) ? '' : resolved);
   return `${repo}\0${threadKeyOf(id)}`;
+}
+
+export function pinCanonicalKey(
+  meta: Pick<PinnedThreadMeta, 'id' | 'repo' | 'channel'>,
+  resolveRepo: (raw: string) => string = (r) => r,
+): string {
+  return repoThreadKey(meta.id, repoOfPin(meta, resolveRepo), resolveRepo);
 }
 
 export function sortPinnedThreads(
@@ -396,7 +698,23 @@ export function sortPinnedThreads(
 export function draftKeyFor(channel: string, dmAgent: string, scopeRepo = ''): string {
   const scope = scopeRepo.trim();
   const base = dmAgent.trim() ? `dm:${dmAgent.trim()}` : `chan:${channel || '#all'}`;
-  return scope ? `${base}@${scope}` : base;
+  return scope ? `${base}\0${scope}` : base;
+}
+
+export function parseChannelDraftKey(key: string): { rawChan: string; rawScope: string } | null {
+  let inner = key;
+  if (inner.startsWith('collision:')) {
+    const colSep = inner.indexOf('\0');
+    if (colSep <= 'collision:'.length) return null;
+    inner = inner.slice(colSep + 1);
+  }
+  if (!inner.startsWith('chan:')) return null;
+  const rest = inner.slice('chan:'.length);
+  const scopeSep = rest.indexOf('\0');
+  if (scopeSep >= 0) {
+    return { rawChan: rest.slice(0, scopeSep), rawScope: rest.slice(scopeSep + 1) };
+  }
+  return { rawChan: rest, rawScope: '' };
 }
 
 export function composerTargetFor(
@@ -406,8 +724,15 @@ export function composerTargetFor(
 ): { to: string; repo: string; label: string } {
   const dm = dmAgent.trim();
   if (dm) return { to: dm, repo: scopeRepo.trim(), label: `@${dm}` };
-  if (channel === '#broadcasts') return { to: '*', repo: scopeRepo.trim(), label: '#broadcasts' };
-  if (channel && channel !== '#all') return { to: '*', repo: channel, label: `#${channel}` };
+  const sel = parseChannelSelection(channel);
+  if (sel.kind === 'broadcasts') return { to: '*', repo: scopeRepo.trim(), label: '#broadcasts' };
+  if (sel.kind === 'repo') {
+    return {
+      to: '*',
+      repo: sel.repo,
+      label: sel.repo.startsWith('#') ? sel.repo : `#${sel.repo}`,
+    };
+  }
   return { to: '*', repo: scopeRepo.trim(), label: '#all' };
 }
 
@@ -491,6 +816,20 @@ export function savePinnedEntries(ids: string[], meta: Record<string, PinnedThre
 
 export function loadPinnedMap(): Map<string, PinnedThreadMeta> {
   const map = new Map<string, PinnedThreadMeta>();
+  const put = (key: string, next: PinnedThreadMeta) => {
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, next);
+      return;
+    }
+    map.set(key, {
+      ...prev,
+      ...next,
+      replyCount: Math.max(prev.replyCount, next.replyCount),
+      lastAt: Math.max(prev.lastAt, next.lastAt),
+      subject: prev.subject || next.subject,
+    });
+  };
   try {
     const raw = localStorage.getItem(PINNED_STORAGE_KEY);
     if (!raw) return map;
@@ -500,23 +839,32 @@ export function loadPinnedMap(): Map<string, PinnedThreadMeta> {
       if (typeof entry === 'string') {
         const id = entry.trim();
         if (!id) continue;
-        const key = savedThreadKey(id, '');
-        if (!map.has(key)) map.set(key, { id, subject: id, channel: '#all', replyCount: 0, lastAt: 0 });
+        // Preserve string-only legacy entries distinctly until live feed / overview resolution runs.
+        const key = `legacy_id:\0${threadKeyOf(id)}`;
+        put(key, { id, subject: id, channel: '#all', replyCount: 0, lastAt: 0 });
       } else if (entry && typeof entry === 'object' && typeof (entry as PinnedThreadMeta).id === 'string') {
         const m = entry as PinnedThreadMeta;
         const id = m.id.trim();
         if (!id) continue;
         const channel = String(m.channel || '#all');
-        const key = savedThreadKey(id, channel);
-        if (!map.has(key)) {
-          map.set(key, {
-            id,
-            subject: String(m.subject || id),
-            channel,
-            replyCount: Number.isFinite(Number(m.replyCount)) ? Number(m.replyCount) : 0,
-            lastAt: Number.isFinite(Number(m.lastAt)) ? Number(m.lastAt) : 0,
-          });
-        }
+        const hasExplicitRepo = typeof m.repo === 'string';
+        const repo = hasExplicitRepo ? m.repo!.trim() : undefined;
+        // Keep explicit repo pins and legacy channel-only pins (including '#all' vs '#broadcasts')
+        // distinct at the storage boundary so ambiguous entries are not discarded before overview
+        // aliases are loaded and resolved.
+        const key = hasExplicitRepo
+          ? `repo:${threadKeyOf(repo)}\0${threadKeyOf(id)}`
+          : `legacy_chan:${threadKeyOf(channel)}\0${threadKeyOf(id)}`;
+        const meta: PinnedThreadMeta = {
+          id,
+          subject: String(m.subject || id),
+          channel,
+          replyCount: Number.isFinite(Number(m.replyCount)) ? Number(m.replyCount) : 0,
+          lastAt: Number.isFinite(Number(m.lastAt)) ? Number(m.lastAt) : 0,
+        };
+        if (hasExplicitRepo) meta.repo = repo;
+        if (m.repoConfirmed === true) meta.repoConfirmed = true;
+        put(key, meta);
       }
     }
   } catch {
@@ -527,7 +875,17 @@ export function loadPinnedMap(): Map<string, PinnedThreadMeta> {
 
 export function savePinnedMap(map: Map<string, PinnedThreadMeta>): void {
   try {
-    localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify([...map.values()]));
+    // Preserve unresolved legacy string-only pins as strings so saving unrelated pins
+    // does not turn them into channel objects that lose cross-repo ID-only lookup on reload.
+    const out: Array<string | PinnedThreadMeta> = [];
+    for (const [key, item] of map.entries()) {
+      if (key.startsWith('legacy_id:\0')) {
+        out.push(item.id);
+      } else {
+        out.push(item);
+      }
+    }
+    localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(out));
   } catch {
     // Ignore storage errors (private mode / quota).
   }

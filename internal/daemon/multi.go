@@ -1446,8 +1446,13 @@ func (m *MultiDaemon) RepoAliasesFor(raw string) []string {
 			return
 		}
 		addIfUnique(v)
-		if idx := strings.LastIndex(v, "/"); idx >= 0 && idx+1 < len(v) {
-			addIfUnique(v[idx+1:])
+		for rest := v; ; {
+			idx := strings.IndexByte(rest, '/')
+			if idx < 0 || idx+1 >= len(rest) {
+				break
+			}
+			rest = rest[idx+1:]
+			addIfUnique(rest)
 		}
 	}
 	addWithSuffix(mr.Name)

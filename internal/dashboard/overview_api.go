@@ -150,10 +150,53 @@ func (h *Handler) overviewCacheLen() int {
 }
 
 type overviewRepoItem struct {
-	Name       string `json:"name"`
-	GitHubRepo string `json:"github_repo,omitempty"`
-	Health     string `json:"health"`
-	LagCommits int    `json:"lag_commits"`
+	Name       string   `json:"name"`
+	GitHubRepo string   `json:"github_repo,omitempty"`
+	Aliases    []string `json:"aliases,omitempty"`
+	LookupKeys []string `json:"lookup_keys,omitempty"`
+	Health     string   `json:"health"`
+	LagCommits int      `json:"lag_commits"`
+}
+
+func overviewAliasesForRepo(raw []string, name, githubRepo string) []string {
+	nameLow := strings.ToLower(strings.TrimSpace(name))
+	ghLow := strings.ToLower(strings.TrimSpace(githubRepo))
+	seen := make(map[string]struct{}, len(raw))
+	var out []string
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		low := strings.ToLower(trimmed)
+		if low == nameLow || (ghLow != "" && low == ghLow) {
+			continue
+		}
+		if _, dup := seen[low]; dup {
+			continue
+		}
+		seen[low] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func overviewLookupKeysForRepo(raw []string) []string {
+	seen := make(map[string]struct{}, len(raw))
+	var out []string
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		low := strings.ToLower(trimmed)
+		if _, dup := seen[low]; dup {
+			continue
+		}
+		seen[low] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 type overviewAgentsSummary struct {
@@ -403,9 +446,12 @@ func (h *Handler) buildOverview(
 		var diskMiB float64
 		for _, s := range statusRep.Summaries {
 			diskMiB += s.DiskMiB
+			rawAliases := h.md.RepoAliasesFor(s.Name)
 			reposList = append(reposList, overviewRepoItem{
 				Name:       s.Name,
 				GitHubRepo: s.GitHubRepo,
+				Aliases:    overviewAliasesForRepo(rawAliases, s.Name, s.GitHubRepo),
+				LookupKeys: overviewLookupKeysForRepo(rawAliases),
 				Health:     s.Health,
 				LagCommits: s.LagCommits,
 			})
