@@ -2404,6 +2404,17 @@ func (m *Manager) CancelQueued(recID string) error {
 				return ErrQueueItemRunning
 			}
 		}
+		// If a persisted queue row carries ForceRetryFailed, durably clear it
+		// BEFORE writing the OperatorCanceledError tombstone so a crash or
+		// failed DeleteQueueItem cannot replay ForceRetryFailed and reopen the
+		// canceled review on restart. Atomic multi-collection rollback belongs
+		// upstream in tree-db/treedb (#1093).
+		if hadPersistedRow && prevItem.ForceRetryFailed {
+			prevItem.ForceRetryFailed = false
+			if _, err := m.store.UpsertQueueItem(prevItem); err != nil {
+				return err
+			}
+		}
 		// Write the cancellation tombstone in auto_reviews BEFORE deleting the
 		// queue row so a failed cancellation never strands the head without its
 		// queue item, and a subsequent queue-delete failure cannot execute the PR.
@@ -5059,13 +5070,14 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	effPinnedTop := false
 	effPinSeq := uint64(0)
 	effEnqueuedAt := enqueuedAt
-	if existedBefore && strings.TrimSpace(cand.Mode) == "" {
+	continuingExisting := existedBefore && (existingItem.IsPersistedRetry || !runningBefore)
+	if continuingExisting && strings.TrimSpace(cand.Mode) == "" {
 		if preservedMode := strings.ToLower(strings.TrimSpace(existingItem.Mode)); preservedMode != "" {
 			cand.Mode = preservedMode
 			effMode = preservedMode
 		}
 	}
-	if existedBefore && (existingItem.IsPersistedRetry || !runningBefore) {
+	if continuingExisting {
 		cand.fromPersistedQueue = true
 		if strings.TrimSpace(cand.BaseRef) == "" &&
 			(strings.TrimSpace(cand.BaseSHA) == "" || strings.EqualFold(strings.TrimSpace(cand.BaseSHA), strings.TrimSpace(existingItem.BaseSHA))) {
@@ -5092,7 +5104,6 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		}
 	}
 	if existedBefore && runningBefore {
-		cand.Force = cand.Force || existingItem.Force
 		if existingItem.PinnedTop {
 			effPinnedTop = true
 			if existingItem.PinSeq > effPinSeq {

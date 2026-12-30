@@ -842,3 +842,103 @@ func TestMultiDaemon_TriggerAutoReviewPausedRetryClosedAndModeRetention(t *testi
 		t.Fatalf("persisted QueueItem.Mode should remain unset (no explicit override): found=%v item=%+v err=%v", found, qItem, gErr)
 	}
 }
+
+type blockingInFlightPoster struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (p *blockingInFlightPoster) HasPostedReview(ctx context.Context, _ string, _ int, _ string) (bool, error) {
+	select {
+	case <-p.entered:
+	default:
+		close(p.entered)
+	}
+	select {
+	case <-p.release:
+		return false, fmt.Errorf("released")
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+func (p *blockingInFlightPoster) PostReview(context.Context, autoreview.PostRequest) (autoreview.PostResult, error) {
+	return autoreview.PostResult{}, nil
+}
+
+func TestMultiDaemon_TriggerAutoReview_OmittedOverrideDoesNotInheritInFlightExplicitMode(t *testing.T) {
+	st, err := autoreview.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"number":43,"state":"open","draft":false,"title":"In-flight mode isolation","html_url":"https://github.com/tree-db/demo/pull/43","user":{"login":"alice"},"base":{"ref":"main","sha":%q},"head":{"sha":%q}}`, baseSHA, headSHA)
+	}))
+	defer srv.Close()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	cfg := config.AutoReviewConfig{
+		Enabled:        true,
+		Mode:           config.AutoReviewModeDryRun,
+		Allowlist:      []string{"tree-db/*"},
+		MaxConcurrency: 1,
+	}
+	// Block comment-mode preflight HasPostedReview so the explicit comment request stays in flight
+	// with its durable row still on disk while a new TriggerAutoReview with omitted override arrives
+	// under dry_run default.
+	mgr, err := autoreview.NewManager(autoreview.ManagerConfig{
+		Store:           st,
+		Config:          cfg,
+		RepoDirResolver: func(context.Context, string) (string, error) { return "", fmt.Errorf("unused") },
+		Poster:          &blockingInFlightPoster{entered: entered, release: release},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	mgr.Start(ctx)
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		cancel()
+		mgr.Close()
+	}()
+
+	md := &MultiDaemon{
+		regConfig:            config.RegistryConfig{AutoReview: &cfg},
+		autoReviewStore:      st,
+		autoReviewMgr:        mgr,
+		autoReviewAPIBase:    srv.URL,
+		autoReviewHTTPClient: srv.Client(),
+	}
+
+	// 1. Trigger an explicit comment review and wait until worker has it in flight.
+	rec1, st1, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 43, config.AutoReviewModeComment, false)
+	if err != nil || st1 != http.StatusAccepted || rec1.Mode != config.AutoReviewModeComment {
+		t.Fatalf("TriggerAutoReview(explicit comment) = (status=%d rec=%+v err=%v)", st1, rec1, err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for explicit comment review to enter worker")
+	}
+
+	// 2. Trigger a new request with omitted mode override while the explicit comment request is in flight.
+	rec2, st2, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 43, "", false)
+	if err != nil || st2 != http.StatusAccepted || rec2.Mode != config.AutoReviewModeDryRun {
+		t.Fatalf("TriggerAutoReview(omitted override) = (status=%d rec=%+v err=%v), want 202 dry_run", st2, rec2, err)
+	}
+	recID := autoreview.ReviewRecordID("tree-db/demo", 43, headSHA)
+	if qItem, found, gErr := st.GetQueueItem(recID); gErr != nil || !found || qItem.Mode != "" {
+		t.Fatalf("new queued request inherited in-flight explicit comment mode: found=%v mode=%q err=%v", found, qItem.Mode, gErr)
+	}
+}

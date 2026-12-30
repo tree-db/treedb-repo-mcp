@@ -9542,8 +9542,8 @@ func TestManager_QueuePreservesExistingMetadataAndCleansStaleRows(t *testing.T) 
 	}
 	stored2, found, err := st.GetQueueItem(id2)
 	mgr.releaseWorkerPermit(p2, false, false)
-	if err != nil || !found || !stored2.Force || stored2.ForceRetryFailed || !stored2.PinnedTop || stored2.PinSeq != 7 || !stored2.PriorityOverride || stored2.Priority != ReviewPriorityHigh {
-		t.Fatalf("weaker concurrent submit unexpected running worker row (KWC4F: ForceRetryFailed must not leak): found=%v item=%+v err=%v", found, stored2, err)
+	if err != nil || !found || stored2.Force || stored2.ForceRetryFailed || !stored2.PinnedTop || stored2.PinSeq != 7 || !stored2.PriorityOverride || stored2.Priority != ReviewPriorityHigh {
+		t.Fatalf("weaker concurrent submit unexpected running worker row (Force/ForceRetryFailed must not leak into new background submission): found=%v item=%+v err=%v", found, stored2, err)
 	}
 
 	// 3. Due retryable StatusFailed hitting retryable 502 on HasPostedReview advances ReviewRecord.RetryAfter AND deletes stale QueueItem.
@@ -15233,8 +15233,9 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		defer func() { _ = st.Close() }()
 		st.nowFn = clock.Now
 
-		// (a) PRRT_kwDOV7_xSs7Kc_8W: Existing non-retry durable row with explicit dry_run mode while
-		// permit is in-flight (runningBefore=true); background poll without Mode MUST preserve dry_run!
+		// (a) Continuing an existing queued row (!runningBefore) with explicit dry_run mode
+		// preserves dry_run; a fresh submission while another request is in flight (runningBefore)
+		// keeps its own omitted Mode instead of inheriting the in-flight request's explicit Mode.
 		c1 := fx.Cands[0]
 		c1.Repo = "tree-db/demo"
 		id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
@@ -15262,19 +15263,13 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		if err := mgr1.SetQueuePaused(true); err != nil {
 			t.Fatalf("SetQueuePaused(true): %v", err)
 		}
-		// Simulate permit popped from in-memory queue (inFlightPermits active, durable row still on disk before claim).
-		mgr1.mu.Lock()
-		p1 := mgr1.newWorkerPermitLocked(c1, id1, config.AutoReviewModeDryRun, ReviewPriorityNormal, queuedMeta{enqueueSeq: 1}, false, 1, clock.Now())
-		mgr1.mu.Unlock()
-
 		c1Poll := c1
 		c1Poll.Mode = ""
 		if res, retMode := mgr1.TrySubmitWithSource(c1Poll, config.AutoReviewModeComment, "poll"); res != SubmitQueued || retMode != config.AutoReviewModeDryRun {
-			t.Fatalf("overlapping poll = (res=%q mode=%q), want (queued, dry_run)", res, retMode)
+			t.Fatalf("continuing existing row poll = (res=%q mode=%q), want (queued, dry_run)", res, retMode)
 		}
-		mgr1.releaseWorkerPermit(p1, false, false)
 		if qAfter, found, gErr := st.GetQueueItem(id1); gErr != nil || !found || qAfter.Mode != config.AutoReviewModeDryRun {
-			t.Fatalf("reloaded QueueItem lost explicit dry_run override: found=%v item=%+v err=%v", found, qAfter, gErr)
+			t.Fatalf("continuing existing row lost explicit dry_run override: found=%v item=%+v err=%v", found, qAfter, gErr)
 		}
 		mgr1.Close()
 
@@ -16385,6 +16380,143 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 				t.Fatalf("expected terminal StatusFailed recorded and queue row deleted on permanent 404 metadata exhaustion: okRec=%v rec=%+v okQ=%v", okRec, recPerm, okQ)
 			}
 			time.Sleep(15 * time.Millisecond)
+		}
+
+		// (e) PRRT_kwDOV7_xSs7Kfh1G: CancelQueued durably clears ForceRetryFailed BEFORE writing
+		// OperatorCanceledError so a surviving queue row (e.g. DeleteQueueItem failure or crash)
+		// cannot reopen the canceled review on restart!
+		cCan := fxPerm.Cands[1]
+		cCan.Repo = "tree-db/demo"
+		cCan.Force = true
+		cCan.ForceRetryFailed = true
+		idCan := ReviewRecordID(cCan.Repo, cCan.PRNumber, cCan.HeadSHA)
+		stCan, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stCan): %v", err)
+		}
+		defer func() { _ = stCan.Close() }()
+		stCan.nowFn = clock.Now
+		if err := stCan.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused: %v", err)
+		}
+		mgrCan, err := NewManager(ManagerConfig{
+			Store: stCan,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxPerm.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(can): %v", err)
+		}
+		ctxCan, cancelCan := context.WithCancel(context.Background())
+		mgrCan.Start(ctxCan)
+		if res, _ := mgrCan.TrySubmitWithSource(cCan, config.AutoReviewModeShadow, "manual"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(cCan): %q", res)
+		}
+		// Inject flush failure on step 4 (1=clear ForceRetryFailed, 2=TryClaim, 3=MarkResult, 4=DeleteQueueItem).
+		var canStep atomic.Int32
+		origCanSync := stCan.syncDurable
+		stCan.syncDurable = func() error {
+			if canStep.Add(1) == 4 {
+				return errors.New("injected delete flush failure")
+			}
+			if origCanSync != nil {
+				return origCanSync()
+			}
+			return nil
+		}
+		if err := mgrCan.CancelQueued(idCan); err == nil {
+			t.Fatal("expected CancelQueued to fail on DeleteQueueItem flush error")
+		}
+		stCan.syncDurable = origCanSync
+		cancelCan()
+		mgrCan.Close()
+
+		// Even if the queue row survived on disk, ForceRetryFailed is durably cleared so restart MUST NOT run it!
+		if _, err := stCan.UpsertQueueItem(QueueItem{
+			ID: idCan, Repo: cCan.Repo, PRNumber: cCan.PRNumber, BaseSHA: cCan.BaseSHA, HeadSHA: cCan.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(),
+			Force: true, ForceRetryFailed: false, Source: "manual",
+		}); err != nil {
+			t.Fatalf("simulate surviving disarmed queue row: %v", err)
+		}
+		if err := stCan.SetQueuePaused(false); err != nil {
+			t.Fatalf("unpause stCan: %v", err)
+		}
+		var reopenedRan atomic.Bool
+		mgrCan2, err := NewManager(ManagerConfig{
+			Store: stCan,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxPerm.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				reopenedRan.Store(true)
+				return ReviewOutput{Summary: "should not reopen"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(can2): %v", err)
+		}
+		ctxCan2, cancelCan2 := context.WithCancel(context.Background())
+		defer cancelCan2()
+		mgrCan2.Start(ctxCan2)
+		defer mgrCan2.Close()
+
+		dlCan := time.Now().Add(5 * time.Second)
+		for {
+			if _, okQ, _ := stCan.GetQueueItem(idCan); !okQ {
+				break
+			}
+			if time.Now().After(dlCan) {
+				t.Fatal("timed out waiting for surviving disarmed queue row to drain cleanly")
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if reopenedRan.Load() {
+			t.Fatal("surviving queue row reopened canceled review after restart")
+		}
+		if recCan, okRec, _ := stCan.Get(idCan); !okRec || recCan.Status != StatusSkipped || recCan.Error != OperatorCanceledError {
+			t.Fatalf("canceled tombstone overwritten after restart: ok=%v rec=%+v", okRec, recCan)
+		}
+
+		// (f) PRRT_kwDOV7_xSs7Kfh0- + PRRT_kwDOV7_xSs7Kfh1M: New background submission while an
+		// explicit-comment manual request is in flight MUST NOT inherit Mode or Force.
+		cInFlight := fxPerm.Cands[0]
+		cInFlight.Repo = "tree-db/demo"
+		idInFlight := ReviewRecordID(cInFlight.Repo, cInFlight.PRNumber, cInFlight.HeadSHA)
+		if _, err := stCan.UpsertQueueItem(QueueItem{
+			ID: idInFlight, Repo: cInFlight.Repo, PRNumber: cInFlight.PRNumber, BaseSHA: cInFlight.BaseSHA, HeadSHA: cInFlight.HeadSHA,
+			Mode: config.AutoReviewModeComment, Force: true, Priority: ReviewPriorityNormal,
+			EnqueueSeq: 5, EnqueuedAt: clock.Now().Unix(), Source: "manual",
+		}); err != nil {
+			t.Fatalf("seed in-flight manual row: %v", err)
+		}
+		mgrCan2.mu.Lock()
+		pInFlight := mgrCan2.newWorkerPermitLocked(cInFlight, idInFlight, config.AutoReviewModeComment, ReviewPriorityNormal, queuedMeta{enqueueSeq: 5}, false, 1, clock.Now())
+		mgrCan2.mu.Unlock()
+		defer mgrCan2.releaseWorkerPermit(pInFlight, false, false)
+
+		cBg := cInFlight
+		cBg.Mode = ""
+		cBg.Force = false
+		if res, retMode := mgrCan2.TrySubmitWithSource(cBg, config.AutoReviewModeShadow, "poll"); res != SubmitQueued || retMode != config.AutoReviewModeShadow {
+			t.Fatalf("new background submit while manual in flight = (%q, %q), want (queued, shadow)", res, retMode)
+		}
+		if qBg, okBg, gErr := stCan.GetQueueItem(idInFlight); gErr != nil || !okBg || qBg.Mode != "" || qBg.Force {
+			t.Fatalf("new background submit inherited in-flight Mode/Force: ok=%v mode=%q force=%v err=%v", okBg, qBg.Mode, qBg.Force, gErr)
 		}
 	})
 }

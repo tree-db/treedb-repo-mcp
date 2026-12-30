@@ -423,6 +423,9 @@ func (s *Store) UpsertQueueItemWithOptions(item QueueItem, opts QueueUpsertOptio
 	if needFlush {
 		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
 			s.resetQueueSeqReconciled()
+			// Consumer-side compensating rollback on SyncDurable failure is
+			// intentionally omitted per AGENTS.md; atomic CollectionManager
+			// mutate/sync/rollback belongs upstream in tree-db/treedb (#1093).
 			return QueueItem{}, false, fmt.Errorf("autoreview: flush queue item %q: %w", norm.ID, fErr)
 		}
 	}
