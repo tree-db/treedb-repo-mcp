@@ -118,6 +118,80 @@ func (m *MultiDaemon) AutoReviewManager() *autoreview.Manager {
 	return m.autoReviewMgr
 }
 
+// AutoReviewQueueSnapshot returns the live auto-review queue snapshot, or an
+// empty non-nil snapshot populated with configured caps when the manager is not running.
+func (m *MultiDaemon) AutoReviewQueueSnapshot() autoreview.QueueSnapshotResult {
+	if m == nil {
+		cfg := config.AutoReviewConfig{}
+		maxConc := cfg.EffectiveMaxConcurrency()
+		if maxConc <= 0 {
+			maxConc = config.DefaultAutoReviewMaxConcurrency
+		}
+		queueCap := max(64, maxConc*16)
+		return autoreview.QueueSnapshotResult{
+			MaxConcurrency:    maxConc,
+			LowMaxConcurrency: cfg.EffectiveLowPriorityMaxConcurrency(),
+			QueueCap:          queueCap,
+			LowPendingCap:     queueCap,
+			Running:           []autoreview.RunningEntrySnapshot{},
+			Queued:            []autoreview.QueueEntrySnapshot{},
+		}
+	}
+	if mgr := m.AutoReviewManager(); mgr != nil {
+		return mgr.QueueSnapshot()
+	}
+	cfg := m.AutoReviewConfig()
+	maxConc := cfg.EffectiveMaxConcurrency()
+	if maxConc <= 0 {
+		maxConc = config.DefaultAutoReviewMaxConcurrency
+	}
+	queueCap := max(64, maxConc*16)
+	return autoreview.QueueSnapshotResult{
+		MaxConcurrency:    maxConc,
+		LowMaxConcurrency: cfg.EffectiveLowPriorityMaxConcurrency(),
+		QueueCap:          queueCap,
+		LowPendingCap:     queueCap,
+		Running:           []autoreview.RunningEntrySnapshot{},
+		Queued:            []autoreview.QueueEntrySnapshot{},
+	}
+}
+
+// MoveAutoReviewToTop pins a queued auto-review item to the top of the queue.
+func (m *MultiDaemon) MoveAutoReviewToTop(recID string) (autoreview.QueueEntrySnapshot, error) {
+	mgr := m.AutoReviewManager()
+	if mgr == nil {
+		return autoreview.QueueEntrySnapshot{}, ErrAutoReviewUnavailable
+	}
+	return mgr.MoveToTop(recID)
+}
+
+// SetAutoReviewQueuePriority overrides the priority tier of a queued auto-review item.
+func (m *MultiDaemon) SetAutoReviewQueuePriority(recID string, p autoreview.ReviewPriority) (autoreview.QueueEntrySnapshot, error) {
+	mgr := m.AutoReviewManager()
+	if mgr == nil {
+		return autoreview.QueueEntrySnapshot{}, ErrAutoReviewUnavailable
+	}
+	return mgr.SetQueuePriority(recID, p)
+}
+
+// CancelAutoReviewQueued removes a pending auto-review item from the queue.
+func (m *MultiDaemon) CancelAutoReviewQueued(recID string) error {
+	mgr := m.AutoReviewManager()
+	if mgr == nil {
+		return ErrAutoReviewUnavailable
+	}
+	return mgr.CancelQueued(recID)
+}
+
+// SetAutoReviewQueuePaused durably pauses or resumes dispatch of queued auto-reviews.
+func (m *MultiDaemon) SetAutoReviewQueuePaused(paused bool) error {
+	mgr := m.AutoReviewManager()
+	if mgr == nil {
+		return ErrAutoReviewUnavailable
+	}
+	return mgr.SetQueuePaused(paused)
+}
+
 // SetAutoReviewTestHooks injects test doubles for GitHub API base, HTTP client,
 // Runner, and Poster before Serve/StartAutoReview is called.
 func (m *MultiDaemon) SetAutoReviewTestHooks(apiBase string, httpClient *http.Client, runner autoreview.Runner, poster autoreview.Poster) {
@@ -581,7 +655,7 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 				if m.autoReviewShouldSkipPoll(cand, cfg) {
 					continue
 				}
-				if res, _ := mgr.TrySubmitWithDisplayMode(cand, m.resolveBackgroundDisplayMode(cand, cfg)); res == autoreview.SubmitQueued {
+				if res, _ := mgr.TrySubmitWithSource(cand, m.resolveBackgroundDisplayMode(cand, cfg), "poll"); res == autoreview.SubmitQueued {
 					submitted++
 				}
 			}
@@ -642,7 +716,7 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 				if m.autoReviewShouldSkipPoll(cand, cfg) {
 					continue
 				}
-				if res, _ := mgr.TrySubmitWithDisplayMode(cand, m.resolveBackgroundDisplayMode(cand, cfg)); res == autoreview.SubmitQueued {
+				if res, _ := mgr.TrySubmitWithSource(cand, m.resolveBackgroundDisplayMode(cand, cfg), "poll"); res == autoreview.SubmitQueued {
 					submitted++
 				}
 			}
@@ -702,7 +776,7 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	cand.Force = true
 	cand.ForceRetryFailed = force
 	statusLabel := "queued"
-	subRes, retainedMode := mgr.TrySubmitWithDisplayMode(cand, mode)
+	subRes, retainedMode := mgr.TrySubmitWithSource(cand, mode, "manual")
 	switch subRes {
 	case autoreview.SubmitQueued:
 		statusLabel = "queued"

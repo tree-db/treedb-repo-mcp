@@ -6727,3 +6727,710 @@ func TestManager_QuotaWakeupReadsClockUnderLock(t *testing.T) {
 		}
 	})
 }
+
+func TestManager_QueueSnapshotAndMatches(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9901, 9902, 9903, 9904)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	t0 := time.Date(2026, 12, 30, 1, 0, 0, 0, time.UTC)
+	clock := m8NewManualClock(t0)
+
+	entered1 := make(chan struct{})
+	release1 := make(chan struct{})
+	doneAll := make(chan struct{})
+	var completed atomic.Int32
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:           true,
+			Mode:              config.AutoReviewModeShadow,
+			Allowlist:         []string{"tree-db/*"},
+			HighPriorityRepos: []string{"tree-db/treedb"},
+			LowPriorityRepos:  []string{"tree-db/rusty-gopher"},
+			MaxConcurrency:    1,
+			RunnerModel:       "gpt-5-codex",
+		},
+		QueueSize: 8,
+		NowFn:     clock.Now,
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(ctx context.Context, req ReviewRequest) (ReviewOutput, error) {
+			if req.PRNumber == 9901 {
+				close(entered1)
+				select {
+				case <-release1:
+				case <-ctx.Done():
+					return ReviewOutput{}, ctx.Err()
+				}
+			}
+			if completed.Add(1) == 4 {
+				close(doneAll)
+			}
+			return ReviewOutput{Summary: fmt.Sprintf("pr-%d", req.PRNumber)}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Empty snapshot has non-nil empty slices and configured caps.
+	empty := mgr.QueueSnapshot()
+	if empty.Running == nil || len(empty.Running) != 0 || empty.Queued == nil || len(empty.Queued) != 0 {
+		t.Fatalf("expected non-nil empty Running/Queued slices, got %+v", empty)
+	}
+	if empty.QueueCap != 8 || empty.LowPendingCap != 8 || empty.MaxConcurrency != 1 || empty.LowMaxConcurrency != 1 {
+		t.Fatalf("unexpected caps in empty snapshot: %+v", empty)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	c1 := fx.Cands[0]
+	c1.Repo = "tree-db/demo"
+	c1.PRTitle = "Running PR"
+	c1.PRURL = "https://github.com/tree-db/demo/pull/9901"
+	if res, _ := mgr.TrySubmitWithSource(c1, "", "manual"); res != SubmitQueued {
+		t.Fatalf("submit c1 = %q, want queued", res)
+	}
+	select {
+	case <-entered1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for c1 to enter runner")
+	}
+
+	clock.Advance(2 * time.Second)
+	c2 := fx.Cands[1]
+	c2.Repo = "tree-db/rusty-gopher"
+	c2.PRTitle = "Low PR"
+	if res, _ := mgr.TrySubmitWithSource(c2, "", "poll"); res != SubmitQueued {
+		t.Fatalf("submit c2 = %q, want queued", res)
+	}
+	clock.Advance(1 * time.Second)
+	c3 := fx.Cands[2]
+	c3.Repo = "tree-db/treedb"
+	c3.PRTitle = "High PR"
+	if res, _ := mgr.TrySubmitWithSource(c3, "", "webhook"); res != SubmitQueued {
+		t.Fatalf("submit c3 = %q, want queued", res)
+	}
+	c4 := fx.Cands[3]
+	c4.Repo = "tree-db/demo"
+	c4.PRTitle = "Normal PR"
+	if res, _ := mgr.TrySubmitWithSource(c4, "", "manual"); res != SubmitQueued {
+		t.Fatalf("submit c4 = %q, want queued", res)
+	}
+
+	clock.Advance(500 * time.Millisecond)
+	snap := mgr.QueueSnapshot()
+	if snap.RunningCount != 1 || len(snap.Running) != 1 {
+		t.Fatalf("expected 1 running review, got %+v", snap)
+	}
+	if snap.Running[0].PRNumber != 9901 || snap.Running[0].RunnerModel != "gpt-5-codex" || snap.Running[0].ElapsedMs != 3500 {
+		t.Fatalf("unexpected Running[0]: %+v", snap.Running[0])
+	}
+	if len(snap.Queued) != 3 || snap.Counts.QueuedTotal != 3 || snap.Counts.QueuedHigh != 1 || snap.Counts.QueuedNormal != 1 || snap.Counts.QueuedLow != 1 {
+		t.Fatalf("unexpected Queued/Counts: len=%d counts=%+v", len(snap.Queued), snap.Counts)
+	}
+	// Dispatch order: high (9903), normal (9904), low (9902).
+	if snap.Queued[0].PRNumber != 9903 || snap.Queued[0].Position != 1 || snap.Queued[0].Source != "webhook" || snap.Queued[0].WaitReason != "concurrency_full" {
+		t.Fatalf("unexpected Queued[0]: %+v", snap.Queued[0])
+	}
+	if snap.Queued[1].PRNumber != 9904 || snap.Queued[1].Position != 2 || snap.Queued[1].Source != "manual" {
+		t.Fatalf("unexpected Queued[1]: %+v", snap.Queued[1])
+	}
+	if snap.Queued[2].PRNumber != 9902 || snap.Queued[2].Position != 3 || snap.Queued[2].Source != "poll" || snap.Queued[2].WaitMs != 1500 {
+		t.Fatalf("unexpected Queued[2]: %+v", snap.Queued[2])
+	}
+
+	// QueueMatchesForPR filtering.
+	if m := mgr.QueueMatchesForPR("github.com/tree-db/treedb", 9903); len(m) != 1 || m[0].PRNumber != 9903 {
+		t.Fatalf("QueueMatchesForPR exact match = %+v", m)
+	}
+	if m := mgr.QueueMatchesForPR("", 9904); len(m) != 1 || m[0].Repo != "tree-db/demo" {
+		t.Fatalf("QueueMatchesForPR empty repo match = %+v", m)
+	}
+	if m := mgr.QueueMatchesForPR("tree-db/other", 9903); m == nil || len(m) != 0 {
+		t.Fatalf("QueueMatchesForPR mismatch should return non-nil empty slice, got %#v", m)
+	}
+	if m := mgr.QueueMatchesForPR("https://", 9903); m == nil || len(m) != 0 {
+		t.Fatalf("QueueMatchesForPR invalid repo should return non-nil empty slice, got %#v", m)
+	}
+
+	close(release1)
+	select {
+	case <-doneAll:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out draining queue")
+	}
+
+	finalSnap := mgr.QueueSnapshot()
+	if finalSnap.WaitSampleCount < 4 || finalSnap.WaitP50Ms < 0 || finalSnap.WaitP95Ms < finalSnap.WaitP50Ms {
+		t.Fatalf("unexpected wait percentiles after drain: count=%d p50=%d p95=%d",
+			finalSnap.WaitSampleCount, finalSnap.WaitP50Ms, finalSnap.WaitP95Ms)
+	}
+}
+
+func TestManager_MoveToTopLIFOAndLowConcurrencyExemption(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9911, 9912, 9913, 9914)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	low1Entered := make(chan struct{})
+	releaseLow1 := make(chan struct{})
+	low2Entered := make(chan struct{})
+	releaseLow2 := make(chan struct{})
+	var (
+		orderMu sync.Mutex
+		order   []int
+		doneAll = make(chan struct{})
+	)
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:                   true,
+			Mode:                      config.AutoReviewModeShadow,
+			Allowlist:                 []string{"tree-db/*"},
+			LowPriorityRepos:          []string{"tree-db/rusty-gopher"},
+			MaxConcurrency:            2,
+			LowPriorityMaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(ctx context.Context, req ReviewRequest) (ReviewOutput, error) {
+			switch req.PRNumber {
+			case 9911:
+				close(low1Entered)
+				select {
+				case <-releaseLow1:
+				case <-ctx.Done():
+					return ReviewOutput{}, ctx.Err()
+				}
+			case 9912:
+				close(low2Entered)
+				select {
+				case <-releaseLow2:
+				case <-ctx.Done():
+					return ReviewOutput{}, ctx.Err()
+				}
+			}
+			orderMu.Lock()
+			order = append(order, req.PRNumber)
+			if len(order) == 4 {
+				close(doneAll)
+			}
+			orderMu.Unlock()
+			return ReviewOutput{Summary: fmt.Sprintf("pr-%d", req.PRNumber)}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	low1 := fx.Cands[0]
+	low1.Repo = "tree-db/rusty-gopher"
+	low2 := fx.Cands[1]
+	low2.Repo = "tree-db/rusty-gopher"
+	if res, _ := mgr.TrySubmit(low1); res != SubmitQueued {
+		t.Fatalf("submit low1 = %q", res)
+	}
+	select {
+	case <-low1Entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for low1")
+	}
+
+	if res, _ := mgr.TrySubmit(low2); res != SubmitQueued {
+		t.Fatalf("submit low2 = %q", res)
+	}
+	// low2 must be blocked by low_priority_cap (slot 2 is free, but LowMaxConcurrency=1).
+	select {
+	case <-low2Entered:
+		t.Fatal("unpinned low2 should not bypass LowMaxConcurrency=1")
+	case <-time.After(60 * time.Millisecond):
+	}
+	low1ID := ReviewRecordID(low1.Repo, low1.PRNumber, low1.HeadSHA)
+	low2ID := ReviewRecordID(low2.Repo, low2.PRNumber, low2.HeadSHA)
+
+	// Running item returns ErrQueueItemRunning; missing returns ErrQueueItemNotFound.
+	if _, err := mgr.MoveToTop(low1ID); !errors.Is(err, ErrQueueItemRunning) {
+		t.Fatalf("MoveToTop(running) err = %v, want ErrQueueItemRunning", err)
+	}
+	if _, err := mgr.SetQueuePriority(low1ID, ReviewPriorityHigh); !errors.Is(err, ErrQueueItemRunning) {
+		t.Fatalf("SetQueuePriority(running) err = %v, want ErrQueueItemRunning", err)
+	}
+	if err := mgr.CancelQueued(low1ID); !errors.Is(err, ErrQueueItemRunning) {
+		t.Fatalf("CancelQueued(running) err = %v, want ErrQueueItemRunning", err)
+	}
+	if _, err := mgr.MoveToTop("missing-id"); !errors.Is(err, ErrQueueItemNotFound) {
+		t.Fatalf("MoveToTop(missing) err = %v, want ErrQueueItemNotFound", err)
+	}
+
+	snapBeforePin := mgr.QueueSnapshot()
+	if len(snapBeforePin.Queued) != 1 || snapBeforePin.Queued[0].WaitReason != "low_priority_cap" || snapBeforePin.RunningLow != 1 {
+		t.Fatalf("expected low2 blocked by low_priority_cap, got %+v", snapBeforePin)
+	}
+
+	// Pinning low2 exempts it from LowMaxConcurrency so it runs immediately on slot #2!
+	moved, err := mgr.MoveToTop(low2ID)
+	if err != nil {
+		t.Fatalf("MoveToTop(low2): %v", err)
+	}
+	if !moved.PinnedTop || moved.PinSeq == 0 {
+		t.Fatalf("MoveToTop(low2) entry = %+v, want PinnedTop=true", moved)
+	}
+	select {
+	case <-low2Entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pinned low2 did not bypass LowMaxConcurrency=1 on free worker slot")
+	}
+	// RunningLow MUST remain 1 (pinned low2 is exempt and does not double-count).
+	if snapBoth := mgr.QueueSnapshot(); snapBoth.RunningCount != 2 || snapBoth.RunningLow != 1 {
+		t.Fatalf("expected RunningCount=2 RunningLow=1 with low1 + pinned low2, got %+v", snapBoth)
+	}
+
+	// While both slots are full, submit PR 9913 and PR 9914, pin 9913 then pin 9914 (LIFO -> 9914 first!).
+	c3 := fx.Cands[2]
+	c3.Repo = "tree-db/demo"
+	c4 := fx.Cands[3]
+	c4.Repo = "tree-db/demo"
+	if res, _ := mgr.TrySubmit(c3); res != SubmitQueued {
+		t.Fatalf("submit c3 = %q", res)
+	}
+	if res, _ := mgr.TrySubmit(c4); res != SubmitQueued {
+		t.Fatalf("submit c4 = %q", res)
+	}
+	id3 := ReviewRecordID(c3.Repo, c3.PRNumber, c3.HeadSHA)
+	id4 := ReviewRecordID(c4.Repo, c4.PRNumber, c4.HeadSHA)
+	if _, err := mgr.MoveToTop(id3); err != nil {
+		t.Fatalf("MoveToTop(c3): %v", err)
+	}
+	top4, err := mgr.MoveToTop(id4)
+	if err != nil {
+		t.Fatalf("MoveToTop(c4): %v", err)
+	}
+	if top4.Position != 1 || !top4.PinnedTop {
+		t.Fatalf("latest MoveToTop(c4) should be Position 1, got %+v", top4)
+	}
+	snapLIFO := mgr.QueueSnapshot()
+	if len(snapLIFO.Queued) != 2 || snapLIFO.Queued[0].ID != id4 || snapLIFO.Queued[1].ID != id3 || snapLIFO.Counts.QueuedPinned != 2 {
+		t.Fatalf("expected LIFO pinned order [9914, 9913], got %+v", snapLIFO)
+	}
+
+	close(releaseLow2)
+	close(releaseLow1)
+	select {
+	case <-doneAll:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out draining after unblocking workers")
+	}
+
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		s := mgr.QueueSnapshot()
+		if s.RunningCount == 0 && s.RunningLow == 0 && s.Counts.QueuedTotal == 0 {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("timed out waiting for clean drain: %+v", s)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestManager_SetQueuePriorityCancelAndReadOnlyRetryTimers(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9921, 9922, 9923, 9924)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var (
+		ranMu   sync.Mutex
+		ran     []int
+		doneTwo = make(chan struct{})
+	)
+	baseCfg := config.AutoReviewConfig{
+		Enabled:          true,
+		Mode:             config.AutoReviewModeShadow,
+		Allowlist:        []string{"tree-db/*"},
+		LowPriorityRepos: []string{"tree-db/rusty-gopher"},
+		MaxConcurrency:   1,
+	}
+	mgr, err := NewManager(ManagerConfig{
+		Store:  st,
+		Config: baseCfg,
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+			ranMu.Lock()
+			ran = append(ran, req.PRNumber)
+			if len(ran) == 2 {
+				close(doneTwo)
+			}
+			ranMu.Unlock()
+			return ReviewOutput{Summary: "ok"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	norm1 := fx.Cands[0]
+	norm1.Repo = "tree-db/demo"
+	low1 := fx.Cands[1]
+	low1.Repo = "tree-db/rusty-gopher"
+	cancelMe := fx.Cands[2]
+	cancelMe.Repo = "tree-db/demo"
+	for _, c := range []PRCandidate{norm1, low1, cancelMe} {
+		if res, _ := mgr.TrySubmitWithSource(c, "", "poll"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(%d) = %q", c.PRNumber, res)
+		}
+	}
+	lowID := ReviewRecordID(low1.Repo, low1.PRNumber, low1.HeadSHA)
+	cancelID := ReviewRecordID(cancelMe.Repo, cancelMe.PRNumber, cancelMe.HeadSHA)
+
+	// Invalid priority rejected cleanly.
+	if _, err := mgr.SetQueuePriority(lowID, ReviewPriority("urgent")); err == nil {
+		t.Fatal("expected error on invalid priority")
+	}
+
+	// Promote low1 to high -> PriorityOverride=true, Position=1, persisted, survives UpdateConfig.
+	promoted, err := mgr.SetQueuePriority(lowID, ReviewPriorityHigh)
+	if err != nil {
+		t.Fatalf("SetQueuePriority(low1, high): %v", err)
+	}
+	if promoted.Priority != ReviewPriorityHigh || !promoted.PriorityOverride || promoted.Position != 1 {
+		t.Fatalf("unexpected promoted entry: %+v", promoted)
+	}
+	if err := mgr.UpdateConfig(baseCfg); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	if snap := mgr.QueueSnapshot(); snap.Queued[0].ID != lowID || snap.Queued[0].Priority != ReviewPriorityHigh || !snap.Queued[0].PriorityOverride {
+		t.Fatalf("PriorityOverride did not survive UpdateConfig: %+v", snap.Queued)
+	}
+
+	// Cancel cancelMe -> gone from memory and TreeDB store.
+	if err := mgr.CancelQueued(cancelID); err != nil {
+		t.Fatalf("CancelQueued: %v", err)
+	}
+	if _, found, err := st.GetQueueItem(cancelID); err != nil || found {
+		t.Fatalf("canceled item still in store: found=%v err=%v", found, err)
+	}
+
+	// Schedule a read-only retry timer for PR 9924: surfaced at tail with retry_backoff,
+	// and operator mutations MUST reject it with ErrQueueItemNotFound without disturbing it.
+	retryCand := fx.Cands[3]
+	retryCand.Repo = "tree-db/demo"
+	retryID := ReviewRecordID(retryCand.Repo, retryCand.PRNumber, retryCand.HeadSHA)
+	fireAt := time.Now().UTC().Add(10 * time.Minute)
+	if _, inserted, _ := mgr.scheduleRetryAt(retryCand, retryID, retryCand.HeadSHA, fireAt, 0, true, true, false); !inserted {
+		t.Fatal("failed to arm retry timer")
+	}
+	snapWithRetry := mgr.QueueSnapshot()
+	if snapWithRetry.Counts.QueuedTotal != 2 || snapWithRetry.Counts.DeferredCount != 1 || len(snapWithRetry.Queued) != 3 {
+		t.Fatalf("unexpected counts with retry timer: len=%d counts=%+v", len(snapWithRetry.Queued), snapWithRetry.Counts)
+	}
+	tail := snapWithRetry.Queued[2]
+	if tail.ID != retryID || tail.WaitReason != "retry_backoff" || tail.DeferredUntil <= 0 {
+		t.Fatalf("unexpected retry_backoff tail entry: %+v", tail)
+	}
+	if _, err := mgr.MoveToTop(retryID); !errors.Is(err, ErrQueueItemNotFound) {
+		t.Fatalf("MoveToTop(retry_backoff) err = %v, want ErrQueueItemNotFound", err)
+	}
+	if _, err := mgr.SetQueuePriority(retryID, ReviewPriorityHigh); !errors.Is(err, ErrQueueItemNotFound) {
+		t.Fatalf("SetQueuePriority(retry_backoff) err = %v, want ErrQueueItemNotFound", err)
+	}
+	if err := mgr.CancelQueued(retryID); !errors.Is(err, ErrQueueItemNotFound) {
+		t.Fatalf("CancelQueued(retry_backoff) err = %v, want ErrQueueItemNotFound", err)
+	}
+
+	// Resume -> executes promoted low1 (9922) BEFORE norm1 (9921); cancelMe (9923) never runs.
+	if err := mgr.SetQueuePaused(false); err != nil {
+		t.Fatalf("SetQueuePaused(false): %v", err)
+	}
+	select {
+	case <-doneTwo:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out draining after resume")
+	}
+	ranMu.Lock()
+	got := append([]int(nil), ran...)
+	ranMu.Unlock()
+	if len(got) != 2 || got[0] != 9922 || got[1] != 9921 {
+		t.Fatalf("execution order = %v, want [9922 9921]", got)
+	}
+}
+
+func TestManager_PauseResumeAndRestartHydration(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9931, 9932, 9933)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Manager 1 starts in comment mode, pauses queue, submits items, pins & upgrades duplicate, then closes.
+	mgr1, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:          true,
+			Mode:             config.AutoReviewModeComment,
+			Allowlist:        []string{"tree-db/*"},
+			LowPriorityRepos: []string{"tree-db/rusty-gopher"},
+			MaxConcurrency:   1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			t.Error("mgr1 should not execute reviews while queue is paused")
+			return ReviewOutput{Summary: "unexpected"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(1): %v", err)
+	}
+	if err := mgr1.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	mgr1.Start(ctx1)
+
+	bgCand := fx.Cands[0]
+	bgCand.Repo = "tree-db/demo"
+	bgCand.Mode = "" // background poll candidate: NO explicit mode override
+	if res, _ := mgr1.TrySubmitWithSource(bgCand, config.AutoReviewModeComment, "poll"); res != SubmitQueued {
+		t.Fatalf("submit bgCand = %q", res)
+	}
+	explicitCand := fx.Cands[1]
+	explicitCand.Repo = "tree-db/demo"
+	explicitCand.Mode = config.AutoReviewModeDryRun
+	if res, _ := mgr1.TrySubmitWithSource(explicitCand, config.AutoReviewModeDryRun, "manual"); res != SubmitQueued {
+		t.Fatalf("submit explicitCand = %q", res)
+	}
+	pinnedCand := fx.Cands[2]
+	pinnedCand.Repo = "tree-db/rusty-gopher"
+	if res, _ := mgr1.TrySubmitWithSource(pinnedCand, config.AutoReviewModeComment, "webhook"); res != SubmitQueued {
+		t.Fatalf("submit pinnedCand = %q", res)
+	}
+	pinnedID := ReviewRecordID(pinnedCand.Repo, pinnedCand.PRNumber, pinnedCand.HeadSHA)
+	if _, err := mgr1.MoveToTop(pinnedID); err != nil {
+		t.Fatalf("MoveToTop(pinnedCand): %v", err)
+	}
+	// Duplicate submit upgrades Force + ForceRetryFailed while preserving PinnedTop/PinSeq.
+	dupPin := pinnedCand
+	dupPin.Force = true
+	dupPin.ForceRetryFailed = true
+	if res, _ := mgr1.TrySubmitWithSource(dupPin, config.AutoReviewModeComment, "manual"); res != SubmitDuplicate {
+		t.Fatalf("dup submit pinnedCand = %q, want duplicate", res)
+	}
+
+	// Verify persisted QueueItem for bgCand has empty Mode (so downgrade to shadow is safe).
+	bgID := ReviewRecordID(bgCand.Repo, bgCand.PRNumber, bgCand.HeadSHA)
+	storedBG, found, err := st.GetQueueItem(bgID)
+	if err != nil || !found || storedBG.Mode != "" {
+		t.Fatalf("stored bgCand Mode = %q (found=%v err=%v), want empty Mode", storedBG.Mode, found, err)
+	}
+
+	cancel1()
+	mgr1.Close()
+
+	// Manager 2 restarts on SAME Store with daemon mode downgraded from comment -> shadow.
+	var (
+		mu       sync.Mutex
+		order    []int
+		gotModes = make(map[int]string)
+		doneAll  = make(chan struct{})
+	)
+	mgr2, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:          true,
+			Mode:             config.AutoReviewModeShadow, // downgraded from comment!
+			Allowlist:        []string{"tree-db/*"},
+			LowPriorityRepos: []string{"tree-db/rusty-gopher"},
+			MaxConcurrency:   1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+			mu.Lock()
+			order = append(order, req.PRNumber)
+			mu.Unlock()
+			return ReviewOutput{Summary: fmt.Sprintf("restarted-%d", req.PRNumber)}, nil
+		}),
+		Poster: posterFunc(func(_ context.Context, req PostRequest) (PostResult, error) {
+			mu.Lock()
+			gotModes[req.PRNumber] = req.Mode
+			if len(gotModes) == 3 {
+				close(doneAll)
+			}
+			mu.Unlock()
+			return PostResult{}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewManager(2): %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	mgr2.Start(ctx2)
+	defer mgr2.Close()
+
+	// Restart MUST preserve paused=true and hydrated items in SortQueueItems order.
+	if !mgr2.QueuePaused() {
+		t.Fatal("expected mgr2 to hydrate paused=true across restart")
+	}
+	snap2 := mgr2.QueueSnapshot()
+	if !snap2.Paused || len(snap2.Queued) != 3 || snap2.Counts.QueuedPinned != 1 {
+		t.Fatalf("unexpected hydrated snapshot: %+v", snap2)
+	}
+	if snap2.Queued[0].ID != pinnedID || !snap2.Queued[0].PinnedTop || !snap2.Queued[0].Force || !snap2.Queued[0].ForceRetry {
+		t.Fatalf("expected pinned+force-upgraded item at Position 1 after restart, got %+v", snap2.Queued[0])
+	}
+	if snap2.Queued[1].ID != bgID || snap2.Queued[1].Mode != config.AutoReviewModeShadow {
+		t.Fatalf("expected downgraded background item to display shadow mode after restart, got %+v", snap2.Queued[1])
+	}
+
+	// Resume mgr2 and verify execution order + downgraded shadow mode + TreeDB cleanup.
+	if err := mgr2.SetQueuePaused(false); err != nil {
+		t.Fatalf("mgr2.SetQueuePaused(false): %v", err)
+	}
+	select {
+	case <-doneAll:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out draining hydrated queue on mgr2")
+	}
+	mu.Lock()
+	gotOrder := append([]int(nil), order...)
+	bgMode := gotModes[9931]
+	expMode := gotModes[9932]
+	pinMode := gotModes[9933]
+	mu.Unlock()
+	if len(gotOrder) != 3 || gotOrder[0] != 9933 || gotOrder[1] != 9931 || gotOrder[2] != 9932 {
+		t.Fatalf("restarted execution order = %v, want [9933 9931 9932]", gotOrder)
+	}
+	if bgMode != config.AutoReviewModeShadow || pinMode != config.AutoReviewModeShadow || expMode != config.AutoReviewModeDryRun {
+		t.Fatalf("restarted modes bg=%q pin=%q explicit=%q, want shadow/shadow/dry_run", bgMode, pinMode, expMode)
+	}
+
+	// Persisted queue rows must be deleted on dispatch.
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		remaining, lErr := st.ListQueueItems()
+		if lErr == nil && len(remaining) == 0 {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("expected empty persisted queue after drain, got len=%d err=%v", len(remaining), lErr)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestManager_RestartHydrationFailClosedOnStoreError(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9941)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Persist one valid queue item, then corrupt auto_review_queue_meta so QueuePaused() fails.
+	c := fx.Cands[0]
+	c.Repo = "tree-db/demo"
+	recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: recID, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem: %v", err)
+	}
+	if err := upsertJSONWithRetry(st.metaCol, []byte(autoReviewQueueMetaDocID), []byte(`{"id":"auto_review_queue_meta","paused":"corrupt-type"}`)); err != nil {
+		t.Fatalf("corrupt queue meta: %v", err)
+	}
+
+	var ran atomic.Bool
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			ran.Store(true)
+			return ReviewOutput{Summary: "should-not-run"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	if !mgr.QueuePaused() {
+		t.Fatal("expected Manager.Start to fail closed (queuePaused=true) when queue meta load fails")
+	}
+	if snap := mgr.QueueSnapshot(); snap.Counts.QueuedTotal != 0 || len(snap.Queued) != 0 {
+		t.Fatalf("expected no partial queue rows installed on hydration error, got %+v", snap)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if ran.Load() {
+		t.Fatal("runner must not execute when hydration failed closed")
+	}
+}
+
+type posterFunc func(context.Context, PostRequest) (PostResult, error)
+
+func (f posterFunc) HasPostedReview(context.Context, string, int, string) (bool, error) {
+	return false, nil
+}
+
+func (f posterFunc) PostReview(ctx context.Context, req PostRequest) (PostResult, error) {
+	return f(ctx, req)
+}

@@ -81,23 +81,138 @@ const DefaultProviderQuotaCooldown = 15 * time.Minute
 // by the manager-wide provider quota circuit breaker.
 var ErrProviderQuotaPaused = errors.New("autoreview: paused by provider quota circuit breaker")
 
+// ErrQueueItemRunning indicates a queue control operation targeted a review
+// that is already actively running on a worker.
+var ErrQueueItemRunning = errors.New("autoreview: review is already running")
+
 // ManagerStatusSnapshot reports live provider quota circuit-breaker status and
 // priority-queue telemetry for operator dashboards and /api/auto-reviews responses.
 type ManagerStatusSnapshot struct {
 	QuotaPaused        bool   `json:"quota_paused"`
 	QuotaCooldownUntil string `json:"quota_cooldown_until"`
 	LastQuotaError     string `json:"last_quota_error,omitempty"`
+	Paused             bool   `json:"paused"`
 	QueuedHigh         int    `json:"queued_high"`
 	QueuedNormal       int    `json:"queued_normal"`
 	QueuedLow          int    `json:"queued_low"`
+	QueuedPinned       int    `json:"queued_pinned"`
+	DeferredCount      int    `json:"deferred_count"`
 	RunningLow         int    `json:"running_low"`
+	QueueCap           int    `json:"queue_cap"`
+	LowPendingCap      int    `json:"low_pending_cap"`
 	LowMaxConcurrency  int    `json:"low_max_concurrency"`
 }
 
+// RunningEntrySnapshot describes one review currently executing on a worker.
+type RunningEntrySnapshot struct {
+	ID          string         `json:"id"`
+	Repo        string         `json:"repo"`
+	PRNumber    int            `json:"pr_number"`
+	HeadSHA     string         `json:"head_sha"`
+	PRTitle     string         `json:"pr_title,omitempty"`
+	PRURL       string         `json:"pr_url,omitempty"`
+	Mode        string         `json:"mode,omitempty"`
+	Priority    ReviewPriority `json:"priority"`
+	PinnedTop   bool           `json:"pinned_top,omitempty"`
+	RunnerModel string         `json:"runner_model,omitempty"`
+	StartedAt   int64          `json:"started_at"`
+	ElapsedMs   int64          `json:"elapsed_ms"`
+}
+
+// QueueEntrySnapshot describes one queued or retry-deferred auto-review item.
+type QueueEntrySnapshot struct {
+	ID               string         `json:"id"`
+	Repo             string         `json:"repo"`
+	PRNumber         int            `json:"pr_number"`
+	HeadSHA          string         `json:"head_sha"`
+	PRTitle          string         `json:"pr_title,omitempty"`
+	PRAuthor         string         `json:"pr_author,omitempty"`
+	PRURL            string         `json:"pr_url,omitempty"`
+	Position         int            `json:"position"`
+	WaitMs           int64          `json:"wait_ms"`
+	EtaMs            int64          `json:"eta_ms"`
+	WaitReason       string         `json:"wait_reason"`
+	Source           string         `json:"source,omitempty"`
+	Priority         ReviewPriority `json:"priority"`
+	PriorityOverride bool           `json:"priority_override,omitempty"`
+	PinnedTop        bool           `json:"pinned_top,omitempty"`
+	PinSeq           uint64         `json:"pin_seq,omitempty"`
+	EnqueueSeq       uint64         `json:"enqueue_seq"`
+	Mode             string         `json:"mode,omitempty"`
+	Force            bool           `json:"force,omitempty"`
+	ForceRetry       bool           `json:"force_retry,omitempty"`
+	DeferredUntil    int64          `json:"deferred_until,omitempty"`
+	EnqueuedAt       int64          `json:"enqueued_at"`
+}
+
+// QueueCountsSnapshot summarizes live queue and retry-backoff depths.
+type QueueCountsSnapshot struct {
+	QueuedTotal   int `json:"queued_total"`
+	QueuedPinned  int `json:"queued_pinned"`
+	QueuedHigh    int `json:"queued_high"`
+	QueuedNormal  int `json:"queued_normal"`
+	QueuedLow     int `json:"queued_low"`
+	DeferredCount int `json:"deferred_count"`
+}
+
+// QueueSnapshotResult reports the full live auto-review queue state for
+// operator dashboards and control endpoints.
+type QueueSnapshotResult struct {
+	Paused             bool                   `json:"paused"`
+	QuotaPaused        bool                   `json:"quota_paused"`
+	QuotaCooldownUntil string                 `json:"quota_cooldown_until"`
+	LastQuotaError     string                 `json:"last_quota_error,omitempty"`
+	MaxConcurrency     int                    `json:"max_concurrency"`
+	LowMaxConcurrency  int                    `json:"low_max_concurrency"`
+	QueueCap           int                    `json:"queue_cap"`
+	LowPendingCap      int                    `json:"low_pending_cap"`
+	RunningCount       int                    `json:"running_count"`
+	RunningLow         int                    `json:"running_low"`
+	WaitP50Ms          int64                  `json:"wait_p50_ms"`
+	WaitP95Ms          int64                  `json:"wait_p95_ms"`
+	WaitSampleCount    int                    `json:"wait_sample_count"`
+	Running            []RunningEntrySnapshot `json:"running"`
+	Queued             []QueueEntrySnapshot   `json:"queued"`
+	Counts             QueueCountsSnapshot    `json:"counts"`
+}
+
+type queuedMeta struct {
+	priority         ReviewPriority
+	priorityOverride bool
+	pinnedTop        bool
+	pinSeq           uint64
+	enqueueSeq       uint64
+	source           string
+	enqueuedAt       int64
+	enqueuedAtMs     int64
+}
+
 type queuedCandidate struct {
-	cand  PRCandidate
-	recID string
-	seq   uint64
+	cand             PRCandidate
+	recID            string
+	seq              uint64
+	priority         ReviewPriority
+	priorityOverride bool
+	pinnedTop        bool
+	pinSeq           uint64
+	source           string
+	enqueuedAt       int64
+	enqueuedAtMs     int64
+}
+
+type runningEntry struct {
+	id          string
+	repo        string
+	prNumber    int
+	headSHA     string
+	prTitle     string
+	prURL       string
+	mode        string
+	priority    ReviewPriority
+	pinnedTop   bool
+	runnerModel string
+	startedAt   time.Time
+	permit      *inFlightWorkerPermit
 }
 
 type pendingReleaseEntry struct {
@@ -111,6 +226,9 @@ type retryTimerEntry struct {
 	fireAt         time.Time
 	allowUnclaimed bool
 	timer          *time.Timer
+	cand           PRCandidate
+	enqueuedAt     int64
+	enqueuedAtMs   int64
 }
 
 type inFlightWorkerPermit struct {
@@ -128,13 +246,15 @@ type inFlightWorkerPermit struct {
 }
 
 type workerPermit struct {
-	cand     PRCandidate
-	recID    string
-	effMode  string
-	priority ReviewPriority
-	isProbe  bool
-	epoch    uint64
-	inFlight *inFlightWorkerPermit
+	cand         PRCandidate
+	recID        string
+	effMode      string
+	priority     ReviewPriority
+	meta         queuedMeta
+	countedAsLow bool
+	isProbe      bool
+	epoch        uint64
+	inFlight     *inFlightWorkerPermit
 }
 
 type workerRunContext struct {
@@ -183,22 +303,34 @@ type Manager struct {
 	queueCap int
 	stopCh   chan struct{}
 
+	// queueOpMu serializes durable queue mutations (Start hydration, TrySubmitWithSource,
+	// MoveToTop, SetQueuePriority, CancelQueued, SetQueuePaused, and worker post-pop delete).
+	// Lock hierarchy: queueOpMu -> mu. NEVER hold mu across m.store calls.
+	queueOpMu sync.Mutex
+
 	mu                   sync.Mutex
 	started              bool
 	closed               bool
+	queuePaused          bool
 	workerCtx            context.Context
 	cancel               context.CancelFunc
 	stopRetryWatch       func() bool
+	pendingPinned        []queuedCandidate
 	pendingHigh          []queuedCandidate
 	pendingNormal        []queuedCandidate
 	pendingLow           []queuedCandidate
 	enqueueSeq           uint64
+	pinSeq               uint64
 	lowInFlight          int
 	lowMaxConcurrency    int
 	inQueued             map[string]string
 	inQueuedForce        map[string]bool
 	inFlightRetries      map[string]int
 	inFlightPermits      map[string][]*inFlightWorkerPermit
+	runningEntries       map[string]*runningEntry
+	waitSamples          [64]int64
+	waitSamplePos        int
+	waitSampleCount      int
 	pendingReleases      map[string]pendingReleaseEntry
 	retryScheduleCalls   uint64
 	retryTimerSeq        uint64
@@ -220,6 +352,7 @@ type Manager struct {
 	quotaNotifyCh        chan struct{}
 	quotaDeferred        []PRCandidate
 	quotaDeferredModes   map[string]string
+	quotaDeferredMeta    map[string]queuedMeta
 	wg                   sync.WaitGroup
 
 	// claimPostMu / recordLocks serialize per-record Store.TryClaim against
@@ -401,10 +534,12 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		inQueuedForce:         make(map[string]bool),
 		inFlightRetries:       make(map[string]int),
 		inFlightPermits:       make(map[string][]*inFlightWorkerPermit),
+		runningEntries:        make(map[string]*runningEntry),
 		pendingReleases:       make(map[string]pendingReleaseEntry),
 		retryTimers:           make(map[string]*retryTimerEntry),
 		quotaNotifyCh:         make(chan struct{}),
 		quotaDeferredModes:    make(map[string]string),
+		quotaDeferredMeta:     make(map[string]queuedMeta),
 		recordLocks:           make(map[string]*recordLockEntry),
 	}
 	if cfg.NowFn != nil {
@@ -557,24 +692,17 @@ func (m *Manager) StatusSnapshot() ManagerStatusSnapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
-	queuedHigh := len(m.pendingHigh)
-	queuedNormal := len(m.pendingNormal)
-	queuedLow := len(m.pendingLow)
-	for i := range m.quotaDeferred {
-		switch m.repoPriorityLocked(m.quotaDeferred[i].Repo) {
-		case ReviewPriorityHigh:
-			queuedHigh++
-		case ReviewPriorityLow:
-			queuedLow++
-		default:
-			queuedNormal++
-		}
-	}
+	counts := m.queueCountsLocked()
 	snap := ManagerStatusSnapshot{
-		QueuedHigh:        queuedHigh,
-		QueuedNormal:      queuedNormal,
-		QueuedLow:         queuedLow,
+		Paused:            m.queuePaused,
+		QueuedHigh:        counts.QueuedHigh,
+		QueuedNormal:      counts.QueuedNormal,
+		QueuedLow:         counts.QueuedLow,
+		QueuedPinned:      counts.QueuedPinned,
+		DeferredCount:     counts.DeferredCount,
 		RunningLow:        m.lowInFlight,
+		QueueCap:          m.queueCap,
+		LowPendingCap:     m.queueCap,
 		LowMaxConcurrency: m.lowMaxConcurrency,
 	}
 	if !m.quotaTripped {
@@ -596,6 +724,109 @@ func (m *Manager) StatusSnapshot() ManagerStatusSnapshot {
 	snap.QuotaCooldownUntil = untilISO
 	snap.LastQuotaError = m.lastQuotaError
 	return snap
+}
+
+func candidateRecordID(cand PRCandidate) string {
+	normRepo := NormalizeRepoPattern(cand.Repo)
+	if normRepo == "" {
+		normRepo = cand.Repo
+	}
+	return ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
+}
+
+func buildQueueItemFromCandidate(
+	cand PRCandidate,
+	recID string,
+	prio ReviewPriority,
+	prioOverride bool,
+	pinnedTop bool,
+	pinSeq uint64,
+	enqueueSeq uint64,
+	source string,
+	enqueuedAt int64,
+	nowUnix int64,
+) QueueItem {
+	normRepo := NormalizeRepoPattern(cand.Repo)
+	if normRepo == "" {
+		normRepo = cand.Repo
+	}
+	var prCreatedAt, prUpdatedAt int64
+	if !cand.CreatedAt.IsZero() {
+		prCreatedAt = cand.CreatedAt.UTC().Unix()
+	}
+	if !cand.UpdatedAt.IsZero() {
+		prUpdatedAt = cand.UpdatedAt.UTC().Unix()
+	}
+	return QueueItem{
+		ID:               recID,
+		Repo:             normRepo,
+		PRNumber:         cand.PRNumber,
+		HeadSHA:          strings.ToLower(strings.TrimSpace(cand.HeadSHA)),
+		BaseSHA:          strings.ToLower(strings.TrimSpace(cand.BaseSHA)),
+		PRTitle:          strings.TrimSpace(cand.PRTitle),
+		PRAuthor:         strings.TrimSpace(cand.PRAuthor),
+		PRURL:            strings.TrimSpace(cand.PRURL),
+		IsDraft:          cand.IsDraft,
+		IsBot:            cand.IsBot,
+		PRCreatedAt:      prCreatedAt,
+		PRUpdatedAt:      prUpdatedAt,
+		Mode:             strings.ToLower(strings.TrimSpace(cand.Mode)), // ONLY explicit override
+		Force:            cand.Force,
+		ForceRetryFailed: cand.ForceRetryFailed,
+		PreClaimRetries:  cand.preClaimRetries,
+		Priority:         prio,
+		PriorityOverride: prioOverride,
+		PinnedTop:        pinnedTop,
+		PinSeq:           pinSeq,
+		EnqueueSeq:       enqueueSeq,
+		Source:           strings.ToLower(strings.TrimSpace(source)),
+		EnqueuedAt:       enqueuedAt,
+		UpdatedAt:        nowUnix,
+	}
+}
+
+func (m *Manager) quotaDeferredPriorityLocked(cand PRCandidate, recID string) ReviewPriority {
+	if meta, ok := m.quotaDeferredMeta[recID]; ok && meta.priorityOverride && meta.priority != "" {
+		return meta.priority
+	}
+	return m.repoPriorityLocked(cand.Repo)
+}
+
+func (m *Manager) queueCountsLocked() QueueCountsSnapshot {
+	var c QueueCountsSnapshot
+	add := func(prio ReviewPriority, pinned bool) {
+		c.QueuedTotal++
+		if pinned {
+			c.QueuedPinned++
+		}
+		switch prio {
+		case ReviewPriorityHigh:
+			c.QueuedHigh++
+		case ReviewPriorityLow:
+			c.QueuedLow++
+		default:
+			c.QueuedNormal++
+		}
+	}
+	for i := range m.pendingPinned {
+		add(m.pendingPinned[i].priority, true)
+	}
+	for range m.pendingHigh {
+		add(ReviewPriorityHigh, false)
+	}
+	for range m.pendingNormal {
+		add(ReviewPriorityNormal, false)
+	}
+	for range m.pendingLow {
+		add(ReviewPriorityLow, false)
+	}
+	for i := range m.quotaDeferred {
+		recID := candidateRecordID(m.quotaDeferred[i])
+		meta := m.quotaDeferredMeta[recID]
+		add(m.quotaDeferredPriorityLocked(m.quotaDeferred[i], recID), meta.pinnedTop)
+	}
+	c.DeferredCount = len(m.retryTimers)
+	return c
 }
 
 func clampLowMaxConcurrency(cfg config.AutoReviewConfig, activeWorkers int) int {
@@ -623,10 +854,40 @@ func (m *Manager) repoPriority(repo string) ReviewPriority {
 }
 
 func (m *Manager) pendingLenLocked() int {
-	return len(m.pendingHigh) + len(m.pendingNormal) + len(m.pendingLow)
+	return len(m.pendingPinned) + len(m.pendingHigh) + len(m.pendingNormal) + len(m.pendingLow)
+}
+
+func sortPinnedCandidates(items []queuedCandidate) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].pinSeq != items[j].pinSeq {
+			return items[i].pinSeq > items[j].pinSeq
+		}
+		if items[i].seq != items[j].seq {
+			return items[i].seq < items[j].seq
+		}
+		return items[i].recID < items[j].recID
+	})
+}
+
+func sortQueuedTierBySeq(items []queuedCandidate) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].seq != items[j].seq {
+			return items[i].seq < items[j].seq
+		}
+		return items[i].recID < items[j].recID
+	})
 }
 
 func (m *Manager) enqueuePendingLocked(item queuedCandidate, prio ReviewPriority) {
+	if prio == "" {
+		prio = ReviewPriorityNormal
+	}
+	item.priority = prio
+	if item.pinnedTop {
+		m.pendingPinned = append(m.pendingPinned, item)
+		sortPinnedCandidates(m.pendingPinned)
+		return
+	}
 	switch prio {
 	case ReviewPriorityHigh:
 		m.pendingHigh = append(m.pendingHigh, item)
@@ -638,7 +899,14 @@ func (m *Manager) enqueuePendingLocked(item queuedCandidate, prio ReviewPriority
 }
 
 func (m *Manager) rebalancePendingLocked() {
-	total := m.pendingLenLocked()
+	for i := range m.pendingPinned {
+		if !m.pendingPinned[i].priorityOverride {
+			m.pendingPinned[i].priority = m.repoPriorityLocked(m.pendingPinned[i].cand.Repo)
+		}
+	}
+	sortPinnedCandidates(m.pendingPinned)
+
+	total := len(m.pendingHigh) + len(m.pendingNormal) + len(m.pendingLow)
 	if total == 0 {
 		return
 	}
@@ -646,21 +914,29 @@ func (m *Manager) rebalancePendingLocked() {
 	all = append(all, m.pendingHigh...)
 	all = append(all, m.pendingNormal...)
 	all = append(all, m.pendingLow...)
-	sort.Slice(all, func(i, j int) bool {
-		return all[i].seq < all[j].seq
-	})
+	sortQueuedTierBySeq(all)
 	m.pendingHigh = m.pendingHigh[:0]
 	m.pendingNormal = m.pendingNormal[:0]
 	m.pendingLow = m.pendingLow[:0]
 	for _, item := range all {
-		m.enqueuePendingLocked(item, m.repoPriorityLocked(item.cand.Repo))
+		prio := item.priority
+		if !item.priorityOverride {
+			prio = m.repoPriorityLocked(item.cand.Repo)
+		}
+		m.enqueuePendingLocked(item, prio)
 	}
 }
 
 func (m *Manager) queuedLowCountLocked() int {
 	n := len(m.pendingLow)
+	for i := range m.pendingPinned {
+		if m.pendingPinned[i].priority == ReviewPriorityLow {
+			n++
+		}
+	}
 	for i := range m.quotaDeferred {
-		if m.repoPriorityLocked(m.quotaDeferred[i].Repo) == ReviewPriorityLow {
+		recID := candidateRecordID(m.quotaDeferred[i])
+		if m.quotaDeferredPriorityLocked(m.quotaDeferred[i], recID) == ReviewPriorityLow {
 			n++
 		}
 	}
@@ -669,12 +945,612 @@ func (m *Manager) queuedLowCountLocked() int {
 
 func (m *Manager) queuedNonLowCountLocked() int {
 	n := len(m.pendingHigh) + len(m.pendingNormal)
+	for i := range m.pendingPinned {
+		if m.pendingPinned[i].priority != ReviewPriorityLow {
+			n++
+		}
+	}
 	for i := range m.quotaDeferred {
-		if m.repoPriorityLocked(m.quotaDeferred[i].Repo) != ReviewPriorityLow {
+		recID := candidateRecordID(m.quotaDeferred[i])
+		if m.quotaDeferredPriorityLocked(m.quotaDeferred[i], recID) != ReviewPriorityLow {
 			n++
 		}
 	}
 	return n
+}
+
+func waitMsFrom(enqueuedAt, enqueuedAtMs, nowMs int64) int64 {
+	enqMs := enqueuedAtMs
+	if enqMs <= 0 && enqueuedAt > 0 {
+		enqMs = enqueuedAt * 1000
+	}
+	if enqMs <= 0 {
+		return 0
+	}
+	return max(int64(0), nowMs-enqMs)
+}
+
+func (m *Manager) recordWaitSampleLocked(enqueuedAt, enqueuedAtMs int64, now time.Time) {
+	if enqueuedAtMs <= 0 && enqueuedAt <= 0 {
+		return
+	}
+	m.waitSamples[m.waitSamplePos] = waitMsFrom(enqueuedAt, enqueuedAtMs, now.UnixMilli())
+	m.waitSamplePos = (m.waitSamplePos + 1) % len(m.waitSamples)
+	if m.waitSampleCount < len(m.waitSamples) {
+		m.waitSampleCount++
+	}
+}
+
+func (m *Manager) waitPercentilesLocked() (p50, p95 int64, count int) {
+	n := min(m.waitSampleCount, len(m.waitSamples))
+	if n <= 0 {
+		return 0, 0, 0
+	}
+	samples := make([]int64, n)
+	copy(samples, m.waitSamples[:n])
+	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+	return samples[(n-1)*50/100], samples[(n-1)*95/100], n
+}
+
+func (m *Manager) isRunningLocked(recID string) bool {
+	if recID == "" {
+		return false
+	}
+	_, hasEntry := m.runningEntries[recID]
+	return hasEntry || len(m.inFlightPermits[recID]) > 0
+}
+
+func (m *Manager) effectiveDisplayModeLocked(recID string, cand PRCandidate, modeMap map[string]string) string {
+	if mode := modeMap[recID]; mode != "" {
+		return mode
+	}
+	if mode := strings.ToLower(strings.TrimSpace(cand.Mode)); mode != "" {
+		return mode
+	}
+	return m.cfg.EffectiveMode()
+}
+
+func (m *Manager) buildQueueSnapshotLocked(now time.Time) QueueSnapshotResult {
+	counts := m.queueCountsLocked()
+	p50, p95, sampleCount := m.waitPercentilesLocked()
+
+	quotaCooling := m.quotaTripped && !m.quotaCooldownUntil.IsZero() && now.Before(m.quotaCooldownUntil)
+	quotaPaused := m.quotaTripped && (quotaCooling || m.quotaProbeInFlight)
+	quotaUntilISO := ""
+	if quotaPaused && !m.quotaCooldownUntil.IsZero() {
+		quotaUntilISO = m.quotaCooldownUntil.UTC().Format(time.RFC3339)
+	} else if m.quotaTripped && !quotaCooling && !m.quotaProbeInFlight && (len(m.quotaDeferred) > 0 || m.pendingLenLocked() > 0) {
+		m.notifyQuotaWaitersLocked()
+	}
+
+	running := make([]RunningEntrySnapshot, 0, len(m.runningEntries))
+	for _, e := range m.runningEntries {
+		if e == nil {
+			continue
+		}
+		running = append(running, RunningEntrySnapshot{
+			ID: e.id, Repo: e.repo, PRNumber: e.prNumber, HeadSHA: e.headSHA,
+			PRTitle: e.prTitle, PRURL: e.prURL, Mode: e.mode,
+			Priority: e.priority, PinnedTop: e.pinnedTop, RunnerModel: e.runnerModel,
+			StartedAt: e.startedAt.Unix(), ElapsedMs: max(int64(0), now.Sub(e.startedAt).Milliseconds()),
+		})
+	}
+	sort.Slice(running, func(i, j int) bool {
+		if running[i].StartedAt != running[j].StartedAt {
+			return running[i].StartedAt < running[j].StartedAt
+		}
+		return running[i].ID < running[j].ID
+	})
+
+	// Collect active items in exact popReadyCandidateLocked dispatch order.
+	var pinnedItems, highItems, normalItems, lowItems []queuedCandidate
+	pinnedItems = append(pinnedItems, m.pendingPinned...)
+	for _, cand := range m.quotaDeferred {
+		recID := candidateRecordID(cand)
+		meta := m.quotaDeferredMeta[recID]
+		prio := m.quotaDeferredPriorityLocked(cand, recID)
+		qc := queuedCandidate{
+			cand: cand, recID: recID, seq: meta.enqueueSeq,
+			priority: prio, priorityOverride: meta.priorityOverride,
+			pinnedTop: meta.pinnedTop, pinSeq: meta.pinSeq,
+			source: meta.source, enqueuedAt: meta.enqueuedAt, enqueuedAtMs: meta.enqueuedAtMs,
+		}
+		switch {
+		case qc.pinnedTop:
+			pinnedItems = append(pinnedItems, qc)
+		case prio == ReviewPriorityHigh:
+			highItems = append(highItems, qc)
+		case prio == ReviewPriorityLow:
+			lowItems = append(lowItems, qc)
+		default:
+			normalItems = append(normalItems, qc)
+		}
+	}
+	sortPinnedCandidates(pinnedItems)
+	highItems = append(highItems, m.pendingHigh...)
+	normalItems = append(normalItems, m.pendingNormal...)
+	lowItems = append(lowItems, m.pendingLow...)
+
+	ordered := make([]queuedCandidate, 0, len(pinnedItems)+len(highItems)+len(normalItems)+len(lowItems))
+	ordered = append(ordered, pinnedItems...)
+	ordered = append(ordered, highItems...)
+	ordered = append(ordered, normalItems...)
+	ordered = append(ordered, lowItems...)
+
+	queued := make([]QueueEntrySnapshot, 0, len(ordered)+len(m.retryTimers))
+	nowMs := now.UnixMilli()
+	maxConc := max(m.maxConcurrency, 1)
+	for i, qc := range ordered {
+		pos := i + 1
+		recID := qc.recID
+		if recID == "" {
+			recID = candidateRecordID(qc.cand)
+		}
+		mode := m.effectiveDisplayModeLocked(recID, qc.cand, m.inQueued)
+		if _, inQ := m.inQueued[recID]; !inQ {
+			mode = m.effectiveDisplayModeLocked(recID, qc.cand, m.quotaDeferredModes)
+		}
+		waitReason := "concurrency_full"
+		switch {
+		case m.queuePaused:
+			waitReason = "queue_paused"
+		case quotaPaused:
+			waitReason = "quota_cooldown"
+		case !qc.pinnedTop && qc.priority == ReviewPriorityLow && m.lowInFlight >= m.lowMaxConcurrency:
+			waitReason = "low_priority_cap"
+		}
+		var etaMs int64
+		if !m.queuePaused {
+			if quotaCooling {
+				etaMs += max(int64(0), m.quotaCooldownUntil.Sub(now).Milliseconds())
+			}
+			if p50 > 0 {
+				etaMs += int64((pos-1)/maxConc+1) * p50
+			}
+		}
+		normRepo := NormalizeRepoPattern(qc.cand.Repo)
+		if normRepo == "" {
+			normRepo = qc.cand.Repo
+		}
+		queued = append(queued, QueueEntrySnapshot{
+			ID: recID, Repo: normRepo, PRNumber: qc.cand.PRNumber,
+			HeadSHA: strings.ToLower(strings.TrimSpace(qc.cand.HeadSHA)),
+			PRTitle: strings.TrimSpace(qc.cand.PRTitle), PRAuthor: strings.TrimSpace(qc.cand.PRAuthor),
+			PRURL: strings.TrimSpace(qc.cand.PRURL), Position: pos,
+			WaitMs: waitMsFrom(qc.enqueuedAt, qc.enqueuedAtMs, nowMs), EtaMs: etaMs,
+			WaitReason: waitReason, Source: qc.source, Priority: qc.priority,
+			PriorityOverride: qc.priorityOverride, PinnedTop: qc.pinnedTop, PinSeq: qc.pinSeq,
+			EnqueueSeq: qc.seq, Mode: mode, Force: qc.cand.Force,
+			ForceRetry: qc.cand.ForceRetryFailed || m.inQueuedForce[recID], EnqueuedAt: qc.enqueuedAt,
+		})
+	}
+
+	if len(m.retryTimers) > 0 {
+		type retrySnap struct {
+			id    string
+			entry *retryTimerEntry
+		}
+		retries := make([]retrySnap, 0, len(m.retryTimers))
+		for id, e := range m.retryTimers {
+			if e != nil {
+				retries = append(retries, retrySnap{id: id, entry: e})
+			}
+		}
+		sort.Slice(retries, func(i, j int) bool {
+			if !retries[i].entry.fireAt.Equal(retries[j].entry.fireAt) {
+				return retries[i].entry.fireAt.Before(retries[j].entry.fireAt)
+			}
+			if retries[i].entry.seq != retries[j].entry.seq {
+				return retries[i].entry.seq < retries[j].entry.seq
+			}
+			return retries[i].id < retries[j].id
+		})
+		for _, ri := range retries {
+			normRepo := NormalizeRepoPattern(ri.entry.cand.Repo)
+			if normRepo == "" {
+				normRepo = ri.entry.cand.Repo
+			}
+			queued = append(queued, QueueEntrySnapshot{
+				ID: ri.id, Repo: normRepo, PRNumber: ri.entry.cand.PRNumber,
+				HeadSHA: strings.ToLower(strings.TrimSpace(ri.entry.cand.HeadSHA)),
+				PRTitle: strings.TrimSpace(ri.entry.cand.PRTitle), PRAuthor: strings.TrimSpace(ri.entry.cand.PRAuthor),
+				PRURL: strings.TrimSpace(ri.entry.cand.PRURL), Position: len(queued) + 1,
+				WaitMs:     waitMsFrom(ri.entry.enqueuedAt, ri.entry.enqueuedAtMs, nowMs),
+				EtaMs:      max(int64(0), ri.entry.fireAt.Sub(now).Milliseconds()),
+				WaitReason: "retry_backoff", Source: "retry",
+				Priority:      m.repoPriorityLocked(normRepo),
+				Mode:          m.effectiveDisplayModeLocked(ri.id, ri.entry.cand, nil),
+				DeferredUntil: ri.entry.fireAt.Unix(), EnqueuedAt: ri.entry.enqueuedAt,
+			})
+		}
+	}
+
+	return QueueSnapshotResult{
+		Paused: m.queuePaused, QuotaPaused: quotaPaused, QuotaCooldownUntil: quotaUntilISO,
+		LastQuotaError: m.lastQuotaError, MaxConcurrency: m.maxConcurrency,
+		LowMaxConcurrency: m.lowMaxConcurrency, QueueCap: m.queueCap, LowPendingCap: m.queueCap,
+		RunningCount: len(running), RunningLow: m.lowInFlight,
+		WaitP50Ms: p50, WaitP95Ms: p95, WaitSampleCount: sampleCount,
+		Running: running, Queued: queued, Counts: counts,
+	}
+}
+
+func (m *Manager) queueEntrySnapshotLocked(recID string, now time.Time) (QueueEntrySnapshot, bool) {
+	for _, e := range m.buildQueueSnapshotLocked(now).Queued {
+		if e.ID == recID {
+			return e, true
+		}
+	}
+	return QueueEntrySnapshot{}, false
+}
+
+// QueueSnapshot returns the full live queue snapshot (running reviews,
+// prioritized queued items, retry-backoff items, wait percentiles, and counts).
+func (m *Manager) QueueSnapshot() QueueSnapshotResult {
+	if m == nil {
+		return QueueSnapshotResult{Running: []RunningEntrySnapshot{}, Queued: []QueueEntrySnapshot{}}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.buildQueueSnapshotLocked(m.now())
+}
+
+// QueueMatchesForPR returns all queued entries matching prNumber (and normalized
+// repoFilter when non-empty). Always returns a non-nil slice.
+func (m *Manager) QueueMatchesForPR(repoFilter string, prNumber int) []QueueEntrySnapshot {
+	matches := []QueueEntrySnapshot{}
+	if m == nil || prNumber <= 0 {
+		return matches
+	}
+	rawRepo := strings.TrimSpace(repoFilter)
+	normFilter := NormalizeRepoPattern(rawRepo)
+	if rawRepo != "" && normFilter == "" {
+		return matches
+	}
+	for _, entry := range m.QueueSnapshot().Queued {
+		if entry.PRNumber == prNumber && (normFilter == "" || strings.EqualFold(NormalizeRepoPattern(entry.Repo), normFilter)) {
+			matches = append(matches, entry)
+		}
+	}
+	return matches
+}
+
+// QueuePaused reports whether operator queue dispatch is currently paused.
+func (m *Manager) QueuePaused() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	paused := m.queuePaused
+	m.mu.Unlock()
+	return paused
+}
+
+// SetQueuePaused durably pauses or resumes dispatch of queued reviews.
+func (m *Manager) SetQueuePaused(paused bool) error {
+	if m == nil {
+		return ErrStoreClosed
+	}
+	m.queueOpMu.Lock()
+	defer m.queueOpMu.Unlock()
+
+	m.mu.Lock()
+	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		m.mu.Unlock()
+		return ErrStoreClosed
+	}
+	m.mu.Unlock()
+
+	if m.store != nil {
+		if err := m.store.SetQueuePaused(paused); err != nil {
+			return err
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		return ErrStoreClosed
+	}
+	m.queuePaused = paused
+	if !paused {
+		m.notifyQuotaWaitersLocked()
+	}
+	return nil
+}
+
+func (m *Manager) findLiveQueuedItemLocked(recID string) (QueueItem, bool, bool) {
+	nowUnix := m.now().Unix()
+	for _, slice := range [][]queuedCandidate{m.pendingPinned, m.pendingHigh, m.pendingNormal, m.pendingLow} {
+		for _, qc := range slice {
+			if qc.recID == recID {
+				cand := qc.cand
+				if m.inQueuedForce[recID] {
+					cand.ForceRetryFailed = true
+				}
+				return buildQueueItemFromCandidate(cand, recID, qc.priority, qc.priorityOverride, qc.pinnedTop, qc.pinSeq, qc.seq, qc.source, qc.enqueuedAt, nowUnix), true, false
+			}
+		}
+	}
+	for _, cand := range m.quotaDeferred {
+		if candidateRecordID(cand) == recID {
+			if m.inQueuedForce[recID] {
+				cand.ForceRetryFailed = true
+			}
+			meta := m.quotaDeferredMeta[recID]
+			return buildQueueItemFromCandidate(cand, recID, m.quotaDeferredPriorityLocked(cand, recID), meta.priorityOverride, meta.pinnedTop, meta.pinSeq, meta.enqueueSeq, meta.source, meta.enqueuedAt, nowUnix), true, true
+		}
+	}
+	return QueueItem{}, false, false
+}
+
+func (m *Manager) precheckQueueMutation(recID string) (QueueItem, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		return QueueItem{}, false, ErrStoreClosed
+	}
+	if m.isRunningLocked(recID) {
+		return QueueItem{}, false, ErrQueueItemRunning
+	}
+	item, found, inQuotaDeferred := m.findLiveQueuedItemLocked(recID)
+	if !found {
+		return QueueItem{}, false, ErrQueueItemNotFound
+	}
+	return item, inQuotaDeferred, nil
+}
+
+func (m *Manager) mapStoreNotFoundErr(recID string, err error) error {
+	if errors.Is(err, ErrQueueItemNotFound) {
+		m.mu.Lock()
+		running := m.isRunningLocked(recID)
+		m.mu.Unlock()
+		if running {
+			return ErrQueueItemRunning
+		}
+	}
+	return err
+}
+
+func removeQueuedByID(slice *[]queuedCandidate, recID string) (queuedCandidate, bool) {
+	s := *slice
+	for i := range s {
+		if s[i].recID == recID {
+			item := s[i]
+			copy(s[i:], s[i+1:])
+			s[len(s)-1] = queuedCandidate{}
+			*slice = s[:len(s)-1]
+			return item, true
+		}
+	}
+	return queuedCandidate{}, false
+}
+
+// MoveToTop pins a queued review to Position 1 (LIFO among pinned items) and
+// exempts it from the low-priority concurrency cap.
+func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
+	if m == nil {
+		return QueueEntrySnapshot{}, ErrStoreClosed
+	}
+	recID = strings.TrimSpace(recID)
+	if recID == "" {
+		return QueueEntrySnapshot{}, ErrQueueItemNotFound
+	}
+	m.queueOpMu.Lock()
+	defer m.queueOpMu.Unlock()
+
+	qItem, inQuotaDeferred, err := m.precheckQueueMutation(recID)
+	if err != nil {
+		return QueueEntrySnapshot{}, err
+	}
+	var newPinSeq uint64
+	if m.store != nil {
+		updated, err := m.store.PromoteQueueItemTop(recID)
+		if errors.Is(err, ErrQueueItemNotFound) && inQuotaDeferred {
+			seq, sErr := m.store.NextPinSeq()
+			if sErr != nil {
+				return QueueEntrySnapshot{}, sErr
+			}
+			qItem.PinnedTop, qItem.PinSeq = true, seq
+			updated, err = m.store.UpsertQueueItem(qItem)
+		}
+		if err != nil {
+			return QueueEntrySnapshot{}, m.mapStoreNotFoundErr(recID, err)
+		}
+		newPinSeq = updated.PinSeq
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		return QueueEntrySnapshot{}, ErrStoreClosed
+	}
+	if m.isRunningLocked(recID) {
+		return QueueEntrySnapshot{}, ErrQueueItemRunning
+	}
+	if m.store == nil {
+		m.pinSeq++
+		newPinSeq = m.pinSeq
+	} else if newPinSeq > m.pinSeq {
+		m.pinSeq = newPinSeq
+	}
+
+	updatedMem := false
+	for i := range m.pendingPinned {
+		if m.pendingPinned[i].recID == recID {
+			m.pendingPinned[i].pinnedTop, m.pendingPinned[i].pinSeq = true, newPinSeq
+			sortPinnedCandidates(m.pendingPinned)
+			updatedMem = true
+			break
+		}
+	}
+	if !updatedMem {
+		for _, tier := range []*[]queuedCandidate{&m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
+			if item, ok := removeQueuedByID(tier, recID); ok {
+				item.pinnedTop, item.pinSeq = true, newPinSeq
+				m.pendingPinned = append(m.pendingPinned, item)
+				sortPinnedCandidates(m.pendingPinned)
+				updatedMem = true
+				break
+			}
+		}
+	}
+	if !updatedMem {
+		for i := range m.quotaDeferred {
+			if candidateRecordID(m.quotaDeferred[i]) == recID {
+				meta := m.quotaDeferredMeta[recID]
+				if meta.priority == "" {
+					meta.priority = m.quotaDeferredPriorityLocked(m.quotaDeferred[i], recID)
+				}
+				meta.pinnedTop, meta.pinSeq = true, newPinSeq
+				m.quotaDeferredMeta[recID] = meta
+				updatedMem = true
+				break
+			}
+		}
+	}
+	if !updatedMem {
+		return QueueEntrySnapshot{}, ErrQueueItemNotFound
+	}
+	m.notifyQuotaWaitersLocked()
+	entry, ok := m.queueEntrySnapshotLocked(recID, m.now())
+	if !ok {
+		return QueueEntrySnapshot{}, ErrQueueItemNotFound
+	}
+	return entry, nil
+}
+
+// SetQueuePriority overrides the priority tier of a queued review durably.
+func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySnapshot, error) {
+	if m == nil {
+		return QueueEntrySnapshot{}, ErrStoreClosed
+	}
+	normPrio, err := normalizeReviewPriority(p)
+	if err != nil {
+		return QueueEntrySnapshot{}, err
+	}
+	recID = strings.TrimSpace(recID)
+	if recID == "" {
+		return QueueEntrySnapshot{}, ErrQueueItemNotFound
+	}
+	m.queueOpMu.Lock()
+	defer m.queueOpMu.Unlock()
+
+	qItem, inQuotaDeferred, err := m.precheckQueueMutation(recID)
+	if err != nil {
+		return QueueEntrySnapshot{}, err
+	}
+	if m.store != nil {
+		_, err := m.store.UpdateQueueItemPriority(recID, normPrio, true)
+		if errors.Is(err, ErrQueueItemNotFound) && inQuotaDeferred {
+			qItem.Priority, qItem.PriorityOverride = normPrio, true
+			_, err = m.store.UpsertQueueItem(qItem)
+		}
+		if err != nil {
+			return QueueEntrySnapshot{}, m.mapStoreNotFoundErr(recID, err)
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		return QueueEntrySnapshot{}, ErrStoreClosed
+	}
+	if m.isRunningLocked(recID) {
+		return QueueEntrySnapshot{}, ErrQueueItemRunning
+	}
+
+	updatedMem := false
+	for i := range m.pendingPinned {
+		if m.pendingPinned[i].recID == recID {
+			m.pendingPinned[i].priority, m.pendingPinned[i].priorityOverride = normPrio, true
+			updatedMem = true
+			break
+		}
+	}
+	if !updatedMem {
+		for _, tier := range []*[]queuedCandidate{&m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
+			if item, ok := removeQueuedByID(tier, recID); ok {
+				item.priority, item.priorityOverride = normPrio, true
+				m.enqueuePendingLocked(item, normPrio)
+				sortQueuedTierBySeq(m.pendingHigh)
+				sortQueuedTierBySeq(m.pendingNormal)
+				sortQueuedTierBySeq(m.pendingLow)
+				updatedMem = true
+				break
+			}
+		}
+	}
+	if !updatedMem {
+		for i := range m.quotaDeferred {
+			if candidateRecordID(m.quotaDeferred[i]) == recID {
+				meta := m.quotaDeferredMeta[recID]
+				meta.priority, meta.priorityOverride = normPrio, true
+				m.quotaDeferredMeta[recID] = meta
+				updatedMem = true
+				break
+			}
+		}
+	}
+	if !updatedMem {
+		return QueueEntrySnapshot{}, ErrQueueItemNotFound
+	}
+	m.notifyQuotaWaitersLocked()
+	entry, ok := m.queueEntrySnapshotLocked(recID, m.now())
+	if !ok {
+		return QueueEntrySnapshot{}, ErrQueueItemNotFound
+	}
+	return entry, nil
+}
+
+// CancelQueued removes a pending review from the queue durably.
+func (m *Manager) CancelQueued(recID string) error {
+	if m == nil {
+		return ErrStoreClosed
+	}
+	recID = strings.TrimSpace(recID)
+	if recID == "" {
+		return ErrQueueItemNotFound
+	}
+	m.queueOpMu.Lock()
+	defer m.queueOpMu.Unlock()
+
+	if _, _, err := m.precheckQueueMutation(recID); err != nil {
+		return err
+	}
+	if m.store != nil {
+		if _, err := m.store.DeleteQueueItem(recID); err != nil {
+			return err
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		return ErrStoreClosed
+	}
+	if m.isRunningLocked(recID) {
+		return ErrQueueItemRunning
+	}
+	for _, tier := range []*[]queuedCandidate{&m.pendingPinned, &m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
+		if _, ok := removeQueuedByID(tier, recID); ok {
+			delete(m.inQueued, recID)
+			delete(m.inQueuedForce, recID)
+			return nil
+		}
+	}
+	for i := range m.quotaDeferred {
+		if candidateRecordID(m.quotaDeferred[i]) == recID {
+			copy(m.quotaDeferred[i:], m.quotaDeferred[i+1:])
+			m.quotaDeferred[len(m.quotaDeferred)-1] = PRCandidate{}
+			m.quotaDeferred = m.quotaDeferred[:len(m.quotaDeferred)-1]
+			delete(m.quotaDeferredModes, recID)
+			delete(m.quotaDeferredMeta, recID)
+			delete(m.inQueuedForce, recID)
+			return nil
+		}
+	}
+	return ErrQueueItemNotFound
 }
 
 func popQueuedSliceHead(q *[]queuedCandidate) (queuedCandidate, bool) {
@@ -885,13 +1761,15 @@ func (m *Manager) enterRunnerUnderQuotaGate(isProbe bool, probeEpoch uint64, inF
 	return true
 }
 
-func (m *Manager) newWorkerPermitLocked(cand PRCandidate, recID, effMode string, priority ReviewPriority, isProbe bool, epoch uint64) workerPermit {
+func (m *Manager) newWorkerPermitLocked(cand PRCandidate, recID, effMode string, priority ReviewPriority, meta queuedMeta, isProbe bool, epoch uint64, now time.Time) workerPermit {
 	if priority == "" {
 		priority = ReviewPriorityNormal
 	}
-	if priority == ReviewPriorityLow {
+	countedAsLow := !meta.pinnedTop && priority == ReviewPriorityLow
+	if countedAsLow {
 		m.lowInFlight++
 	}
+	m.recordWaitSampleLocked(meta.enqueuedAt, meta.enqueuedAtMs, now)
 	var inFlight *inFlightWorkerPermit
 	if recID != "" {
 		m.inFlightRetries[recID]++
@@ -907,15 +1785,38 @@ func (m *Manager) newWorkerPermitLocked(cand PRCandidate, recID, effMode string,
 			m.inFlightPermits = make(map[string][]*inFlightWorkerPermit)
 		}
 		m.inFlightPermits[recID] = append(m.inFlightPermits[recID], inFlight)
+		if m.runningEntries == nil {
+			m.runningEntries = make(map[string]*runningEntry)
+		}
+		normRepo := NormalizeRepoPattern(cand.Repo)
+		if normRepo == "" {
+			normRepo = cand.Repo
+		}
+		m.runningEntries[recID] = &runningEntry{
+			id:          recID,
+			repo:        normRepo,
+			prNumber:    cand.PRNumber,
+			headSHA:     strings.ToLower(strings.TrimSpace(cand.HeadSHA)),
+			prTitle:     strings.TrimSpace(cand.PRTitle),
+			prURL:       strings.TrimSpace(cand.PRURL),
+			mode:        effMode,
+			priority:    priority,
+			pinnedTop:   meta.pinnedTop,
+			runnerModel: strings.TrimSpace(m.cfg.RunnerModel),
+			startedAt:   now,
+			permit:      inFlight,
+		}
 	}
 	return workerPermit{
-		cand:     cand,
-		recID:    recID,
-		effMode:  effMode,
-		priority: priority,
-		isProbe:  isProbe,
-		epoch:    epoch,
-		inFlight: inFlight,
+		cand:         cand,
+		recID:        recID,
+		effMode:      effMode,
+		priority:     priority,
+		meta:         meta,
+		countedAsLow: countedAsLow,
+		isProbe:      isProbe,
+		epoch:        epoch,
+		inFlight:     inFlight,
 	}
 }
 
@@ -958,6 +1859,10 @@ func (m *Manager) findWindingDownQuotaPermitLocked(recID string) *inFlightWorker
 }
 
 func (m *Manager) deferQuotaCandidateLocked(cand PRCandidate, recID, effMode string) {
+	m.deferQuotaCandidateWithMetaLocked(cand, recID, effMode, queuedMeta{})
+}
+
+func (m *Manager) deferQuotaCandidateWithMetaLocked(cand PRCandidate, recID, effMode string, meta queuedMeta) {
 	if recID == "" {
 		return
 	}
@@ -985,29 +1890,25 @@ func (m *Manager) deferQuotaCandidateLocked(cand PRCandidate, recID, effMode str
 	}
 	m.quotaDeferred = append(m.quotaDeferred, cand)
 	m.quotaDeferredModes[recID] = effMode
+	if meta.priority != "" || meta.pinnedTop || meta.priorityOverride || meta.enqueueSeq > 0 || meta.source != "" || meta.enqueuedAt > 0 || meta.enqueuedAtMs > 0 {
+		if m.quotaDeferredMeta == nil {
+			m.quotaDeferredMeta = make(map[string]queuedMeta)
+		}
+		m.quotaDeferredMeta[recID] = meta
+	}
 }
 
-func (m *Manager) popQuotaDeferredTierLocked(target ReviewPriority) (PRCandidate, string, string, bool) {
-	idx := -1
-	for i := range m.quotaDeferred {
-		if m.repoPriorityLocked(m.quotaDeferred[i].Repo) == target {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		return PRCandidate{}, "", "", false
-	}
+func (m *Manager) popQuotaDeferredAtLocked(idx int) (PRCandidate, string, string, ReviewPriority, queuedMeta) {
 	cand := m.quotaDeferred[idx]
 	copy(m.quotaDeferred[idx:], m.quotaDeferred[idx+1:])
 	m.quotaDeferred[len(m.quotaDeferred)-1] = PRCandidate{}
 	m.quotaDeferred = m.quotaDeferred[:len(m.quotaDeferred)-1]
 
-	normRepo := NormalizeRepoPattern(cand.Repo)
-	if normRepo == "" {
-		normRepo = cand.Repo
-	}
-	recID := ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
+	recID := candidateRecordID(cand)
+	prio := m.quotaDeferredPriorityLocked(cand, recID)
+	meta := m.quotaDeferredMeta[recID]
+	meta.priority = prio
+	delete(m.quotaDeferredMeta, recID)
 	effMode := m.quotaDeferredModes[recID]
 	delete(m.quotaDeferredModes, recID)
 	if m.inQueuedForce[recID] {
@@ -1020,22 +1921,37 @@ func (m *Manager) popQuotaDeferredTierLocked(target ReviewPriority) (PRCandidate
 			effMode = m.cfg.EffectiveMode()
 		}
 	}
-	return cand, recID, effMode, true
+	return cand, recID, effMode, prio, meta
 }
 
-func (m *Manager) popPendingTierLocked(tier *[]queuedCandidate) (PRCandidate, string, string, bool) {
+func (m *Manager) popQuotaDeferredTierLocked(target ReviewPriority) (PRCandidate, string, string, queuedMeta, bool) {
+	idx := -1
+	for i := range m.quotaDeferred {
+		recID := candidateRecordID(m.quotaDeferred[i])
+		if m.quotaDeferredMeta[recID].pinnedTop {
+			continue
+		}
+		if m.quotaDeferredPriorityLocked(m.quotaDeferred[i], recID) == target {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return PRCandidate{}, "", "", queuedMeta{}, false
+	}
+	cand, recID, effMode, _, meta := m.popQuotaDeferredAtLocked(idx)
+	return cand, recID, effMode, meta, true
+}
+
+func (m *Manager) popPendingTierLocked(tier *[]queuedCandidate) (PRCandidate, string, string, ReviewPriority, queuedMeta, bool) {
 	item, ok := popQueuedSliceHead(tier)
 	if !ok {
-		return PRCandidate{}, "", "", false
+		return PRCandidate{}, "", "", "", queuedMeta{}, false
 	}
 	cand := item.cand
 	recID := item.recID
 	if recID == "" {
-		normRepo := NormalizeRepoPattern(cand.Repo)
-		if normRepo == "" {
-			normRepo = cand.Repo
-		}
-		recID = ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
+		recID = candidateRecordID(cand)
 	}
 	effMode := m.inQueued[recID]
 	delete(m.inQueued, recID)
@@ -1049,31 +1965,81 @@ func (m *Manager) popPendingTierLocked(tier *[]queuedCandidate) (PRCandidate, st
 			effMode = m.cfg.EffectiveMode()
 		}
 	}
-	return cand, recID, effMode, true
+	prio := item.priority
+	if prio == "" {
+		prio = m.repoPriorityLocked(cand.Repo)
+	}
+	meta := queuedMeta{
+		priority:         prio,
+		priorityOverride: item.priorityOverride,
+		pinnedTop:        item.pinnedTop,
+		pinSeq:           item.pinSeq,
+		enqueueSeq:       item.seq,
+		source:           item.source,
+		enqueuedAt:       item.enqueuedAt,
+		enqueuedAtMs:     item.enqueuedAtMs,
+	}
+	return cand, recID, effMode, prio, meta, true
 }
 
-func (m *Manager) popReadyCandidateLocked() (PRCandidate, string, string, ReviewPriority, bool) {
-	if cand, recID, effMode, ok := m.popQuotaDeferredTierLocked(ReviewPriorityHigh); ok {
-		return cand, recID, effMode, ReviewPriorityHigh, true
+func (m *Manager) popPinnedCandidateLocked() (PRCandidate, string, string, ReviewPriority, queuedMeta, bool) {
+	bestDefIdx := -1
+	var bestDefMeta queuedMeta
+	var bestDefID string
+	for i := range m.quotaDeferred {
+		recID := candidateRecordID(m.quotaDeferred[i])
+		meta, ok := m.quotaDeferredMeta[recID]
+		if !ok || !meta.pinnedTop {
+			continue
+		}
+		if bestDefIdx < 0 ||
+			meta.pinSeq > bestDefMeta.pinSeq ||
+			(meta.pinSeq == bestDefMeta.pinSeq && meta.enqueueSeq < bestDefMeta.enqueueSeq) ||
+			(meta.pinSeq == bestDefMeta.pinSeq && meta.enqueueSeq == bestDefMeta.enqueueSeq && recID < bestDefID) {
+			bestDefIdx = i
+			bestDefMeta = meta
+			bestDefID = recID
+		}
 	}
-	if cand, recID, effMode, ok := m.popPendingTierLocked(&m.pendingHigh); ok {
-		return cand, recID, effMode, ReviewPriorityHigh, true
+	hasPendingPinned := len(m.pendingPinned) > 0
+	if bestDefIdx < 0 && !hasPendingPinned {
+		return PRCandidate{}, "", "", "", queuedMeta{}, false
 	}
-	if cand, recID, effMode, ok := m.popQuotaDeferredTierLocked(ReviewPriorityNormal); ok {
-		return cand, recID, effMode, ReviewPriorityNormal, true
+	if bestDefIdx >= 0 && (!hasPendingPinned ||
+		bestDefMeta.pinSeq > m.pendingPinned[0].pinSeq ||
+		(bestDefMeta.pinSeq == m.pendingPinned[0].pinSeq && bestDefMeta.enqueueSeq <= m.pendingPinned[0].seq)) {
+		cand, recID, effMode, prio, meta := m.popQuotaDeferredAtLocked(bestDefIdx)
+		return cand, recID, effMode, prio, meta, true
 	}
-	if cand, recID, effMode, ok := m.popPendingTierLocked(&m.pendingNormal); ok {
-		return cand, recID, effMode, ReviewPriorityNormal, true
+	return m.popPendingTierLocked(&m.pendingPinned)
+}
+
+func (m *Manager) popReadyCandidateLocked() (PRCandidate, string, string, ReviewPriority, queuedMeta, bool) {
+	// Pinned items run first (PinSeq DESC / LIFO) and are exempt from LowMaxConcurrency.
+	if cand, recID, effMode, prio, meta, ok := m.popPinnedCandidateLocked(); ok {
+		return cand, recID, effMode, prio, meta, true
+	}
+	if cand, recID, effMode, meta, ok := m.popQuotaDeferredTierLocked(ReviewPriorityHigh); ok {
+		return cand, recID, effMode, ReviewPriorityHigh, meta, true
+	}
+	if cand, recID, effMode, prio, meta, ok := m.popPendingTierLocked(&m.pendingHigh); ok {
+		return cand, recID, effMode, prio, meta, true
+	}
+	if cand, recID, effMode, meta, ok := m.popQuotaDeferredTierLocked(ReviewPriorityNormal); ok {
+		return cand, recID, effMode, ReviewPriorityNormal, meta, true
+	}
+	if cand, recID, effMode, prio, meta, ok := m.popPendingTierLocked(&m.pendingNormal); ok {
+		return cand, recID, effMode, prio, meta, true
 	}
 	if m.lowInFlight < m.lowMaxConcurrency {
-		if cand, recID, effMode, ok := m.popQuotaDeferredTierLocked(ReviewPriorityLow); ok {
-			return cand, recID, effMode, ReviewPriorityLow, true
+		if cand, recID, effMode, meta, ok := m.popQuotaDeferredTierLocked(ReviewPriorityLow); ok {
+			return cand, recID, effMode, ReviewPriorityLow, meta, true
 		}
-		if cand, recID, effMode, ok := m.popPendingTierLocked(&m.pendingLow); ok {
-			return cand, recID, effMode, ReviewPriorityLow, true
+		if cand, recID, effMode, prio, meta, ok := m.popPendingTierLocked(&m.pendingLow); ok {
+			return cand, recID, effMode, prio, meta, true
 		}
 	}
-	return PRCandidate{}, "", "", "", false
+	return PRCandidate{}, "", "", "", queuedMeta{}, false
 }
 
 func (m *Manager) nextWorkerPermit(ctx context.Context) (workerPermit, bool) {
@@ -1086,8 +2052,19 @@ func (m *Manager) nextWorkerPermit(ctx context.Context) (workerPermit, bool) {
 			m.mu.Unlock()
 			return workerPermit{}, false
 		}
-		now := m.now()
 		notifyCh := m.quotaNotifyChanLocked()
+		if m.queuePaused {
+			m.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return workerPermit{}, false
+			case <-m.stopCh:
+				return workerPermit{}, false
+			case <-notifyCh:
+				continue
+			}
+		}
+		now := m.now()
 
 		if m.quotaTripped {
 			if now.Before(m.quotaCooldownUntil) {
@@ -1113,11 +2090,11 @@ func (m *Manager) nextWorkerPermit(ctx context.Context) (workerPermit, bool) {
 					continue
 				}
 			}
-			cand, recID, effMode, prio, ok := m.popReadyCandidateLocked()
+			cand, recID, effMode, prio, meta, ok := m.popReadyCandidateLocked()
 			if ok {
 				m.quotaProbeInFlight = true
 				epoch := m.quotaEpoch
-				permit := m.newWorkerPermitLocked(cand, recID, effMode, prio, true, epoch)
+				permit := m.newWorkerPermitLocked(cand, recID, effMode, prio, meta, true, epoch, now)
 				m.mu.Unlock()
 				return permit, true
 			}
@@ -1132,9 +2109,9 @@ func (m *Manager) nextWorkerPermit(ctx context.Context) (workerPermit, bool) {
 			}
 		}
 
-		if cand, recID, effMode, prio, ok := m.popReadyCandidateLocked(); ok {
+		if cand, recID, effMode, prio, meta, ok := m.popReadyCandidateLocked(); ok {
 			epoch := m.quotaEpoch
-			permit := m.newWorkerPermitLocked(cand, recID, effMode, prio, false, epoch)
+			permit := m.newWorkerPermitLocked(cand, recID, effMode, prio, meta, false, epoch, now)
 			m.mu.Unlock()
 			return permit, true
 		}
@@ -1169,16 +2146,21 @@ func (m *Manager) releaseWorkerPermit(permit workerPermit, reQueueForQuota, trig
 	}
 	liveMgr := !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil)
 	if reQueueForQuota && liveMgr {
-		m.deferQuotaCandidateLocked(permit.cand, permit.recID, permit.effMode)
+		m.deferQuotaCandidateWithMetaLocked(permit.cand, permit.recID, permit.effMode, permit.meta)
 		if !m.quotaTripped || (!m.quotaProbeInFlight && !m.now().Before(m.quotaCooldownUntil)) {
 			m.notifyQuotaWaitersLocked()
 		}
 	} else if !reQueueForQuota && p != nil && p.hasFallbackResubmit && (!p.enteredRunner || p.quotaAborting) && liveMgr {
-		m.deferQuotaCandidateLocked(p.fallbackCand, permit.recID, p.fallbackEffMode)
+		m.deferQuotaCandidateWithMetaLocked(p.fallbackCand, permit.recID, p.fallbackEffMode, permit.meta)
 		m.notifyQuotaWaitersLocked()
 	}
 	m.removeInFlightPermitLocked(permit.recID, p)
-	if permit.priority == ReviewPriorityLow {
+	if permit.recID != "" {
+		if cur, ok := m.runningEntries[permit.recID]; ok && cur != nil && (p == nil || cur.permit == p) {
+			delete(m.runningEntries, permit.recID)
+		}
+	}
+	if permit.countedAsLow {
 		if m.lowInFlight > 0 {
 			m.lowInFlight--
 		}
@@ -1439,6 +2421,95 @@ func detectDistinctCodeLanguages(files []string) []string {
 	return langs
 }
 
+func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) {
+	if len(items) == 0 {
+		return
+	}
+	sorted := make([]QueueItem, len(items))
+	copy(sorted, items)
+	SortQueueItems(sorted)
+
+	for _, item := range sorted {
+		if item.EnqueueSeq > m.enqueueSeq {
+			m.enqueueSeq = item.EnqueueSeq
+		}
+		if item.PinSeq > m.pinSeq {
+			m.pinSeq = item.PinSeq
+		}
+		normRepo := NormalizeRepoPattern(item.Repo)
+		if normRepo == "" || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+			continue
+		}
+		recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
+		if _, exists := m.inQueued[recID]; exists {
+			continue
+		}
+		if _, exists := m.quotaDeferredModes[recID]; exists {
+			continue
+		}
+		prio, pErr := normalizeReviewPriority(item.Priority)
+		if pErr != nil {
+			prio = m.repoPriorityLocked(normRepo)
+		}
+		if prio == ReviewPriorityLow {
+			if m.queuedLowCountLocked() >= m.queueCap {
+				continue
+			}
+		} else {
+			if m.queuedNonLowCountLocked() >= m.queueCap {
+				continue
+			}
+		}
+		explicitMode := strings.ToLower(strings.TrimSpace(item.Mode))
+		cand := PRCandidate{
+			Repo:             normRepo,
+			PRNumber:         item.PRNumber,
+			BaseSHA:          strings.ToLower(strings.TrimSpace(item.BaseSHA)),
+			HeadSHA:          strings.ToLower(strings.TrimSpace(item.HeadSHA)),
+			PRTitle:          strings.TrimSpace(item.PRTitle),
+			PRAuthor:         strings.TrimSpace(item.PRAuthor),
+			PRURL:            strings.TrimSpace(item.PRURL),
+			IsDraft:          item.IsDraft,
+			IsBot:            item.IsBot,
+			Mode:             explicitMode,
+			Force:            item.Force,
+			ForceRetryFailed: item.ForceRetryFailed,
+			preClaimRetries:  item.PreClaimRetries,
+		}
+		if item.PRCreatedAt > 0 {
+			cand.CreatedAt = time.Unix(item.PRCreatedAt, 0).UTC()
+		}
+		if item.PRUpdatedAt > 0 {
+			cand.UpdatedAt = time.Unix(item.PRUpdatedAt, 0).UTC()
+		}
+		displayMode := explicitMode
+		if displayMode == "" {
+			displayMode = m.cfg.EffectiveMode()
+		}
+		qc := queuedCandidate{
+			cand:             cand,
+			recID:            recID,
+			seq:              item.EnqueueSeq,
+			priority:         prio,
+			priorityOverride: item.PriorityOverride,
+			pinnedTop:        item.PinnedTop,
+			pinSeq:           item.PinSeq,
+			source:           strings.ToLower(strings.TrimSpace(item.Source)),
+			enqueuedAt:       item.EnqueuedAt,
+			enqueuedAtMs:     item.EnqueuedAt * 1000,
+		}
+		m.enqueuePendingLocked(qc, prio)
+		m.inQueued[recID] = displayMode
+		if cand.ForceRetryFailed {
+			m.inQueuedForce[recID] = true
+		}
+	}
+	sortPinnedCandidates(m.pendingPinned)
+	sortQueuedTierBySeq(m.pendingHigh)
+	sortQueuedTierBySeq(m.pendingNormal)
+	sortQueuedTierBySeq(m.pendingLow)
+}
+
 // Start launches the bounded worker pool consuming submitted PR candidates.
 // Calling Start more than once or after Close is a safe no-op.
 func (m *Manager) Start(ctx context.Context) {
@@ -1449,10 +2520,54 @@ func (m *Manager) Start(ctx context.Context) {
 		ctx = context.Background()
 	}
 
+	m.queueOpMu.Lock()
+	defer m.queueOpMu.Unlock()
+
 	m.mu.Lock()
 	if m.started || m.closed {
 		m.mu.Unlock()
 		return
+	}
+	m.mu.Unlock()
+
+	var (
+		loadedPaused bool
+		loadedItems  []QueueItem
+		hydrateOK    bool
+		failClosed   bool
+	)
+	if m.store != nil {
+		paused, pErr := m.store.QueuePaused()
+		if pErr != nil {
+			if !errors.Is(pErr, ErrStoreClosed) {
+				failClosed = true
+				m.log("autoreview: failed to load persisted queue paused state (failing closed): %v", pErr)
+			}
+		} else {
+			items, lErr := m.store.ListQueueItems()
+			if lErr != nil {
+				if !errors.Is(lErr, ErrStoreClosed) {
+					failClosed = true
+					m.log("autoreview: failed to load persisted queue items (failing closed): %v", lErr)
+				}
+			} else {
+				loadedPaused = paused
+				loadedItems = items
+				hydrateOK = true
+			}
+		}
+	}
+
+	m.mu.Lock()
+	if m.started || m.closed {
+		m.mu.Unlock()
+		return
+	}
+	if failClosed {
+		m.queuePaused = true
+	} else if hydrateOK {
+		m.queuePaused = loadedPaused
+		m.hydrateQueueItemsLocked(loadedItems)
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
 	m.workerCtx = workerCtx
@@ -1486,6 +2601,25 @@ func (m *Manager) workerLoop(ctx context.Context) {
 	}
 }
 
+func (m *Manager) deletePersistedQueueItemOnDispatch(recID string) {
+	if m == nil || m.store == nil || recID == "" {
+		return
+	}
+	m.queueOpMu.Lock()
+	defer m.queueOpMu.Unlock()
+
+	m.mu.Lock()
+	_, stillQueued := m.inQueued[recID]
+	_, stillDeferred := m.quotaDeferredModes[recID]
+	m.mu.Unlock()
+	if stillQueued || stillDeferred {
+		return
+	}
+	if _, err := m.store.DeleteQueueItem(recID); err != nil && !errors.Is(err, ErrStoreClosed) {
+		m.log("autoreview: failed to delete dispatched queue item %s: %v", recID, err)
+	}
+}
+
 func (m *Manager) runWorkerPermit(ctx context.Context, permit workerPermit) bool {
 	quotaDeferred := false
 	triggerRefill := false
@@ -1495,6 +2629,7 @@ func (m *Manager) runWorkerPermit(ctx context.Context, permit workerPermit) bool
 	if ctx.Err() != nil {
 		return false
 	}
+	m.deletePersistedQueueItemOnDispatch(permit.recID)
 	triggerRefill = true
 	_, deferred, err := m.runOnceInternal(ctx, permit.cand, workerRunContext{
 		fromWorker: true,
@@ -1524,13 +2659,31 @@ const (
 // fresh enqueues from duplicates (returning the retained mode), queue exhaustion,
 // closed manager, or invalid inputs.
 func (m *Manager) TrySubmit(cand PRCandidate) (SubmitResult, string) {
-	return m.TrySubmitWithDisplayMode(cand, "")
+	return m.TrySubmitWithSource(cand, "", "")
 }
 
 // TrySubmitWithDisplayMode behaves like TrySubmit while recording displayMode
 // (if non-empty) as the retained effective mode returned to duplicate callers.
 // cand.Mode itself is preserved unchanged for RunOnce.
 func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string) (SubmitResult, string) {
+	return m.TrySubmitWithSource(cand, displayMode, "")
+}
+
+func (m *Manager) findPendingEntryPtrLocked(recID string) *queuedCandidate {
+	for _, slice := range [][]queuedCandidate{m.pendingPinned, m.pendingHigh, m.pendingNormal, m.pendingLow} {
+		for i := range slice {
+			if slice[i].recID == recID {
+				return &slice[i]
+			}
+		}
+	}
+	return nil
+}
+
+// TrySubmitWithSource behaves like TrySubmitWithDisplayMode while also
+// recording the submission source ("poll", "webhook", "manual", "retry", or "")
+// and writing through to TreeDB when a store is configured.
+func (m *Manager) TrySubmitWithSource(cand PRCandidate, displayMode, source string) (SubmitResult, string) {
 	if m == nil {
 		return SubmitClosed, ""
 	}
@@ -1546,25 +2699,82 @@ func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string)
 	if effMode == "" {
 		effMode = strings.ToLower(strings.TrimSpace(cand.Mode))
 	}
+	normSource := strings.ToLower(strings.TrimSpace(source))
+
+	m.queueOpMu.Lock()
+	defer m.queueOpMu.Unlock()
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if effMode == "" {
 		effMode = m.cfg.EffectiveMode()
 	}
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		m.mu.Unlock()
 		return SubmitClosed, ""
 	}
 	if existingMode, exists := m.inQueued[recID]; exists {
-		if cand.ForceRetryFailed {
-			m.inQueuedForce[recID] = true
+		ptr := m.findPendingEntryPtrLocked(recID)
+		needUpgrade := ptr != nil &&
+			((cand.Force && !ptr.cand.Force) || (cand.ForceRetryFailed && !ptr.cand.ForceRetryFailed && !m.inQueuedForce[recID]))
+		if !needUpgrade {
+			if cand.ForceRetryFailed {
+				m.inQueuedForce[recID] = true
+			}
+			m.mu.Unlock()
+			return SubmitDuplicate, existingMode
 		}
+		mergedCand := ptr.cand
+		mergedCand.Force = mergedCand.Force || cand.Force
+		mergedCand.ForceRetryFailed = mergedCand.ForceRetryFailed || cand.ForceRetryFailed || m.inQueuedForce[recID]
+		upgradedItem := buildQueueItemFromCandidate(
+			mergedCand,
+			recID,
+			ptr.priority,
+			ptr.priorityOverride,
+			ptr.pinnedTop,
+			ptr.pinSeq,
+			ptr.seq,
+			ptr.source,
+			ptr.enqueuedAt,
+			m.now().Unix(),
+		)
+		m.mu.Unlock()
+
+		if m.store != nil {
+			if _, err := m.store.UpsertQueueItem(upgradedItem); err != nil {
+				if !errors.Is(err, ErrStoreClosed) {
+					m.log("autoreview: failed to persist duplicate upgrade for %s: %v", recID, err)
+				}
+				return SubmitDuplicate, existingMode
+			}
+		}
+
+		m.mu.Lock()
+		if cur := m.findPendingEntryPtrLocked(recID); cur != nil {
+			cur.cand.Force = cur.cand.Force || cand.Force
+			cur.cand.ForceRetryFailed = cur.cand.ForceRetryFailed || cand.ForceRetryFailed
+		}
+		if cand.ForceRetryFailed {
+			if _, stillInQ := m.inQueued[recID]; stillInQ {
+				m.inQueuedForce[recID] = true
+			}
+		}
+		m.mu.Unlock()
 		return SubmitDuplicate, existingMode
 	}
 	if existingMode, exists := m.quotaDeferredModes[recID]; exists {
 		if cand.ForceRetryFailed {
 			m.inQueuedForce[recID] = true
 		}
+		if cand.Force {
+			for i := range m.quotaDeferred {
+				if candidateRecordID(m.quotaDeferred[i]) == recID {
+					m.quotaDeferred[i].Force = true
+					break
+				}
+			}
+		}
+		m.mu.Unlock()
 		return SubmitDuplicate, existingMode
 	}
 	if m.quotaTripped {
@@ -1578,21 +2788,97 @@ func (m *Manager) TrySubmitWithDisplayMode(cand PRCandidate, displayMode string)
 			p.hasFallbackResubmit = true
 			p.fallbackCand = fallback
 			p.fallbackEffMode = p.effMode
-			return SubmitDuplicate, p.effMode
+			retMode := p.effMode
+			m.mu.Unlock()
+			return SubmitDuplicate, retMode
 		}
 	}
 	prio := m.repoPriorityLocked(normRepo)
 	if prio == ReviewPriorityLow {
 		if m.queuedLowCountLocked() >= m.queueCap {
+			m.mu.Unlock()
 			return SubmitQueueFull, ""
 		}
 	} else {
 		if m.queuedNonLowCountLocked() >= m.queueCap {
+			m.mu.Unlock()
 			return SubmitQueueFull, ""
 		}
 	}
-	m.enqueueSeq++
-	m.enqueuePendingLocked(queuedCandidate{cand: cand, recID: recID, seq: m.enqueueSeq}, prio)
+	now := m.now()
+	enqueuedAt := now.Unix()
+	enqueuedAtMs := now.UnixMilli()
+	if m.store == nil {
+		m.enqueueSeq++
+		m.enqueuePendingLocked(queuedCandidate{
+			cand:         cand,
+			recID:        recID,
+			seq:          m.enqueueSeq,
+			priority:     prio,
+			source:       normSource,
+			enqueuedAt:   enqueuedAt,
+			enqueuedAtMs: enqueuedAtMs,
+		}, prio)
+		m.inQueued[recID] = effMode
+		if cand.ForceRetryFailed {
+			m.inQueuedForce[recID] = true
+		}
+		m.notifyQuotaWaitersLocked()
+		m.mu.Unlock()
+		return SubmitQueued, effMode
+	}
+	m.mu.Unlock()
+
+	seq, sErr := m.store.NextEnqueueSeq()
+	if sErr != nil {
+		if errors.Is(sErr, ErrStoreClosed) {
+			return SubmitClosed, ""
+		}
+		m.log("autoreview: failed to allocate queue sequence for %s: %v", recID, sErr)
+		return SubmitQueueFull, ""
+	}
+	qItem := buildQueueItemFromCandidate(cand, recID, prio, false, false, 0, seq, normSource, enqueuedAt, enqueuedAt)
+	persisted, uErr := m.store.UpsertQueueItem(qItem)
+	if uErr != nil {
+		if errors.Is(uErr, ErrStoreClosed) {
+			return SubmitClosed, ""
+		}
+		m.log("autoreview: failed to persist queue item %s: %v", recID, uErr)
+		return SubmitQueueFull, ""
+	}
+
+	m.mu.Lock()
+	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		m.mu.Unlock()
+		_, _ = m.store.DeleteQueueItem(recID)
+		return SubmitClosed, ""
+	}
+	defer m.mu.Unlock()
+	if existingMode, exists := m.inQueued[recID]; exists {
+		if cand.ForceRetryFailed {
+			m.inQueuedForce[recID] = true
+		}
+		return SubmitDuplicate, existingMode
+	}
+	if existingMode, exists := m.quotaDeferredModes[recID]; exists {
+		if cand.ForceRetryFailed {
+			m.inQueuedForce[recID] = true
+		}
+		return SubmitDuplicate, existingMode
+	}
+	if persisted.EnqueueSeq > m.enqueueSeq {
+		m.enqueueSeq = persisted.EnqueueSeq
+	}
+	curPrio := m.repoPriorityLocked(normRepo)
+	m.enqueuePendingLocked(queuedCandidate{
+		cand:         cand,
+		recID:        recID,
+		seq:          persisted.EnqueueSeq,
+		priority:     curPrio,
+		source:       normSource,
+		enqueuedAt:   persisted.EnqueuedAt,
+		enqueuedAtMs: enqueuedAtMs,
+	}, curPrio)
 	m.inQueued[recID] = effMode
 	if cand.ForceRetryFailed {
 		m.inQueuedForce[recID] = true
@@ -1636,6 +2922,9 @@ func (m *Manager) Close() {
 	}
 	m.mu.Unlock()
 	m.wg.Wait()
+	// Drain any in-flight queue control mutation before returning.
+	m.queueOpMu.Lock()
+	m.queueOpMu.Unlock()
 }
 
 // RunOnce synchronously executes the full auto-review pipeline for a single PR
@@ -2820,6 +4109,9 @@ func (m *Manager) scheduleRetryAt(cand PRCandidate, recID, expectedHeadSHA strin
 		seq:            seq,
 		fireAt:         fireAt,
 		allowUnclaimed: allowUnclaimed,
+		cand:           cand,
+		enqueuedAt:     now.Unix(),
+		enqueuedAtMs:   now.UnixMilli(),
 	}
 	m.wg.Add(1)
 	entry.timer = time.AfterFunc(delay, func() {
@@ -3088,7 +4380,7 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 			displayMode = cfgSnap.EffectiveMode()
 		}
 		cand.ForceRetryFailed = false
-		subRes, _ := m.TrySubmitWithDisplayMode(cand, displayMode)
+		subRes, _ := m.TrySubmitWithSource(cand, displayMode, "retry")
 		if subRes == SubmitQueueFull {
 			wait := m.effectiveRetryQueueFullWait(queueFullAttempt)
 			nextAttempt := min(queueFullAttempt+1, 32)
@@ -3132,7 +4424,7 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 	}
 
 	cand.ForceRetryFailed = false
-	subRes, _ := m.TrySubmitWithDisplayMode(cand, displayMode)
+	subRes, _ := m.TrySubmitWithSource(cand, displayMode, "retry")
 	if subRes == SubmitQueueFull {
 		wait := m.effectiveRetryQueueFullWait(queueFullAttempt)
 		nextAttempt := min(queueFullAttempt+1, 32)
