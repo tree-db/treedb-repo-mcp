@@ -13135,3 +13135,304 @@ func TestManager_CancelQueuedDuringRetryTimerHandoffBlocksEnqueueAndRearm(t *tes
 		t.Fatalf("scheduleRetryFromCallback(canceled gen) = (armed=%v, canceled=%v), want (false, true)", armed, cbCanceled)
 	}
 }
+
+func TestManager_QueueStaleReclaimRetryPausedResumeGuardRefillBackoffAndPreClaimFallback(t *testing.T) {
+	fx := m8NewMultiPRGitFixture(t, 10073, 10074, 10075, 10076)
+	baseNow := time.Date(2026, 12, 30, 10, 30, 0, 0, time.UTC)
+
+	waitStartupRefill := func(t *testing.T, mgr *Manager) {
+		t.Helper()
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			settled := !mgr.retryOverflowPending && !mgr.retryRefilling
+			mgr.mu.Unlock()
+			if settled {
+				return
+			}
+			if time.Now().After(dl) {
+				t.Fatal("timed out waiting for startup refill")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	// 1. Stale StatusRunning reclaim flush failure rearms bounded pre-claim retry + durable deferral.
+	t.Run("StaleReclaimFlushFailureRearmsRetry", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		var failSyncOnce atomic.Bool
+		origSync := st.syncDurable
+		st.syncDurable = func() error {
+			if failSyncOnce.CompareAndSwap(true, false) {
+				return errors.New("injected stale reclaim flush error")
+			}
+			return origSync()
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				return ReviewOutput{Summary: "ok"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.retryBackoffFn = func(int, error) time.Duration { return time.Minute }
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+		waitStartupRefill(t, mgr)
+
+		cStale := fx.Cands[0]
+		cStale.Repo = "tree-db/demo"
+		idStale := ReviewRecordID(cStale.Repo, cStale.PRNumber, cStale.HeadSHA)
+		if _, err := st.TryClaim(cStale.Repo, cStale.PRNumber, cStale.HeadSHA, ClaimOptions{
+			BaseSHA: cStale.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: 30 * time.Second,
+		}); err != nil {
+			t.Fatalf("TryClaim(cStale): %v", err)
+		}
+		clock.Advance(4 * time.Hour)
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: idStale, Repo: cStale.Repo, PRNumber: cStale.PRNumber, BaseSHA: cStale.BaseSHA, HeadSHA: cStale.HeadSHA,
+			Mode: config.AutoReviewModeShadow, Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(cStale): %v", err)
+		}
+		failSyncOnce.Store(true)
+		_, _, staleErr := mgr.runOnceInternal(ctx, cStale, workerRunContext{fromWorker: true, deleteQueueOnClaim: true, queueEnqueueSeq: 1})
+		if staleErr == nil {
+			t.Fatal("expected stale reclaim flush error")
+		}
+		if qStale, found, gErr := st.GetQueueItem(idStale); gErr != nil || !found || !qStale.IsPersistedRetry || qStale.DeferredUntil <= 0 || qStale.PreClaimRetries != 1 {
+			t.Fatalf("stale reclaim flush failure did not rearm durable pre-claim retry: found=%v item=%+v err=%v", found, qStale, gErr)
+		}
+		if err := mgr.CancelQueued(idStale); err != nil {
+			t.Fatalf("CancelQueued(idStale): %v", err)
+		}
+	})
+
+	// 2. Paused-resume atomic claim rejects operator-canceled StatusSkipped records instead of using ForceRetryFailed.
+	t.Run("PausedResumeGuardRejectsOperatorCanceled", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		cPaused := fx.Cands[1]
+		cPaused.Repo = "tree-db/demo"
+		idPaused := ReviewRecordID(cPaused.Repo, cPaused.PRNumber, cPaused.HeadSHA)
+		clP, err := st.TryClaim(cPaused.Repo, cPaused.PRNumber, cPaused.HeadSHA, ClaimOptions{
+			BaseSHA: cPaused.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !clP.Claimed {
+			t.Fatalf("TryClaim(cPaused): claimed=%v err=%v", clP.Claimed, err)
+		}
+		pausedRec, err := st.MarkResult(idPaused, ResultUpdate{
+			ExpectedClaimToken: clP.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeShadow,
+			Error:              DraftPausedRetryError,
+		})
+		if err != nil {
+			t.Fatalf("MarkResult(cPaused): %v", err)
+		}
+		if _, err := st.MarkResult(idPaused, ResultUpdate{
+			ExpectedClaimToken: pausedRec.ClaimToken,
+			Status:             StatusSkipped,
+			Mode:               config.AutoReviewModeShadow,
+			Error:              OperatorCanceledError,
+		}); err != nil {
+			t.Fatalf("MarkResult(cancel cPaused): %v", err)
+		}
+		resumeOutcome, rErr := tryClaimPausedResume(st, idPaused, pausedRec, ClaimOptions{
+			BaseSHA: cPaused.BaseSHA, Mode: config.AutoReviewModeShadow,
+		})
+		if rErr != nil || resumeOutcome.Claimed || resumeOutcome.Record.Status != StatusSkipped {
+			t.Fatalf("tryClaimPausedResume reclaimed operator-canceled record: outcome=%+v err=%v", resumeOutcome, rErr)
+		}
+	})
+
+	// 3. Refill backs off (does not spin) when mutatingQueueIDs blocks timer admission with spare capacity.
+	t.Run("RefillBacksOffOnMutatingQueueID", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		var hookCalls atomic.Int32
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.retryRefillRetryDelay = time.Minute
+		mgr.retryRefillAfterScheduleHook = func(int) { hookCalls.Add(1) }
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+		waitStartupRefill(t, mgr)
+		hookCalls.Store(0)
+
+		cMut := fx.Cands[2]
+		cMut.Repo = "tree-db/demo"
+		idMut := ReviewRecordID(cMut.Repo, cMut.PRNumber, cMut.HeadSHA)
+		clM, err := st.TryClaim(cMut.Repo, cMut.PRNumber, cMut.HeadSHA, ClaimOptions{
+			BaseSHA: cMut.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !clM.Claimed {
+			t.Fatalf("TryClaim(cMut): claimed=%v err=%v", clM.Claimed, err)
+		}
+		if _, err := st.MarkResult(idMut, ResultUpdate{
+			ExpectedClaimToken: clM.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeShadow,
+			Error:              "transient",
+			RetryCount:         1,
+			RetryAfter:         clock.Now().Add(time.Hour).Unix(),
+		}); err != nil {
+			t.Fatalf("MarkResult(cMut): %v", err)
+		}
+		mgr.mu.Lock()
+		if mgr.mutatingQueueIDs == nil {
+			mgr.mutatingQueueIDs = make(map[string]struct{})
+		}
+		mgr.mutatingQueueIDs[idMut] = struct{}{}
+		mgr.retryOverflowPending = true
+		mgr.retryOverflowGen++
+		mgr.mu.Unlock()
+		mgr.refillRetryTimersFromStore()
+		mgr.mu.Lock()
+		hasBackoffTimer := mgr.retryRefillTimer != nil
+		delete(mgr.mutatingQueueIDs, idMut)
+		mgr.mu.Unlock()
+		if hookCalls.Load() != 1 || !hasBackoffTimer {
+			t.Fatalf("expected single refill scan + backoff timer when mutatingQueueIDs blocks admission: calls=%d backoffTimer=%v", hookCalls.Load(), hasBackoffTimer)
+		}
+	})
+
+	// 4. KYrRo: Pre-claim retry whose durable persistence AND timer pool admission both fail
+	// is retained in orphanedDeferrals and recovered by refill with backoff.
+	t.Run("PreClaimRetryFallbackWhenPersistAndTimerPoolFail", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		var failSync atomic.Bool
+		origSync := st.syncDurable
+		st.syncDurable = func() error {
+			if failSync.Load() {
+				return errors.New("injected pre-claim persist failure")
+			}
+			return origSync()
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.maxRetryTimers = 1
+		mgr.retryBackoffFn = func(int, error) time.Duration { return time.Minute }
+		mgr.retryRefillRetryDelay = 25 * time.Millisecond
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+		waitStartupRefill(t, mgr)
+
+		cBlocker := fx.Cands[0]
+		cBlocker.Repo = "tree-db/demo"
+		idBlocker := ReviewRecordID(cBlocker.Repo, cBlocker.PRNumber, cBlocker.HeadSHA)
+		if _, _, armed := mgr.scheduleRetryAt(cBlocker, idBlocker, cBlocker.HeadSHA, clock.Now().Add(time.Hour), 0, true, true, false); !armed {
+			t.Fatal("expected unclaimed blocker timer to arm")
+		}
+
+		cPre := fx.Cands[3]
+		cPre.Repo = "tree-db/demo"
+		idPre := ReviewRecordID(cPre.Repo, cPre.PRNumber, cPre.HeadSHA)
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: idPre, Repo: cPre.Repo, PRNumber: cPre.PRNumber, BaseSHA: cPre.BaseSHA, HeadSHA: cPre.HeadSHA,
+			Mode: config.AutoReviewModeShadow, Priority: ReviewPriorityNormal, EnqueueSeq: 44, EnqueuedAt: clock.Now().Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(cPre): %v", err)
+		}
+
+		// Inject flush failure during rearmPreClaimRetry so BOTH persistence AND timer admission fail.
+		failSync.Store(true)
+		_, pErr := mgr.rearmPreClaimRetry(cPre, cPre.Repo, cPre.BaseSHA, cPre.HeadSHA, idPre, config.AutoReviewModeShadow, ReviewRecord{}, false, false, errors.New("502 bad gateway"), 44)
+		if pErr == nil {
+			t.Fatal("expected persist error from rearmPreClaimRetry")
+		}
+		mgr.mu.Lock()
+		fbEntry, hasFallback := mgr.orphanedDeferrals[idPre]
+		mgr.mu.Unlock()
+		if !hasFallback || !fbEntry.preClaimRetry || fbEntry.enqueueSeq != 44 {
+			t.Fatalf("expected pre-claim retry fallback in orphanedDeferrals: has=%v entry=%+v", hasFallback, fbEntry)
+		}
+		// Allow store flush to succeed -> backoff refill must persist pre-claim retry metadata and drain orphanedDeferrals!
+		failSync.Store(false)
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			qPre, found, gErr := st.GetQueueItem(idPre)
+			mgr.mu.Lock()
+			_, stillFB := mgr.orphanedDeferrals[idPre]
+			mgr.mu.Unlock()
+			if gErr == nil && found && qPre.IsPersistedRetry && qPre.PreClaimRetries == 1 && qPre.DeferredUntil > 0 && !stillFB {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("timed out waiting for pre-claim retry fallback refill: found=%v item=%+v stillFB=%v err=%v", found, qPre, stillFB, gErr)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
+}

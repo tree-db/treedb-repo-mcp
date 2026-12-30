@@ -285,9 +285,10 @@ type inFlightRetryEntry struct {
 }
 
 type orphanedDeferralEntry struct {
-	cand       PRCandidate
-	fireAt     time.Time
-	enqueueSeq uint64
+	cand          PRCandidate
+	fireAt        time.Time
+	enqueueSeq    uint64
+	preClaimRetry bool
 }
 
 type inFlightWorkerPermit struct {
@@ -4731,6 +4732,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				return existing, false, nil
 			}
 			isExistingStaleRunning = true
+			dueExisting = existing
 		} else if IsRetryableFailedRecord(existing, nowRef) {
 			isDueRetryableExisting = true
 			dueExisting = existing
@@ -4747,7 +4749,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			if !hasExplicitMode && strings.TrimSpace(existing.Mode) != "" {
 				mode = MoreRestrictiveReviewMode(mode, existing.Mode)
 			}
-			// Fall through to preflight marker check and TryClaim(ForceRetryFailed: true)
+			// Fall through to preflight marker check and tryClaimPausedResume
 			// while keeping cand.Force unchanged so policy/draft checks still apply.
 		} else if cand.ForceRetryFailed && (existing.Status == StatusFailed || existing.Status == StatusSkipped) {
 			// Apply the stored restrictive mode before any comment-mode GitHub marker
@@ -4891,7 +4893,11 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 							retryCand.persistedRetrySeq = persistedSeq
 						}
 						if _, _, armed := m.scheduleRetryAt(retryCand, recKey, headNorm, metaRes.quotaUntil, 0, true, true, false); !armed {
-							m.markRetryOverflow()
+							if m.store != nil && pErr != nil {
+								m.recordPreClaimRetryFallback(recKey, retryCand, metaRes.quotaUntil, wctx.queueEnqueueSeq)
+							} else {
+								m.markRetryOverflow()
+							}
 						}
 					}
 				}
@@ -4986,7 +4992,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	}
 
 	unlockClaim := m.lockRecord(recKey)
-	outcome, err := m.store.TryClaim(normRepo, cand.PRNumber, headNorm, ClaimOptions{
+	claimOpts := ClaimOptions{
 		BaseSHA:          baseNorm,
 		BaseRef:          cand.BaseRef,
 		PRTitle:          cand.PRTitle,
@@ -4999,8 +5005,14 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		Effort:           effortName,
 		Timeout:          leaseTimeout,
 		AllowRetryFailed: true,
-		ForceRetryFailed: cand.ForceRetryFailed || resumeDraftPaused,
-	})
+		ForceRetryFailed: cand.ForceRetryFailed,
+	}
+	var outcome ClaimOutcome
+	if resumeDraftPaused && !cand.ForceRetryFailed {
+		outcome, err = tryClaimPausedResume(m.store, recKey, dueExisting, claimOpts)
+	} else {
+		outcome, err = m.store.TryClaim(normRepo, cand.PRNumber, headNorm, claimOpts)
+	}
 	unlockClaim()
 	if err != nil {
 		if ctx.Err() == nil && !errors.Is(err, ErrStoreClosed) {
@@ -5740,6 +5752,10 @@ func (m *Manager) ensureRetryTimerForRecord(cand PRCandidate, normRepo, baseNorm
 }
 
 func (m *Manager) persistPreClaimRetryProgress(cand PRCandidate, recKey string, deferredUntil int64, expectedEnqueueSeq uint64) (uint64, error) {
+	return m.persistPreClaimRetryProgressWithGuard(cand, recKey, deferredUntil, expectedEnqueueSeq, false)
+}
+
+func (m *Manager) persistPreClaimRetryProgressWithGuard(cand PRCandidate, recKey string, deferredUntil int64, expectedEnqueueSeq uint64, requireOrphanEntry bool) (uint64, error) {
 	if m == nil || m.store == nil || recKey == "" {
 		return 0, nil
 	}
@@ -5751,9 +5767,15 @@ func (m *Manager) persistPreClaimRetryProgress(cand PRCandidate, recKey string, 
 		m.mu.Unlock()
 		return 0, ErrStoreClosed
 	}
+	if requireOrphanEntry {
+		if cur, ok := m.orphanedDeferrals[recKey]; !ok || !cur.preClaimRetry || cur.enqueueSeq != expectedEnqueueSeq {
+			m.mu.Unlock()
+			return 0, errStaleQueueOwner
+		}
+	}
 	if expectedEnqueueSeq > 0 {
 		for _, p := range m.inFlightPermits[recKey] {
-			if p != nil && p.enqueueSeq > expectedEnqueueSeq {
+			if p != nil && (p.enqueueSeq > expectedEnqueueSeq || p.hasFallbackResubmit) {
 				m.mu.Unlock()
 				return 0, errStaleQueueOwner
 			}
@@ -5800,6 +5822,186 @@ func (m *Manager) persistPreClaimRetryProgress(cand PRCandidate, recKey string, 
 	return persisted.EnqueueSeq, nil
 }
 
+func (m *Manager) recordPreClaimRetryFallback(recKey string, retryCand PRCandidate, fireAt time.Time, expectedEnqueueSeq uint64) {
+	if m == nil || recKey == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		return
+	}
+	if _, inQ := m.inQueued[recKey]; inQ {
+		return
+	}
+	if _, inDef := m.quotaDeferredModes[recKey]; inDef {
+		return
+	}
+	for _, p := range m.inFlightPermits[recKey] {
+		if p != nil && (p.hasFallbackResubmit || p.enqueueSeq > expectedEnqueueSeq) {
+			return
+		}
+	}
+	if m.orphanedDeferrals == nil {
+		m.orphanedDeferrals = make(map[string]orphanedDeferralEntry)
+	}
+	m.orphanedDeferrals[recKey] = orphanedDeferralEntry{
+		cand:          retryCand,
+		fireAt:        fireAt,
+		enqueueSeq:    expectedEnqueueSeq,
+		preClaimRetry: true,
+	}
+	m.retryOverflowPending = true
+	m.retryOverflowGen++
+	m.scheduleRefillBackoffTimerLocked()
+}
+
+func tryClaimPausedResume(s *Store, recID string, expected ReviewRecord, opts ClaimOptions) (ClaimOutcome, error) {
+	if s == nil {
+		return ClaimOutcome{}, ErrStoreClosed
+	}
+	if strings.TrimSpace(recID) == "" {
+		return ClaimOutcome{}, errors.New("autoreview: record id is required")
+	}
+	now := opts.Now.UTC()
+	if opts.Now.IsZero() {
+		now = s.now()
+	}
+	nowUnix := now.Unix()
+	nowISO := now.Format(time.RFC3339Nano)
+
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+
+	var (
+		outcome   ClaimOutcome
+		prevRaw   []byte
+		needFlush bool
+		opErr     error
+	)
+	func() {
+		unlock := s.lockWriteHoldingClose()
+		defer unlock()
+		if s.closed {
+			opErr = ErrStoreClosed
+			return
+		}
+		raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(recID))
+		if gErr != nil {
+			opErr = fmt.Errorf("autoreview: read paused record %q for resume claim: %w", recID, gErr)
+			return
+		}
+		if len(raw) == 0 {
+			return
+		}
+		var cur ReviewRecord
+		if dErr := decodeReviewRecordJSON(raw, &cur); dErr != nil {
+			opErr = fmt.Errorf("autoreview: decode paused record %q for resume claim: %w", recID, dErr)
+			return
+		}
+		if cur.Status != StatusFailed || !IsReopenablePausedFailedRecord(cur) ||
+			cur.UpdatedAtISO != expected.UpdatedAtISO ||
+			(expected.ClaimToken != "" && cur.ClaimToken != expected.ClaimToken) {
+			outcome = ClaimOutcome{Claimed: false, Record: cur}
+			return
+		}
+		prevCopy := cur
+		prevRaw = append([]byte(nil), raw...)
+		cur.Status = StatusRunning
+		cur.ClaimToken = newClaimToken(now)
+		prevBaseSHA := strings.ToLower(strings.TrimSpace(prevCopy.BaseSHA))
+		newBaseSHA := strings.ToLower(strings.TrimSpace(opts.BaseSHA))
+		cur.BaseSHA = newBaseSHA
+		if br := strings.TrimSpace(opts.BaseRef); br != "" {
+			cur.BaseRef = br
+		} else if prevBaseSHA == "" || newBaseSHA == "" || prevBaseSHA != newBaseSHA {
+			cur.BaseRef = ""
+		}
+		if m := strings.ToLower(strings.TrimSpace(opts.Mode)); m != "" {
+			cur.Mode = m
+		}
+		if r := strings.ToLower(strings.TrimSpace(opts.Runner)); r != "" {
+			cur.Runner = r
+		}
+		cur.Provider = strings.TrimSpace(opts.Provider)
+		if mdl := strings.TrimSpace(opts.Model); mdl != "" {
+			cur.Model = mdl
+		}
+		cur.Effort = strings.ToLower(strings.TrimSpace(opts.Effort))
+		cur.TraceID = strings.ToLower(strings.TrimSpace(opts.TraceID))
+		cur.FollowupRounds = 0
+		cur.Turns = 0
+		cur.ToolCalls = 0
+		cur.FindingsCount = 0
+		cur.InlineCount = 0
+		cur.RemovedCount = 0
+		cur.Findings = nil
+		cur.Summary = ""
+		cur.ReportMarkdown = ""
+		cur.PostedURL = ""
+		cur.GitHubReviewID = 0
+		cur.GitHubCommentID = 0
+		cur.InputTokens = 0
+		cur.OutputTokens = 0
+		cur.CacheReadTokens = 0
+		cur.ReasoningTokens = 0
+		cur.DurationMs = 0
+		cur.Error = ""
+		cur.RetryAfter = 0
+		cur.StaleReclaimed = false
+		cur.CreatedAt = nowUnix
+		cur.CreatedAtISO = nowISO
+		cur.UpdatedAt = nowUnix
+		cur.UpdatedAtISO = nowISO
+		cur.CompletedAt = 0
+		cur.CompletedAtISO = ""
+		payload, mErr := jsoncodec.Marshal(cur)
+		if mErr != nil {
+			opErr = fmt.Errorf("autoreview: encode paused resume record %q: %w", recID, mErr)
+			return
+		}
+		if uErr := upsertJSONWithRetry(s.reviewsCol, []byte(recID), payload); uErr != nil {
+			opErr = fmt.Errorf("autoreview: persist paused resume record %q: %w", recID, uErr)
+			return
+		}
+		needFlush = true
+		outcome = ClaimOutcome{
+			Claimed:        true,
+			Record:         cur,
+			PreviousFailed: &prevCopy,
+		}
+	}()
+	if opErr != nil {
+		return ClaimOutcome{}, opErr
+	}
+	if needFlush {
+		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
+			if !errors.Is(fErr, ErrStoreClosed) && len(prevRaw) > 0 {
+				func() {
+					unlock := s.lockWriteHoldingClose()
+					defer unlock()
+					if s.closed {
+						return
+					}
+					raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(recID))
+					if gErr != nil || len(raw) == 0 {
+						return
+					}
+					var cur ReviewRecord
+					if dErr := decodeReviewRecordJSON(raw, &cur); dErr != nil {
+						return
+					}
+					if cur.Status == StatusRunning && cur.ClaimToken == outcome.Record.ClaimToken {
+						_ = upsertJSONWithRetry(s.reviewsCol, []byte(recID), prevRaw)
+					}
+				}()
+			}
+			return ClaimOutcome{}, fmt.Errorf("autoreview: flush paused resume record %q: %w", recID, fErr)
+		}
+	}
+	return outcome, nil
+}
+
 func (m *Manager) rearmPreClaimRetry(
 	cand PRCandidate,
 	normRepo, baseNorm, headNorm, recKey, mode string,
@@ -5815,7 +6017,8 @@ func (m *Manager) rearmPreClaimRetry(
 	retryCand.Repo = normRepo
 	retryCand.BaseSHA = baseNorm
 	retryCand.HeadSHA = headNorm
-	preserveStaleReconcile := hasExistingRecord && !isDueRetryableExisting && dueExisting.Status == StatusFailed && dueExisting.StaleReclaimed
+	preserveStaleReconcile := hasExistingRecord && !isDueRetryableExisting &&
+		((dueExisting.Status == StatusFailed && dueExisting.StaleReclaimed) || dueExisting.Status == StatusRunning)
 	preserveForcedRetry := !preserveStaleReconcile && hasExistingRecord && !isDueRetryableExisting && cand.ForceRetryFailed
 	preserveDraftResume := !preserveStaleReconcile && hasExistingRecord && !isDueRetryableExisting && !cand.IsDraft && IsReopenablePausedFailedRecord(dueExisting)
 	if !preserveForcedRetry {
@@ -5866,9 +6069,13 @@ func (m *Manager) rearmPreClaimRetry(
 		}
 		retryCand.preClaimRetries = cand.preClaimRetries + 1
 		retryAt, _ := m.computeNextRetryDeadline(retryCand.preClaimRetries, preErr)
+		deferredUntil := retryAt.Unix()
+		if retryAt.Nanosecond() > 0 {
+			deferredUntil++
+		}
 		var persistErr error
 		if m.store != nil {
-			persistedSeq, err := m.persistPreClaimRetryProgress(retryCand, recKey, retryAt.Unix(), expectedEnqueueSeq)
+			persistedSeq, err := m.persistPreClaimRetryProgress(retryCand, recKey, deferredUntil, expectedEnqueueSeq)
 			if err != nil {
 				if errors.Is(err, errStaleQueueOwner) {
 					return false, errStaleQueueOwner
@@ -5887,7 +6094,11 @@ func (m *Manager) rearmPreClaimRetry(
 				retryCand.preClaimRetries, maxInfraRetries, normRepo, cand.PRNumber, shortSHA(headNorm), delay.Round(time.Millisecond), preErr)
 		}
 		if !armed {
-			m.markRetryOverflow()
+			if m.store != nil && persistErr != nil {
+				m.recordPreClaimRetryFallback(recKey, retryCand, retryAt, expectedEnqueueSeq)
+			} else {
+				m.markRetryOverflow()
+			}
 		}
 		if m.store != nil && persistErr == nil {
 			return true, nil
@@ -6323,6 +6534,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 		})
 
 		unscheduled := 0
+		madeProgress := false
 		for i, rec := range candidates {
 			m.mu.Lock()
 			full := len(m.retryTimers) >= limit
@@ -6353,8 +6565,10 @@ func (m *Manager) refillRetryTimersFromStore() {
 				IsBot:              strings.HasSuffix(strings.ToLower(strings.TrimSpace(rec.PRAuthor)), "[bot]"),
 				fromPersistedQueue: true,
 			}
-			if _, _, armed := m.scheduleRetryAt(cand, rec.ID, rec.HeadSHA, fireAt, 0, false, false, true); !armed {
+			if _, inserted, armed := m.scheduleRetryAt(cand, rec.ID, rec.HeadSHA, fireAt, 0, false, false, true); !armed {
 				unscheduled++
+			} else if inserted {
+				madeProgress = true
 			}
 		}
 
@@ -6448,10 +6662,15 @@ func (m *Manager) refillRetryTimersFromStore() {
 						finishRefill()
 						return
 					}
+					if subRes == SubmitQueued || subRes == SubmitDuplicate {
+						madeProgress = true
+					}
 					if subRes == SubmitQueueFull || subRes == SubmitStoreError {
 						wait := m.effectiveRetryQueueFullWait(0)
-						if _, _, armed := m.scheduleRetryAt(cand, recID, cand.HeadSHA, now.Add(wait), 1, true, false, true); !armed {
+						if _, inserted, armed := m.scheduleRetryAt(cand, recID, cand.HeadSHA, now.Add(wait), 1, true, false, true); !armed {
 							unscheduled++
+						} else if inserted {
+							madeProgress = true
 						}
 					}
 					continue
@@ -6473,8 +6692,10 @@ func (m *Manager) refillRetryTimersFromStore() {
 					continue
 				}
 				fireAt := time.Unix(item.DeferredUntil, 0).UTC()
-				if _, _, armed := m.scheduleRetryAt(cand, recID, cand.HeadSHA, fireAt, 0, true, false, true); !armed {
+				if _, inserted, armed := m.scheduleRetryAt(cand, recID, cand.HeadSHA, fireAt, 0, true, false, true); !armed {
 					unscheduled++
+				} else if inserted {
+					madeProgress = true
 				}
 			}
 		}
@@ -6533,19 +6754,35 @@ func (m *Manager) refillRetryTimersFromStore() {
 			if po.entry.fireAt.Nanosecond() > 0 {
 				deferredUntil++
 			}
-			persistedSeq, superseded := m.persistOrphanedRunningDeferral(po.recID, deferredUntil, nil, po.entry.enqueueSeq, true)
+			var (
+				persistedSeq uint64
+				superseded   bool
+			)
+			if po.entry.preClaimRetry {
+				pSeq, pErr := m.persistPreClaimRetryProgressWithGuard(po.entry.cand, po.recID, deferredUntil, po.entry.enqueueSeq, true)
+				if errors.Is(pErr, errStaleQueueOwner) || errors.Is(pErr, ErrStoreClosed) {
+					superseded = true
+				} else if pErr == nil {
+					persistedSeq = pSeq
+				} else {
+					m.log("autoreview: warning: refill pre-claim retry persistence for %s failed: %v", po.recID, pErr)
+				}
+			} else {
+				persistedSeq, superseded = m.persistOrphanedRunningDeferral(po.recID, deferredUntil, nil, po.entry.enqueueSeq, true)
+			}
 			if superseded {
 				m.mu.Lock()
-				if cur, ok := m.orphanedDeferrals[po.recID]; ok && cur.enqueueSeq == po.entry.enqueueSeq {
+				if cur, ok := m.orphanedDeferrals[po.recID]; ok && cur.enqueueSeq == po.entry.enqueueSeq && cur.preClaimRetry == po.entry.preClaimRetry {
 					delete(m.orphanedDeferrals, po.recID)
 				}
 				m.mu.Unlock()
+				madeProgress = true
 				continue
 			}
 			cand := po.entry.cand
 			cand.persistedRetrySeq = persistedSeq
 			m.mu.Lock()
-			if cur, ok := m.orphanedDeferrals[po.recID]; !ok || cur.enqueueSeq != po.entry.enqueueSeq {
+			if cur, ok := m.orphanedDeferrals[po.recID]; !ok || cur.enqueueSeq != po.entry.enqueueSeq || cur.preClaimRetry != po.entry.preClaimRetry {
 				m.mu.Unlock()
 				continue
 			}
@@ -6558,6 +6795,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 			if persistedSeq > 0 || armedNow {
 				delete(m.orphanedDeferrals, po.recID)
 				m.mu.Unlock()
+				madeProgress = true
 				if evictedID != "" {
 					m.log("autoreview: retry timer cap (%d) reached; moved %s to persisted overflow recovery", limit, evictedID)
 				}
@@ -6579,7 +6817,6 @@ func (m *Manager) refillRetryTimersFromStore() {
 		}
 
 		m.mu.Lock()
-		m.retryRefillFailures = 0
 		stopped := !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
 		if stopped {
 			m.retryRefilling = false
@@ -6589,6 +6826,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 		}
 		hasPending := unscheduled > 0 || m.retryOverflowGen != gen || m.retryRefillRequested
 		if !hasPending {
+			m.retryRefillFailures = 0
 			m.retryOverflowPending = false
 			m.retryRefilling = false
 			m.retryRefillRequested = false
@@ -6597,10 +6835,19 @@ func (m *Manager) refillRetryTimersFromStore() {
 		}
 		m.retryOverflowPending = true
 		if len(m.retryTimers) < limit && hasPending {
+			if madeProgress || m.retryOverflowGen != gen || m.retryRefillRequested {
+				m.retryRefillFailures = 0
+				m.retryRefillRequested = false
+				m.mu.Unlock()
+				continue
+			}
+			m.retryRefilling = false
 			m.retryRefillRequested = false
+			m.scheduleRefillBackoffTimerLocked()
 			m.mu.Unlock()
-			continue
+			return
 		}
+		m.retryRefillFailures = 0
 		m.retryRefilling = false
 		m.retryRefillRequested = false
 		m.mu.Unlock()
