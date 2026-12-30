@@ -12236,3 +12236,513 @@ func TestManager_QueueNullBodyStaleRunningReclaimAndStaleReconcileRetry(t *testi
 		t.Fatalf("expected >= 2 reconciliation attempts for transient 502, got %d", reconcileAttempts.Load())
 	}
 }
+
+func TestManager_QueueDueRetryQuotaBackoffPersistsRetryAfter(t *testing.T) {
+	fx := newTestGitFixture(t, 10061)
+	clock := m8NewManualClock(time.Date(2026, 12, 30, 8, 0, 0, 0, time.UTC))
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	st.nowFn = clock.Now
+
+	cand := PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 10061,
+		BaseSHA:  fx.BaseSHA,
+		BaseRef:  "main",
+		HeadSHA:  fx.HeadSHA,
+		PRTitle:  "Due retry quota backoff",
+		PRAuthor: "alice",
+	}
+	recID := ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
+	outcome, err := st.TryClaim(cand.Repo, cand.PRNumber, cand.HeadSHA, ClaimOptions{
+		BaseSHA: cand.BaseSHA,
+		BaseRef: cand.BaseRef,
+		Mode:    config.AutoReviewModeShadow,
+		Timeout: time.Minute,
+	})
+	if err != nil || !outcome.Claimed {
+		t.Fatalf("TryClaim: outcome=%+v err=%v", outcome, err)
+	}
+	origRetryAfter := clock.Now().Add(-time.Minute).Unix()
+	if _, err := st.MarkResult(recID, ResultUpdate{
+		ExpectedClaimToken: outcome.Record.ClaimToken,
+		Status:             StatusFailed,
+		Mode:               config.AutoReviewModeShadow,
+		Error:              "transient infra error",
+		RetryCount:         1,
+		RetryAfter:         origRetryAfter,
+	}); err != nil {
+		t.Fatalf("MarkResult: %v", err)
+	}
+
+	quotaReset := clock.Now().Add(10 * time.Minute)
+	gov := NewGitHubQuotaGovernor()
+	gov.nowFn = clock.Now
+	gov.Observe(http.StatusForbidden, http.Header{
+		"X-RateLimit-Remaining": []string{"0"},
+		"X-RateLimit-Reset":     []string{fmt.Sprintf("%d", quotaReset.Unix())},
+	}, "API rate limit exceeded")
+	expectedBackoffUntil, limited := gov.BackoffUntil()
+	if !limited {
+		t.Fatal("expected GitHubQuotaGovernor to enter backoff")
+	}
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected live HTTP request during active quota backoff: %s", r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ghSrv.Close()
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		NowFn:           clock.Now,
+		GitHubAPIBase:   ghSrv.URL,
+		QuotaGovernor:   gov,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			t.Errorf("runner must not execute while GitHub quota backoff is active")
+			return ReviewOutput{}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	retryCand := cand
+	retryCand.fromPersistedQueue = true
+	_, _, runErr := mgr.runOnceInternal(context.Background(), retryCand, workerRunContext{})
+	if runErr == nil || !strings.Contains(runErr.Error(), "GitHub quota backoff active") {
+		t.Fatalf("expected quota backoff error, got %v", runErr)
+	}
+
+	updated, ok, gErr := st.Get(recID)
+	if gErr != nil || !ok {
+		t.Fatalf("store.Get(%s): ok=%v err=%v", recID, ok, gErr)
+	}
+	if updated.RetryCount != 1 {
+		t.Fatalf("expected RetryCount to remain 1, got %d", updated.RetryCount)
+	}
+	if updated.RetryAfter < expectedBackoffUntil.Unix() || updated.RetryAfter <= origRetryAfter {
+		t.Fatalf("expected persisted RetryAfter >= %d and > %d, got %d", expectedBackoffUntil.Unix(), origRetryAfter, updated.RetryAfter)
+	}
+	if IsRetryableFailedRecord(updated, clock.Now()) {
+		t.Fatalf("due retry must NOT remain poll-eligible during quota backoff: rec=%+v", updated)
+	}
+}
+
+func TestManager_QueueDelayedManualReviewRefreshesBaseAndChecksHead(t *testing.T) {
+	fx := newTestGitFixture(t, 10062)
+	// Create a second commit on the feature branch / alternate base SHA in the same mirror.
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", fx.MirrorDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	// Use an alternate valid 40-hex base SHA for retargeting verification.
+	newBaseSHA := fx.HeadSHA
+	differentHeadSHA := strings.Repeat("c", 40)
+	if strings.EqualFold(differentHeadSHA, fx.HeadSHA) {
+		differentHeadSHA = strings.Repeat("d", 40)
+	}
+	_ = runGit("rev-parse", fx.HeadSHA)
+
+	var retargetBase atomic.Value
+	retargetBase.Store(newBaseSHA)
+	var liveHead atomic.Value
+	liveHead.Store(fx.HeadSHA)
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, fmt.Sprintf(
+			`{"body":"updated","state":"open","draft":true,"base":{"ref":"release-v2","sha":%q},"head":{"sha":%q}}`,
+			retargetBase.Load().(string),
+			liveHead.Load().(string),
+		))
+	}))
+	defer ghSrv.Close()
+
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var observedBaseSHA atomic.Value
+	var runnerCalls atomic.Int32
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		GitHubAPIBase:   ghSrv.URL,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+			runnerCalls.Add(1)
+			observedBaseSHA.Store(req.BaseSHA)
+			return ReviewOutput{Summary: "reviewed against refreshed base"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// (a) Delayed manual Force=true review on a draft PR whose base retargeted still runs
+	// (preserving manual draft override) and passes refreshed live BaseSHA + BaseRef.
+	manualCand := PRCandidate{
+		Repo:              "tree-db/demo",
+		PRNumber:          10062,
+		BaseSHA:           fx.BaseSHA,
+		BaseRef:           "main",
+		HeadSHA:           fx.HeadSHA,
+		PRTitle:           "Manual retargeted draft PR",
+		PRAuthor:          "alice",
+		IsDraft:           true,
+		Force:             true,
+		waitedWhilePaused: true,
+	}
+	rec, _, runErr := mgr.runOnceInternal(context.Background(), manualCand, workerRunContext{})
+	if runErr != nil {
+		t.Fatalf("delayed manual review failed: %v", runErr)
+	}
+	if rec.Status != StatusShadow || runnerCalls.Load() != 1 {
+		t.Fatalf("expected delayed manual draft review to complete shadow, got status=%s runnerCalls=%d", rec.Status, runnerCalls.Load())
+	}
+	if got := observedBaseSHA.Load(); got != newBaseSHA {
+		t.Fatalf("expected refreshed BaseSHA=%q, got %v", newBaseSHA, got)
+	}
+	if rec.BaseRef != "release-v2" {
+		t.Fatalf("expected refreshed BaseRef=%q, got %q", "release-v2", rec.BaseRef)
+	}
+
+	// (b) Delayed manual Force=true review whose live head changed while queued is skipped.
+	liveHead.Store(differentHeadSHA)
+	manualStale := manualCand
+	manualStale.PRNumber = 10063
+	recStale, _, staleErr := mgr.runOnceInternal(context.Background(), manualStale, workerRunContext{})
+	if staleErr != nil {
+		t.Fatalf("delayed manual stale-head check returned err: %v", staleErr)
+	}
+	if recStale.Status != StatusSkipped || !strings.Contains(recStale.Error, "head SHA changed") {
+		t.Fatalf("expected stale-head manual review to be skipped, got %+v", recStale)
+	}
+	if runnerCalls.Load() != 1 {
+		t.Fatalf("runner must not execute when manual review head changed; calls=%d", runnerCalls.Load())
+	}
+}
+
+func TestManager_QueueClaimWriteFailureRetainsDurableItem(t *testing.T) {
+	fx := newTestGitFixture(t, 10064)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cand := PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 10064,
+		BaseSHA:  fx.BaseSHA,
+		BaseRef:  "main",
+		HeadSHA:  fx.HeadSHA,
+		PRTitle:  "Claim write failure durability",
+		PRAuthor: "alice",
+	}
+	recID := ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID:         recID,
+		Repo:       cand.Repo,
+		PRNumber:   cand.PRNumber,
+		BaseSHA:    cand.BaseSHA,
+		BaseRef:    cand.BaseRef,
+		HeadSHA:    cand.HeadSHA,
+		PRTitle:    cand.PRTitle,
+		PRAuthor:   cand.PRAuthor,
+		Mode:       config.AutoReviewModeShadow,
+		Priority:   ReviewPriorityNormal,
+		EnqueueSeq: 1,
+		EnqueuedAt: time.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem: %v", err)
+	}
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			return ReviewOutput{Summary: "should not run on failed claim"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	origSync := st.syncDurable
+	// Inject a non-retryable-looking disk I/O error during TryClaim flush.
+	st.syncDurable = func() error { return errors.New("input/output error: fsync failed") }
+	_, _, claimErr := mgr.runOnceInternal(context.Background(), cand, workerRunContext{fromWorker: true, deleteQueueOnClaim: true, queueEnqueueSeq: 1})
+	st.syncDurable = origSync
+	if claimErr == nil {
+		t.Fatalf("expected TryClaim flush error")
+	}
+
+	// The accepted durable queue item MUST still be present in auto_review_queue for recovery!
+	item, found, gErr := st.GetQueueItem(recID)
+	if gErr != nil || !found {
+		t.Fatalf("expected durable queue item to be retained after TryClaim I/O error: found=%v item=%+v err=%v", found, item, gErr)
+	}
+}
+
+func TestManager_QueueManualUpgradeOnWindingQuotaPermitPersistsBeforeDuplicate(t *testing.T) {
+	fx := newTestGitFixture(t, 10065)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			return ReviewOutput{Summary: "ok"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	baseCand := PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 10065,
+		BaseSHA:  fx.BaseSHA,
+		BaseRef:  "main",
+		HeadSHA:  fx.HeadSHA,
+		PRTitle:  "Quota winding upgrade",
+		PRAuthor: "alice",
+	}
+	recID := ReviewRecordID(baseCand.Repo, baseCand.PRNumber, baseCand.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID:         recID,
+		Repo:       baseCand.Repo,
+		PRNumber:   baseCand.PRNumber,
+		BaseSHA:    baseCand.BaseSHA,
+		BaseRef:    baseCand.BaseRef,
+		HeadSHA:    baseCand.HeadSHA,
+		PRTitle:    baseCand.PRTitle,
+		PRAuthor:   baseCand.PRAuthor,
+		Mode:       config.AutoReviewModeShadow,
+		Priority:   ReviewPriorityNormal,
+		EnqueueSeq: 5,
+		EnqueuedAt: time.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem: %v", err)
+	}
+
+	// Simulate a permit winding down under provider quota (not yet released).
+	windingPermit := &inFlightWorkerPermit{
+		cand:          baseCand,
+		recID:         recID,
+		effMode:       config.AutoReviewModeShadow,
+		priority:      ReviewPriorityNormal,
+		enqueueSeq:    5,
+		meta:          queuedMeta{priority: ReviewPriorityNormal, enqueueSeq: 5, source: "poll", enqueuedAt: time.Now().Unix()},
+		quotaAborting: true,
+	}
+	mgr.mu.Lock()
+	mgr.quotaTripped = true
+	mgr.quotaCooldownUntil = time.Now().Add(10 * time.Minute)
+	if mgr.inFlightPermits == nil {
+		mgr.inFlightPermits = make(map[string][]*inFlightWorkerPermit)
+	}
+	mgr.inFlightPermits[recID] = []*inFlightWorkerPermit{windingPermit}
+	mgr.mu.Unlock()
+	defer func() {
+		mgr.mu.Lock()
+		delete(mgr.inFlightPermits, recID)
+		mgr.mu.Unlock()
+	}()
+
+	manualUpgrade := baseCand
+	manualUpgrade.Force = true
+	manualUpgrade.ForceRetryFailed = true
+
+	// (a) Store flush failure MUST return SubmitStoreError and NOT mutate in-memory permit fallback.
+	origSync := st.syncDurable
+	st.syncDurable = func() error { return errors.New("injected quota upgrade flush error") }
+	resFail, _ := mgr.TrySubmitWithSource(manualUpgrade, config.AutoReviewModeShadow, "manual")
+	st.syncDurable = origSync
+	if resFail != SubmitStoreError {
+		t.Fatalf("expected SubmitStoreError when quota-winding upgrade fails to persist, got %q", resFail)
+	}
+	mgr.mu.Lock()
+	if windingPermit.hasFallbackResubmit {
+		mgr.mu.Unlock()
+		t.Fatalf("failed quota-winding upgrade must not mutate in-memory fallback")
+	}
+	mgr.mu.Unlock()
+
+	// (b) When store flush succeeds, TrySubmitWithSource returns SubmitDuplicate AND the
+	// durable QueueItem already carries Force=true & ForceRetryFailed=true BEFORE permit release.
+	resOK, _ := mgr.TrySubmitWithSource(manualUpgrade, config.AutoReviewModeShadow, "manual")
+	if resOK != SubmitDuplicate {
+		t.Fatalf("expected SubmitDuplicate on persisted quota-winding upgrade, got %q", resOK)
+	}
+	persisted, found, gErr := st.GetQueueItem(recID)
+	if gErr != nil || !found || !persisted.Force || !persisted.ForceRetryFailed {
+		t.Fatalf("expected durable QueueItem with Force+ForceRetryFailed before permit release: found=%v item=%+v err=%v", found, persisted, gErr)
+	}
+	if persisted.EnqueueSeq <= 5 {
+		t.Fatalf("expected quota-winding upgrade to bump EnqueueSeq > 5, got %d", persisted.EnqueueSeq)
+	}
+	// Stale preflight delete/disarm from the winding-down worker (old EnqueueSeq=5) must NOT clobber the upgrade.
+	mgr.disarmPersistedForceRetryBeforeResult(recID, 5)
+	mgr.deletePersistedQueueItemOnDispatch(ctx, recID, 5)
+	persistedAfter, foundAfter, gErrAfter := st.GetQueueItem(recID)
+	if gErrAfter != nil || !foundAfter || !persistedAfter.Force || !persistedAfter.ForceRetryFailed {
+		t.Fatalf("winding-down worker delete/disarm clobbered manual upgrade: found=%v item=%+v err=%v", foundAfter, persistedAfter, gErrAfter)
+	}
+}
+
+func TestManager_QueueInProcessRetryRefreshesLivePRMetadata(t *testing.T) {
+	fx := newTestGitFixture(t, 10066)
+	clock := m8NewManualClock(time.Date(2026, 12, 30, 8, 30, 0, 0, time.UTC))
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	st.nowFn = clock.Now
+
+	var prState atomic.Value
+	prState.Store("open")
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, fmt.Sprintf(
+			`{"body":"pr","state":%q,"draft":false,"base":{"ref":"main","sha":%q},"head":{"sha":%q}}`,
+			prState.Load().(string),
+			fx.BaseSHA,
+			fx.HeadSHA,
+		))
+	}))
+	defer ghSrv.Close()
+
+	var runnerCalls atomic.Int32
+	firstAttemptDone := make(chan struct{})
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		NowFn:           clock.Now,
+		GitHubAPIBase:   ghSrv.URL,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			if runnerCalls.Add(1) == 1 {
+				defer close(firstAttemptDone)
+				return ReviewOutput{}, errors.New("connection reset by peer")
+			}
+			return ReviewOutput{Summary: "should not re-run closed PR"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.retryBackoffFn = func(int, error) time.Duration { return 60 * time.Millisecond }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	cand := PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 10066,
+		BaseSHA:  fx.BaseSHA,
+		BaseRef:  "main",
+		HeadSHA:  fx.HeadSHA,
+		PRTitle:  "In-process retry closes before retry fires",
+		PRAuthor: "alice",
+	}
+	recID := ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
+	if res, _ := mgr.TrySubmitWithSource(cand, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmitWithSource = %q, want queued", res)
+	}
+
+	select {
+	case <-firstAttemptDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first attempt")
+	}
+
+	// Wait for the failed record with RetryAfter > 0 to be persisted, then close the PR on GitHub
+	// and advance the clock past RetryAfter so the in-process retry timer fires!
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		rec, ok, _ := st.Get(recID)
+		if ok && rec.Status == StatusFailed && rec.RetryAfter > 0 {
+			prState.Store("closed")
+			clock.Advance(2 * time.Second)
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("timed out waiting for retryable failed record: ok=%v rec=%+v", ok, rec)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// In-process retry timer must refresh live PR metadata, see state=="closed", and pause retries
+	// (RetryAfter=0, Error=ClosedPausedRetryError) without invoking the runner a second time!
+	dl2 := time.Now().Add(5 * time.Second)
+	for {
+		rec, ok, _ := st.Get(recID)
+		if ok && rec.Status == StatusFailed && rec.RetryAfter == 0 && rec.Error == ClosedPausedRetryError {
+			break
+		}
+		if time.Now().After(dl2) {
+			t.Fatalf("timed out waiting for in-process retry to observe closed PR: ok=%v rec=%+v calls=%d", ok, rec, runnerCalls.Load())
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if runnerCalls.Load() != 1 {
+		t.Fatalf("expected runner to be called only once (closed PR skipped on in-process retry), got %d", runnerCalls.Load())
+	}
+}
