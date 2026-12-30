@@ -60,7 +60,7 @@ func TestBundledCodeReviewSkill(t *testing.T) {
 		"snapshot.merge_base_resolved",
 		"snapshot.indexed_commit",
 		"trusted PR target SHA",
-		"PR-caused attribution, severity calibration, & anti-scope-drift guidance",
+		"PR-caused attribution & minimal-boundary guidance",
 		"Reserve `critical` and `high` severities strictly for concrete defects directly introduced, activated, widened, or broken by this PR's diff",
 		"untouched pre-existing subsystem debt",
 		"out-of-scope follow-up candidates",
