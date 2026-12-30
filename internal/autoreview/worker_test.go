@@ -15168,4 +15168,118 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			t.Fatalf("closed PR skipped after quota cooldown should not be claimed: found=%v err=%v", found, err)
 		}
 	})
+
+	// 14. Review 6560350451: Background submission overlapping an in-flight worker permit before claim
+	// preserves explicit review Mode across reload, and due retries do NOT inherit BaseRef for a different BaseSHA.
+	t.Run("PreserveExplicitModeWhileDispatchInFlightAndCheckBaseSHABeforeBaseRefReuse", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		// (a) PRRT_kwDOV7_xSs7Kc_8W: Existing non-retry durable row with explicit dry_run mode while
+		// permit is in-flight (runningBefore=true); background poll without Mode MUST preserve dry_run!
+		c1 := fx.Cands[0]
+		c1.Repo = "tree-db/demo"
+		id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id1, Repo: c1.Repo, PRNumber: c1.PRNumber, BaseSHA: c1.BaseSHA, HeadSHA: c1.HeadSHA,
+			Mode: config.AutoReviewModeDryRun, Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(c1): %v", err)
+		}
+		mgr1, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(1): %v", err)
+		}
+		if err := mgr1.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(true): %v", err)
+		}
+		// Simulate permit popped from in-memory queue (inFlightPermits active, durable row still on disk before claim).
+		mgr1.mu.Lock()
+		p1 := mgr1.newWorkerPermitLocked(c1, id1, config.AutoReviewModeDryRun, ReviewPriorityNormal, queuedMeta{enqueueSeq: 1}, false, 1, clock.Now())
+		mgr1.mu.Unlock()
+
+		c1Poll := c1
+		c1Poll.Mode = ""
+		if res, retMode := mgr1.TrySubmitWithSource(c1Poll, config.AutoReviewModeComment, "poll"); res != SubmitQueued || retMode != config.AutoReviewModeDryRun {
+			t.Fatalf("overlapping poll = (res=%q mode=%q), want (queued, dry_run)", res, retMode)
+		}
+		mgr1.releaseWorkerPermit(p1, false, false)
+		if qAfter, found, gErr := st.GetQueueItem(id1); gErr != nil || !found || qAfter.Mode != config.AutoReviewModeDryRun {
+			t.Fatalf("reloaded QueueItem lost explicit dry_run override: found=%v item=%+v err=%v", found, qAfter, gErr)
+		}
+		mgr1.Close()
+
+		// (b) PRRT_kwDOV7_xSs7Kc_8c: Due retry whose incoming BaseSHA differs from dueExisting.BaseSHA
+		// MUST NOT reuse dueExisting.BaseRef ("old-branch"), and refreshes the new BaseRef ("new-branch") from GitHub.
+		c2 := fx.Cands[1]
+		c2.Repo = "tree-db/demo"
+		id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+		oldBaseSHA := strings.Repeat("1", 40)
+		cl2, err := st.TryClaim(c2.Repo, c2.PRNumber, c2.HeadSHA, ClaimOptions{
+			BaseSHA: oldBaseSHA, BaseRef: "old-branch", Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !cl2.Claimed {
+			t.Fatalf("TryClaim(c2): claimed=%v err=%v", cl2.Claimed, err)
+		}
+		if _, err := st.MarkResult(id2, ResultUpdate{
+			ExpectedClaimToken: cl2.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeShadow,
+			Error:              "502 prior",
+			RetryCount:         1,
+			RetryAfter:         clock.Now().Unix() - 5,
+		}); err != nil {
+			t.Fatalf("MarkResult(c2): %v", err)
+		}
+
+		ghNewBase := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"retargeted","base":{"ref":"new-branch","sha":%q}}`, c2.BaseSHA))
+		}))
+		defer ghNewBase.Close()
+
+		mgr2, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			GitHubAPIBase:   ghNewBase.URL,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				return ReviewOutput{Summary: "reviewed retargeted"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(2): %v", err)
+		}
+		defer mgr2.Close()
+
+		c2Retarget := c2
+		c2Retarget.BaseRef = ""
+		rec2, rErr := mgr2.RunOnce(context.Background(), c2Retarget)
+		if rErr != nil || rec2.Status != StatusShadow || rec2.BaseRef != "new-branch" {
+			t.Fatalf("due retry reused stale BaseRef or failed to refresh new BaseRef: rec=%+v err=%v", rec2, rErr)
+		}
+	})
 }

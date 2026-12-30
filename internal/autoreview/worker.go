@@ -4872,14 +4872,14 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	effPinnedTop := false
 	effPinSeq := uint64(0)
 	effEnqueuedAt := enqueuedAt
+	if existedBefore && strings.TrimSpace(cand.Mode) == "" {
+		if preservedMode := strings.ToLower(strings.TrimSpace(existingItem.Mode)); preservedMode != "" {
+			cand.Mode = preservedMode
+			effMode = preservedMode
+		}
+	}
 	if existedBefore && (existingItem.IsPersistedRetry || !runningBefore) {
 		cand.fromPersistedQueue = true
-		if strings.TrimSpace(cand.Mode) == "" {
-			if preservedMode := strings.ToLower(strings.TrimSpace(existingItem.Mode)); preservedMode != "" {
-				cand.Mode = preservedMode
-				effMode = preservedMode
-			}
-		}
 		if strings.TrimSpace(cand.BaseRef) == "" &&
 			(strings.TrimSpace(cand.BaseSHA) == "" || strings.EqualFold(strings.TrimSpace(cand.BaseSHA), strings.TrimSpace(existingItem.BaseSHA))) {
 			if preservedBaseRef := strings.TrimSpace(existingItem.BaseRef); preservedBaseRef != "" {
@@ -5591,11 +5591,12 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	}
 
 	if !preAlreadyPosted && !rehydratedMetadata {
-		if isDueRetryableExisting && strings.TrimSpace(cand.BaseRef) == "" && strings.TrimSpace(dueExisting.BaseRef) != "" {
+		if isDueRetryableExisting && strings.TrimSpace(cand.BaseRef) == "" && strings.TrimSpace(dueExisting.BaseRef) != "" &&
+			strings.EqualFold(strings.TrimSpace(dueExisting.BaseSHA), baseNorm) {
 			cand.BaseRef = strings.TrimSpace(dueExisting.BaseRef)
 		}
 		if (cand.fromPersistedQueue && (strings.TrimSpace(cand.PRBody) == "" || strings.TrimSpace(cand.BaseRef) == "")) ||
-			(wctx.fromWorker && isDueRetryableExisting && strings.TrimSpace(cand.BaseRef) == "") {
+			(isDueRetryableExisting && strings.TrimSpace(cand.BaseRef) == "") {
 			metaRes := m.rehydratePersistedPRMetadata(ctx, normRepo, &cand, false)
 			if metaRes.baseMismatch {
 				cand.BaseSHA = metaRes.liveBaseSHA
