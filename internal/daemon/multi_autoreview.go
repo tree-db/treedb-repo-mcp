@@ -1200,7 +1200,7 @@ func (m *MultiDaemon) autoReviewShouldSkipPoll(cand autoreview.PRCandidate, cfg 
 		// non-draft PRs to resume previously draft-paused failed retries.
 		if rec.StaleReclaimed ||
 			autoreview.IsRetryableFailedRecord(rec, time.Now().UTC()) ||
-			(!cand.IsDraft && autoreview.IsDraftPausedFailedRecord(rec)) {
+			(!cand.IsDraft && autoreview.IsReopenablePausedFailedRecord(rec)) {
 			return false
 		}
 		return true

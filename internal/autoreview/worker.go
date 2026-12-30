@@ -97,6 +97,11 @@ var ErrQueueItemRunning = errors.New("autoreview: review is already running")
 // eligible to resume once a non-draft poll or ready_for_review event arrives.
 const DraftPausedRetryError = "draft PR skipped (paused until ready)"
 
+// ClosedPausedRetryError marks a previously retryable failed review that was
+// paused (RetryAfter=0) because the PR closed. It remains eligible to resume
+// once the PR is reopened and non-draft.
+const ClosedPausedRetryError = "closed PR skipped (paused until reopened)"
+
 // OperatorCanceledError marks a queued review explicitly canceled by an
 // operator via CancelQueued so polls and webhooks do not re-enqueue the same head.
 const OperatorCanceledError = "canceled by operator"
@@ -108,6 +113,16 @@ func IsDraftPausedFailedRecord(rec ReviewRecord) bool {
 		!rec.StaleReclaimed &&
 		rec.RetryAfter == 0 &&
 		rec.Error == DraftPausedRetryError
+}
+
+// IsReopenablePausedFailedRecord reports whether rec is a failed record paused
+// because its PR became draft or closed and is eligible to resume once open
+// and non-draft.
+func IsReopenablePausedFailedRecord(rec ReviewRecord) bool {
+	return rec.Status == StatusFailed &&
+		!rec.StaleReclaimed &&
+		rec.RetryAfter == 0 &&
+		(rec.Error == DraftPausedRetryError || rec.Error == ClosedPausedRetryError)
 }
 
 // ErrQueueFull indicates a queue priority change cannot cross into a
@@ -208,15 +223,14 @@ type QueueSnapshotResult struct {
 }
 
 type queuedMeta struct {
-	priority          ReviewPriority
-	priorityOverride  bool
-	pinnedTop         bool
-	pinSeq            uint64
-	enqueueSeq        uint64
-	source            string
-	enqueuedAt        int64
-	enqueuedAtMs      int64
-	waitedWhilePaused bool
+	priority         ReviewPriority
+	priorityOverride bool
+	pinnedTop        bool
+	pinSeq           uint64
+	enqueueSeq       uint64
+	source           string
+	enqueuedAt       int64
+	enqueuedAtMs     int64
 }
 
 type queuedCandidate struct {
@@ -1351,10 +1365,6 @@ func (m *Manager) SetQueuePaused(paused bool) error {
 		}
 		for i := range m.quotaDeferred {
 			m.quotaDeferred[i].waitedWhilePaused = true
-			id := candidateRecordID(m.quotaDeferred[i])
-			meta := m.quotaDeferredMeta[id]
-			meta.waitedWhilePaused = true
-			m.quotaDeferredMeta[id] = meta
 		}
 	}
 	if !paused && !m.closed {
@@ -1693,7 +1703,7 @@ func (m *Manager) CancelQueued(recID string) error {
 			return err
 		}
 		if ok && existing.Status == StatusFailed && !existing.StaleReclaimed &&
-			(existing.RetryAfter > 0 || IsDraftPausedFailedRecord(existing)) {
+			(existing.RetryAfter > 0 || IsReopenablePausedFailedRecord(existing)) {
 			if _, mErr := m.store.MarkResult(recID, ResultUpdate{
 				ExpectedClaimToken: existing.ClaimToken,
 				Status:             StatusSkipped,
@@ -1734,7 +1744,6 @@ func (m *Manager) CancelQueued(recID string) error {
 				cancelMode = m.cfg.EffectiveMode()
 				m.mu.Unlock()
 			}
-			unlockClaim := m.lockRecord(recID)
 			outcome, cErr := m.store.TryClaim(prevItem.Repo, prevItem.PRNumber, prevItem.HeadSHA, ClaimOptions{
 				BaseSHA:  prevItem.BaseSHA,
 				BaseRef:  prevItem.BaseRef,
@@ -1743,7 +1752,6 @@ func (m *Manager) CancelQueued(recID string) error {
 				PRURL:    prevItem.PRURL,
 				Mode:     cancelMode,
 			})
-			unlockClaim()
 			if cErr != nil {
 				if !errors.Is(cErr, ErrStoreClosed) {
 					_, _ = m.store.UpsertQueueItem(prevItem)
@@ -2155,6 +2163,9 @@ func (m *Manager) deferQuotaCandidateWithMetaLocked(cand PRCandidate, recID, eff
 	capLimit := max(m.queueCap*2, 256) + max(m.maxConcurrency, 1)
 	if len(m.quotaDeferred) >= capLimit {
 		return
+	}
+	if m.queuePaused {
+		cand.waitedWhilePaused = true
 	}
 	m.quotaDeferred = append(m.quotaDeferred, cand)
 	m.quotaDeferredModes[recID] = effMode
@@ -3122,7 +3133,6 @@ func (m *Manager) disarmPersistedForceRetryBeforeResult(recID string, expectedEn
 
 type prMetadataRefreshResult struct {
 	draftKnown   bool
-	stateKnown   bool
 	isClosed     bool
 	headMismatch bool
 	baseMismatch bool
@@ -3151,7 +3161,7 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 	apiBase := m.githubAPIBase
 	if token == "" && apiBase == "" {
 		// Offline / unconfigured GitHub metadata client: do not block draft/state checks.
-		return prMetadataRefreshResult{draftKnown: true, stateKnown: true}
+		return prMetadataRefreshResult{draftKnown: true}
 	}
 	if apiBase == "" {
 		apiBase = DefaultGitHubAPIBase
@@ -3257,7 +3267,6 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 	}
 	if val, dt, _, gErr := jsonparser.Get(rawBody, "state"); gErr == nil && dt == jsonparser.String {
 		if parsed, pErr := jsonparser.ParseString(val); pErr == nil {
-			res.stateKnown = true
 			res.isClosed = !strings.EqualFold(strings.TrimSpace(parsed), "open")
 		}
 	}
@@ -4247,7 +4256,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				mode = MoreRestrictiveReviewMode(mode, existing.Mode)
 			}
 			// Fall through to preflight marker check and TryClaim(AllowRetryFailed: true).
-		} else if !cand.IsDraft && IsDraftPausedFailedRecord(existing) {
+		} else if !cand.IsDraft && IsReopenablePausedFailedRecord(existing) {
 			resumeDraftPaused = true
 			dueExisting = existing
 			if !hasExplicitMode && strings.TrimSpace(existing.Mode) != "" {
@@ -4307,6 +4316,11 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			return ReviewRecord{}, false, cErr
 		}
 		if metaRes.isClosed {
+			if isDueRetryableExisting {
+				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, ClosedPausedRetryError); aErr != nil {
+					return ReviewRecord{}, false, aErr
+				}
+			}
 			deleteQueueOnTerminal(recKey)
 			return ReviewRecord{
 				ID:       recKey,
@@ -4319,6 +4333,11 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			}, false, nil
 		}
 		if metaRes.headMismatch {
+			if isDueRetryableExisting {
+				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, "PR head superseded"); aErr != nil {
+					return ReviewRecord{}, false, aErr
+				}
+			}
 			deleteQueueOnTerminal(recKey)
 			return ReviewRecord{
 				ID:       recKey,
@@ -5291,7 +5310,7 @@ func (m *Manager) rearmPreClaimRetry(
 	retryCand.BaseSHA = baseNorm
 	retryCand.HeadSHA = headNorm
 	preserveForcedRetry := hasExistingRecord && !isDueRetryableExisting && cand.ForceRetryFailed
-	preserveDraftResume := hasExistingRecord && !isDueRetryableExisting && !cand.IsDraft && IsDraftPausedFailedRecord(dueExisting)
+	preserveDraftResume := hasExistingRecord && !isDueRetryableExisting && !cand.IsDraft && IsReopenablePausedFailedRecord(dueExisting)
 	if !preserveForcedRetry {
 		retryCand.ForceRetryFailed = false
 	}
@@ -6074,7 +6093,7 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 	if found && allowUnclaimed &&
 		(cur.Status == StatusRunning ||
 			(cand.ForceRetryFailed && (cur.Status == StatusFailed || cur.Status == StatusSkipped)) ||
-			(!cand.IsDraft && IsDraftPausedFailedRecord(cur))) &&
+			(!cand.IsDraft && IsReopenablePausedFailedRecord(cur))) &&
 		strings.EqualFold(strings.TrimSpace(cur.HeadSHA), strings.TrimSpace(expectedHeadSHA)) {
 		displayMode := strings.ToLower(strings.TrimSpace(cand.Mode))
 		if displayMode == "" {
