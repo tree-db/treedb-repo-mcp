@@ -2929,4 +2929,37 @@ test('quarantines colliding reply drafts from new alias owners and ties composer
   // Return to A: A's first quarantined draft must still exist alongside B's isolated drafts.
   await show(answer([message('c-1', { repo: 'org/cyc-a', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]), { overview: ovCycleA1, repo: '', params: {} });
   expect($('[data-conflicting-composer-draft]')?.textContent).toContain('First draft for A');
+
+  // 11. Pending reply send remains guarded across panel close/reopen so the same draft
+  // revision cannot be submitted twice while the first POST is still in flight.
+  page.unmount();
+  at({ overview: undefined, repo: '', params: {} });
+  page.mount(t.frame);
+  api.get.mockReset();
+  api.get.mockResolvedValue({
+    messages: [message('pg-root', { thread_id: 'pg-th', repo: 'org/pg', from_agent_id: 'agent-a', body: 'root', created_at: NOW - 10 })],
+    repo_samples: [],
+    repo_discovery_complete: true,
+    has_more: false,
+  });
+  await show(
+    answer([message('pg-root', { thread_id: 'pg-th', repo: 'org/pg', from_agent_id: 'agent-a', body: 'root', created_at: NOW - 10 })]),
+    { overview: { repos_list: [{ name: 'org/pg', github_repo: 'org/pg', lookup_keys: ['org/pg'] }] }, repo: 'org/pg', params: { thread_id: 'pg-th' } },
+  );
+  await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
+  await setVal('msgBetaReplyBody', 'Only send once');
+  let resolveDup!: (v: unknown) => void;
+  api.post.mockReset();
+  api.post.mockImplementationOnce(() => new Promise((res) => { resolveDup = res; }));
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  $('[data-close-thread]').click();
+  await tick();
+  $('[data-open-thread="pg-th"]').click();
+  await vi.waitFor(() => expect($('#msgBetaReplyBody')).toBeTruthy());
+  $('#msgBetaThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  expect(api.post).toHaveBeenCalledTimes(1);
+  resolveDup({ delivery_mode: 'queued' });
+  await vi.waitFor(() => expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe(''));
 });

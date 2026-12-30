@@ -87,6 +87,7 @@ interface DraftState {
   taskRef: string;
   confirmedOwner?: string;
   draftId?: number;
+  rev?: number;
 }
 
 const EMPTY_DRAFT: DraftState = {
@@ -377,6 +378,9 @@ interface ThreadPanelProps {
   canReply?: boolean;
   initialReplyDraft?: ReplyDraftEntry;
   clearedReplyDraft?: { key: string; draftId: number; draftRev: number; body: string; seq: number } | null;
+  pendingReplyKeys?: ReadonlySet<string>;
+  onReplySendStart?: (key: string) => void;
+  onReplySendEnd?: (key: string) => void;
   onReplyDraftChange?: (draft: { body: string; priority: string; toOverride: string | null; autoTo: string | null }) => { id: number; rev: number };
   onReplyDraftClear?: (submittedDraftId: number, submittedDraftRev: number, submittedBody: string) => void;
   agentMap: Map<string, BoardAgent>;
@@ -410,6 +414,9 @@ function ThreadPanel({
   canReply = true,
   initialReplyDraft,
   clearedReplyDraft = null,
+  pendingReplyKeys,
+  onReplySendStart,
+  onReplySendEnd,
   onReplyDraftChange,
   onReplyDraftClear,
   agentMap,
@@ -491,6 +498,8 @@ function ThreadPanel({
     const submittedThreadId = threadId;
     const submittedDraftId = replyDraftIdRef.current;
     const submittedDraftRev = replyDraftRevRef.current;
+    const pendingKey = submittedDraftId > 0 ? `${submittedDraftId}:${submittedDraftRev}` : '';
+    if (pendingKey && pendingReplyKeys?.has(pendingKey)) return;
     const submittedBody = replyBody;
     const text = submittedBody.trim();
     if (!text) {
@@ -500,6 +509,7 @@ function ThreadPanel({
     }
     const target = replyTo.trim() || defaultReplyTo;
     busy.current = true;
+    if (pendingKey) onReplySendStart?.(pendingKey);
     setSending(true);
     setReplyStatus({ text: 'Sending…', tone: 'neutral' });
     try {
@@ -563,6 +573,7 @@ function ThreadPanel({
       }
     } finally {
       busy.current = false;
+      if (pendingKey) onReplySendEnd?.(pendingKey);
       if (here.current) setSending(false);
     }
   };
@@ -930,6 +941,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const composerHydratedRef = useRef(false);
   const composerDraftKeyMapRef = useRef<Map<string, string>>(new Map());
   const nextComposerDraftIdRef = useRef(1);
+  const nextComposerDraftRevRef = useRef(1);
+  const pendingReplyKeysRef = useRef<Set<string>>(new Set());
   const [draftConflictRev, setDraftConflictRev] = useState(0);
   const nextReplyDraftIdRef = useRef(1);
   const nextReplyDraftRevRef = useRef(1);
@@ -1694,9 +1707,14 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         mergeIntoNext(pinCanonicalKey(mergedMeta, resolveRepo), mergedMeta);
       };
       for (const [pinKey, old] of prev.entries()) {
-        const isLegacyIdOnly = pinKey.startsWith('legacy_id:\0');
         const hasExplicitRepo = typeof old.repo === 'string';
         const rawChan = String(old.channel || '').trim();
+        const isLegacyPlaceholder = !hasExplicitRepo
+          && rawChan === '#all'
+          && old.subject === old.id
+          && !old.replyCount
+          && !old.lastAt;
+        const isLegacyIdOnly = pinKey.startsWith('legacy_id:\0') || isLegacyPlaceholder;
         const tidKey = threadKeyOf(old.id);
 
         if (hasExplicitRepo) {
@@ -2057,12 +2075,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
 
   const target = composerTargetFor(activeChannel, dmAgent, state.repo || '');
   const draftKey = draftKeyFor(activeChannel, dmAgent, target.repo);
-  const activeComposerOwner = (() => {
-    if (!hasOverview || dmAgent) return '';
-    const sel = parseChannelSelection(activeChannel);
-    if (sel.kind !== 'repo') return '';
-    return threadKeyOf(resolveRepo(sel.repo));
-  })();
+  const activeComposerOwner = hasOverview && target.repo
+    ? threadKeyOf(resolveRepo(target.repo))
+    : '';
   const rawComposerDraft = draftsByKey[draftKey];
   const isForeignComposerDraft = Boolean(
     activeComposerOwner
@@ -2092,6 +2107,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         ...patch,
         confirmedOwner: activeComposerOwner || base.confirmedOwner,
         draftId: base.draftId || nextComposerDraftIdRef.current++,
+        rev: nextComposerDraftRevRef.current++,
       };
       return next;
     });
@@ -2103,6 +2119,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     const submittedKey = draftKey;
     const submittedDraft = draft;
     const submittedDraftId = submittedDraft.draftId || 0;
+    const submittedDraftRev = submittedDraft.rev || 0;
     const submittedBeforeOverview = !composerHydratedRef.current;
     const body = submittedDraft.body.trim();
     if (!body) {
@@ -2140,6 +2157,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           targetKey = hitKey;
         }
         const cur = prev[targetKey] || EMPTY_DRAFT;
+        if (submittedDraftRev > 0 && (cur.rev || 0) !== submittedDraftRev) {
+          return prev;
+        }
         const updated: DraftState = {
           ...cur,
           subject: cur.subject === submittedDraft.subject ? '' : cur.subject,
@@ -2666,6 +2686,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
               return entry;
             })()}
             clearedReplyDraft={clearedReplyDraft}
+            pendingReplyKeys={pendingReplyKeysRef.current}
+            onReplySendStart={(k) => { pendingReplyKeysRef.current.add(k); }}
+            onReplySendEnd={(k) => { pendingReplyKeysRef.current.delete(k); }}
             onReplyDraftChange={(draft) => {
               const rev = nextReplyDraftRevRef.current++;
               const existing = threadReplyDraftsRef.current.get(replyDraftStorageKey);
