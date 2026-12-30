@@ -14888,4 +14888,136 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			t.Fatalf("overflow refill did not honor forced pre-claim DeferredUntil (%d): armed=%v entry=%+v", shortDeferred, armedForced, rt)
 		}
 	})
+
+	// 12. Review 6559956460: No rescan spin for overdue failed records when all slots hold non-evictable
+	// timers; preserved EnqueuedAt matches live WaitMs before & after restart; manual enqueue replacing
+	// the sole armed retry while dispatch is paused wakes overflow refill for waiting retries.
+	t.Run("NoOverdueFailedRescanSpinConsistentWaitMsAndManualEnqueueWakesRefill", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		cPre := fx.Cands[0]
+		cPre.Repo = "tree-db/demo"
+		idPre := ReviewRecordID(cPre.Repo, cPre.PRNumber, cPre.HeadSHA)
+		cOverdue := fx.Cands[1]
+		cOverdue.Repo = "tree-db/demo"
+		idOverdue := ReviewRecordID(cOverdue.Repo, cOverdue.PRNumber, cOverdue.HeadSHA)
+		cWait := fx.Cands[2]
+		cWait.Repo = "tree-db/demo"
+		idWait := ReviewRecordID(cWait.Repo, cWait.PRNumber, cWait.HeadSHA)
+
+		// Seed an overdue StatusFailed record that can only progress via a timer slot.
+		clO, err := st.TryClaim(cOverdue.Repo, cOverdue.PRNumber, cOverdue.HeadSHA, ClaimOptions{
+			BaseSHA: cOverdue.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !clO.Claimed {
+			t.Fatalf("TryClaim(cOverdue): claimed=%v err=%v", clO.Claimed, err)
+		}
+		if _, err := st.MarkResult(idOverdue, ResultUpdate{
+			ExpectedClaimToken: clO.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeShadow,
+			Error:              "502 overdue",
+			RetryCount:         1,
+			RetryAfter:         clock.Now().Unix() - 10,
+		}); err != nil {
+			t.Fatalf("MarkResult(cOverdue): %v", err)
+		}
+
+		// Seed a persisted retry for cPre with an OLD EnqueuedAt (-60s) to verify consistent WaitMs
+		// AND a later persisted retry for cWait (+10m) to verify refill wakeup on manual enqueue.
+		oldEnqAt := clock.Now().Add(-60 * time.Second).Unix()
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: idPre, Repo: cPre.Repo, PRNumber: cPre.PRNumber, BaseSHA: cPre.BaseSHA, HeadSHA: cPre.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: oldEnqAt,
+			IsPersistedRetry: true, DeferredUntil: clock.Now().Add(time.Hour).Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(cPre): %v", err)
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.maxRetryTimers = 1
+		if err := mgr.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(true): %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		// Wait for startup hydration + initial refill to finish; cPre holds the single allowUnclaimed slot,
+		// cOverdue cannot arm, and retryRefillTimer MUST be nil (no 1s spin!).
+		dlInit := time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			_, armedPre := mgr.retryTimers[idPre]
+			refilling := mgr.retryRefilling
+			refillTimer := mgr.retryRefillTimer
+			mgr.mu.Unlock()
+			if armedPre && !refilling {
+				if refillTimer != nil {
+					t.Fatal("expected retryRefillTimer == nil when only timer-bound failed retry is blocked behind non-evictable slot")
+				}
+				break
+			}
+			if time.Now().After(dlInit) {
+				t.Fatalf("timed out waiting for initial 1-slot state: armedPre=%v refilling=%v", armedPre, refilling)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Replace the sole armed retry (cPre) with a manual submission while dispatch is paused!
+		// (a) Live WaitMs MUST reflect preserved oldEnqAt (~60_000ms), NOT 0ms!
+		// (b) Freed timer slot MUST wake overflow refill and arm cOverdue!
+		cPreManual := cPre
+		cPreManual.Force = true
+		if res, _ := mgr.TrySubmitWithSource(cPreManual, config.AutoReviewModeShadow, "manual"); res != SubmitQueued {
+			t.Fatalf("manual TrySubmitWithSource(cPre) = %q, want queued", res)
+		}
+		snap := mgr.QueueSnapshot()
+		var gotWaitMs int64 = -1
+		for _, e := range snap.Queued {
+			if e.ID == idPre {
+				gotWaitMs = e.WaitMs
+				break
+			}
+		}
+		if gotWaitMs < 55_000 {
+			t.Fatalf("live WaitMs after adopting older EnqueuedAt = %d, want >= 55000", gotWaitMs)
+		}
+		dlRefill := time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			_, armedOverdue := mgr.retryTimers[idOverdue]
+			_, queuedOverdue := mgr.inQueued[idOverdue]
+			mgr.mu.Unlock()
+			if armedOverdue || queuedOverdue {
+				break
+			}
+			if time.Now().After(dlRefill) {
+				t.Fatal("manual enqueue replacing sole armed retry while paused did not wake overflow refill for cOverdue")
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		_ = idWait
+	})
 }

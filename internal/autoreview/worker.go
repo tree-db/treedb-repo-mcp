@@ -4284,6 +4284,12 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	}
 	normSource := strings.ToLower(strings.TrimSpace(source))
 
+	var triggerRefill bool
+	defer func() {
+		if triggerRefill {
+			m.refillRetryTimersFromStore()
+		}
+	}()
 	m.queueOpMu.Lock()
 	defer m.queueOpMu.Unlock()
 
@@ -4639,12 +4645,16 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			liveMeta.pinnedTop = persisted.PinnedTop
 			liveMeta.pinSeq = persisted.PinSeq
 			liveMeta.enqueuedAt = persisted.EnqueuedAt
-			if liveMeta.enqueuedAtMs <= 0 {
+			if persisted.EnqueuedAt > 0 && (liveMeta.enqueuedAtMs <= 0 || liveMeta.enqueuedAtMs/1000 != persisted.EnqueuedAt) {
+				liveMeta.enqueuedAtMs = persisted.EnqueuedAt * 1000
+			} else if liveMeta.enqueuedAtMs <= 0 {
 				liveMeta.enqueuedAtMs = m.now().UnixMilli()
 			}
 			if m.quotaTripped {
 				m.deferQuotaCandidateWithMetaLocked(fallback, recID, retMode, liveMeta)
-				m.cancelRetryTimerOnEnqueueLocked(recID, true)
+				if m.cancelRetryTimerOnEnqueueLocked(recID, true) {
+					triggerRefill = true
+				}
 			} else {
 				if m.queuePaused {
 					fallback.waitedWhilePaused = true
@@ -4672,7 +4682,9 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 						sortQueuedTierBySeq(m.pendingNormal)
 					}
 				}
-				m.cancelRetryTimerOnEnqueueLocked(recID, true)
+				if m.cancelRetryTimerOnEnqueueLocked(recID, true) {
+					triggerRefill = true
+				}
 				m.inQueued[recID] = retMode
 				if fallback.ForceRetryFailed {
 					m.inQueuedForce[recID] = true
@@ -4717,7 +4729,9 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			enqueuedAt:   enqueuedAt,
 			enqueuedAtMs: enqueuedAtMs,
 		}, prio)
-		m.cancelRetryTimerOnEnqueueLocked(recID, retrySeqGuard == 0)
+		if m.cancelRetryTimerOnEnqueueLocked(recID, retrySeqGuard == 0) {
+			triggerRefill = true
+		}
 		m.inQueued[recID] = effMode
 		if cand.ForceRetryFailed {
 			m.inQueuedForce[recID] = true
@@ -4991,6 +5005,10 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	if m.queuePaused {
 		cand.waitedWhilePaused = true
 	}
+	qcEnqueuedAtMs := enqueuedAtMs
+	if persisted.EnqueuedAt > 0 && persisted.EnqueuedAt != enqueuedAt {
+		qcEnqueuedAtMs = persisted.EnqueuedAt * 1000
+	}
 	qc := queuedCandidate{
 		cand:             cand,
 		recID:            recID,
@@ -5001,7 +5019,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		pinSeq:           persisted.PinSeq,
 		source:           normSource,
 		enqueuedAt:       persisted.EnqueuedAt,
-		enqueuedAtMs:     enqueuedAtMs,
+		enqueuedAtMs:     qcEnqueuedAtMs,
 	}
 	m.enqueuePendingLocked(qc, curPrio)
 	if !qc.pinnedTop {
@@ -5014,7 +5032,9 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			sortQueuedTierBySeq(m.pendingNormal)
 		}
 	}
-	m.cancelRetryTimerOnEnqueueLocked(recID, retrySeqGuard == 0)
+	if m.cancelRetryTimerOnEnqueueLocked(recID, retrySeqGuard == 0) {
+		triggerRefill = true
+	}
 	m.inQueued[recID] = effMode
 	if cand.ForceRetryFailed {
 		m.inQueuedForce[recID] = true
@@ -5038,12 +5058,14 @@ func (m *Manager) updateRunningEntryMode(p *inFlightWorkerPermit, mode string) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) cancelRetryTimerOnEnqueueLocked(recID string, suppressInFlight bool) {
+func (m *Manager) cancelRetryTimerOnEnqueueLocked(recID string, suppressInFlight bool) bool {
+	freedTimer := false
 	if entry, ok := m.retryTimers[recID]; ok {
 		if entry != nil && entry.timer != nil && entry.timer.Stop() {
 			m.wg.Done()
 		}
 		delete(m.retryTimers, recID)
+		freedTimer = m.retryOverflowPending
 	}
 	delete(m.orphanedDeferrals, recID)
 	delete(m.overflowFailedCache, recID)
@@ -5057,6 +5079,7 @@ func (m *Manager) cancelRetryTimerOnEnqueueLocked(recID string, suppressInFlight
 			m.canceledRetrySeq[recID] = m.retryTimerSeq
 		}
 	}
+	return freedTimer
 }
 
 // Submit performs a non-blocking bounded enqueue of cand for background review.
@@ -6981,7 +7004,7 @@ func (m *Manager) scheduleRetryAtLocked(cand PRCandidate, recID, expectedHeadSHA
 			if !allowUnclaimed {
 				m.recordOverflowFailedLocked(recID, cand, fireAt, now.Unix())
 			}
-			if incomingPersisted {
+			if allowUnclaimed && cand.persistedRetrySeq > 0 {
 				if earliestArmed, hasArmed := m.earliestArmedRetryFireAtLocked(); !hasArmed || fireAt.Before(earliestArmed) {
 					m.scheduleRefillAtLocked(fireAt, now)
 				}
@@ -7221,7 +7244,6 @@ func (m *Manager) refillRetryTimersFromStore() {
 						if _, deferred := m.quotaDeferredModes[cur.ID]; !deferred {
 							m.putOverflowFailedSummaryLocked(overflowFailedSummaryFromRecord(cur))
 							unscheduled++
-							noteUnscheduledAt(fireAt)
 							unscheduledFailedIDs[cur.ID] = struct{}{}
 						}
 					}
@@ -7275,7 +7297,6 @@ func (m *Manager) refillRetryTimersFromStore() {
 				}
 				m.mu.Unlock()
 				unscheduled++
-				noteUnscheduledAt(fireAt)
 				unscheduledFailedIDs[cur.ID] = struct{}{}
 			} else if inserted {
 				madeProgress = true
@@ -7616,9 +7637,12 @@ func (m *Manager) refillRetryTimersFromStore() {
 		if !earliestUnscheduled.IsZero() {
 			if earliestArmed, hasArmed := m.earliestArmedRetryFireAtLocked(); !hasArmed || earliestUnscheduled.Before(earliestArmed) {
 				m.scheduleRefillAtLocked(earliestUnscheduled, m.now())
+			} else {
+				m.retryRefillFailures = 0
 			}
+		} else {
+			m.retryRefillFailures = 0
 		}
-		m.retryRefillFailures = 0
 		m.retryRefilling = false
 		m.retryRefillRequested = false
 		m.mu.Unlock()
