@@ -8745,8 +8745,8 @@ func TestManager_CancelQueuedClearsPersistedRetryAfter(t *testing.T) {
 		t.Fatalf("CancelQueued: %v", err)
 	}
 	rec, ok, err := st.Get(recID)
-	if err != nil || !ok || rec.RetryAfter != 0 {
-		t.Fatalf("expected persisted RetryAfter=0 after CancelQueued, got ok=%v RetryAfter=%d err=%v", ok, rec.RetryAfter, err)
+	if err != nil || !ok || rec.Status != StatusSkipped || rec.RetryAfter != 0 || rec.Error != OperatorCanceledError {
+		t.Fatalf("expected persisted StatusSkipped + RetryAfter=0 + OperatorCanceledError after CancelQueued, got ok=%v rec=%+v err=%v", ok, rec, err)
 	}
 	if _, found, err := st.GetQueueItem(recID); err != nil || found {
 		t.Fatalf("expected queue item removed after CancelQueued, found=%v err=%v", found, err)
@@ -11498,7 +11498,7 @@ func TestManager_QueueReconcileSeqStaleRetryGuardAndBaseRefMatch(t *testing.T) {
 	if err := mgr.CancelQueued(id2); err != nil {
 		t.Fatalf("CancelQueued(id2): %v", err)
 	}
-	clFail, err := st.TryClaim(cFailRefill.Repo, cFailRefill.PRNumber, cFailRefill.HeadSHA, ClaimOptions{BaseSHA: cFailRefill.BaseSHA, Mode: config.AutoReviewModeShadow})
+	clFail, err := st.TryClaim(cFailRefill.Repo, cFailRefill.PRNumber, cFailRefill.HeadSHA, ClaimOptions{BaseSHA: cFailRefill.BaseSHA, Mode: config.AutoReviewModeShadow, ForceRetryFailed: true})
 	if err != nil || !clFail.Claimed {
 		t.Fatalf("TryClaim(cFailRefill): claimed=%v err=%v", clFail.Claimed, err)
 	}
@@ -11519,5 +11519,278 @@ func TestManager_QueueReconcileSeqStaleRetryGuardAndBaseRefMatch(t *testing.T) {
 	mgr.mu.Unlock()
 	if failTimer == nil || !failTimer.cand.fromPersistedQueue {
 		t.Fatalf("StatusFailed refill timer did not set fromPersistedQueue=true: %+v", failTimer)
+	}
+}
+
+func TestManager_QueueCancelRecordsTerminalSkipAndResumesDraftPausedOn502(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10043, 10044)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// 1. KWcIY: Canceling a first-attempt queued review writes durable StatusSkipped (OperatorCanceledError),
+	// so ordinary polls/RunOnce skip it, while explicit manual ForceRetryFailed can still re-claim it.
+	var runs atomic.Int32
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			runs.Add(1)
+			return ReviewOutput{Summary: "ok"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	c1 := fx.Cands[0]
+	c1.Repo = "tree-db/demo"
+	id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+	if res, _ := mgr.TrySubmitWithSource(c1, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(c1) = %q", res)
+	}
+	if err := mgr.CancelQueued(id1); err != nil {
+		t.Fatalf("CancelQueued(c1): %v", err)
+	}
+	rec1, ok, err := st.Get(id1)
+	if err != nil || !ok || rec1.Status != StatusSkipped || rec1.Error != OperatorCanceledError {
+		t.Fatalf("CancelQueued first-attempt record = (ok=%v rec=%+v err=%v), want StatusSkipped + OperatorCanceledError", ok, rec1, err)
+	}
+	// Ordinary poll / RunOnce must skip without invoking runner.
+	if gotRec, err := mgr.RunOnce(ctx, c1); err != nil || gotRec.Status != StatusSkipped || runs.Load() != 0 {
+		t.Fatalf("ordinary RunOnce after CancelQueued = (%+v, %v, runs=%d), want skipped & 0 runs", gotRec, err, runs.Load())
+	}
+	// Explicit manual ForceRetryFailed still re-claims and executes!
+	c1Forced := c1
+	c1Forced.Force = true
+	c1Forced.ForceRetryFailed = true
+	if gotRec, err := mgr.RunOnce(ctx, c1Forced); err != nil || gotRec.Status != StatusShadow || runs.Load() != 1 {
+		t.Fatalf("manual ForceRetryFailed after CancelQueued = (%+v, %v, runs=%d), want shadow & 1 run", gotRec, err, runs.Load())
+	}
+
+	// 2. KWcIj: Draft-paused StatusFailed record resumed by a non-draft candidate survives transient 502 in HasPostedReview.
+	c2 := fx.Cands[1]
+	c2.Repo = "tree-db/demo"
+	id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+	cl2, err := st.TryClaim(c2.Repo, c2.PRNumber, c2.HeadSHA, ClaimOptions{BaseSHA: c2.BaseSHA, Mode: config.AutoReviewModeComment})
+	if err != nil || !cl2.Claimed {
+		t.Fatalf("TryClaim(c2): claimed=%v err=%v", cl2.Claimed, err)
+	}
+	if _, err := st.MarkResult(id2, ResultUpdate{
+		ExpectedClaimToken: cl2.Record.ClaimToken,
+		Status:             StatusFailed,
+		Mode:               config.AutoReviewModeComment,
+		Error:              DraftPausedRetryError,
+		RetryCount:         1,
+		RetryAfter:         0,
+	}); err != nil {
+		t.Fatalf("MarkResult(c2 draft-paused): %v", err)
+	}
+	var preflightCalls atomic.Int32
+	done2 := make(chan struct{})
+	var done2Once sync.Once
+	mgr2, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeComment,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			done2Once.Do(func() { close(done2) })
+			return ReviewOutput{Summary: "draft-paused resumed after 502"}, nil
+		}),
+		Poster: preflightErrPoster{
+			hasPostedFn: func(context.Context, string, int, string) (bool, error) {
+				if preflightCalls.Add(1) == 1 {
+					return false, &GitHubAPIError{StatusCode: http.StatusBadGateway, Message: "502 bad gateway"}
+				}
+				return false, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(2): %v", err)
+	}
+	mgr2.retryBackoffFn = func(int, error) time.Duration { return 40 * time.Millisecond }
+	if err := st.SetQueuePaused(false); err != nil {
+		t.Fatalf("st.SetQueuePaused(false): %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	mgr2.Start(ctx2)
+	defer mgr2.Close()
+
+	c2Ready := c2
+	c2Ready.IsDraft = false
+	if res, _ := mgr2.TrySubmitWithSource(c2Ready, "", "webhook"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(c2Ready) = %q", res)
+	}
+	select {
+	case <-done2:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for draft-paused review to retry after transient 502")
+	}
+	if preflightCalls.Load() < 2 {
+		t.Fatalf("expected >= 2 preflight attempts, got %d", preflightCalls.Load())
+	}
+}
+
+func TestManager_QueuePauseLiveRefreshClosedAndRetargetedPR(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10045, 10046, 10047)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cPaused := fx.Cands[0]
+	cPaused.Repo = "tree-db/demo"
+	idPaused := ReviewRecordID(cPaused.Repo, cPaused.PRNumber, cPaused.HeadSHA)
+
+	cClosed := fx.Cands[1]
+	cClosed.Repo = "tree-db/demo"
+	idClosed := ReviewRecordID(cClosed.Repo, cClosed.PRNumber, cClosed.HeadSHA)
+
+	cRetarget := fx.Cands[2]
+	cRetarget.Repo = "tree-db/demo"
+	idRetarget := ReviewRecordID(cRetarget.Repo, cRetarget.PRNumber, cRetarget.HeadSHA)
+	// Use a valid commit SHA already present in fx.MirrorDir (cRetarget.BaseSHA is valid; use cPaused.BaseSHA as live target).
+	newLiveBaseSHA := cPaused.BaseSHA
+	if strings.EqualFold(newLiveBaseSHA, cRetarget.BaseSHA) {
+		newLiveBaseSHA = cClosed.BaseSHA
+	}
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case fmt.Sprintf("/repos/tree-db/demo/pulls/%d", cPaused.PRNumber):
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":true,"body":"turned draft while paused","head":{"sha":%q},"base":{"ref":"main","sha":%q}}`, cPaused.HeadSHA, cPaused.BaseSHA))
+		case fmt.Sprintf("/repos/tree-db/demo/pulls/%d", cClosed.PRNumber):
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"closed","draft":false,"body":"closed PR","head":{"sha":%q},"base":{"ref":"main","sha":%q}}`, cClosed.HeadSHA, cClosed.BaseSHA))
+		case fmt.Sprintf("/repos/tree-db/demo/pulls/%d", cRetarget.PRNumber):
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"retargeted PR","head":{"sha":%q},"base":{"ref":"release/new","sha":%q}}`, cRetarget.HeadSHA, newLiveBaseSHA))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	// Seed cClosed and cRetarget as persisted items (with stale BaseSHA on cRetarget).
+	nowUnix := time.Now().UTC().Unix()
+	staleBaseSHA := "dddddddddddddddddddddddddddddddddddddddd"
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: idClosed, Repo: cClosed.Repo, PRNumber: cClosed.PRNumber, HeadSHA: cClosed.HeadSHA, BaseSHA: cClosed.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: nowUnix,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(cClosed): %v", err)
+	}
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: idRetarget, Repo: cRetarget.Repo, PRNumber: cRetarget.PRNumber, HeadSHA: cRetarget.HeadSHA, BaseSHA: staleBaseSHA,
+		BaseRef: "old-branch", Priority: ReviewPriorityNormal, EnqueueSeq: 2, EnqueuedAt: nowUnix,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(cRetarget): %v", err)
+	}
+	if err := st.SetQueuePaused(true); err != nil {
+		t.Fatalf("st.SetQueuePaused(true): %v", err)
+	}
+
+	var (
+		ranPRsMu sync.Mutex
+		ranPRs   []int
+		retarget = make(chan struct{})
+	)
+	var retargetOnce sync.Once
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		GitHubAPIBase:   ghSrv.URL,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+			ranPRsMu.Lock()
+			ranPRs = append(ranPRs, req.PRNumber)
+			ranPRsMu.Unlock()
+			if req.PRNumber == cRetarget.PRNumber {
+				retargetOnce.Do(func() { close(retarget) })
+			}
+			return ReviewOutput{Summary: "ok"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	// Submit cPaused live in-memory while paused (waitedWhilePaused=true).
+	if res, _ := mgr.TrySubmitWithSource(cPaused, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(cPaused while paused) = %q", res)
+	}
+	// Unpause -> cClosed skipped (no ReviewRecord), cRetarget updates BaseSHA/BaseRef & runs, cPaused skipped as draft.
+	if err := mgr.SetQueuePaused(false); err != nil {
+		t.Fatalf("SetQueuePaused(false): %v", err)
+	}
+	select {
+	case <-retarget:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for retargeted PR review")
+	}
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		snap := mgr.QueueSnapshot()
+		if snap.Counts.QueuedTotal == 0 && snap.RunningCount == 0 {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("timed out waiting for queue drain: %+v", snap)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	ranPRsMu.Lock()
+	gotPRs := append([]int(nil), ranPRs...)
+	ranPRsMu.Unlock()
+	if len(gotPRs) != 1 || gotPRs[0] != cRetarget.PRNumber {
+		t.Fatalf("ran PRs = %v, want only [%d] (cPaused draft & cClosed closed must not run)", gotPRs, cRetarget.PRNumber)
+	}
+	// cClosed and cPaused must NOT have terminal ReviewRecords (so reopening / ready_for_review can still review them).
+	if _, found, err := st.Get(idClosed); err != nil || found {
+		t.Fatalf("closed PR wrote unexpected ReviewRecord: found=%v err=%v", found, err)
+	}
+	if _, found, err := st.Get(idPaused); err != nil || found {
+		t.Fatalf("in-memory paused draft PR wrote unexpected ReviewRecord: found=%v err=%v", found, err)
+	}
+	// cRetarget's claimed ReviewRecord must have live updated BaseSHA and BaseRef!
+	recRetarget, ok, err := st.Get(idRetarget)
+	if err != nil || !ok || !strings.EqualFold(recRetarget.BaseSHA, newLiveBaseSHA) || recRetarget.BaseRef != "release/new" {
+		t.Fatalf("retargeted ReviewRecord BaseSHA/BaseRef mismatch: ok=%v baseSHA=%q wantSHA=%q baseRef=%q err=%v",
+			ok, recRetarget.BaseSHA, newLiveBaseSHA, recRetarget.BaseRef, err)
 	}
 }
