@@ -16403,6 +16403,7 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		if err := stCan.SetQueuePaused(true); err != nil {
 			t.Fatalf("SetQueuePaused: %v", err)
 		}
+		var liveCanceledRan atomic.Bool
 		mgrCan, err := NewManager(ManagerConfig{
 			Store: stCan,
 			Config: config.AutoReviewConfig{
@@ -16413,8 +16414,11 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			},
 			NowFn:           clock.Now,
 			RepoDirResolver: func(context.Context, string) (string, error) { return fxPerm.MirrorDir, nil },
-			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
-			Poster:          nopTestPoster{},
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				liveCanceledRan.Store(true)
+				return ReviewOutput{}, nil
+			}),
+			Poster: nopTestPoster{},
 		})
 		if err != nil {
 			t.Fatalf("NewManager(can): %v", err)
@@ -16424,11 +16428,11 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		if res, _ := mgrCan.TrySubmitWithSource(cCan, config.AutoReviewModeShadow, "manual"); res != SubmitQueued {
 			t.Fatalf("TrySubmit(cCan): %q", res)
 		}
-		// Inject flush failure on step 4 (1=clear ForceRetryFailed, 2=TryClaim, 3=MarkResult, 4=DeleteQueueItem).
+		// Inject flush failure on step 3 (1=clear ForceRetryFailed, 2=RecordCanceledIfAbsent, 3=DeleteQueueItem).
 		var canStep atomic.Int32
 		origCanSync := stCan.syncDurable
 		stCan.syncDurable = func() error {
-			if canStep.Add(1) == 4 {
+			if canStep.Add(1) == 3 {
 				return errors.New("injected delete flush failure")
 			}
 			if origCanSync != nil {
@@ -16440,6 +16444,21 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			t.Fatal("expected CancelQueued to fail on DeleteQueueItem flush error")
 		}
 		stCan.syncDurable = origCanSync
+		// PRRT_kwDOV7_xSs7KgZBP: Even when DeleteQueueItem fails after the tombstone is durable,
+		// CancelQueued MUST evict the live in-memory entry so unpausing the SAME manager cannot run it.
+		if snap := mgrCan.QueueSnapshot(); len(snap.Queued) != 0 {
+			t.Fatalf("expected live queued entry evicted after durable cancel tombstone, got %d queued items", len(snap.Queued))
+		}
+		if err := mgrCan.SetQueuePaused(false); err != nil {
+			t.Fatalf("SetQueuePaused(false) on same manager: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if liveCanceledRan.Load() {
+			t.Fatal("unpausing the same manager unexpectedly executed canceled review after DeleteQueueItem failure")
+		}
+		if recCanLive, okLive, _ := stCan.Get(idCan); !okLive || recCanLive.Status != StatusSkipped || recCanLive.Error != OperatorCanceledError {
+			t.Fatalf("expected OperatorCanceledError tombstone on same manager: ok=%v rec=%+v", okLive, recCanLive)
+		}
 		cancelCan()
 		mgrCan.Close()
 
@@ -16801,5 +16820,185 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		if recI2, okI2, _ := stIndet2.Get(idIndet); !okI2 || recI2.Status != StatusSkipped || recI2.Error != OperatorCanceledError {
 			t.Fatalf("expected OperatorCanceledError tombstone after reopen: ok=%v rec=%+v", okI2, recI2)
 		}
+	})
+
+	t.Run("cancel_direct_skipped_tombstone_and_consumed_force_enqueue_seq", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		fxSeq := m8NewMultiPRGitFixture(t, 10220, 10221)
+
+		// (a) PRRT_kwDOV7_xSs7KgZBX: CancelQueued directly inserts StatusSkipped via
+		// RecordCanceledIfAbsent — even if its flush fails, NO StatusRunning row is written.
+		stSkip, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stSkip): %v", err)
+		}
+		defer func() { _ = stSkip.Close() }()
+		stSkip.nowFn = clock.Now
+		if err := stSkip.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused: %v", err)
+		}
+		mgrSkip, err := NewManager(ManagerConfig{
+			Store: stSkip,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxSeq.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(skip): %v", err)
+		}
+		ctxSkip, cancelSkip := context.WithCancel(context.Background())
+		mgrSkip.Start(ctxSkip)
+		cSkip := fxSeq.Cands[0]
+		cSkip.Repo = "tree-db/demo"
+		idSkip := ReviewRecordID(cSkip.Repo, cSkip.PRNumber, cSkip.HeadSHA)
+		if res, _ := mgrSkip.TrySubmitWithSource(cSkip, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(cSkip): %q", res)
+		}
+		origSkipSync := stSkip.syncDurable
+		stSkip.syncDurable = func() error { return errors.New("injected cancel tombstone flush failure") }
+		if err := mgrSkip.CancelQueued(idSkip); err == nil {
+			t.Fatal("expected CancelQueued error on RecordCanceledIfAbsent flush failure")
+		}
+		stSkip.syncDurable = origSkipSync
+		if recSkip, okSkip, gErr := stSkip.Get(idSkip); gErr != nil {
+			t.Fatalf("Get(idSkip): %v", gErr)
+		} else if okSkip && recSkip.Status == StatusRunning {
+			t.Fatalf("CancelQueued must never leave an intermediate StatusRunning record: %+v", recSkip)
+		} else if okSkip && (recSkip.Status != StatusSkipped || recSkip.Error != OperatorCanceledError) {
+			t.Fatalf("expected direct StatusSkipped tombstone, got %+v", recSkip)
+		}
+		cancelSkip()
+		mgrSkip.Close()
+
+		// (b) PRRT_kwDOV7_xSs7KgZBf: Surviving armed ForceRetryFailed queue row after
+		// disarm/delete failure MUST NOT bypass retry limits/backoff on restart because
+		// ReviewRecord.ConsumedForceEnqueueSeq records the consumed EnqueueSeq, while a
+		// newer explicit manual force submission (EnqueueSeq > ConsumedForceEnqueueSeq)
+		// IS honored both directly and via paused-queue upgrade.
+		stForce, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stForce): %v", err)
+		}
+		defer func() { _ = stForce.Close() }()
+		stForce.nowFn = clock.Now
+		cForce := fxSeq.Cands[1]
+		cForce.Repo = "tree-db/demo"
+		cForce.Mode = config.AutoReviewModeShadow
+		cForce.Force = true
+		cForce.ForceRetryFailed = true
+		idForce := ReviewRecordID(cForce.Repo, cForce.PRNumber, cForce.HeadSHA)
+
+		// Seed an exhausted StatusFailed record whose ForceRetryFailed at EnqueueSeq=5 was already consumed,
+		// plus a surviving armed queue row with EnqueueSeq=5, ForceRetryFailed=true (simulating failed disarm+delete).
+		outSeed, err := stForce.TryClaim(cForce.Repo, cForce.PRNumber, cForce.HeadSHA, ClaimOptions{
+			BaseSHA:                 cForce.BaseSHA,
+			Mode:                    config.AutoReviewModeShadow,
+			ForceRetryFailed:        true,
+			ConsumedForceEnqueueSeq: 5,
+		})
+		if err != nil || !outSeed.Claimed {
+			t.Fatalf("TryClaim(seed): claimed=%v err=%v", outSeed.Claimed, err)
+		}
+		if _, err := stForce.MarkResult(idForce, ResultUpdate{
+			ExpectedClaimToken: outSeed.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeShadow,
+			Error:              "exhausted failure",
+			RetryCount:         maxInfraRetries,
+			RetryAfter:         0,
+		}); err != nil {
+			t.Fatalf("MarkResult(seed): %v", err)
+		}
+		if _, err := stForce.UpsertQueueItem(QueueItem{
+			ID:               idForce,
+			Repo:             cForce.Repo,
+			PRNumber:         cForce.PRNumber,
+			BaseSHA:          cForce.BaseSHA,
+			HeadSHA:          cForce.HeadSHA,
+			Mode:             config.AutoReviewModeShadow,
+			Priority:         ReviewPriorityNormal,
+			EnqueueSeq:       5,
+			EnqueuedAt:       clock.Now().Unix(),
+			Force:            true,
+			ForceRetryFailed: true,
+			Source:           "manual",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(surviving armed row): %v", err)
+		}
+		// Start paused first to verify hydration drops the consumed ForceRetryFailed in snapshot too.
+		if err := stForce.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(true): %v", err)
+		}
+		var restartRuns atomic.Int32
+		mgrF1, err := NewManager(ManagerConfig{
+			Store: stForce,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxSeq.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				restartRuns.Add(1)
+				return ReviewOutput{Summary: "ok"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(mgrF1): %v", err)
+		}
+		ctxF1, cancelF1 := context.WithCancel(context.Background())
+		mgrF1.Start(ctxF1)
+		if snap := mgrF1.QueueSnapshot(); len(snap.Queued) != 1 || snap.Queued[0].ForceRetry {
+			t.Fatalf("expected hydrated consumed force item to clear ForceRetry in snapshot: %+v", snap.Queued)
+		}
+		if err := mgrF1.SetQueuePaused(false); err != nil {
+			t.Fatalf("SetQueuePaused(false): %v", err)
+		}
+		dlF1 := time.Now().Add(5 * time.Second)
+		for {
+			if _, okQ, _ := stForce.GetQueueItem(idForce); !okQ {
+				break
+			}
+			if time.Now().After(dlF1) {
+				t.Fatal("timed out waiting for surviving consumed-force queue row to drain")
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if restartRuns.Load() != 0 {
+			t.Fatalf("surviving armed queue row with consumed EnqueueSeq=5 unexpectedly bypassed retry limit (runs=%d)", restartRuns.Load())
+		}
+
+		// Now submit a NEW manual forced retry (allocates EnqueueSeq > 5) — MUST be honored!
+		if res, _ := mgrF1.TrySubmitWithSource(cForce, config.AutoReviewModeShadow, "manual"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(new manual force): %q", res)
+		}
+		dlF2 := time.Now().Add(5 * time.Second)
+		for {
+			if recF, okF, _ := stForce.Get(idForce); okF && recF.Status == StatusShadow {
+				if recF.ConsumedForceEnqueueSeq <= 5 {
+					t.Fatalf("expected ConsumedForceEnqueueSeq > 5 after new manual force run, got %d", recF.ConsumedForceEnqueueSeq)
+				}
+				break
+			}
+			if time.Now().After(dlF2) {
+				t.Fatal("timed out waiting for new manual force retry (EnqueueSeq > 5) to complete")
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if restartRuns.Load() != 1 {
+			t.Fatalf("expected new manual force retry to run once, got %d", restartRuns.Load())
+		}
+		cancelF1()
+		mgrF1.Close()
 	})
 }

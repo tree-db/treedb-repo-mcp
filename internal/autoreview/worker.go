@@ -1232,7 +1232,7 @@ func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, map[string]ReviewRecor
 		if listed, err := m.store.ListQueueItems(); err == nil {
 			items = listed
 			for _, item := range items {
-				if !item.IsPersistedRetry || item.DeferredUntil <= 0 || strings.TrimSpace(item.Mode) != "" {
+				if !item.IsPersistedRetry || item.DeferredUntil <= 0 || (strings.TrimSpace(item.Mode) != "" && !(item.ForceRetryFailed && item.EnqueueSeq > 0)) {
 					continue
 				}
 				normRepo := NormalizeRepoPattern(item.Repo)
@@ -1376,11 +1376,13 @@ func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems 
 				prio = normPrio
 			}
 		}
+		rec, hasRec := existingRecs[recID]
+		effectiveForceRetry := item.ForceRetryFailed && !(item.EnqueueSeq > 0 && hasRec && rec.ConsumedForceEnqueueSeq >= item.EnqueueSeq)
 		mode := strings.ToLower(strings.TrimSpace(item.Mode))
 		if mode == "" {
 			mode = m.cfg.EffectiveMode()
-			if rec, ok := existingRecs[recID]; ok {
-				if recordAppliesRestrictiveMode(rec, item.IsDraft, item.ForceRetryFailed, now) {
+			if hasRec {
+				if recordAppliesRestrictiveMode(rec, item.IsDraft, effectiveForceRetry, now) {
 					mode = MoreRestrictiveReviewMode(mode, rec.Mode)
 				}
 			} else if cached, ok := m.overflowFailedCache[recID]; ok && strings.TrimSpace(cached.mode) != "" {
@@ -1407,7 +1409,7 @@ func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems 
 			EnqueueSeq:       item.EnqueueSeq,
 			Mode:             mode,
 			Force:            item.Force,
-			ForceRetry:       item.ForceRetryFailed,
+			ForceRetry:       effectiveForceRetry,
 			DeferredUntil:    item.DeferredUntil,
 			EnqueuedAt:       item.EnqueuedAt,
 		})
@@ -2230,10 +2232,11 @@ func resultUpdateFromRecord(rec ReviewRecord, status string, retryAfter int64, e
 		ReasoningTokens:    rec.ReasoningTokens,
 		DurationMs:         rec.DurationMs,
 		TraceID:            rec.TraceID,
-		Error:              errMsg,
-		StaleReclaimed:     staleReclaimed,
-		RetryCount:         rec.RetryCount,
-		RetryAfter:         retryAfter,
+		Error:                   errMsg,
+		StaleReclaimed:          staleReclaimed,
+		RetryCount:              rec.RetryCount,
+		RetryAfter:              retryAfter,
+		ConsumedForceEnqueueSeq: rec.ConsumedForceEnqueueSeq,
 	}
 }
 
@@ -2368,6 +2371,7 @@ func (m *Manager) CancelQueued(recID string) error {
 		return err
 	}
 	defer m.releaseMutatingQueueID(recID)
+	var deleteErr error
 	if m.store != nil {
 		prevItem := qItem
 		hadPersistedRow := !timerOnly
@@ -2443,7 +2447,11 @@ func (m *Manager) CancelQueued(recID string) error {
 			return ErrQueueItemNotFound
 		}
 		if !isOrphanedStaleRunning && isCancelableFailed {
-			if _, mErr := m.store.MarkResult(recID, resultUpdateFromRecord(existing, StatusSkipped, 0, OperatorCanceledError, false)); mErr != nil {
+			upd := resultUpdateFromRecord(existing, StatusSkipped, 0, OperatorCanceledError, false)
+			if hadPersistedRow && prevItem.EnqueueSeq > upd.ConsumedForceEnqueueSeq {
+				upd.ConsumedForceEnqueueSeq = prevItem.EnqueueSeq
+			}
+			if _, mErr := m.store.MarkResult(recID, upd); mErr != nil {
 				if errors.Is(mErr, ErrClaimSuperseded) {
 					return ErrQueueItemRunning
 				}
@@ -2456,33 +2464,43 @@ func (m *Manager) CancelQueued(recID string) error {
 				cancelMode = m.cfg.EffectiveMode()
 				m.mu.Unlock()
 			}
-			outcome, cErr := m.store.TryClaim(prevItem.Repo, prevItem.PRNumber, prevItem.HeadSHA, ClaimOptions{
-				BaseSHA:  prevItem.BaseSHA,
-				BaseRef:  prevItem.BaseRef,
-				PRTitle:  prevItem.PRTitle,
-				PRAuthor: prevItem.PRAuthor,
-				PRURL:    prevItem.PRURL,
-				Mode:     cancelMode,
+			existingRec, inserted, cErr := m.store.RecordCanceledIfAbsent(prevItem.Repo, prevItem.PRNumber, prevItem.HeadSHA, ClaimOptions{
+				BaseSHA:                 prevItem.BaseSHA,
+				BaseRef:                 prevItem.BaseRef,
+				PRTitle:                 prevItem.PRTitle,
+				PRAuthor:                prevItem.PRAuthor,
+				PRURL:                   prevItem.PRURL,
+				Mode:                    cancelMode,
+				ConsumedForceEnqueueSeq: prevItem.EnqueueSeq,
 			})
 			if cErr != nil {
 				return cErr
 			}
-			if !outcome.Claimed {
-				if outcome.Record.Status == StatusRunning {
+			if !inserted {
+				if existingRec.Status == StatusRunning {
 					return ErrQueueItemRunning
 				}
-			} else if _, mErr := m.store.MarkResult(recID, ResultUpdate{
-				ExpectedClaimToken: outcome.Record.ClaimToken,
-				Status:             StatusSkipped,
-				Mode:               outcome.Record.Mode,
-				Error:              OperatorCanceledError,
-			}); mErr != nil {
-				return mErr
+				if existingRec.Status == StatusFailed &&
+					(existingRec.RetryAfter > 0 || IsReopenablePausedFailedRecord(existingRec) || existingRec.StaleReclaimed) {
+					upd := resultUpdateFromRecord(existingRec, StatusSkipped, 0, OperatorCanceledError, false)
+					if hadPersistedRow && prevItem.EnqueueSeq > upd.ConsumedForceEnqueueSeq {
+						upd.ConsumedForceEnqueueSeq = prevItem.EnqueueSeq
+					}
+					if _, mErr := m.store.MarkResult(recID, upd); mErr != nil {
+						if errors.Is(mErr, ErrClaimSuperseded) {
+							return ErrQueueItemRunning
+						}
+						return mErr
+					}
+				}
 			}
 		}
 		if hadPersistedRow {
 			if _, err := m.store.DeleteQueueItem(recID); err != nil {
-				return err
+				// The cancellation tombstone is already durable: still evict the
+				// live in-memory entry below so unpausing/resuming before restart
+				// cannot dispatch it, then surface the delete error to the caller.
+				deleteErr = err
 			}
 		}
 	}
@@ -2519,7 +2537,7 @@ func (m *Manager) CancelQueued(recID string) error {
 			delete(m.inQueued, recID)
 			delete(m.inQueuedForce, recID)
 			suppressRetryLocked()
-			return nil
+			return deleteErr
 		}
 	}
 	for i := range m.quotaDeferred {
@@ -2531,12 +2549,15 @@ func (m *Manager) CancelQueued(recID string) error {
 			delete(m.quotaDeferredMeta, recID)
 			delete(m.inQueuedForce, recID)
 			suppressRetryLocked()
-			return nil
+			return deleteErr
 		}
 	}
 	if timerOnly || persistedRetryOnly || failedRecordRetryOnly {
 		suppressRetryLocked()
-		return nil
+		return deleteErr
+	}
+	if deleteErr != nil {
+		return deleteErr
 	}
 	return ErrQueueItemNotFound
 }
@@ -3590,7 +3611,7 @@ func (m *Manager) loadHydrationExistingRecords(items []QueueItem) map[string]Rev
 	}
 	var existingRecs map[string]ReviewRecord
 	for _, item := range items {
-		if strings.TrimSpace(item.Mode) != "" {
+		if strings.TrimSpace(item.Mode) != "" && !(item.ForceRetryFailed && item.EnqueueSeq > 0) {
 			continue
 		}
 		normRepo := NormalizeRepoPattern(item.Repo)
@@ -3668,6 +3689,12 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem, existingRecs map[st
 			prio = m.repoPriorityLocked(normRepo)
 		}
 		explicitMode := strings.ToLower(strings.TrimSpace(item.Mode))
+		forceRetryFailed := item.ForceRetryFailed
+		if forceRetryFailed && item.EnqueueSeq > 0 {
+			if rec, ok := existingRecs[recID]; ok && rec.ConsumedForceEnqueueSeq >= item.EnqueueSeq {
+				forceRetryFailed = false
+			}
+		}
 		cand := PRCandidate{
 			Repo:                  normRepo,
 			PRNumber:              item.PRNumber,
@@ -3681,7 +3708,7 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem, existingRecs map[st
 			IsBot:                 item.IsBot,
 			Mode:                  explicitMode,
 			Force:                 item.Force,
-			ForceRetryFailed:      item.ForceRetryFailed,
+			ForceRetryFailed:      forceRetryFailed,
 			preClaimRetries:       item.PreClaimRetries,
 			metadataFailureStreak: item.MetadataFailureStreak,
 			fromPersistedQueue:    true,
@@ -4620,8 +4647,18 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		m.mu.Unlock()
 		defer m.releaseMutatingQueueID(recID)
 
+		var persistedUpgradeSeq uint64
 		if m.store != nil {
-			if _, err := m.store.UpsertQueueItem(upgradedItem); err != nil {
+			allocSeq := false
+			if upgradedItem.ForceRetryFailed {
+				if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.ConsumedForceEnqueueSeq >= upgradedItem.EnqueueSeq {
+					allocSeq = true
+				}
+			}
+			persistedUp, _, err := m.store.UpsertQueueItemWithOptions(upgradedItem, QueueUpsertOptions{
+				AllocateEnqueueSeq: allocSeq,
+			})
+			if err != nil {
 				if errors.Is(err, ErrStoreClosed) {
 					return SubmitClosed, "", false
 				}
@@ -4631,15 +4668,22 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				}
 				return SubmitStoreError, "", false
 			}
+			persistedUpgradeSeq = persistedUp.EnqueueSeq
 		}
 
 		m.mu.Lock()
+		if persistedUpgradeSeq > m.enqueueSeq {
+			m.enqueueSeq = persistedUpgradeSeq
+		}
 		retainedCand := prevCand
 		retainedCand.Force = retainedCand.Force || cand.Force
 		retainedCand.ForceRetryFailed = retainedCand.ForceRetryFailed || cand.ForceRetryFailed
 		if cur := m.findPendingEntryPtrLocked(recID); cur != nil {
 			cur.cand.Force = cur.cand.Force || cand.Force
 			cur.cand.ForceRetryFailed = cur.cand.ForceRetryFailed || cand.ForceRetryFailed
+			if persistedUpgradeSeq > 0 && persistedUpgradeSeq != cur.seq {
+				cur.seq = persistedUpgradeSeq
+			}
 			retainedCand = cur.cand
 		}
 		if cand.ForceRetryFailed {
@@ -4688,14 +4732,18 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		m.mu.Unlock()
 		defer m.releaseMutatingQueueID(recID)
 
+		var persistedDefSeq uint64
 		if m.store != nil {
-			if upgradedItem.EnqueueSeq == 0 {
-				if seq, sErr := m.store.NextEnqueueSeq(); sErr == nil {
-					upgradedItem.EnqueueSeq = seq
-					prevItem.EnqueueSeq = seq
+			allocSeq := upgradedItem.EnqueueSeq == 0
+			if !allocSeq && upgradedItem.ForceRetryFailed {
+				if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.ConsumedForceEnqueueSeq >= upgradedItem.EnqueueSeq {
+					allocSeq = true
 				}
 			}
-			if _, err := m.store.UpsertQueueItem(upgradedItem); err != nil {
+			persistedUp, _, err := m.store.UpsertQueueItemWithOptions(upgradedItem, QueueUpsertOptions{
+				AllocateEnqueueSeq: allocSeq,
+			})
+			if err != nil {
 				if errors.Is(err, ErrStoreClosed) {
 					return SubmitClosed, "", false
 				}
@@ -4705,9 +4753,19 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				}
 				return SubmitStoreError, "", false
 			}
+			persistedDefSeq = persistedUp.EnqueueSeq
 		}
 
 		m.mu.Lock()
+		if persistedDefSeq > m.enqueueSeq {
+			m.enqueueSeq = persistedDefSeq
+		}
+		if persistedDefSeq > 0 {
+			if meta, ok := m.quotaDeferredMeta[recID]; ok {
+				meta.enqueueSeq = persistedDefSeq
+				m.quotaDeferredMeta[recID] = meta
+			}
+		}
 		retainedCand := cand
 		for i := range m.quotaDeferred {
 			if candidateRecordID(m.quotaDeferred[i]) == recID {
@@ -5180,7 +5238,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		seq         uint64
 		allocateSeq bool
 	)
-	if existedBefore && (!existingItem.IsPersistedRetry || normSource == "retry") && existingItem.EnqueueSeq > 0 && !runningBefore {
+	if existedBefore && (!existingItem.IsPersistedRetry || normSource == "retry") && existingItem.EnqueueSeq > 0 && !runningBefore && (!cand.ForceRetryFailed || normSource == "retry") {
 		seq = existingItem.EnqueueSeq
 	} else {
 		allocateSeq = true
@@ -5552,6 +5610,9 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	var dueExisting ReviewRecord
 	if existing, found, gErr := m.store.Get(recKey); gErr == nil && found {
 		hasExistingRecord = true
+		if cand.ForceRetryFailed && wctx.queueEnqueueSeq > 0 && existing.ConsumedForceEnqueueSeq >= wctx.queueEnqueueSeq {
+			cand.ForceRetryFailed = false
+		}
 		nowRef := m.now()
 		if existing.Status == StatusRunning {
 			refTime := recordReferenceTime(existing)
@@ -5884,6 +5945,9 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		Timeout:          leaseTimeout,
 		AllowRetryFailed: true,
 		ForceRetryFailed: cand.ForceRetryFailed,
+	}
+	if cand.ForceRetryFailed && wctx.queueEnqueueSeq > 0 {
+		claimOpts.ConsumedForceEnqueueSeq = wctx.queueEnqueueSeq
 	}
 	if resumeDraftPaused && !cand.ForceRetryFailed {
 		claimOpts.AllowRetryFailed = false
@@ -7053,18 +7117,24 @@ func (m *Manager) recordTerminalPreClaimMetadataFailure(
 			return false
 		}
 	}
+	var preClaimConsumedForceSeq uint64
+	if cand.ForceRetryFailed && wctx.queueEnqueueSeq > 0 {
+		preClaimConsumedForceSeq = wctx.queueEnqueueSeq
+	}
 	outcome, cErr := m.store.TryClaim(normRepo, cand.PRNumber, headNorm, ClaimOptions{
-		BaseSHA:  baseNorm,
-		BaseRef:  cand.BaseRef,
-		PRTitle:  cand.PRTitle,
-		PRAuthor: cand.PRAuthor,
-		PRURL:    cand.PRURL,
-		Mode:     mode,
-		Runner:   runnerName,
-		Provider: providerName,
-		Model:    modelName,
-		Effort:   effortName,
-		Timeout:  leaseTimeout,
+		BaseSHA:                 baseNorm,
+		BaseRef:                 cand.BaseRef,
+		PRTitle:                 cand.PRTitle,
+		PRAuthor:                cand.PRAuthor,
+		PRURL:                   cand.PRURL,
+		Mode:                    mode,
+		Runner:                  runnerName,
+		Provider:                providerName,
+		Model:                   modelName,
+		Effort:                  effortName,
+		Timeout:                 leaseTimeout,
+		ForceRetryFailed:        cand.ForceRetryFailed,
+		ConsumedForceEnqueueSeq: preClaimConsumedForceSeq,
 	})
 	if cErr != nil {
 		return false
@@ -7073,16 +7143,17 @@ func (m *Manager) recordTerminalPreClaimMetadataFailure(
 		return outcome.Record.Status != StatusRunning
 	}
 	if _, mErr := m.store.MarkResult(recKey, ResultUpdate{
-		ExpectedClaimToken: outcome.Record.ClaimToken,
-		Status:             StatusFailed,
-		Mode:               mode,
-		Runner:             runnerName,
-		Provider:           providerName,
-		Model:              modelName,
-		Effort:             effortName,
-		Error:              refreshErr.Error(),
-		RetryCount:         cand.preClaimRetries,
-		RetryAfter:         0,
+		ExpectedClaimToken:      outcome.Record.ClaimToken,
+		Status:                  StatusFailed,
+		Mode:                    mode,
+		Runner:                  runnerName,
+		Provider:                providerName,
+		Model:                   modelName,
+		Effort:                  effortName,
+		Error:                   refreshErr.Error(),
+		RetryCount:              cand.preClaimRetries,
+		RetryAfter:              0,
+		ConsumedForceEnqueueSeq: preClaimConsumedForceSeq,
 	}); mErr != nil {
 		return false
 	}
