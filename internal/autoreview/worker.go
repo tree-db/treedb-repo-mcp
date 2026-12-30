@@ -6,12 +6,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/buger/jsonparser"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
@@ -25,23 +29,24 @@ type RepoDirResolver = func(ctx context.Context, repo string) (string, error)
 
 // PRCandidate describes one GitHub pull request head commit queued for automated review.
 type PRCandidate struct {
-	Repo             string
-	PRNumber         int
-	BaseSHA          string
-	BaseRef          string
-	HeadSHA          string
-	PRTitle          string
-	PRBody           string
-	PRAuthor         string
-	PRURL            string
-	IsDraft          bool
-	IsBot            bool
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
-	Mode             string // optional override ("dry_run", "shadow", "comment"); defaults to Config.EffectiveMode()
-	Force            bool
-	ForceRetryFailed bool // manually re-claim terminal StatusFailed (including stale-reclaimed) or StatusSkipped records via TryClaim
-	preClaimRetries  int  // bounded in-memory counter for unclaimed preflight retries
+	Repo               string
+	PRNumber           int
+	BaseSHA            string
+	BaseRef            string
+	HeadSHA            string
+	PRTitle            string
+	PRBody             string
+	PRAuthor           string
+	PRURL              string
+	IsDraft            bool
+	IsBot              bool
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+	Mode               string // optional override ("dry_run", "shadow", "comment"); defaults to Config.EffectiveMode()
+	Force              bool
+	ForceRetryFailed   bool // manually re-claim terminal StatusFailed (including stale-reclaimed) or StatusSkipped records via TryClaim
+	preClaimRetries    int  // bounded in-memory counter for unclaimed preflight retries
+	fromPersistedQueue bool // true only when hydrated from durable auto_review_queue (PRBody omitted)
 }
 
 // ManagerConfig configures an auto-review Manager.
@@ -284,6 +289,11 @@ type Manager struct {
 	invariantMatcher             InvariantMatcher
 	traceStore                   *traces.TraceStore
 	poster                       Poster
+	githubToken                  string
+	githubTokenProvider          func(context.Context) (string, error)
+	githubAPIBase                string
+	githubHTTPClient             *http.Client
+	quotaGovernor                *GitHubQuotaGovernor
 	remediationDispatcher        RemediationDispatcher
 	remediationRecipient         string
 	logf                         func(string, ...any)
@@ -521,6 +531,11 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		invariantMatcher:      cfg.InvariantMatcher,
 		traceStore:            cfg.TraceStore,
 		poster:                poster,
+		githubToken:           strings.TrimSpace(cfg.GitHubToken),
+		githubTokenProvider:   cfg.GitHubTokenProvider,
+		githubAPIBase:         strings.TrimRight(strings.TrimSpace(cfg.GitHubAPIBase), "/"),
+		githubHTTPClient:      cfg.GitHubHTTPClient,
+		quotaGovernor:         cfg.QuotaGovernor,
 		remediationDispatcher: cfg.RemediationDispatcher,
 		remediationRecipient:  strings.TrimSpace(cfg.RemediationRecipient),
 		logf:                  cfg.Logf,
@@ -2475,30 +2490,22 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) {
 		if pErr != nil {
 			prio = m.repoPriorityLocked(normRepo)
 		}
-		if prio == ReviewPriorityLow {
-			if m.queuedLowCountLocked() >= m.queueCap {
-				continue
-			}
-		} else {
-			if m.queuedNonLowCountLocked() >= m.queueCap {
-				continue
-			}
-		}
 		explicitMode := strings.ToLower(strings.TrimSpace(item.Mode))
 		cand := PRCandidate{
-			Repo:             normRepo,
-			PRNumber:         item.PRNumber,
-			BaseSHA:          strings.ToLower(strings.TrimSpace(item.BaseSHA)),
-			HeadSHA:          strings.ToLower(strings.TrimSpace(item.HeadSHA)),
-			PRTitle:          strings.TrimSpace(item.PRTitle),
-			PRAuthor:         strings.TrimSpace(item.PRAuthor),
-			PRURL:            strings.TrimSpace(item.PRURL),
-			IsDraft:          item.IsDraft,
-			IsBot:            item.IsBot,
-			Mode:             explicitMode,
-			Force:            item.Force,
-			ForceRetryFailed: item.ForceRetryFailed,
-			preClaimRetries:  item.PreClaimRetries,
+			Repo:               normRepo,
+			PRNumber:           item.PRNumber,
+			BaseSHA:            strings.ToLower(strings.TrimSpace(item.BaseSHA)),
+			HeadSHA:            strings.ToLower(strings.TrimSpace(item.HeadSHA)),
+			PRTitle:            strings.TrimSpace(item.PRTitle),
+			PRAuthor:           strings.TrimSpace(item.PRAuthor),
+			PRURL:              strings.TrimSpace(item.PRURL),
+			IsDraft:            item.IsDraft,
+			IsBot:              item.IsBot,
+			Mode:               explicitMode,
+			Force:              item.Force,
+			ForceRetryFailed:   item.ForceRetryFailed,
+			preClaimRetries:    item.PreClaimRetries,
+			fromPersistedQueue: true,
 		}
 		if item.PRCreatedAt > 0 {
 			cand.CreatedAt = time.Unix(item.PRCreatedAt, 0).UTC()
@@ -2532,6 +2539,130 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) {
 	sortQueuedTierBySeq(m.pendingHigh)
 	sortQueuedTierBySeq(m.pendingNormal)
 	sortQueuedTierBySeq(m.pendingLow)
+}
+
+func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo string, cand *PRCandidate) {
+	if m == nil || cand == nil || !cand.fromPersistedQueue || strings.TrimSpace(cand.PRBody) != "" {
+		return
+	}
+	var token string
+	if m.githubTokenProvider != nil {
+		tok, err := m.githubTokenProvider(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				m.log("autoreview: warning: resolve GitHub token for PR body rehydration %s#%d: %v", normRepo, cand.PRNumber, err)
+			}
+			return
+		}
+		token = strings.TrimSpace(tok)
+	} else {
+		token = m.githubToken
+	}
+	apiBase := m.githubAPIBase
+	if token == "" && apiBase == "" {
+		return
+	}
+	if apiBase == "" {
+		apiBase = DefaultGitHubAPIBase
+	}
+	if m.quotaGovernor != nil {
+		if until, limited := m.quotaGovernor.BackoffUntil(); limited {
+			m.log("autoreview: skipping PR body rehydration for %s#%d during GitHub quota backoff until %s",
+				normRepo, cand.PRNumber, until.UTC().Format(time.RFC3339))
+			return
+		}
+	}
+	owner, repoName, ok := strings.Cut(normRepo, "/")
+	if !ok || owner == "" || repoName == "" {
+		return
+	}
+	rawURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", strings.TrimRight(apiBase, "/"), url.PathEscape(owner), url.PathEscape(repoName), cand.PRNumber)
+
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		m.log("autoreview: warning: build PR body rehydration request for %s#%d: %v", normRepo, cand.PRNumber, err)
+		return
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "treedb-repo-mcp-autoreview")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	baseClient := m.githubHTTPClient
+	if baseClient == nil {
+		baseClient = &http.Client{Timeout: 10 * time.Second}
+	}
+	originU, originErr := url.Parse(apiBase)
+	client := *baseClient
+	origCheck := baseClient.CheckRedirect
+	client.CheckRedirect = func(r *http.Request, via []*http.Request) error {
+		if token != "" && (r.URL == nil || !strings.EqualFold(r.URL.Scheme, "https")) {
+			return errors.New("autoreview: refusing non-HTTPS redirect with GitHub token")
+		}
+		if originErr != nil || r.URL == nil ||
+			!strings.EqualFold(r.URL.Scheme, originU.Scheme) ||
+			!strings.EqualFold(r.URL.Host, originU.Host) {
+			return errors.New("autoreview: refusing cross-origin GitHub redirect")
+		}
+		if origCheck != nil {
+			return origCheck(r, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() == nil {
+			m.log("autoreview: warning: refetch PR body for %s#%d failed: %v", normRepo, cand.PRNumber, err)
+		}
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		if ctx.Err() == nil {
+			m.log("autoreview: warning: read PR body response for %s#%d failed: %v", normRepo, cand.PRNumber, err)
+		}
+		return
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if m.quotaGovernor != nil {
+			m.quotaGovernor.Observe(resp.StatusCode, resp.Header, string(rawBody))
+		}
+		if ctx.Err() == nil {
+			m.log("autoreview: warning: refetch PR body for %s#%d returned HTTP %d", normRepo, cand.PRNumber, resp.StatusCode)
+		}
+		return
+	}
+	if m.quotaGovernor != nil {
+		m.quotaGovernor.Observe(resp.StatusCode, resp.Header, "")
+	}
+	if val, dt, _, gErr := jsonparser.Get(rawBody, "body"); gErr == nil && dt == jsonparser.String {
+		if parsed, pErr := jsonparser.ParseString(val); pErr == nil {
+			cand.PRBody = parsed
+		}
+	}
+	if strings.TrimSpace(cand.PRTitle) == "" {
+		if val, dt, _, gErr := jsonparser.Get(rawBody, "title"); gErr == nil && dt == jsonparser.String {
+			if parsed, pErr := jsonparser.ParseString(val); pErr == nil {
+				cand.PRTitle = strings.TrimSpace(parsed)
+			}
+		}
+	}
+	if strings.TrimSpace(cand.PRURL) == "" {
+		if val, dt, _, gErr := jsonparser.Get(rawBody, "html_url"); gErr == nil && dt == jsonparser.String {
+			if parsed, pErr := jsonparser.ParseString(val); pErr == nil {
+				cand.PRURL = strings.TrimSpace(parsed)
+			}
+		}
+	}
 }
 
 // Start launches the bounded worker pool consuming submitted PR candidates.
@@ -3481,6 +3612,15 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		}
 		staticResults = m.runStaticAnalysis(ctx, normRepo, repoDir, reviewBase, headNorm, diffText, hunks)
 		if cErr := ctx.Err(); cErr != nil {
+			rec, rErr := releaseCanceledClaim(cErr)
+			return rec, false, rErr
+		}
+	}
+
+	if cand.fromPersistedQueue && strings.TrimSpace(cand.PRBody) == "" {
+		m.rehydratePersistedPRMetadata(ctx, normRepo, &cand)
+		if cErr := ctx.Err(); cErr != nil {
+			stopHeartbeat()
 			rec, rErr := releaseCanceledClaim(cErr)
 			return rec, false, rErr
 		}

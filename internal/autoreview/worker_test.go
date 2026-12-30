@@ -7619,3 +7619,348 @@ func TestManager_RestartHydrationRecomputesNonOverriddenPriority(t *testing.T) {
 		t.Fatalf("expected non-overridden demoted item B at Position 3 with low priority, got %+v", snap.Queued[2])
 	}
 }
+
+func TestManager_RestartHydrationPreservesAllPersistedItemsOverLoweredCap(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9961, 9962, 9963, 9964, 9965, 9966, 9967)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := st.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused: %v", err)
+	}
+	nowUnix := time.Now().UTC().Unix()
+	var persistedIDs []string
+	for i := 0; i < 5; i++ {
+		c := fx.Cands[i]
+		prio := ReviewPriorityNormal
+		c.Repo = "tree-db/demo"
+		if i >= 3 {
+			c.Repo = "tree-db/rusty-gopher"
+			prio = ReviewPriorityLow
+		}
+		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		persistedIDs = append(persistedIDs, id)
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
+			Priority: prio, EnqueueSeq: uint64(i + 1), EnqueuedAt: nowUnix,
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(%d): %v", i, err)
+		}
+	}
+
+	var (
+		ranMu   sync.Mutex
+		ranPRs  []int
+		done5   = make(chan struct{})
+		doneAll = make(chan struct{})
+	)
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:          true,
+			Mode:             config.AutoReviewModeShadow,
+			Allowlist:        []string{"tree-db/*"},
+			LowPriorityRepos: []string{"tree-db/rusty-gopher"},
+			MaxConcurrency:   1,
+		},
+		QueueSize: 1, // lowered cap below persisted backlog (3 normal + 2 low)!
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+			ranMu.Lock()
+			ranPRs = append(ranPRs, req.PRNumber)
+			n := len(ranPRs)
+			ranMu.Unlock()
+			if n == 5 {
+				close(done5)
+			} else if n == 6 {
+				close(doneAll)
+			}
+			return ReviewOutput{Summary: fmt.Sprintf("pr-%d", req.PRNumber)}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	// All 5 persisted items MUST hydrate and remain visible/controllable despite QueueSize=1.
+	snap := mgr.QueueSnapshot()
+	if snap.QueueCap != 1 || snap.LowPendingCap != 1 {
+		t.Fatalf("expected QueueCap=1 LowPendingCap=1, got %+v", snap)
+	}
+	if len(snap.Queued) != 5 || snap.Counts.QueuedTotal != 5 || snap.Counts.QueuedNormal != 3 || snap.Counts.QueuedLow != 2 {
+		t.Fatalf("expected all 5 persisted items hydrated over lowered cap, got len=%d counts=%+v", len(snap.Queued), snap.Counts)
+	}
+	// Item #5 (last low item) is visible and controllable via MoveToTop.
+	if moved, err := mgr.MoveToTop(persistedIDs[4]); err != nil || moved.Position != 1 || !moved.PinnedTop {
+		t.Fatalf("MoveToTop on 5th hydrated item failed: entry=%+v err=%v", moved, err)
+	}
+
+	// New live submissions MUST still return SubmitQueueFull until backlog drains below cap=1.
+	extraNorm := fx.Cands[5]
+	extraNorm.Repo = "tree-db/demo"
+	extraLow := fx.Cands[6]
+	extraLow.Repo = "tree-db/rusty-gopher"
+	if res, _ := mgr.TrySubmitWithSource(extraNorm, "", "manual"); res != SubmitQueueFull {
+		t.Fatalf("live normal submit over hydrated cap = %q, want queue_full", res)
+	}
+	if res, _ := mgr.TrySubmitWithSource(extraLow, "", "poll"); res != SubmitQueueFull {
+		t.Fatalf("live low submit over hydrated cap = %q, want queue_full", res)
+	}
+
+	// Resume and drain all 5 hydrated items, then verify live admission resumes.
+	if err := mgr.SetQueuePaused(false); err != nil {
+		t.Fatalf("SetQueuePaused(false): %v", err)
+	}
+	select {
+	case <-done5:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out draining all 5 hydrated items")
+	}
+
+	dl := time.Now().Add(5 * time.Second)
+	for mgr.QueueSnapshot().Counts.QueuedTotal > 0 {
+		if time.Now().After(dl) {
+			t.Fatal("timed out waiting for hydrated counts to reach 0")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if res, _ := mgr.TrySubmitWithSource(extraNorm, "", "manual"); res != SubmitQueued {
+		t.Fatalf("live normal submit after drain = %q, want queued", res)
+	}
+	select {
+	case <-doneAll:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out running post-drain live submission")
+	}
+}
+
+func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
+	t.Parallel()
+
+	t.Run("refetches_body_and_backfills_missing_title_url", func(t *testing.T) {
+		t.Parallel()
+		fx := m8NewMultiPRGitFixture(t, 9971)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		var (
+			reqCount atomic.Int32
+			gotAuth  atomic.Value
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/repos/tree-db/demo/pulls/9971" {
+				reqCount.Add(1)
+				gotAuth.Store(r.Header.Get("Authorization"))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"body":"Restored PR body\nline 2","title":"Restored Title","html_url":"https://github.com/tree-db/demo/pull/9971"}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem: %v", err)
+		}
+
+		gotReqCh := make(chan ReviewRequest, 1)
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			GitHubAPIBase:    srv.URL,
+			GitHubHTTPClient: srv.Client(),
+			GitHubToken:      "test-tok",
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+				gotReqCh <- req
+				return ReviewOutput{Summary: "ok"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		select {
+		case req := <-gotReqCh:
+			if req.PRBody != "Restored PR body\nline 2" {
+				t.Fatalf("ReviewRequest.PRBody = %q, want restored body", req.PRBody)
+			}
+			if req.PRTitle != "Restored Title" || req.PRURL != "https://github.com/tree-db/demo/pull/9971" {
+				t.Fatalf("unexpected backfilled title/url: title=%q url=%q", req.PRTitle, req.PRURL)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for recovered PR review")
+		}
+		if got := reqCount.Load(); got != 1 {
+			t.Fatalf("expected 1 PR metadata refetch, got %d", got)
+		}
+		if auth, _ := gotAuth.Load().(string); auth != "Bearer test-tok" {
+			t.Fatalf("Authorization header = %q, want Bearer test-tok", auth)
+		}
+	})
+
+	t.Run("live_candidate_skips_extra_pull_fetch", func(t *testing.T) {
+		t.Parallel()
+		fx := m8NewMultiPRGitFixture(t, 9972)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqCount.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"body":"should-not-be-fetched"}`))
+		}))
+		defer srv.Close()
+
+		doneCh := make(chan ReviewRequest, 1)
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			GitHubAPIBase:    srv.URL,
+			GitHubHTTPClient: srv.Client(),
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+				doneCh <- req
+				return ReviewOutput{Summary: "ok"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		c.PRBody = ""
+		if res, _ := mgr.TrySubmit(c); res != SubmitQueued {
+			t.Fatalf("TrySubmit = %q, want queued", res)
+		}
+		select {
+		case req := <-doneCh:
+			if req.PRBody != "" {
+				t.Fatalf("live candidate unexpectedly got PRBody=%q", req.PRBody)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for live PR review")
+		}
+		if got := reqCount.Load(); got != 0 {
+			t.Fatalf("live candidate issued %d unexpected /pulls requests, want 0", got)
+		}
+	})
+
+	t.Run("http_500_degrades_gracefully", func(t *testing.T) {
+		t.Parallel()
+		fx := m8NewMultiPRGitFixture(t, 9973)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqCount.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"upstream boom"}`))
+		}))
+		defer srv.Close()
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem: %v", err)
+		}
+
+		doneCh := make(chan ReviewRequest, 1)
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			GitHubAPIBase:    srv.URL,
+			GitHubHTTPClient: srv.Client(),
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+				doneCh <- req
+				return ReviewOutput{Summary: "ok-despite-500"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		select {
+		case req := <-doneCh:
+			if req.PRBody != "" {
+				t.Fatalf("expected empty PRBody after HTTP 500, got %q", req.PRBody)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for recovered PR review after HTTP 500")
+		}
+		if got := reqCount.Load(); got != 1 {
+			t.Fatalf("expected 1 PR metadata refetch attempt, got %d", got)
+		}
+	})
+}
