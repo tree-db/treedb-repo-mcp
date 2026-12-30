@@ -3278,6 +3278,25 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
   expect($('#msgFeed').textContent).not.toContain('Still valid');
 
   // 7. In-flight Load more response is discarded if a same-path refresh changed page 0.
+  page.unmount();
+  at({ repo: '', window: '1h', search: '' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('gen1-0', { subject: 'Initial gen 1', created_at: NOW - 10 })],
+          has_more: true,
+          next_before_created_at: NOW - 10,
+          next_before_id: 'gen1-0',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  await page.refresh(at({ repo: '', window: '1h', search: '' }));
+  await tick();
   let resolveStaleMore!: (v: unknown) => void;
   api.get.mockReset();
   api.get.mockImplementationOnce(() => new Promise((res) => { resolveStaleMore = res; }));
@@ -3496,4 +3515,61 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
   $('[data-thread-card="us-1"] [data-filter-sender="İstanbul"]').click();
   await tick();
   expect($('#msgFeed').textContent).toContain('Unicode sender');
+
+  // 14. Failed continuation refresh preserves retained rows and surfaces error instead of collapsing to page 0.
+  page.unmount();
+  at({ overview: undefined, repo: '', window: '1h', search: '' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('cf-0', { subject: 'Cont head', created_at: NOW - 10 })],
+          has_more: true,
+          next_before_created_at: NOW - 10,
+          next_before_id: 'cf-0',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  await page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
+  await tick();
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [message('cf-1', { subject: 'Cont retained', created_at: NOW - 20 })],
+    has_more: true,
+    next_before_created_at: NOW - 20,
+    next_before_id: 'cf-1',
+  });
+  $('#msgLoadMoreBtn').click();
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Cont retained'));
+  api.get.mockRejectedValueOnce(new Error('continuation 503'));
+  await page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
+  await tick();
+  expect($('#msgFeed').textContent).toContain('Cont retained');
+  expect($('#msgFeed').textContent).toContain('continuation 503');
+
+  // 15. Concurrent Load older finishing during poll continuation revalidation is never overwritten.
+  let resolvePollCont!: (v: unknown) => void;
+  api.get.mockReset();
+  api.get.mockImplementationOnce(() => new Promise((res) => { resolvePollCont = res; }));
+  const pollP = page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
+  await tick();
+  api.get.mockResolvedValueOnce({
+    messages: [message('cf-2', { subject: 'Deepest concurrent page', created_at: NOW - 30 })],
+    has_more: false,
+  });
+  $('#msgLoadMoreBtn').click();
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Deepest concurrent page'));
+  resolvePollCont({
+    messages: [message('cf-1', { subject: 'Stale shallower poll', created_at: NOW - 20 })],
+    has_more: true,
+    next_before_created_at: NOW - 20,
+    next_before_id: 'cf-1',
+  });
+  await pollP;
+  await tick();
+  expect($('#msgFeed').textContent).toContain('Deepest concurrent page');
 });

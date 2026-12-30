@@ -277,17 +277,20 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
       const winLower = String(frame.state.window || '').trim().toLowerCase();
       const hasMovingCutoff = !snapshotFilters.includeExpired || (winLower !== '' && winLower !== 'all');
       if (hasMovingCutoff) {
-        // Re-fetch the retained older pages from the server under its own clock/cutoffs
-        // (capped to 3 continuation pages) instead of filtering cached rows with Date.now().
+        // Re-fetch every retained older page from the server under its own clock/cutoffs
+        // (no arbitrary page cap, no Date.now() browser-clock pruning).
         const pageSize = Math.max(page0.limit || 200, 1);
-        const extraPages = Math.min(Math.max(Math.ceil((retained.messages.length - page0.messages.length) / pageSize), 1), 3);
+        const targetLen = retained.messages.length;
+        const maxPages = Math.max(Math.ceil((targetLen - page0.messages.length) / pageSize), 1) + 2;
         let acc = page0.messages;
         let curHasMore: boolean = page0.hasMore;
         let curOffset = page0.nextOffset;
         let curBeforeAt = page0.nextBeforeCreatedAt;
         let curBeforeId = page0.nextBeforeId;
-        let refetchedOk = true;
-        for (let i = 0; i < extraPages && curHasMore; i += 1) {
+        for (let i = 0; i < maxPages && curHasMore && acc.length < targetLen; i += 1) {
+          if (signal?.aborted || olderPages !== retained) {
+            return { ...still(loading.shown, frame), error: '' };
+          }
           const useCursor = curBeforeAt > 0 && curBeforeId !== '';
           const contPath = buildMessagesPath(
             frame,
@@ -298,7 +301,7 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
           );
           try {
             const contBody = await frame.api.get(contPath, { signal });
-            if (signal?.aborted) {
+            if (signal?.aborted || olderPages !== retained) {
               return { ...still(loading.shown, frame), error: '' };
             }
             const contPage = parseMessagesPage(contBody, curOffset);
@@ -307,22 +310,29 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
             curBeforeAt = contPage.nextBeforeCreatedAt;
             curBeforeId = contPage.nextBeforeId;
             curHasMore = contPage.hasMore && contPage.messages.length > 0;
-          } catch {
-            refetchedOk = false;
-            break;
+            if (contPage.messages.length === 0) break;
+          } catch (contErr) {
+            if (signal?.aborted || olderPages !== retained) {
+              return { ...still(loading.shown, frame), error: '' };
+            }
+            // Preserve the displayed paginated feed and continuation boundary; report the error.
+            return {
+              ...still(loading.shown, frame),
+              agents: nextAgents,
+              error: (contErr as Error)?.message || 'Unable to refresh older messages',
+            };
           }
         }
-        if (refetchedOk) {
-          messages = acc;
-          hasMore = curHasMore;
-          nextOffset = curOffset;
-          nextBeforeCreatedAt = curBeforeAt;
-          nextBeforeId = curBeforeId;
-          total = hasExplicitTotal ? Math.max(total, messages.length) : messages.length;
-          olderPages = { path, messages, total, hasExplicitTotal, hasMore, nextOffset, nextBeforeCreatedAt, nextBeforeId };
-        } else {
-          olderPages = null;
+        if (signal?.aborted || olderPages !== retained) {
+          return { ...still(loading.shown, frame), error: '' };
         }
+        messages = acc;
+        hasMore = curHasMore;
+        nextOffset = curOffset;
+        nextBeforeCreatedAt = curBeforeAt;
+        nextBeforeId = curBeforeId;
+        total = hasExplicitTotal ? Math.max(total, messages.length) : messages.length;
+        olderPages = { path, messages, total, hasExplicitTotal, hasMore, nextOffset, nextBeforeCreatedAt, nextBeforeId };
       } else {
         const page0Ids = new Set(page0.messages.map((m) => m.id));
         const isContiguous = retained.messages.some((m) => page0Ids.has(m.id));
