@@ -620,10 +620,20 @@ func normalizeGitBranchRef(raw string) (string, bool) {
 	return "refs/heads/" + s, true
 }
 
-func isMissingRemoteRefError(msg string) bool {
+func missingRemoteRefFromError(msg string) (string, bool) {
+	const marker = "couldn't find remote ref "
 	lower := strings.ToLower(msg)
-	return strings.Contains(lower, "couldn't find remote ref") ||
-		strings.Contains(lower, "no such ref was fetched")
+	if idx := strings.LastIndex(lower, marker); idx >= 0 {
+		rest := strings.TrimSpace(msg[idx+len(marker):])
+		if fields := strings.Fields(rest); len(fields) > 0 {
+			return strings.Trim(fields[0], "'\""), true
+		}
+		return "", true
+	}
+	if strings.Contains(lower, "no such ref was fetched") {
+		return "", true
+	}
+	return "", false
 }
 
 // deepenManagedMirrorForMergeBase progressively deepens a daemon-managed shallow
@@ -687,20 +697,29 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 					return "", cErr
 				}
 				errMsg := dErr.Error()
-				if hasTargetBranchRef && isMissingRemoteRefError(errMsg) {
-					// One of the combined refs is missing on origin; deepen only the
-					// surviving ref once within this step's depth budget before
-					// applying generic retry classification (which treats a missing
-					// refs/pull/<N>/head as retryable).
+				if missingRef, isMissing := missingRemoteRefFromError(errMsg); hasTargetBranchRef && isMissing {
+					// One of the combined refs is missing on origin; extract the
+					// missing ref from the git diagnostic (not the full wrapped
+					// command string) and deepen only the surviving ref once within
+					// this step's depth budget before generic retry classification.
 					survivingRef := targetBranchRef
-					if strings.Contains(errMsg, targetBranchRef) && !strings.Contains(errMsg, prRef) {
+					if missingRef == targetBranchRef {
 						survivingRef = prRef
 					}
 					if _, sErr := runGitFetchFn(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", survivingRef); sErr != nil {
 						if cErr := ctx.Err(); cErr != nil {
 							return "", cErr
 						}
-						if IsRetryableInfraError(sErr) {
+						if missingRef == "" && survivingRef == targetBranchRef {
+							if _, s2Err := runGitFetchFn(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", prRef); s2Err != nil {
+								if cErr := ctx.Err(); cErr != nil {
+									return "", cErr
+								}
+								if IsRetryableInfraError(s2Err) {
+									retryableFetchErr = s2Err
+								}
+							}
+						} else if IsRetryableInfraError(sErr) {
 							retryableFetchErr = sErr
 						}
 					}

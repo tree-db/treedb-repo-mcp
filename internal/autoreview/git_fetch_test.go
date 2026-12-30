@@ -677,6 +677,7 @@ func TestDeepenManagedMirrorForMergeBase_BudgetExhaustedAndRetryableInfraError(t
 		t.Fatalf("FetchPRHead: %v", err)
 	}
 	runGitTest(t, shallowInfraDir, "remote", "set-url", "origin", srv503.URL+"/repo.git")
+	runGitTest(t, shallowInfraDir, "config", "--local", "protocol.http.allow", "always")
 
 	_, infraErr := deepenManagedMirrorForMergeBase(ctx, shallowInfraDir, 505, "main", targetTip, prHead)
 	if infraErr == nil {
@@ -1134,7 +1135,11 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 		t.Fatalf("write cond_auth.inc: %v", err)
 	}
 	runGitTest(t, authDir, "config", "--local", "include.path", "rel_auth.inc")
-	gitdirPattern := filepath.ToSlash(filepath.Join(authDir, ".git")) + "/"
+	realAuthDir, err := filepath.EvalSymlinks(authDir)
+	if err != nil {
+		realAuthDir = authDir
+	}
+	gitdirPattern := filepath.ToSlash(realAuthDir) + "/"
 	runGitTest(t, authDir, "config", "--local", "includeIf.gitdir:"+gitdirPattern+".path", condIncPath)
 	var sawOriginArg atomic.Bool
 	var sawSecretInArg atomic.Bool
