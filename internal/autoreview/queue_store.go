@@ -22,6 +22,11 @@ var ErrQueueItemNotFound = errors.New("autoreview: queue item not found")
 // math.MaxUint64 and cannot be incremented without wrapping.
 var ErrQueueSeqExhausted = errors.New("autoreview: queue sequence exhausted")
 
+// ErrQueueSyncIndeterminate indicates a queue mutation was applied to the store
+// buffer before SyncDurable failed, so a subsequent flush may commit it (atomic
+// CollectionManager rollback on flush failure is tracked upstream in #1093).
+var ErrQueueSyncIndeterminate = errors.New("autoreview: queue durability sync indeterminate")
+
 func checkedNextSeq(cur uint64, name string) (uint64, error) {
 	if cur == math.MaxUint64 {
 		return 0, fmt.Errorf("%w (%s)", ErrQueueSeqExhausted, name)
@@ -426,7 +431,7 @@ func (s *Store) UpsertQueueItemWithOptions(item QueueItem, opts QueueUpsertOptio
 			// Consumer-side compensating rollback on SyncDurable failure is
 			// intentionally omitted per AGENTS.md; atomic CollectionManager
 			// mutate/sync/rollback belongs upstream in tree-db/treedb (#1093).
-			return QueueItem{}, false, fmt.Errorf("autoreview: flush queue item %q: %w", norm.ID, fErr)
+			return QueueItem{}, false, fmt.Errorf("%w: flush queue item %q: %w", ErrQueueSyncIndeterminate, norm.ID, fErr)
 		}
 	}
 	return result, written, nil

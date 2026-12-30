@@ -798,6 +798,8 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 		return autoreview.ReviewRecord{}, http.StatusTooManyRequests, errors.New("auto-review queue is full; retry later")
 	case autoreview.SubmitStoreError:
 		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, errors.New("queue storage error")
+	case autoreview.SubmitSyncIndeterminate:
+		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, errors.New("queue durability sync failed; submission status is indeterminate — inspect queue or cancel before retrying")
 	case autoreview.SubmitClosed:
 		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, ErrAutoReviewUnavailable
 	default:

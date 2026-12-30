@@ -8574,8 +8574,8 @@ func TestManager_QueueMutatingReservationAndForceUpgradeError(t *testing.T) {
 	dupForce.ForceRetryFailed = true
 	res, _ := mgr.TrySubmitWithSource(dupForce, "", "manual")
 	st.syncDurable = origSync
-	if res != SubmitStoreError {
-		t.Fatalf("failed duplicate force-upgrade returned %q, want store_error", res)
+	if res != SubmitSyncIndeterminate {
+		t.Fatalf("failed duplicate force-upgrade returned %q, want store_sync_indeterminate", res)
 	}
 	snap := mgr.QueueSnapshot()
 	for _, entry := range snap.Queued {
@@ -8777,8 +8777,8 @@ func TestManager_QueueFailedInsertCleanupPreventsGhostReplay(t *testing.T) {
 	c.Repo = "tree-db/demo"
 	res, _ := mgr.TrySubmitWithSource(c, "", "manual")
 	st.syncDurable = origSync
-	if res != SubmitStoreError {
-		t.Fatalf("TrySubmitWithSource on failed UpsertQueueItem flush = %q, want store_error", res)
+	if res != SubmitSyncIndeterminate {
+		t.Fatalf("TrySubmitWithSource on failed UpsertQueueItem flush = %q, want store_sync_indeterminate", res)
 	}
 	// In-memory queue MUST NOT accept the failed submission (upstream CollectionManager
 	// flush-failure rollback is tracked in #1093).
@@ -9051,8 +9051,8 @@ func TestManager_QueueRollbackDoesNotDeleteRunningWorkerRow(t *testing.T) {
 	}
 	res, _ := mgr.TrySubmitWithSource(c, "", "webhook")
 	st.syncDurable = origSync
-	if res != SubmitStoreError {
-		t.Fatalf("TrySubmit(2) on flush error = %q, want store_error", res)
+	if res != SubmitSyncIndeterminate {
+		t.Fatalf("TrySubmit(2) on flush error = %q, want store_sync_indeterminate", res)
 	}
 	if _, found, err := st.GetQueueItem(recID); err != nil || !found {
 		t.Fatalf("failed second submission deleted running worker's durable row: found=%v err=%v", found, err)
@@ -10198,8 +10198,8 @@ func TestManager_QueueFailedUpgradeAndUnpauseRollbackPreventsGhostPublish(t *tes
 	dupForce := c1
 	dupForce.Force = true
 	dupForce.ForceRetryFailed = true
-	if res, _ := mgr.TrySubmitWithSource(dupForce, "", "manual"); res != SubmitStoreError {
-		t.Fatalf("failed force-upgrade = %q, want store_error", res)
+	if res, _ := mgr.TrySubmitWithSource(dupForce, "", "manual"); res != SubmitSyncIndeterminate {
+		t.Fatalf("failed force-upgrade = %q, want store_sync_indeterminate", res)
 	}
 	st.syncDurable = origSync
 
@@ -11013,8 +11013,8 @@ func TestManager_QueuePromotionRollbackSeqOwnershipCancelRestoreAndOrphanBackoff
 		t.Fatalf("UpsertQueueItem(c1): %v", err)
 	}
 	failNext.Store(true)
-	if res, _ := mgr.TrySubmitWithSource(c1, "", "retry"); res != SubmitStoreError {
-		t.Fatalf("failed retry promote = %q, want store_error", res)
+	if res, _ := mgr.TrySubmitWithSource(c1, "", "retry"); res != SubmitSyncIndeterminate {
+		t.Fatalf("failed retry promote = %q, want store_sync_indeterminate", res)
 	}
 	// In-memory queue MUST NOT accept the failed retry promotion (upstream #1093 owns
 	// CollectionManager flush-failure buffer rollback).
@@ -11227,8 +11227,8 @@ func TestManager_QueueSingleWorkerPerRecIDAndSeqOwnershipFencing(t *testing.T) {
 	failNext.Store(true)
 	c2Weak := c2
 	c2Weak.Force = true
-	if res, _ := mgr.TrySubmitWithSource(c2Weak, "", "manual"); res != SubmitStoreError {
-		t.Fatalf("failed replacement upsert = %q, want store_error", res)
+	if res, _ := mgr.TrySubmitWithSource(c2Weak, "", "manual"); res != SubmitSyncIndeterminate {
+		t.Fatalf("failed replacement upsert = %q, want store_sync_indeterminate", res)
 	}
 	for _, q := range mgr.QueueSnapshot().Queued {
 		if q.ID == id2 {
@@ -11243,8 +11243,8 @@ func TestManager_QueueSingleWorkerPerRecIDAndSeqOwnershipFencing(t *testing.T) {
 	p2 := mgr.newWorkerPermitLocked(c2, id2, config.AutoReviewModeShadow, ReviewPriorityNormal, queuedMeta{enqueueSeq: 10}, false, 1, time.Now().UTC())
 	mgr.mu.Unlock()
 	failNext.Store(true)
-	if res, _ := mgr.TrySubmitWithSource(c2, "", "poll"); res != SubmitStoreError {
-		t.Fatalf("failed fresh insert while running = %q, want store_error", res)
+	if res, _ := mgr.TrySubmitWithSource(c2, "", "poll"); res != SubmitSyncIndeterminate {
+		t.Fatalf("failed fresh insert while running = %q, want store_sync_indeterminate", res)
 	}
 	mgr.releaseWorkerPermit(p2, false, false)
 	for _, q := range mgr.QueueSnapshot().Queued {
@@ -12649,8 +12649,8 @@ func TestManager_QueueManualUpgradeOnWindingQuotaPermitPersistsBeforeDuplicate(t
 	st.syncDurable = func() error { return errors.New("injected quota upgrade flush error") }
 	resFail, _ := mgr.TrySubmitWithSource(manualUpgrade, config.AutoReviewModeShadow, "manual")
 	st.syncDurable = origSync
-	if resFail != SubmitStoreError {
-		t.Fatalf("expected SubmitStoreError when quota-winding upgrade fails to persist, got %q", resFail)
+	if resFail != SubmitSyncIndeterminate {
+		t.Fatalf("expected SubmitSyncIndeterminate when quota-winding upgrade fails to persist, got %q", resFail)
 	}
 	mgr.mu.Lock()
 	if windingPermit.hasFallbackResubmit {
@@ -15682,7 +15682,7 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 
 		var ghStatus atomic.Int32
 		ghStatus.Store(http.StatusServiceUnavailable)
-		gh1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gh1 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(int(ghStatus.Load()))
 		}))
 		defer gh1.Close()
@@ -15696,9 +15696,11 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 				Allowlist:      []string{"tree-db/*"},
 				MaxConcurrency: 1,
 			},
-			NowFn:           clock.Now,
-			GitHubAPIBase:   gh1.URL,
-			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			NowFn:            clock.Now,
+			GitHubAPIBase:    gh1.URL,
+			GitHubHTTPClient: gh1.Client(),
+			GitHubToken:      "test-tok",
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
 			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
 				ran1.Store(true)
 				return ReviewOutput{Summary: "ok"}, nil
@@ -16320,10 +16322,10 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			t.Fatalf("repeated cache rejections inflated omitted count: omitted=%d truncated=%v, want 1/true", snap.Counts.DeferredOmittedCount, snap.Counts.DeferredTruncated)
 		}
 
-		// (d) PRRT_kwDOV7_xSs7KfGZZ: Exhausting pre-claim retries on a non-transient live metadata
-		// error for a newly accepted review MUST persist a terminal StatusFailed record before
-		// deleting the persisted queue row (and retain the row if ownership changed).
-		gh404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// (d) PRRT_kwDOV7_xSs7KfGZZ: Exhausting pre-claim retries on an authenticated non-transient
+		// live metadata error (HTTP 404) for a newly accepted review MUST persist a terminal
+		// StatusFailed record before deleting the persisted queue row.
+		gh404 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 		}))
 		defer gh404.Close()
@@ -16355,11 +16357,13 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 				Allowlist:      []string{"tree-db/*"},
 				MaxConcurrency: 1,
 			},
-			NowFn:           clock.Now,
-			GitHubAPIBase:   gh404.URL,
-			RepoDirResolver: func(context.Context, string) (string, error) { return fxPerm.MirrorDir, nil },
-			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
-			Poster:          nopTestPoster{},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    gh404.URL,
+			GitHubHTTPClient: gh404.Client(),
+			GitHubToken:      "test-tok",
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fxPerm.MirrorDir, nil },
+			Runner:           fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:           nopTestPoster{},
 		})
 		if err != nil {
 			t.Fatalf("NewManager(perm): %v", err)
@@ -16517,6 +16521,285 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}
 		if qBg, okBg, gErr := stCan.GetQueueItem(idInFlight); gErr != nil || !okBg || qBg.Mode != "" || qBg.Force {
 			t.Fatalf("new background submit inherited in-flight Mode/Force: ok=%v mode=%q force=%v err=%v", okBg, qBg.Mode, qBg.Force, gErr)
+		}
+	})
+
+	t.Run("private_webhook_no_token_defers_retry_promotion_recovers_and_indeterminate_sync_cancelable", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		fxNew := m8NewMultiPRGitFixture(t, 10210, 10211, 10212)
+
+		// (a) PRRT_kwDOV7_xSs7Kf7MT: Private webhook review without REST credentials gets anonymous
+		// HTTP 404 on restart -> MUST stay durably deferred (NO terminal StatusFailed), then
+		// resume and complete once credentials become available.
+		cPriv := fxNew.Cands[0]
+		cPriv.Repo = "tree-db/private-demo"
+		idPriv := ReviewRecordID(cPriv.Repo, cPriv.PRNumber, cPriv.HeadSHA)
+		privDir := t.TempDir()
+		stPriv1, err := Open(privDir)
+		if err != nil {
+			t.Fatalf("Open(priv1): %v", err)
+		}
+		stPriv1.nowFn = clock.Now
+		if _, err := stPriv1.UpsertQueueItem(QueueItem{
+			ID: idPriv, Repo: cPriv.Repo, PRNumber: cPriv.PRNumber, BaseSHA: cPriv.BaseSHA, HeadSHA: cPriv.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(), Source: "webhook",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(priv): %v", err)
+		}
+		ghPriv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer restored-tok" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"private pr","head":{"sha":%q},"base":{"ref":"main","sha":%q}}`, cPriv.HeadSHA, cPriv.BaseSHA))
+		}))
+		defer ghPriv.Close()
+
+		var privRan atomic.Int32
+		mgrPriv1, err := NewManager(ManagerConfig{
+			Store: stPriv1,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    ghPriv.URL,
+			GitHubHTTPClient: ghPriv.Client(),
+			GitHubToken:      "", // anonymous!
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fxNew.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				privRan.Add(1)
+				return ReviewOutput{Summary: "private ok"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(priv1): %v", err)
+		}
+		mgrPriv1.retryBackoffFn = func(int, error) time.Duration { return 2 * time.Minute }
+		ctxP1, cancelP1 := context.WithCancel(context.Background())
+		mgrPriv1.Start(ctxP1)
+		dlP1 := time.Now().Add(5 * time.Second)
+		for {
+			if row, ok, _ := stPriv1.GetQueueItem(idPriv); ok && row.IsPersistedRetry && row.DeferredUntil > clock.Now().Unix() && row.MetadataFailureStreak >= 1 {
+				break
+			}
+			if time.Now().After(dlP1) {
+				row, ok, _ := stPriv1.GetQueueItem(idPriv)
+				t.Fatalf("private webhook without token did not defer durably: ok=%v row=%+v", ok, row)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if recP1, okRec, _ := stPriv1.Get(idPriv); okRec {
+			t.Fatalf("anonymous 404 wrote terminal review record instead of durable defer: rec=%+v", recP1)
+		}
+		cancelP1()
+		mgrPriv1.Close()
+		_ = stPriv1.Close()
+
+		// Restart with REST credentials restored + clock past backoff -> review resumes and completes!
+		clock.Advance(3 * time.Minute)
+		stPriv2, err := Open(privDir)
+		if err != nil {
+			t.Fatalf("Open(priv2): %v", err)
+		}
+		defer func() { _ = stPriv2.Close() }()
+		stPriv2.nowFn = clock.Now
+		mgrPriv2, err := NewManager(ManagerConfig{
+			Store: stPriv2,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    ghPriv.URL,
+			GitHubHTTPClient: ghPriv.Client(),
+			GitHubToken:      "restored-tok",
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fxNew.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				privRan.Add(1)
+				return ReviewOutput{Summary: "private ok"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(priv2): %v", err)
+		}
+		ctxP2, cancelP2 := context.WithCancel(context.Background())
+		defer cancelP2()
+		mgrPriv2.Start(ctxP2)
+		defer mgrPriv2.Close()
+		dlP2 := time.Now().Add(5 * time.Second)
+		for {
+			if rec, ok, _ := stPriv2.Get(idPriv); ok && rec.Status == StatusShadow {
+				break
+			}
+			if time.Now().After(dlP2) {
+				rec, ok, _ := stPriv2.Get(idPriv)
+				t.Fatalf("private webhook did not resume after credentials restored: ok=%v rec=%+v ran=%d", ok, rec, privRan.Load())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		// (b) PRRT_kwDOV7_xSs7Kf7Mg: Persisted pre-claim retry hitting a one-time sync error during
+		// promotion MUST recover automatically on the next retry callback WITHOUT requiring a restart!
+		cPromo := fxNew.Cands[1]
+		cPromo.Repo = "tree-db/demo"
+		idPromo := ReviewRecordID(cPromo.Repo, cPromo.PRNumber, cPromo.HeadSHA)
+		stPromo, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stPromo): %v", err)
+		}
+		defer func() { _ = stPromo.Close() }()
+		stPromo.nowFn = clock.Now
+		if _, err := stPromo.UpsertQueueItem(QueueItem{
+			ID: idPromo, Repo: cPromo.Repo, PRNumber: cPromo.PRNumber, BaseSHA: cPromo.BaseSHA, HeadSHA: cPromo.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(),
+			PreClaimRetries: 1, IsPersistedRetry: true, DeferredUntil: clock.Now().Add(time.Second).Unix(), Source: "retry",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(cPromo): %v", err)
+		}
+		var failPromoOnce atomic.Bool
+		failPromoOnce.Store(true)
+		origPromoSync := stPromo.syncDurable
+		stPromo.syncDurable = func() error {
+			if failPromoOnce.Swap(false) {
+				return errors.New("injected one-time promotion sync error")
+			}
+			if origPromoSync != nil {
+				return origPromoSync()
+			}
+			return nil
+		}
+		mgrPromo, err := NewManager(ManagerConfig{
+			Store: stPromo,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxNew.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				return ReviewOutput{Summary: "promoted ok"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(promo): %v", err)
+		}
+		mgrPromo.retryQueueFullWait = 25 * time.Millisecond
+		ctxPromo, cancelPromo := context.WithCancel(context.Background())
+		defer cancelPromo()
+		mgrPromo.Start(ctxPromo)
+		defer mgrPromo.Close()
+		dlPromo := time.Now().Add(5 * time.Second)
+		for {
+			if rec, ok, _ := stPromo.Get(idPromo); ok && rec.Status == StatusShadow {
+				break
+			}
+			if time.Now().After(dlPromo) {
+				rec, ok, _ := stPromo.Get(idPromo)
+				row, okQ, _ := stPromo.GetQueueItem(idPromo)
+				t.Fatalf("failed retry promotion did not recover without restart: ok=%v rec=%+v okQ=%v row=%+v", ok, rec, okQ, row)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		// (c) Review 6562001946 cross-file HIGH: Post-mutation sync failure reports SubmitSyncIndeterminate;
+		// CancelQueued can cancel the store-only row before restart so a subsequent sync + reopen does
+		// not execute it!
+		cIndet := fxNew.Cands[2]
+		cIndet.Repo = "tree-db/demo"
+		idIndet := ReviewRecordID(cIndet.Repo, cIndet.PRNumber, cIndet.HeadSHA)
+		indetDir := t.TempDir()
+		stIndet1, err := Open(indetDir)
+		if err != nil {
+			t.Fatalf("Open(indet1): %v", err)
+		}
+		mgrIndet1, err := NewManager(ManagerConfig{
+			Store: stIndet1,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxNew.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				return ReviewOutput{Summary: "should not run"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(indet1): %v", err)
+		}
+		var failIndetOnce atomic.Bool
+		failIndetOnce.Store(true)
+		origIndetSync := stIndet1.syncDurable
+		stIndet1.syncDurable = func() error {
+			if failIndetOnce.Swap(false) {
+				return errors.New("injected post-mutation sync failure")
+			}
+			if origIndetSync != nil {
+				return origIndetSync()
+			}
+			return nil
+		}
+		if res, _ := mgrIndet1.TrySubmitWithSource(cIndet, config.AutoReviewModeShadow, "manual"); res != SubmitSyncIndeterminate {
+			t.Fatalf("post-mutation sync failure = %q, want store_sync_indeterminate", res)
+		}
+		// Operator can cancel the store-only indeterminate row BEFORE restart.
+		if err := mgrIndet1.CancelQueued(idIndet); err != nil {
+			t.Fatalf("CancelQueued(indeterminate store-only row) failed: %v", err)
+		}
+		// Perform a later unrelated durable sync and reopen -> canceled submission MUST NOT run!
+		if err := mgrIndet1.SetQueuePaused(false); err != nil {
+			t.Fatalf("SetQueuePaused(false): %v", err)
+		}
+		mgrIndet1.Close()
+		_ = stIndet1.Close()
+
+		stIndet2, err := Open(indetDir)
+		if err != nil {
+			t.Fatalf("Open(indet2): %v", err)
+		}
+		defer func() { _ = stIndet2.Close() }()
+		var indetRan atomic.Bool
+		mgrIndet2, err := NewManager(ManagerConfig{
+			Store: stIndet2,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxNew.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				indetRan.Store(true)
+				return ReviewOutput{Summary: "should not run"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(indet2): %v", err)
+		}
+		ctxI2, cancelI2 := context.WithCancel(context.Background())
+		defer cancelI2()
+		mgrIndet2.Start(ctxI2)
+		defer mgrIndet2.Close()
+		time.Sleep(100 * time.Millisecond)
+		if indetRan.Load() {
+			t.Fatal("canceled indeterminate submission unexpectedly ran after reopen")
+		}
+		if recI2, okI2, _ := stIndet2.Get(idIndet); !okI2 || recI2.Status != StatusSkipped || recI2.Error != OperatorCanceledError {
+			t.Fatalf("expected OperatorCanceledError tombstone after reopen: ok=%v rec=%+v", okI2, recI2)
 		}
 	})
 }

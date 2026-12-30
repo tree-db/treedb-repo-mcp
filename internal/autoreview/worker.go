@@ -2319,7 +2319,7 @@ func (m *Manager) CancelQueued(recID string) error {
 		if gErr != nil {
 			return gErr
 		}
-		if ok && cur.IsPersistedRetry {
+		if ok {
 			m.mu.Lock()
 			if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 				m.mu.Unlock()
@@ -4157,13 +4157,21 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 		if ctx.Err() == nil {
 			m.log("autoreview: warning: refetch PR body for %s#%d returned HTTP %d", normRepo, cand.PRNumber, resp.StatusCode)
 		}
-		transient := resp.StatusCode == http.StatusTooManyRequests ||
+		anonymousAuthError := token == "" && (resp.StatusCode == http.StatusNotFound ||
+			resp.StatusCode == http.StatusUnauthorized ||
+			resp.StatusCode == http.StatusForbidden)
+		transient := anonymousAuthError ||
+			resp.StatusCode == http.StatusTooManyRequests ||
 			resp.StatusCode == http.StatusRequestTimeout ||
 			resp.StatusCode >= 500
+		errMsg := fmt.Errorf("HTTP %d", resp.StatusCode)
+		if anonymousAuthError {
+			errMsg = fmt.Errorf("HTTP %d without GitHub REST credentials", resp.StatusCode)
+		}
 		return prMetadataRefreshResult{
 			quotaUntil: quotaUntil,
 			transient:  transient,
-			err:        fmt.Errorf("HTTP %d", resp.StatusCode),
+			err:        errMsg,
 		}
 	}
 	if m.quotaGovernor != nil {
@@ -4426,12 +4434,13 @@ func (m *Manager) runWorkerPermit(ctx context.Context, permit workerPermit) bool
 type SubmitResult string
 
 const (
-	SubmitQueued     SubmitResult = "queued"
-	SubmitDuplicate  SubmitResult = "duplicate"
-	SubmitQueueFull  SubmitResult = "queue_full"
-	SubmitStoreError SubmitResult = "store_error"
-	SubmitClosed     SubmitResult = "closed"
-	SubmitInvalid    SubmitResult = "invalid"
+	SubmitQueued            SubmitResult = "queued"
+	SubmitDuplicate         SubmitResult = "duplicate"
+	SubmitQueueFull         SubmitResult = "queue_full"
+	SubmitStoreError        SubmitResult = "store_error"
+	SubmitSyncIndeterminate SubmitResult = "store_sync_indeterminate"
+	SubmitClosed            SubmitResult = "closed"
+	SubmitInvalid           SubmitResult = "invalid"
 )
 
 // TrySubmit performs a non-blocking bounded enqueue of cand and distinguishes
@@ -4547,11 +4556,16 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			m.log("autoreview: failed to verify persisted retry %s: %v", recID, gErr)
 			return SubmitStoreError, "", false
 		}
-		if !ok || !cur.IsPersistedRetry || cur.EnqueueSeq != requirePersistedRetrySeq ||
+		if !ok || cur.EnqueueSeq != requirePersistedRetrySeq ||
+			(!cur.IsPersistedRetry && !(retrySeqGuard > 0 && cur.DeferredUntil == 0)) ||
 			(retrySeqGuard == 0 && normSource == "retry" && cur.DeferredUntil > m.now().Unix()) {
 			return SubmitDuplicate, "", false
 		}
 		m.mu.Lock()
+		if !cur.IsPersistedRetry && m.isRunningLocked(recID) {
+			m.mu.Unlock()
+			return SubmitDuplicate, "", false
+		}
 		if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 			m.mu.Unlock()
 			return SubmitClosed, "", false
@@ -4612,6 +4626,9 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 					return SubmitClosed, "", false
 				}
 				m.log("autoreview: failed to persist duplicate upgrade for %s: %v", recID, err)
+				if errors.Is(err, ErrQueueSyncIndeterminate) {
+					return SubmitSyncIndeterminate, "", false
+				}
 				return SubmitStoreError, "", false
 			}
 		}
@@ -4683,6 +4700,9 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 					return SubmitClosed, "", false
 				}
 				m.log("autoreview: failed to persist quota-deferred upgrade for %s: %v", recID, err)
+				if errors.Is(err, ErrQueueSyncIndeterminate) {
+					return SubmitSyncIndeterminate, "", false
+				}
 				return SubmitStoreError, "", false
 			}
 		}
@@ -4754,14 +4774,6 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				m.log("autoreview: failed to load queue item for quota-winding upgrade %s: %v", recID, gErr)
 				return SubmitStoreError, "", false
 			}
-			seq, sErr := m.store.NextEnqueueSeq()
-			if sErr != nil {
-				if errors.Is(sErr, ErrStoreClosed) {
-					return SubmitClosed, "", false
-				}
-				m.log("autoreview: failed to allocate queue sequence for quota-winding upgrade %s: %v", recID, sErr)
-				return SubmitStoreError, "", false
-			}
 			var upgradedItem QueueItem
 			if existedBefore {
 				upgradedItem = existingItem
@@ -4769,7 +4781,6 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				upgradedItem.ForceRetryFailed = upgradedItem.ForceRetryFailed || fallback.ForceRetryFailed
 				upgradedItem.IsPersistedRetry = false
 				upgradedItem.DeferredUntil = 0
-				upgradedItem.EnqueueSeq = seq
 				upgradedItem.UpdatedAt = nowUnix
 			} else {
 				upgradedItem = buildQueueItemFromCandidate(
@@ -4779,18 +4790,23 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 					permitMeta.priorityOverride,
 					permitMeta.pinnedTop,
 					permitMeta.pinSeq,
-					seq,
+					0,
 					permitMeta.source,
 					enqAt,
 					nowUnix,
 				)
 			}
-			persisted, uErr := m.store.UpsertQueueItem(upgradedItem)
+			persisted, _, uErr := m.store.UpsertQueueItemWithOptions(upgradedItem, QueueUpsertOptions{
+				AllocateEnqueueSeq: true,
+			})
 			if uErr != nil {
 				if errors.Is(uErr, ErrStoreClosed) {
 					return SubmitClosed, "", false
 				}
 				m.log("autoreview: failed to persist quota-winding upgrade for %s: %v", recID, uErr)
+				if errors.Is(uErr, ErrQueueSyncIndeterminate) {
+					return SubmitSyncIndeterminate, "", false
+				}
 				return SubmitStoreError, "", false
 			}
 
@@ -4995,7 +5011,8 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		return SubmitStoreError, "", false
 	}
 	if requirePersistedRetrySeq > 0 {
-		if !existedBefore || !existingItem.IsPersistedRetry || existingItem.EnqueueSeq != requirePersistedRetrySeq ||
+		if !existedBefore || existingItem.EnqueueSeq != requirePersistedRetrySeq ||
+			(!existingItem.IsPersistedRetry && !(retrySeqGuard > 0 && existingItem.DeferredUntil == 0 && !runningBefore)) ||
 			(retrySeqGuard == 0 && normSource == "retry" && existingItem.DeferredUntil > m.now().Unix()) {
 			return SubmitDuplicate, "", false
 		}
@@ -5177,6 +5194,9 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			return SubmitClosed, "", false
 		}
 		m.log("autoreview: failed to persist queue item %s: %v", recID, uErr)
+		if errors.Is(uErr, ErrQueueSyncIndeterminate) {
+			return SubmitSyncIndeterminate, "", false
+		}
 		return SubmitStoreError, "", false
 	}
 
@@ -7836,7 +7856,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 					if subRes == SubmitQueued || subRes == SubmitDuplicate {
 						madeProgress = true
 					}
-					if subRes == SubmitQueueFull || subRes == SubmitStoreError {
+					if subRes == SubmitQueueFull || subRes == SubmitStoreError || subRes == SubmitSyncIndeterminate {
 						wait := m.effectiveRetryQueueFullWait(0)
 						nextAt := now.Add(wait)
 						if _, inserted, armed := m.scheduleRetryAt(cand, recID, cand.HeadSHA, nextAt, 1, true, false, true); !armed {
@@ -8319,7 +8339,7 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 			m.refillRetryTimersFromStore()
 			return
 		}
-		if subRes == SubmitQueueFull || subRes == SubmitStoreError {
+		if subRes == SubmitQueueFull || subRes == SubmitStoreError || subRes == SubmitSyncIndeterminate {
 			wait := m.effectiveRetryQueueFullWait(queueFullAttempt)
 			nextAttempt := min(queueFullAttempt+1, 32)
 			nextAt := m.now().Add(wait)
@@ -8360,7 +8380,7 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 			m.refillRetryTimersFromStore()
 			return
 		}
-		if subRes == SubmitQueueFull || subRes == SubmitStoreError {
+		if subRes == SubmitQueueFull || subRes == SubmitStoreError || subRes == SubmitSyncIndeterminate {
 			wait := m.effectiveRetryQueueFullWait(queueFullAttempt)
 			nextAttempt := min(queueFullAttempt+1, 32)
 			nextAt := m.now().Add(wait)
@@ -8430,7 +8450,7 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 		m.refillRetryTimersFromStore()
 		return
 	}
-	if subRes == SubmitQueueFull || subRes == SubmitStoreError {
+	if subRes == SubmitQueueFull || subRes == SubmitStoreError || subRes == SubmitSyncIndeterminate {
 		wait := m.effectiveRetryQueueFullWait(queueFullAttempt)
 		nextAttempt := min(queueFullAttempt+1, 32)
 		if _, cbCanceled := m.scheduleRetryFromCallback(seq, cand, recID, expectedHeadSHA, m.now().Add(wait), nextAttempt, false); cbCanceled {

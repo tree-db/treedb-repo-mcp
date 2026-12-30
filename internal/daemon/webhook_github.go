@@ -278,6 +278,8 @@ func (m *MultiDaemon) handleGitHubWebhook(w http.ResponseWriter, r *http.Request
 		writeWebhookJSON(w, http.StatusTooManyRequests, map[string]string{"error": "auto-review queue is full"})
 	case autoreview.SubmitStoreError:
 		writeWebhookJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "queue storage error"})
+	case autoreview.SubmitSyncIndeterminate:
+		writeWebhookJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "indeterminate", "error": "queue durability sync failed; submission status is indeterminate"})
 	case autoreview.SubmitClosed:
 		writeWebhookJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "auto-review manager closed"})
 	default:
