@@ -3235,14 +3235,22 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
   });
   $('#msgLoadMoreBtn').click();
   await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Still valid'));
-  // Refresh with overlapping page 0 drops expired & aged-out rows while keeping still-valid row.
+  // Refresh re-fetches the retained continuation page from the server (zero browser clock skew):
+  // expired & aged-out rows omitted by the server are dropped while still-valid rows stay visible.
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [p0Overlap, p1Valid],
+    has_more: true,
+    next_before_created_at: NOW - 300,
+    next_before_id: 'win-ok',
+  });
   await page.refresh(at({ repo: '', window: '1h', search: '' }));
   await tick();
   expect($('#msgFeed').textContent).toContain('Still valid');
   expect($('#msgFeed').textContent).not.toContain('Will expire');
   expect($('#msgFeed').textContent).not.toContain('Aged out');
 
-  // Disjoint refresh drops retained older pages so Load more resumes from new page-zero cursor.
+  // Disjoint refresh whose continuation no longer contains the old row replaces retained pages cleanly.
   api.batch.mockResolvedValue({
     results: {
       messages: {
@@ -3256,6 +3264,13 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
       },
       agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
     },
+  });
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [message('gap-1', { subject: 'Brand new older', created_at: NOW - 15 })],
+    has_more: true,
+    next_before_created_at: NOW - 15,
+    next_before_id: 'gap-1',
   });
   await page.refresh(at({ repo: '', window: '1h', search: '' }));
   await tick();
@@ -3423,12 +3438,26 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
   await tick();
   const initialURL = new URL((api.batch.mock.calls.at(-1)![0] as Array<{ id: string; path: string }>).find((x) => x.id === 'messages')!.path, 'http://localhost');
   expect(initialURL.searchParams.get('include_total')).toBe('true');
-  // Quiet background refresh omits recount (include_total=false).
+  // Quiet background refresh omits recount (include_total=false) and marks count as lower bound (never stale exact).
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('pc-0', { subject: 'poll-check 0', created_at: NOW - 10 })],
+          has_more: true,
+          next_before_created_at: NOW - 10,
+          next_before_id: 'pc-0',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
   await page.refresh(at({ overview: undefined, repo: '', window: 'all', search: 'poll-check' }));
   await tick();
   const pollURL = new URL((api.batch.mock.calls.at(-1)![0] as Array<{ id: string; path: string }>).find((x) => x.id === 'messages')!.path, 'http://localhost');
   expect(pollURL.searchParams.get('include_total')).toBe('false');
-  expect($('#msgFeedCount').textContent).toBe('Showing 1 of 5 messages');
+  expect($('#msgFeedCount').textContent).toBe('Showing 1+ messages');
   // Load older, then trigger HTTP 500 -> no-total fallback overlapping retained pages: must drop exact-total label.
   api.get.mockReset();
   api.get.mockResolvedValueOnce({

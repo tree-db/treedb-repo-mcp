@@ -210,42 +210,6 @@ const SEARCH_WINDOW_LABELS: Record<string, string> = {
   all: 'all time',
 };
 
-const WINDOW_DURATION_MS: Record<string, number> = {
-  '15m': 15 * 60 * 1000,
-  '1h': 60 * 60 * 1000,
-  '24h': 24 * 60 * 60 * 1000,
-  '7d': 7 * 24 * 60 * 60 * 1000,
-  '30d': 30 * 24 * 60 * 60 * 1000,
-};
-
-export function windowDurationMs(window: string | undefined): number {
-  const win = String(window || '').trim().toLowerCase();
-  if (!win || win === 'all') return 0;
-  return WINDOW_DURATION_MS[win] ?? WINDOW_DURATION_MS['24h'];
-}
-
-export function isMessageInTimeExpiryScope(
-  msg: Partial<BoardMessage> | null | undefined,
-  window: string | undefined,
-  includeExpired: boolean,
-  nowMs = Date.now(),
-): boolean {
-  if (!msg) return false;
-  if (!includeExpired) {
-    const expRaw = Number(msg.expires_at || 0);
-    if (Number.isFinite(expRaw) && expRaw > 0) {
-      const expMs = expRaw > 1e12 ? expRaw : expRaw * 1000;
-      if (expMs <= nowMs) return false;
-    }
-  }
-  const durMs = windowDurationMs(window);
-  if (durMs > 0) {
-    const tsMs = msgTimestampMs(msg);
-    if (tsMs > 0 && tsMs < nowMs - durMs) return false;
-  }
-  return true;
-}
-
 export function isUnfilteredMessageScope(
   search: string | undefined,
   filters: Partial<MessageFilters>,

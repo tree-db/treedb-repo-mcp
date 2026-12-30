@@ -44,7 +44,6 @@ import {
   filterThreads,
   groupThreads,
   isBroadcastMessage,
-  isMessageInTimeExpiryScope,
   isSpecialChannel,
   isUnfilteredMessageScope,
   loadDensity,
@@ -262,15 +261,12 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
         };
       }
     }
-    const nowMs = Date.now();
     const page0 = parseMessagesPage(pageBody, 0);
     let messages = page0.messages;
-    let hasExplicitTotal = usedNoTotalFallback
-      ? false
-      : (needTotal ? page0.hasExplicitTotal : (page0.hasExplicitTotal || liveAtResult.hasExplicitTotal));
-    let total = hasExplicitTotal
-      ? Math.max(page0.hasExplicitTotal ? page0.total : liveAtResult.total, messages.length)
-      : messages.length;
+    // Mark totals exact ONLY when the current response supplies one; never carry forward
+    // a cached count or use a stale count to suppress server-reported has_more.
+    let hasExplicitTotal = !usedNoTotalFallback && page0.hasExplicitTotal;
+    let total = hasExplicitTotal ? Math.max(page0.total, messages.length) : messages.length;
     let hasMore = page0.hasMore;
     let nextOffset = page0.nextOffset;
     let nextBeforeCreatedAt = page0.nextBeforeCreatedAt;
@@ -278,27 +274,72 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
 
     const retained = olderPages && olderPages.path === path ? olderPages : null;
     if (retained && retained.messages.length > 0 && page0.hasMore && page0.messages.length > 0) {
-      const validRetained = retained.messages.filter((m) =>
-        isMessageInTimeExpiryScope(m, frame.state.window, snapshotFilters.includeExpired, nowMs),
-      );
-      const page0Ids = new Set(page0.messages.map((m) => m.id));
-      const isContiguous = validRetained.some((m) => page0Ids.has(m.id));
-      if (isContiguous) {
-        messages = mergeMessagesById(page0.messages, validRetained);
-        const hasLoadedOlder = messages.length > page0.messages.length;
-        if (hasLoadedOlder) {
-          const agedOut = validRetained.length < retained.messages.length;
-          nextOffset = agedOut ? messages.length : retained.nextOffset;
-          nextBeforeCreatedAt = retained.nextBeforeCreatedAt;
-          nextBeforeId = retained.nextBeforeId;
-          hasMore = hasExplicitTotal
-            ? (nextOffset < total && retained.hasMore)
-            : retained.hasMore;
+      const winLower = String(frame.state.window || '').trim().toLowerCase();
+      const hasMovingCutoff = !snapshotFilters.includeExpired || (winLower !== '' && winLower !== 'all');
+      if (hasMovingCutoff) {
+        // Re-fetch the retained older pages from the server under its own clock/cutoffs
+        // (capped to 3 continuation pages) instead of filtering cached rows with Date.now().
+        const pageSize = Math.max(page0.limit || 200, 1);
+        const extraPages = Math.min(Math.max(Math.ceil((retained.messages.length - page0.messages.length) / pageSize), 1), 3);
+        let acc = page0.messages;
+        let curHasMore: boolean = page0.hasMore;
+        let curOffset = page0.nextOffset;
+        let curBeforeAt = page0.nextBeforeCreatedAt;
+        let curBeforeId = page0.nextBeforeId;
+        let refetchedOk = true;
+        for (let i = 0; i < extraPages && curHasMore; i += 1) {
+          const useCursor = curBeforeAt > 0 && curBeforeId !== '';
+          const contPath = buildMessagesPath(
+            frame,
+            snapshotFilters,
+            useCursor
+              ? { beforeCreatedAt: curBeforeAt, beforeId: curBeforeId, includeTotal: false }
+              : { offset: curOffset, includeTotal: false },
+          );
+          try {
+            const contBody = await frame.api.get(contPath, { signal });
+            if (signal?.aborted) {
+              return { ...still(loading.shown, frame), error: '' };
+            }
+            const contPage = parseMessagesPage(contBody, curOffset);
+            acc = mergeMessagesById(acc, contPage.messages);
+            curOffset = useCursor ? curOffset + contPage.messages.length : contPage.nextOffset;
+            curBeforeAt = contPage.nextBeforeCreatedAt;
+            curBeforeId = contPage.nextBeforeId;
+            curHasMore = contPage.hasMore && contPage.messages.length > 0;
+          } catch {
+            refetchedOk = false;
+            break;
+          }
         }
-        total = hasExplicitTotal ? Math.max(total, messages.length) : messages.length;
-        olderPages = { path, messages, total, hasExplicitTotal, hasMore, nextOffset, nextBeforeCreatedAt, nextBeforeId };
+        if (refetchedOk) {
+          messages = acc;
+          hasMore = curHasMore;
+          nextOffset = curOffset;
+          nextBeforeCreatedAt = curBeforeAt;
+          nextBeforeId = curBeforeId;
+          total = hasExplicitTotal ? Math.max(total, messages.length) : messages.length;
+          olderPages = { path, messages, total, hasExplicitTotal, hasMore, nextOffset, nextBeforeCreatedAt, nextBeforeId };
+        } else {
+          olderPages = null;
+        }
       } else {
-        olderPages = null;
+        const page0Ids = new Set(page0.messages.map((m) => m.id));
+        const isContiguous = retained.messages.some((m) => page0Ids.has(m.id));
+        if (isContiguous) {
+          messages = mergeMessagesById(page0.messages, retained.messages);
+          const hasLoadedOlder = messages.length > page0.messages.length;
+          if (hasLoadedOlder) {
+            nextOffset = retained.nextOffset;
+            nextBeforeCreatedAt = retained.nextBeforeCreatedAt;
+            nextBeforeId = retained.nextBeforeId;
+            hasMore = retained.hasMore;
+          }
+          total = hasExplicitTotal ? Math.max(total, messages.length) : messages.length;
+          olderPages = { path, messages, total, hasExplicitTotal, hasMore, nextOffset, nextBeforeCreatedAt, nextBeforeId };
+        } else {
+          olderPages = null;
+        }
       }
     } else if (retained) {
       olderPages = null;
