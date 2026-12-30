@@ -404,18 +404,89 @@ func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, see
 	}
 	needReconcile := repoShallowExisted || len(seedShallowSet) > 0
 	var (
-		nextShallow    map[string]struct{}
-		shallowChanged bool
+		preImportShallow map[string]struct{}
+		nextShallow      map[string]struct{}
+		preChanged       bool
+		postChanged      bool
 	)
+	shallowSetChanged := func(a, b map[string]struct{}) bool {
+		if len(a) != len(b) {
+			return true
+		}
+		for sha := range a {
+			if _, ok := b[sha]; !ok {
+				return true
+			}
+		}
+		return false
+	}
+	writeShallowSnapshot := func(set map[string]struct{}) error {
+		if len(set) == 0 {
+			if err := os.Remove(repoShallowPath); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			return nil
+		}
+		sorted := make([]string, 0, len(set))
+		for sha := range set {
+			sorted = append(sorted, sha)
+		}
+		sort.Strings(sorted)
+		tmpFile, tErr := os.CreateTemp(filepath.Dir(repoShallowPath), "shallow-*")
+		if tErr != nil {
+			return tErr
+		}
+		tmpPath := tmpFile.Name()
+		committed := false
+		defer func() {
+			if !committed {
+				_ = os.Remove(tmpPath)
+			}
+		}()
+		if _, wErr := tmpFile.WriteString(strings.Join(sorted, "\n") + "\n"); wErr != nil {
+			_ = tmpFile.Close()
+			return wErr
+		}
+		if sErr := tmpFile.Sync(); sErr != nil {
+			_ = tmpFile.Close()
+			return sErr
+		}
+		if cErr := tmpFile.Close(); cErr != nil {
+			return cErr
+		}
+		if rErr := os.Rename(tmpPath, repoShallowPath); rErr != nil {
+			return rErr
+		}
+		committed = true
+		return nil
+	}
 	if needReconcile {
+		// Check every existing destination shallow marker independently of seed
+		// membership so markers whose missing parents arrive via another ref
+		// (or when the child itself was a seed boundary) are still cleared.
+		repoMarkerParents := make(map[string][]string, len(repoShallowSet))
 		var externalParents []string
 		for sha := range seedParents {
-			_, isSeedShallow := seedShallowSet[sha]
-			_, wasRepoShallow := repoShallowSet[sha]
-			if !isSeedShallow && !wasRepoShallow {
+			if _, isSeedShallow := seedShallowSet[sha]; !isSeedShallow {
 				continue
 			}
 			for _, p := range seedParents[sha] {
+				if _, inSeed := seedCommitSet[p]; !inSeed {
+					externalParents = append(externalParents, p)
+				}
+			}
+		}
+		for sha := range repoShallowSet {
+			parents, ok := seedParents[sha]
+			if !ok {
+				rawParents, rErr := readCommitParentsRaw(ctx, repoDir, sha)
+				if rErr != nil {
+					return rErr
+				}
+				parents = rawParents
+			}
+			repoMarkerParents[sha] = parents
+			for _, p := range parents {
 				if _, inSeed := seedCommitSet[p]; !inSeed {
 					externalParents = append(externalParents, p)
 				}
@@ -425,63 +496,52 @@ func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, see
 		if pErr != nil {
 			return pErr
 		}
-		nextShallow = make(map[string]struct{}, len(repoShallowSet)+len(seedShallowSet))
+		hasParent := func(p string) bool {
+			if _, inSeed := seedCommitSet[p]; inSeed {
+				return true
+			}
+			return parentExists[p]
+		}
+		// Phase 1 shallow set: union of existing markers + any new boundaries
+		// required by the incoming pack (never exposes a commit without its boundary).
+		preImportShallow = make(map[string]struct{}, len(repoShallowSet)+len(seedShallowSet))
 		for sha := range repoShallowSet {
-			nextShallow[sha] = struct{}{}
+			preImportShallow[sha] = struct{}{}
 		}
 		for sha, parents := range seedParents {
-			hasParent := func(p string) bool {
-				if _, inSeed := seedCommitSet[p]; inSeed {
-					return true
-				}
-				return parentExists[p]
-			}
-			if _, isSeedShallow := seedShallowSet[sha]; isSeedShallow {
-				missingParent := false
-				for _, p := range parents {
-					if !hasParent(p) {
-						missingParent = true
-						break
-					}
-				}
-				if missingParent {
-					nextShallow[sha] = struct{}{}
-				}
+			if _, isSeedShallow := seedShallowSet[sha]; !isSeedShallow {
 				continue
 			}
-			if _, wasRepoShallow := repoShallowSet[sha]; wasRepoShallow {
-				allPresent := true
-				for _, p := range parents {
-					if !hasParent(p) {
-						allPresent = false
-						break
-					}
-				}
-				if allPresent {
-					delete(nextShallow, sha)
-				}
-			}
-		}
-		shallowChanged = len(nextShallow) != len(repoShallowSet)
-		if !shallowChanged {
-			for sha := range nextShallow {
-				if _, ok := repoShallowSet[sha]; !ok {
-					shallowChanged = true
+			for _, p := range parents {
+				if !hasParent(p) {
+					preImportShallow[sha] = struct{}{}
 					break
 				}
 			}
 		}
-		if shallowChanged && len(nextShallow) > 0 {
-			sorted := make([]string, 0, len(nextShallow))
-			for sha := range nextShallow {
-				sorted = append(sorted, sha)
+		// Phase 2 shallow set: remove destination markers only when ALL of their
+		// raw parents exist locally or are guaranteed to arrive with this pack.
+		nextShallow = make(map[string]struct{}, len(preImportShallow))
+		for sha := range preImportShallow {
+			nextShallow[sha] = struct{}{}
+		}
+		for sha, parents := range repoMarkerParents {
+			allPresent := true
+			for _, p := range parents {
+				if !hasParent(p) {
+					allPresent = false
+					break
+				}
 			}
-			sort.Strings(sorted)
-			if _, wErr := lockFile.WriteString(strings.Join(sorted, "\n") + "\n"); wErr != nil {
-				return wErr
+			if allPresent {
+				delete(nextShallow, sha)
 			}
-			if sErr := lockFile.Sync(); sErr != nil {
-				return sErr
+		}
+		preChanged = shallowSetChanged(repoShallowSet, preImportShallow)
+		postChanged = shallowSetChanged(preImportShallow, nextShallow)
+		if preChanged {
+			if err := writeShallowSnapshot(preImportShallow); err != nil {
+				return err
 			}
 		}
 	}
@@ -492,7 +552,9 @@ func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, see
 	lockFile = nil
 
 	// Stream objects directly from seedDir into repoDir via pack-objects |
-	// index-pack so no Git file:// transport is required.
+	// index-pack so no Git file:// transport is required. New shallow boundaries
+	// (preImportShallow) are already live, and old markers are only removed after
+	// index-pack succeeds.
 	runCtx, cancel := withDefaultTimeout(ctx, defaultGitCommandTimeout)
 	defer cancel()
 	packArgs := []string{"-C", seedDir, "pack-objects", "--revs", "--stdout", "-q"}
@@ -505,6 +567,9 @@ func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, see
 	packCmd.Stderr = &packStderr
 	packStdout, err := packCmd.StdoutPipe()
 	if err != nil {
+		if preChanged {
+			_ = writeShallowSnapshot(repoShallowSet)
+		}
 		return err
 	}
 
@@ -520,12 +585,18 @@ func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, see
 
 	if err := packCmd.Start(); err != nil {
 		_ = packStdout.Close()
+		if preChanged {
+			_ = writeShallowSnapshot(repoShallowSet)
+		}
 		return err
 	}
 	if err := idxCmd.Start(); err != nil {
 		_ = packStdout.Close()
 		_ = packCmd.Process.Kill()
 		_ = packCmd.Wait()
+		if preChanged {
+			_ = writeShallowSnapshot(repoShallowSet)
+		}
 		return err
 	}
 	// Close the parent's read end so pack-objects receives SIGPIPE instead of
@@ -538,36 +609,32 @@ func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, see
 			_ = packCmd.Process.Kill()
 		}
 		_ = packCmd.Wait()
+		if preChanged {
+			_ = writeShallowSnapshot(repoShallowSet)
+		}
 		if runCtx.Err() != nil {
 			return fmt.Errorf("git index-pack: %w: %w: %s", runCtx.Err(), idxErr, strings.TrimSpace(idxStderr.String()))
 		}
 		return fmt.Errorf("git index-pack: %w: %s", idxErr, strings.TrimSpace(idxStderr.String()))
 	}
 	if packErr := packCmd.Wait(); packErr != nil {
+		if preChanged {
+			_ = writeShallowSnapshot(repoShallowSet)
+		}
 		if runCtx.Err() != nil {
 			return fmt.Errorf("git pack-objects: %w: %w: %s", runCtx.Err(), packErr, strings.TrimSpace(packStderr.String()))
 		}
 		return fmt.Errorf("git pack-objects: %w: %s", packErr, strings.TrimSpace(packStderr.String()))
 	}
 
-	// Commit prepared shallow metadata now that objects are indexed.
-	if shallowChanged {
-		if len(nextShallow) == 0 {
-			if err := os.Remove(repoShallowPath); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-			_ = os.Remove(lockPath)
-			lockHeld = false
-			return nil
-		}
-		if err := os.Rename(lockPath, repoShallowPath); err != nil {
+	// Phase 2: remove old shallow markers now that their parents are visible.
+	if postChanged {
+		if err := writeShallowSnapshot(nextShallow); err != nil {
 			return err
 		}
-		lockHeld = false
-	} else {
-		_ = os.Remove(lockPath)
-		lockHeld = false
 	}
+	_ = os.Remove(lockPath)
+	lockHeld = false
 	return nil
 }
 

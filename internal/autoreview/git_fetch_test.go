@@ -1263,20 +1263,32 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 
 	// Verify missing refs/pull/606/head stays retryable when target-only fetch
 	// succeeds but leaves PR side shallow (ErrShallowHistoryUncertain).
+	// Use a separate PR branch with a PR-only intermediate commit (prMid) so
+	// fetching release/1.0 alone genuinely cannot supply prHead's parent.
+	runGitTest(t, workDir, "checkout", "-b", "pr-deep", prHead)
+	writeTestFile(t, filepath.Join(workDir, "pr_mid.txt"), "mid\n")
+	runGitTest(t, workDir, "add", "pr_mid.txt")
+	runGitTest(t, workDir, "commit", "-m", "pr-mid")
+	writeTestFile(t, filepath.Join(workDir, "pr_tip.txt"), "tip\n")
+	runGitTest(t, workDir, "add", "pr_tip.txt")
+	runGitTest(t, workDir, "commit", "-m", "pr-tip")
+	prDeepHead := strings.TrimSpace(runGitTest(t, workDir, "rev-parse", "HEAD"))
+	runGitTest(t, workDir, "push", originDir, "HEAD:refs/pull/607/head")
+
 	prShallowDir := filepath.Join(tmp, "managed-missing-pr-retryable")
 	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", originURL, prShallowDir)
-	runGitTest(t, prShallowDir, "fetch", "--no-tags", "--depth=1", "origin", "refs/pull/606/head:refs/treedb-pr/606")
+	runGitTest(t, prShallowDir, "fetch", "--no-tags", "--depth=1", "origin", "refs/pull/607/head:refs/treedb-pr/607")
 	runGitTest(t, prShallowDir, "fetch", "--no-tags", "--depth=1", "origin", "refs/heads/release/1.0")
 	runGitFetchFn = func(fctx context.Context, dir string, args ...string) ([]byte, error) {
-		if len(args) >= 6 && args[0] == "fetch" && args[4] == targetTip && args[5] == prHead {
+		if len(args) >= 6 && args[0] == "fetch" && args[4] == targetTip && args[5] == prDeepHead {
 			return nil, errors.New("git fetch: exit status 128: error: Server does not allow request for unadvertised object")
 		}
-		if len(args) == 6 && args[0] == "fetch" && strings.HasPrefix(args[2], "--depth=") && strings.HasPrefix(args[4], "refs/heads/release/1.0:") && strings.HasPrefix(args[5], "refs/pull/606/head:") {
-			return nil, fmt.Errorf("git fetch --no-tags %s origin %s %s: exit status 128: fatal: couldn't find remote ref refs/pull/606/head:refs/heads/seed-1", args[2], args[4], args[5])
+		if len(args) == 6 && args[0] == "fetch" && strings.HasPrefix(args[2], "--depth=") && strings.HasPrefix(args[4], "refs/heads/release/1.0:") && strings.HasPrefix(args[5], "refs/pull/607/head:") {
+			return nil, fmt.Errorf("git fetch --no-tags %s origin %s %s: exit status 128: fatal: couldn't find remote ref refs/pull/607/head:refs/heads/seed-1", args[2], args[4], args[5])
 		}
 		return origFetchFn(fctx, dir, args...)
 	}
-	if _, err := deepenManagedMirrorForMergeBase(ctx, prShallowDir, 606, "release/1.0", targetTip, prHead); err == nil || !IsRetryableInfraError(err) {
+	if _, err := deepenManagedMirrorForMergeBase(ctx, prShallowDir, 607, "release/1.0", targetTip, prDeepHead); err == nil || !IsRetryableInfraError(err) {
 		t.Fatalf("missing PR ref leaving shallow history must return retryable error, got: %v", err)
 	}
 	runGitFetchFn = origFetchFn
@@ -1353,6 +1365,32 @@ func TestSeedBoundedRefs_GitConfigUnsetFileProtocolAndRelativeCWD(t *testing.T) 
 	}
 	if err := os.Remove(lockPath); err != nil {
 		t.Fatal(err)
+	}
+
+	// 2c. Existing destination shallow marker is cleared when a seed supplies
+	//     its missing parent via another ref even if the child isn't in seed.
+	c2 := strings.TrimSpace(runGitTest(t, workDir, "rev-parse", "HEAD~1"))
+	c3 := strings.TrimSpace(runGitTest(t, workDir, "rev-parse", "HEAD"))
+	runGitTest(t, workDir, "checkout", "-b", "side", c2)
+	if err := os.WriteFile(filepath.Join(workDir, "s.txt"), []byte("side\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, workDir, "add", "s.txt")
+	runGitTest(t, workDir, "commit", "-m", "side1")
+	runGitTest(t, workDir, "push", originDir, "refs/heads/side:refs/heads/side")
+
+	overlapSeed := filepath.Join(tmp, "seed-overlap.git")
+	runGitTest(t, tmp, "init", "--bare", overlapSeed)
+	// Seed contains c1 and c2 via side branch, NOT c3.
+	runGitTest(t, overlapSeed, "fetch", "--no-tags", "--depth=10", "file://"+filepath.ToSlash(originDir), "refs/heads/side:refs/heads/seed-0")
+	// noFileDir still has c3 as a shallow marker? Wait: re-clone fresh depth=1 mirror at c3.
+	overlapMirror := filepath.Join(tmp, "mirror-overlap")
+	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", "file://"+filepath.ToSlash(originDir), overlapMirror)
+	if err := importSeedObjectsIntoRepo(ctx, overlapSeed, overlapMirror, []string{"refs/heads/seed-0"}); err != nil {
+		t.Fatalf("overlap import failed: %v", err)
+	}
+	if _, err := runGitCommand(ctx, overlapMirror, "merge-base", "--is-ancestor", c1, c3); err != nil {
+		t.Fatalf("expected c3 (%s) shallow marker cleared so c1 (%s) is its ancestor: %v", c3, c1, err)
 	}
 
 	// 3. Relative working-directory context is preserved for the real git
