@@ -31,6 +31,7 @@ type githubWebhookPRPayload struct {
 	Updated  string
 	HeadSHA  string
 	BaseSHA  string
+	BaseRef  string
 	Author   string
 	UserType string
 }
@@ -86,6 +87,9 @@ func decodeGitHubWebhookPRPayload(body []byte) (githubWebhookPRPayload, error) {
 						if pdt == jsonparser.Object {
 							if sha, gErr := jsonparser.GetString(pv, "sha"); gErr == nil {
 								p.BaseSHA = sha
+							}
+							if ref, gErr := jsonparser.GetString(pv, "ref"); gErr == nil {
+								p.BaseRef = ref
 							}
 						}
 					case "user":
@@ -221,6 +225,7 @@ func (m *MultiDaemon) handleGitHubWebhook(w http.ResponseWriter, r *http.Request
 		Repo:     normRepo,
 		PRNumber: prNumber,
 		BaseSHA:  baseSHA,
+		BaseRef:  strings.TrimSpace(payload.BaseRef),
 		HeadSHA:  headSHA,
 		PRTitle:  strings.TrimSpace(payload.Title),
 		PRBody:   payload.Body,

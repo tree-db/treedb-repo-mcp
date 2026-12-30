@@ -299,6 +299,7 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 		GitHubHTTPClient:       httpClient,
 		SkillPrompt:            skills.CodeReviewSkillMD,
 		RepoDirResolver:        m.resolveAutoReviewRepoDir,
+		IsManagedMirror:        m.isManagedAutoReviewMirror,
 		GuardMemoryWriter:      guardWriter,
 		InvariantMatcher:       invariantMatcher,
 		TraceStore:             m.TraceStore(),
@@ -442,6 +443,40 @@ func (m *MultiDaemon) resolveAutoReviewRepoDir(ctx context.Context, rawRepo stri
 	return "", fmt.Errorf("auto-review: mounted repo %q has empty repo_dir", norm)
 }
 
+func (m *MultiDaemon) isManagedAutoReviewMirror(rawRepo, repoDir string) bool {
+	if m == nil {
+		return false
+	}
+	norm := autoreview.NormalizeRepoPattern(rawRepo)
+	if norm == "" {
+		return false
+	}
+	regSnap := m.RegistryConfigSnapshot()
+	mirrorsBase := config.CanonicalPath(m.effectiveManagedMirrorsDir(regSnap))
+	if mirrorsBase == "" || !isStrictlyUnderDir(repoDir, mirrorsBase) {
+		return false
+	}
+	canonTarget := config.CanonicalPath(repoDir)
+	for _, mr := range m.Repos() {
+		if mr == nil || !mr.AutoManaged || mr.Store == nil {
+			continue
+		}
+		mrCfg := mr.Store.Config()
+		if config.CanonicalPath(mrCfg.RepoDir) != canonTarget {
+			continue
+		}
+		if autoreview.NormalizeRepoPattern(mrCfg.GitHubRepo) == norm || autoreview.NormalizeRepoPattern(mr.Name) == norm {
+			return true
+		}
+		for _, alias := range mr.SnapshotAliases() {
+			if autoreview.NormalizeRepoPattern(alias) == norm {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // PollAutoReviewOnce runs one discovery pass over mounted allowlisted repos and
 // (when org_discovery is enabled) GitHub org PR search + REST SHA hydration.
 func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
@@ -530,6 +565,7 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 					Repo:      slug,
 					PRNumber:  item.Number,
 					BaseSHA:   strings.TrimSpace(item.BaseSHA),
+					BaseRef:   strings.TrimSpace(item.BaseRefName),
 					HeadSHA:   strings.TrimSpace(item.HeadSHA),
 					PRTitle:   item.Title,
 					PRAuthor:  item.Author,
@@ -1137,6 +1173,9 @@ func (m *MultiDaemon) hydrateGitHubPR(ctx context.Context, normRepo string, prNu
 			if dt == jsonparser.Object {
 				if sha, err := jsonparser.GetString(val, "sha"); err == nil {
 					cand.BaseSHA = strings.TrimSpace(sha)
+				}
+				if ref, err := jsonparser.GetString(val, "ref"); err == nil {
+					cand.BaseRef = strings.TrimSpace(ref)
 				}
 			}
 		case "user":

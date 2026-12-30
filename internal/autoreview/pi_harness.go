@@ -21,6 +21,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
@@ -2517,6 +2518,9 @@ func IsRetryableInfraError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, search.ErrConclusiveMergeBase) || errors.Is(err, search.ErrShallowHistoryUncertain) {
+		return false
+	}
 	if errors.Is(err, ErrRetryableRunner) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, exec.ErrNotFound) {
 		return true
 	}
@@ -2587,6 +2591,7 @@ func isRetryableInfraErrorText(msg string) bool {
 		"socket hang up",
 		"transport closed",
 		"stream closed",
+		"shallow.lock",
 	} {
 		if needle == "failed closed" && (isBadRequestedGitRefError(low) || isReviewContextParamFailedClosed(low) || isDeterministicCommitPinnedLimitOrOutlineError(low)) {
 			continue

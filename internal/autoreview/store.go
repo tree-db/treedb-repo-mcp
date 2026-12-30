@@ -88,6 +88,7 @@ type ReviewRecord struct {
 	PRNumber        int             `json:"pr_number"`
 	HeadSHA         string          `json:"head_sha"`
 	BaseSHA         string          `json:"base_sha,omitempty"`
+	BaseRef         string          `json:"base_ref,omitempty"`
 	PRTitle         string          `json:"pr_title,omitempty"`
 	PRAuthor        string          `json:"pr_author,omitempty"`
 	PRURL           string          `json:"pr_url,omitempty"`
@@ -131,6 +132,7 @@ type ReviewRecord struct {
 // ClaimOptions supplies optional metadata and timeout settings for TryClaim.
 type ClaimOptions struct {
 	BaseSHA          string
+	BaseRef          string
 	PRTitle          string
 	PRAuthor         string
 	PRURL            string
@@ -731,7 +733,14 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 			prevRunningPayload = append([]byte(nil), raw...)
 			existing.Status = StatusRunning
 			existing.ClaimToken = newClaimToken(now)
-			existing.BaseSHA = strings.ToLower(strings.TrimSpace(opts.BaseSHA))
+			prevBaseSHA := strings.ToLower(strings.TrimSpace(prevCopy.BaseSHA))
+			newBaseSHA := strings.ToLower(strings.TrimSpace(opts.BaseSHA))
+			existing.BaseSHA = newBaseSHA
+			if br := strings.TrimSpace(opts.BaseRef); br != "" {
+				existing.BaseRef = br
+			} else if prevBaseSHA == "" || newBaseSHA == "" || prevBaseSHA != newBaseSHA {
+				existing.BaseRef = ""
+			}
 			if m := strings.ToLower(strings.TrimSpace(opts.Mode)); m != "" {
 				existing.Mode = m
 			}
@@ -820,6 +829,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 				PRNumber:     prNumber,
 				HeadSHA:      sha,
 				BaseSHA:      strings.ToLower(strings.TrimSpace(opts.BaseSHA)),
+				BaseRef:      strings.TrimSpace(opts.BaseRef),
 				PRTitle:      strings.TrimSpace(opts.PRTitle),
 				PRAuthor:     strings.TrimSpace(opts.PRAuthor),
 				PRURL:        strings.TrimSpace(opts.PRURL),
@@ -1880,6 +1890,8 @@ func decodeReviewRecordJSON(data []byte, out *ReviewRecord) error {
 			out.HeadSHA, err = jsoncodec.String(val, dt, &scratch)
 		case "base_sha":
 			out.BaseSHA, err = jsoncodec.String(val, dt, &scratch)
+		case "base_ref":
+			out.BaseRef, err = jsoncodec.String(val, dt, &scratch)
 		case "pr_title":
 			out.PRTitle, err = jsoncodec.String(val, dt, &scratch)
 		case "pr_author":

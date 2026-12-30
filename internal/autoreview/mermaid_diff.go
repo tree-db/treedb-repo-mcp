@@ -354,7 +354,27 @@ func computeGoPackageGraphDiff(
 	repoDir, baseSHA, headSHA string,
 	hunks map[string][]DiffHunk,
 ) *PackageGraphDiff {
-	changedFiles := collectChangedFilesForGraphDiff(ctx, repoDir, baseSHA, headSHA, hunks)
+	return computeGoPackageGraphDiffWithMode(ctx, repoDir, baseSHA, headSHA, hunks, true)
+}
+
+// computeGoPackageGraphDirectDiff computes net added/removed intra-repo Go
+// import edges directly between the already-verified commit pair (baseSHA,
+// headSHA) without recomputing merge-base (preserving --no-renames).
+func computeGoPackageGraphDirectDiff(
+	ctx context.Context,
+	repoDir, baseSHA, headSHA string,
+	hunks map[string][]DiffHunk,
+) *PackageGraphDiff {
+	return computeGoPackageGraphDiffWithMode(ctx, repoDir, baseSHA, headSHA, hunks, false)
+}
+
+func computeGoPackageGraphDiffWithMode(
+	ctx context.Context,
+	repoDir, baseSHA, headSHA string,
+	hunks map[string][]DiffHunk,
+	useMergeBase bool,
+) *PackageGraphDiff {
+	changedFiles := collectChangedFilesForGraphDiffWithMode(ctx, repoDir, baseSHA, headSHA, hunks, useMergeBase)
 	if len(changedFiles) == 0 {
 		return nil
 	}
@@ -438,14 +458,25 @@ func computeGoPackageGraphDiff(
 // headSHA with rename detection disabled so moves across directories include
 // both the source and destination packages.
 func collectChangedFilesForGraphDiff(ctx context.Context, repoDir, baseSHA, headSHA string, hunks map[string][]DiffHunk) []string {
+	return collectChangedFilesForGraphDiffWithMode(ctx, repoDir, baseSHA, headSHA, hunks, true)
+}
+
+func collectChangedFilesForGraphDiffWithMode(ctx context.Context, repoDir, baseSHA, headSHA string, hunks map[string][]DiffHunk, useMergeBase bool) []string {
 	seen := make(map[string]struct{}, len(hunks))
-	if out, err := runGitCommand(ctx, repoDir, "diff", "--name-only", "--no-renames", "-z", "--merge-base", baseSHA, headSHA, "--"); err == nil {
-		for _, tok := range bytes.Split(out, []byte{0}) {
-			if len(tok) == 0 {
-				continue
-			}
-			if clean, ok := validateCitedPath(string(tok)); ok {
-				seen[clean] = struct{}{}
+	if IsValidCommitSHA(baseSHA) && IsValidCommitSHA(headSHA) {
+		args := []string{"diff", "--name-only", "--no-renames", "-z"}
+		if useMergeBase {
+			args = append(args, "--merge-base")
+		}
+		args = append(args, baseSHA, headSHA, "--")
+		if out, err := runGitCommand(ctx, repoDir, args...); err == nil {
+			for _, tok := range bytes.Split(out, []byte{0}) {
+				if len(tok) == 0 {
+					continue
+				}
+				if clean, ok := validateCitedPath(string(tok)); ok {
+					seen[clean] = struct{}{}
+				}
 			}
 		}
 	}

@@ -160,6 +160,7 @@ func TestPregatherPiReviewDossier_ParallelPaginationCompactionAndHeaders(t *test
 		"<hunks-page-2>",
 		"<evidence-page-1>",
 		`review_context(view="outline"/"hunks"/"evidence")`,
+		"restart a view at 0 only if merge-base verification changes base_ref or its continuation is rejected for the same SHAs",
 		"&lt;/treedb-review-dossier>",
 		`"covered_in":"hunks"`,
 		`"file_index":0`,
@@ -322,6 +323,11 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
 	for _, want := range []string{
 		"# Custom override skill",
 		"Execution Efficiency (Parallel & Batched Tool Calls)",
+		`base_ref="<base_sha>"`,
+		`ref="<head_sha>"`,
+		"PR-Caused Attribution & Minimal-Boundary Guidance",
+		"untouched pre-existing subsystem debt",
+		"minimal fail-closed boundary",
 		"batch_query",
 		"<treedb-review-dossier ",
 		"<outline>",
@@ -623,5 +629,90 @@ func TestPregatherPiReviewDossierWithWait_MidSyncRecoveryTimeoutAndCancel(t *tes
 		2*time.Second, pollBase, piDossierTimeout, nil,
 	); err != nil || !strings.Contains(d, "<hunks-page-2>") {
 		t.Fatalf("expected hunks-page-2 invalidation to wait and recover, got dossier=%q err=%v", d, err)
+	}
+}
+
+func TestPiDossier_ScopeAttributionAndFollowUpBaseRefGuidance(t *testing.T) {
+	t.Parallel()
+
+	augmented := augmentPiPrompt("# Review Prompt", `<treedb-review-dossier repo="o/r" base_ref="aaaa" head_ref="bbbb"></treedb-review-dossier>`)
+	for _, want := range []string{
+		`base_ref="<merge_base_sha>"`,
+		`base_ref="<base_sha>"`,
+		`ref="<head_sha>"`,
+		"distinct from PR merge-base ancestry",
+		"base_verified: true",
+		"continuation token for that view is rejected",
+		"snapshot.merge_base_resolved",
+		"snapshot.indexed_commit",
+		"trusted PR target SHA",
+		"match the verified commit pair identically",
+		"## PR-Caused Attribution & Minimal-Boundary Guidance",
+		"inspect base_sha to verify whether the behavior or debt already existed unchanged before the PR",
+		"Do NOT report untouched pre-existing subsystem debt or target-branch-only commits as actionable PR findings.",
+		"prefer minimal fail-closed boundary suggestions at the changed seam over broad subsystem rewrites.",
+		"State dual invariants on loop/cursor/validation suggestions",
+		"PR merge-base ancestry could not be verified fail-closed from available MCP metadata",
+	} {
+		if !strings.Contains(augmented, want) {
+			t.Fatalf("augmentPiPrompt missing %q:\n%s", want, augmented)
+		}
+	}
+}
+
+func TestBuildReviewPrompt_EmitsTargetSHAAndBaseVerifiedMetadata(t *testing.T) {
+	t.Parallel()
+
+	targetSHA := strings.Repeat("a", 40)
+	baseSHA := strings.Repeat("b", 40)
+	headSHA := strings.Repeat("c", 40)
+
+	verified := BuildReviewPrompt("", ReviewRequest{
+		Repo:         "tree-db/demo",
+		PRNumber:     42,
+		TargetSHA:    strings.ToUpper(targetSHA),
+		BaseSHA:      baseSHA,
+		BaseVerified: true,
+		HeadSHA:      headSHA,
+		Diff:         "diff --git a/x.go b/x.go\n",
+	})
+	for _, want := range []string{
+		"- target_sha: " + targetSHA + "\n",
+		"- base_sha: " + baseSHA + "\n",
+		"- base_verified: true\n",
+		"- head_sha: " + headSHA + "\n",
+	} {
+		if !strings.Contains(verified, want) {
+			t.Fatalf("verified prompt missing %q:\n%s", want, verified)
+		}
+	}
+
+	unverified := BuildReviewPrompt("", ReviewRequest{
+		Repo:     "tree-db/demo",
+		PRNumber: 42,
+		BaseSHA:  baseSHA,
+		HeadSHA:  headSHA,
+		Diff:     "diff --git a/x.go b/x.go\n",
+	})
+	if strings.Contains(unverified, "- base_verified:") {
+		t.Fatalf("unverified prompt must omit base_verified:\n%s", unverified)
+	}
+	if strings.Contains(unverified, "- target_sha:") {
+		t.Fatalf("prompt without TargetSHA must omit target_sha:\n%s", unverified)
+	}
+}
+
+func TestGitEnvNonInteractive_ScrubsShallowGraftAndReplaceOverrides(t *testing.T) {
+	t.Setenv("GIT_SHALLOW_FILE", "/tmp/poison.shallow")
+	t.Setenv("GIT_GRAFT_FILE", "/tmp/poison.grafts")
+	t.Setenv("GIT_REPLACE_REF_BASE", "refs/poison/")
+
+	env := gitEnvNonInteractive()
+	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		switch strings.ToUpper(key) {
+		case "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE":
+			t.Fatalf("gitEnvNonInteractive failed to scrub %q", kv)
+		}
 	}
 }

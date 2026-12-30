@@ -620,3 +620,107 @@ func TestMultiDaemon_TriggerAutoReview_ForceRetry(t *testing.T) {
 		t.Fatalf("expected duplicate retaining shadow mode, got res=%q retained=%q", res, retained)
 	}
 }
+
+func TestMultiDaemon_IsManagedAutoReviewMirror(t *testing.T) {
+	tmp := t.TempDir()
+	registryPath := filepath.Join(tmp, "etc", "repos.toml")
+	defaultMirrors := filepath.Join(tmp, "etc", "mirrors")
+	explicitMirrors := filepath.Join(tmp, "custom-mirrors")
+	outsideDir := filepath.Join(tmp, "user-checkout")
+
+	managedDefaultRepo := filepath.Join(defaultMirrors, "tree-db__demo")
+	unmanagedInsideMirrors := filepath.Join(defaultMirrors, "tree-db__manual")
+	managedExplicitRepo := filepath.Join(explicitMirrors, "tree-db__explicit")
+	symlinkEscape := filepath.Join(defaultMirrors, "tree-db__escape")
+
+	for _, dir := range []string{managedDefaultRepo, unmanagedInsideMirrors, managedExplicitRepo, outsideDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	if err := os.Symlink(outsideDir, symlinkEscape); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	makeCfg := func(repoDir, ghRepo string) config.Config {
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatalf("DefaultConfig(%s): %v", repoDir, err)
+		}
+		cfg.DataDir = filepath.Join(tmp, "data", filepath.Base(repoDir))
+		cfg.DisableGitHub = true
+		cfg.DisableWatch = true
+		cfg.GitHubRepo = ghRepo
+		return cfg
+	}
+
+	// 1. Default managed_mirrors_dir fallback (<registryDir>/mirrors).
+	mdDefault, err := NewMultiWithRegistry(registryPath, config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl-default"),
+		DisableTracesDB: true,
+	}, []config.NamedRepoConfig{
+		{
+			Name:        "tree-db/demo",
+			Aliases:     []string{"snissn/demo"},
+			AutoManaged: true,
+			Config:      makeCfg(managedDefaultRepo, "tree-db/demo"),
+		},
+		{
+			Name:        "tree-db/manual",
+			AutoManaged: false,
+			Config:      makeCfg(unmanagedInsideMirrors, "tree-db/manual"),
+		},
+		{
+			Name:        "tree-db/escape",
+			AutoManaged: true,
+			Config:      makeCfg(symlinkEscape, "tree-db/escape"),
+		},
+	}, "", "127.0.0.1:0", Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry(default): %v", err)
+	}
+	defer func() { _ = mdDefault.Close() }()
+
+	if !mdDefault.isManagedAutoReviewMirror("tree-db/demo", managedDefaultRepo) {
+		t.Fatalf("expected managed mirror under default mirrors dir to return true")
+	}
+	if !mdDefault.isManagedAutoReviewMirror("snissn/demo", managedDefaultRepo) {
+		t.Fatalf("expected alias match on managed mirror to return true")
+	}
+	if mdDefault.isManagedAutoReviewMirror("", managedDefaultRepo) {
+		t.Fatalf("expected empty rawRepo to fail closed (false)")
+	}
+	if mdDefault.isManagedAutoReviewMirror("tree-db/other", managedDefaultRepo) {
+		t.Fatalf("expected mismatched repo slug to return false")
+	}
+	if mdDefault.isManagedAutoReviewMirror("tree-db/manual", unmanagedInsideMirrors) {
+		t.Fatalf("expected AutoManaged=false checkout inside mirrors dir to return false")
+	}
+	if mdDefault.isManagedAutoReviewMirror("tree-db/escape", symlinkEscape) {
+		t.Fatalf("expected symlink escaping outside mirrors dir to return false")
+	}
+
+	// 2. Explicit managed_mirrors_dir configuration.
+	mdExplicit, err := NewMultiWithRegistry(registryPath, config.RegistryConfig{
+		ControlDBDir:      filepath.Join(tmp, "ctrl-explicit"),
+		ManagedMirrorsDir: explicitMirrors,
+		DisableTracesDB:   true,
+	}, []config.NamedRepoConfig{
+		{
+			Name:        "tree-db/explicit",
+			AutoManaged: true,
+			Config:      makeCfg(managedExplicitRepo, "tree-db/explicit"),
+		},
+	}, "", "127.0.0.1:0", Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry(explicit): %v", err)
+	}
+	defer func() { _ = mdExplicit.Close() }()
+
+	if !mdExplicit.isManagedAutoReviewMirror("tree-db/explicit", managedExplicitRepo) {
+		t.Fatalf("expected managed mirror under explicit managed_mirrors_dir to return true")
+	}
+	if mdExplicit.isManagedAutoReviewMirror("tree-db/explicit", managedDefaultRepo) {
+		t.Fatalf("expected path outside explicit managed_mirrors_dir to return false")
+	}
+}
