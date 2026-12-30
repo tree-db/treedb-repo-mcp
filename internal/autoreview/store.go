@@ -733,9 +733,13 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 			prevRunningPayload = append([]byte(nil), raw...)
 			existing.Status = StatusRunning
 			existing.ClaimToken = newClaimToken(now)
-			existing.BaseSHA = strings.ToLower(strings.TrimSpace(opts.BaseSHA))
+			prevBaseSHA := strings.ToLower(strings.TrimSpace(prevCopy.BaseSHA))
+			newBaseSHA := strings.ToLower(strings.TrimSpace(opts.BaseSHA))
+			existing.BaseSHA = newBaseSHA
 			if br := strings.TrimSpace(opts.BaseRef); br != "" {
 				existing.BaseRef = br
+			} else if prevBaseSHA == "" || newBaseSHA == "" || prevBaseSHA != newBaseSHA {
+				existing.BaseRef = ""
 			}
 			if m := strings.ToLower(strings.TrimSpace(opts.Mode)); m != "" {
 				existing.Mode = m

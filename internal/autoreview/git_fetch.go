@@ -105,30 +105,106 @@ func ensureBaseCommitAvailable(ctx context.Context, repoDir, baseNorm string) er
 	return ensureBaseCommitAvailableWithRef(ctx, repoDir, baseNorm, "")
 }
 
+func escapeGitConfigString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\b':
+			b.WriteString(`\b`)
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func shouldCopySeedConfigKey(lowerKey string) bool {
+	if lowerKey == "core.bare" || lowerKey == "core.worktree" ||
+		strings.HasPrefix(lowerKey, "include.") || strings.HasPrefix(lowerKey, "includeif.") {
+		return false
+	}
+	switch lowerKey {
+	case "core.sshcommand", "core.askpass", "core.gitproxy", "core.compression":
+		return true
+	}
+	for _, prefix := range []string{
+		"remote.origin.",
+		"url.",
+		"http.",
+		"https.",
+		"credential.",
+		"ssh.",
+		"protocol.",
+	} {
+		if strings.HasPrefix(lowerKey, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// copyGitConfigForBareSeed resolves the mirror's effective transport/auth Git
+// configuration (including relative include.path and gitdir-conditional
+// includeIf entries evaluated in srcRepoDir's context) and writes a 0600 bare
+// config into seedDir without placing any credentials on command-line argv.
 func copyGitConfigForBareSeed(ctx context.Context, srcRepoDir, seedDir string) error {
-	cfgOut, err := runGitCommand(ctx, srcRepoDir, "rev-parse", "--git-path", "config")
+	out, err := runGitCommand(ctx, srcRepoDir, "config", "--list", "--includes", "--null")
 	if err != nil {
 		return err
 	}
-	cfgPath := strings.TrimSpace(string(cfgOut))
-	if cfgPath == "" {
-		return errors.New("autoreview: empty git config path")
+	var buf strings.Builder
+	buf.WriteString("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n")
+	for _, entry := range bytes.Split(out, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		var key, val string
+		hasVal := false
+		if nl := bytes.IndexByte(entry, '\n'); nl >= 0 {
+			key = string(entry[:nl])
+			val = string(entry[nl+1:])
+			hasVal = true
+		} else {
+			key = string(entry)
+		}
+		lowerKey := strings.ToLower(key)
+		if !shouldCopySeedConfigKey(lowerKey) {
+			continue
+		}
+		firstDot := strings.IndexByte(key, '.')
+		lastDot := strings.LastIndexByte(key, '.')
+		if firstDot <= 0 || lastDot >= len(key)-1 {
+			continue
+		}
+		section := key[:firstDot]
+		varName := key[lastDot+1:]
+		if firstDot == lastDot {
+			fmt.Fprintf(&buf, "[%s]\n", section)
+		} else {
+			sub := key[firstDot+1 : lastDot]
+			if strings.ContainsAny(sub, "\r\n") {
+				continue
+			}
+			fmt.Fprintf(&buf, "[%s %s]\n", section, escapeGitConfigString(sub))
+		}
+		if hasVal {
+			fmt.Fprintf(&buf, "\t%s = %s\n", varName, escapeGitConfigString(val))
+		} else {
+			fmt.Fprintf(&buf, "\t%s\n", varName)
+		}
 	}
-	if !filepath.IsAbs(cfgPath) {
-		cfgPath = filepath.Join(srcRepoDir, cfgPath)
-	}
-	data, err := os.ReadFile(cfgPath)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(seedDir, "config"), data, 0o600); err != nil {
-		return err
-	}
-	if _, err := runGitCommand(ctx, seedDir, "config", "--local", "core.bare", "true"); err != nil {
-		return err
-	}
-	_, _ = runGitCommand(ctx, seedDir, "config", "--local", "--unset-all", "core.worktree")
-	return nil
+	return os.WriteFile(filepath.Join(seedDir, "config"), []byte(buf.String()), 0o600)
 }
 
 func seedBoundedTargetBranchIntoShallowRepo(ctx context.Context, repoDir, targetRef string, depth int) error {
@@ -544,6 +620,12 @@ func normalizeGitBranchRef(raw string) (string, bool) {
 	return "refs/heads/" + s, true
 }
 
+func isMissingRemoteRefError(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "couldn't find remote ref") ||
+		strings.Contains(lower, "no such ref was fetched")
+}
+
 // deepenManagedMirrorForMergeBase progressively deepens a daemon-managed shallow
 // mirror within a bounded commit budget when ResolveUniqueMergeBase reports
 // search.ErrShallowHistoryUncertain, then re-runs strict unique merge-base
@@ -604,11 +686,28 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 				if cErr := ctx.Err(); cErr != nil {
 					return "", cErr
 				}
-				if IsRetryableInfraError(dErr) {
+				errMsg := dErr.Error()
+				if hasTargetBranchRef && isMissingRemoteRefError(errMsg) {
+					// One of the combined refs is missing on origin; deepen only the
+					// surviving ref once within this step's depth budget before
+					// applying generic retry classification (which treats a missing
+					// refs/pull/<N>/head as retryable).
+					survivingRef := targetBranchRef
+					if strings.Contains(errMsg, targetBranchRef) && !strings.Contains(errMsg, prRef) {
+						survivingRef = prRef
+					}
+					if _, sErr := runGitFetchFn(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", survivingRef); sErr != nil {
+						if cErr := ctx.Err(); cErr != nil {
+							return "", cErr
+						}
+						if IsRetryableInfraError(sErr) {
+							retryableFetchErr = sErr
+						}
+					}
+				} else if IsRetryableInfraError(dErr) {
 					retryableFetchErr = dErr
 				} else if hasTargetBranchRef {
-					// If one of the combined refs failed (e.g., deleted PR ref),
-					// still try the target branch ref once on its own.
+					// Non-retryable combined failure: try target branch once on its own.
 					if _, tErr := runGitFetchFn(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", targetBranchRef); tErr != nil {
 						if cErr := ctx.Err(); cErr != nil {
 							return "", cErr

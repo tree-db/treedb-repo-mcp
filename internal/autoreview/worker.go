@@ -1927,9 +1927,11 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	claimToken := outcome.Record.ClaimToken
 	traceID := newRandomTraceID()
 	start := time.Now()
+	effectiveBaseRef := strings.TrimSpace(outcome.Record.BaseRef)
 	retryCand := cand
 	retryCand.Repo = normRepo
 	retryCand.BaseSHA = baseNorm
+	retryCand.BaseRef = effectiveBaseRef
 	retryCand.HeadSHA = headNorm
 	retryCand.ForceRetryFailed = false
 	retryCand.preClaimRetries = 0
@@ -2059,7 +2061,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	isManaged := m.isManagedMirror != nil && m.isManagedMirror(normRepo, repoDir)
 	fetchBaseRef := ""
 	if isManaged {
-		fetchBaseRef = cand.BaseRef
+		fetchBaseRef = effectiveBaseRef
 	}
 	if err := fetchPRHeadWithRetryAndBaseRef(ctx, repoDir, cand.PRNumber, fetchBaseRef, baseNorm, headNorm, fetchPRHeadRetryDelays, true); err != nil {
 		if cErr := ctx.Err(); cErr != nil {
@@ -2130,7 +2132,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	// re-verify before failing closed; never deepen user-managed checkouts.
 	reviewBase, err := search.ResolveUniqueMergeBase(ctx, repoDir, baseNorm, headNorm)
 	if err != nil && errors.Is(err, search.ErrShallowHistoryUncertain) && m.isManagedMirror != nil && m.isManagedMirror(normRepo, repoDir) {
-		reviewBase, err = deepenManagedMirrorForMergeBase(ctx, repoDir, cand.PRNumber, cand.BaseRef, baseNorm, headNorm)
+		reviewBase, err = deepenManagedMirrorForMergeBase(ctx, repoDir, cand.PRNumber, effectiveBaseRef, baseNorm, headNorm)
 	}
 	if err != nil {
 		return handleStepErr(err, ReviewOutput{}, nil, "")
@@ -2564,6 +2566,9 @@ func (m *Manager) ensureRetryTimerForRecord(cand PRCandidate, normRepo, baseNorm
 	retryCand := cand
 	retryCand.Repo = normRepo
 	retryCand.BaseSHA = baseNorm
+	if strings.TrimSpace(retryCand.BaseRef) == "" && strings.EqualFold(strings.TrimSpace(rec.BaseSHA), baseNorm) {
+		retryCand.BaseRef = strings.TrimSpace(rec.BaseRef)
+	}
 	retryCand.HeadSHA = headNorm
 	retryCand.ForceRetryFailed = false
 	fireAt := time.Unix(rec.RetryAfter, 0).Add(10 * time.Millisecond)

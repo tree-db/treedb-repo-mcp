@@ -1092,15 +1092,50 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 	if err != nil || !out2.Claimed || out2.Record.BaseRef != "release/1.0" {
 		t.Fatalf("retry TryClaim dropped BaseRef=%q claimed=%v err=%v", out2.Record.BaseRef, out2.Claimed, err)
 	}
+	// When BaseSHA changes on a subsequent retry without BaseRef, TryClaim must NOT
+	// inherit the stale branch from the previous pinned BaseSHA.
+	if _, err := st.MarkResult(out2.Record.ID, ResultUpdate{
+		ExpectedClaimToken: out2.Record.ClaimToken,
+		Status:             StatusFailed,
+		Error:              "transient-2",
+		RetryCount:         2,
+		RetryAfter:         time.Now().UTC().Add(-time.Second).Unix(),
+	}); err != nil {
+		t.Fatalf("MarkResult 2: %v", err)
+	}
+	out3, err := st.TryClaim("tree-db/demo", 606, prHead, ClaimOptions{
+		BaseSHA:          m0,
+		AllowRetryFailed: true,
+		Mode:             config.AutoReviewModeShadow,
+	})
+	if err != nil || !out3.Claimed || out3.Record.BaseRef != "" {
+		t.Fatalf("retry TryClaim with changed BaseSHA inherited stale BaseRef=%q (claimed=%v err=%v)", out3.Record.BaseRef, out3.Claimed, err)
+	}
 
-	// Verify seedBoundedTargetBranchIntoShallowRepo copies mirror-local git config
-	// (so url.<insteadOf> / auth headers work) and passes named remote "origin"
-	// rather than a credential-bearing URL in args or errors.
+	// Verify seedBoundedTargetBranchIntoShallowRepo resolves mirror-local relative
+	// include.path AND gitdir-conditional includeIf config in the mirror's context
+	// without placing credential-bearing URLs on command-line argv.
 	authDir := filepath.Join(tmp, "managed-auth-config")
 	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", longOriginURL, authDir)
 	const fakeCredURL = "https://ghs_secret_token_do_not_leak@example.invalid/tree-db/demo.git"
-	runGitTest(t, authDir, "config", "--local", "remote.origin.url", fakeCredURL)
-	runGitTest(t, authDir, "config", "--local", "url."+longOriginURL+".insteadOf", fakeCredURL)
+	// Relative include.path supplies remote.origin.url, while gitdir-conditional
+	// includeIf rewrites it to longOriginURL; both MUST resolve in authDir's
+	// context for the isolated bare seed fetch to succeed.
+	runGitTest(t, authDir, "config", "--local", "--unset-all", "remote.origin.url")
+	if err := os.WriteFile(filepath.Join(authDir, ".git", "rel_auth.inc"), []byte(
+		fmt.Sprintf("[remote \"origin\"]\n\turl = %s\n", fakeCredURL),
+	), 0o600); err != nil {
+		t.Fatalf("write rel_auth.inc: %v", err)
+	}
+	condIncPath := filepath.Join(tmp, "cond_auth.inc")
+	if err := os.WriteFile(condIncPath, []byte(
+		fmt.Sprintf("[url %q]\n\tinsteadOf = %s\n", longOriginURL, fakeCredURL),
+	), 0o600); err != nil {
+		t.Fatalf("write cond_auth.inc: %v", err)
+	}
+	runGitTest(t, authDir, "config", "--local", "include.path", "rel_auth.inc")
+	gitdirPattern := filepath.ToSlash(filepath.Join(authDir, ".git")) + "/"
+	runGitTest(t, authDir, "config", "--local", "includeIf.gitdir:"+gitdirPattern+".path", condIncPath)
 	var sawOriginArg atomic.Bool
 	var sawSecretInArg atomic.Bool
 	runGitFetchFn = func(fctx context.Context, dir string, args ...string) ([]byte, error) {
@@ -1115,7 +1150,7 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 		return origFetchFn(fctx, dir, args...)
 	}
 	if err := seedBoundedTargetBranchIntoShallowRepo(ctx, authDir, "refs/heads/release/long", 50); err != nil {
-		t.Fatalf("seedBoundedTargetBranchIntoShallowRepo with mirror-local insteadOf failed: %v", err)
+		t.Fatalf("seedBoundedTargetBranchIntoShallowRepo with relative+gitdir includes failed: %v", err)
 	}
 	if !sawOriginArg.Load() || sawSecretInArg.Load() {
 		t.Fatalf("seed fetch must use named remote origin without leaking URL credentials (sawOrigin=%v sawSecret=%v)", sawOriginArg.Load(), sawSecretInArg.Load())
@@ -1151,6 +1186,47 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 	}
 	if combinedDeepenCalls.Load() != 1 || separateDeepenCalls.Load() != 0 {
 		t.Fatalf("expected 1 combined deepen fetch and 0 separate fetches, got combined=%d separate=%d", combinedDeepenCalls.Load(), separateDeepenCalls.Load())
+	}
+
+	// Verify missing-ref fallback in combined deepen:
+	// (a) missing refs/pull/606/head still deepens surviving refs/heads/release/1.0
+	//     (not short-circuited by IsRetryableInfraError);
+	// (b) missing refs/heads/release/1.0 still deepens surviving refs/pull/606/head.
+	for _, tc := range []struct {
+		name           string
+		missingRef     string
+		wantSurviving  string
+	}{
+		{"missing_pr_ref", "refs/pull/606/head", "refs/heads/release/1.0"},
+		{"missing_target_ref", "refs/heads/release/1.0", "refs/pull/606/head"},
+	} {
+		survDir := filepath.Join(tmp, "managed-surviving-"+tc.name)
+		runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", originURL, survDir)
+		runGitTest(t, survDir, "fetch", "--no-tags", "--depth=1", "origin", "refs/pull/606/head:refs/treedb-pr/606")
+		runGitTest(t, survDir, "fetch", "--no-tags", "--depth=1", "origin", "refs/heads/release/1.0")
+		var survivingCalls atomic.Int32
+		runGitFetchFn = func(fctx context.Context, dir string, args ...string) ([]byte, error) {
+			if len(args) >= 6 && args[0] == "fetch" && args[4] == targetTip && args[5] == prHead {
+				return nil, errors.New("git fetch: exit status 128: error: Server does not allow request for unadvertised object")
+			}
+			if len(args) == 6 && args[0] == "fetch" && strings.HasPrefix(args[2], "--deepen=") && args[4] == "refs/heads/release/1.0" && args[5] == "refs/pull/606/head" {
+				return nil, fmt.Errorf("git fetch --no-tags %s origin refs/heads/release/1.0 refs/pull/606/head: exit status 128: fatal: couldn't find remote ref %s", args[2], tc.missingRef)
+			}
+			if len(args) == 5 && args[0] == "fetch" && strings.HasPrefix(args[2], "--deepen=") && args[4] == tc.wantSurviving {
+				survivingCalls.Add(1)
+			}
+			return origFetchFn(fctx, dir, args...)
+		}
+		mbSurv, err := deepenManagedMirrorForMergeBase(ctx, survDir, 606, "release/1.0", targetTip, prHead)
+		if err != nil {
+			t.Fatalf("%s: deepenManagedMirrorForMergeBase failed: %v", tc.name, err)
+		}
+		if mbSurv != m0 {
+			t.Fatalf("%s: merge-base = %s, want %s", tc.name, mbSurv, m0)
+		}
+		if survivingCalls.Load() < 1 {
+			t.Fatalf("%s: expected surviving ref %s to be deepened, got calls=%d", tc.name, tc.wantSurviving, survivingCalls.Load())
+		}
 	}
 	runGitFetchFn = origFetchFn
 }
