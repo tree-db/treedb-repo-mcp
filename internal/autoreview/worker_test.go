@@ -9492,8 +9492,8 @@ func TestManager_QueuePreservesExistingMetadataAndCleansStaleRows(t *testing.T) 
 	cUnstarted := fx.Cands[2]
 	cUnstarted.Repo = "tree-db/demo"
 	idUnstarted := ReviewRecordID(cUnstarted.Repo, cUnstarted.PRNumber, cUnstarted.HeadSHA)
-	if rearmed, pErr := mgr.rearmPreClaimRetry(cUnstarted, cUnstarted.Repo, cUnstarted.BaseSHA, cUnstarted.HeadSHA, idUnstarted, config.AutoReviewModeComment, ReviewRecord{}, false, false, &GitHubAPIError{StatusCode: http.StatusBadGateway, Message: "502"}, 0); rearmed || pErr != nil {
-		t.Fatalf("unstarted rearmPreClaimRetry = (%v, %v), want (false, nil)", rearmed, pErr)
+	if rearmed, retainedRow, pErr := mgr.rearmPreClaimRetry(cUnstarted, cUnstarted.Repo, cUnstarted.BaseSHA, cUnstarted.HeadSHA, idUnstarted, config.AutoReviewModeComment, ReviewRecord{}, false, false, &GitHubAPIError{StatusCode: http.StatusBadGateway, Message: "502"}, 0); rearmed || retainedRow || pErr != nil {
+		t.Fatalf("unstarted rearmPreClaimRetry = (%v, %v, %v), want (false, false, nil)", rearmed, retainedRow, pErr)
 	}
 	if _, found, err := st.GetQueueItem(idUnstarted); err != nil || found {
 		t.Fatalf("unstarted rearmPreClaimRetry persisted orphaned QueueItem: found=%v err=%v", found, err)
@@ -12942,14 +12942,14 @@ func TestManager_CancelQueuedFreshOrphanedLeaseAndAtomicStaleRecheck(t *testing.
 	if err := touchRunningClaim(st, clHB.Record); err != nil {
 		t.Fatalf("touchRunningClaim: %v", err)
 	}
-	if _, matched, cErr := cancelStaleRunningRecord(st, idHB, clHB.Record.ClaimToken, staleAfter, clock.Now()); cErr != nil || matched {
-		t.Fatalf("cancelStaleRunningRecord canceled heartbeat-renewed lease: matched=%v err=%v", matched, cErr)
+	if _, matched, cErr := cancelStaleRunningViaStore(st, clHB.Record, leaseTimeout, clock.Now()); cErr != nil || matched {
+		t.Fatalf("cancelStaleRunningViaStore canceled heartbeat-renewed lease: matched=%v err=%v", matched, cErr)
 	}
 	if rec, ok, gErr := st.Get(idHB); gErr != nil || !ok || rec.Status != StatusRunning {
 		t.Fatalf("heartbeat-renewed record should stay StatusRunning: ok=%v rec=%+v err=%v", ok, rec, gErr)
 	}
 
-	// Worker completes under the same ClaimToken -> cancelStaleRunningRecord must NOT overwrite StatusCompleted.
+	// Worker completes under the same ClaimToken -> cancelStaleRunningViaStore must NOT overwrite StatusCompleted.
 	cDone := fx.Cands[2]
 	cDone.Repo = "tree-db/demo"
 	idDone := ReviewRecordID(cDone.Repo, cDone.PRNumber, cDone.HeadSHA)
@@ -12968,8 +12968,8 @@ func TestManager_CancelQueuedFreshOrphanedLeaseAndAtomicStaleRecheck(t *testing.
 	}); err != nil {
 		t.Fatalf("MarkResult(cDone): %v", err)
 	}
-	if _, matched, cErr := cancelStaleRunningRecord(st, idDone, clDone.Record.ClaimToken, staleAfter, clock.Now()); cErr != nil || matched {
-		t.Fatalf("cancelStaleRunningRecord overwrote completed record: matched=%v err=%v", matched, cErr)
+	if _, matched, cErr := cancelStaleRunningViaStore(st, clDone.Record, leaseTimeout, clock.Now()); cErr != nil || matched {
+		t.Fatalf("cancelStaleRunningViaStore overwrote completed record: matched=%v err=%v", matched, cErr)
 	}
 	if rec, ok, gErr := st.Get(idDone); gErr != nil || !ok || rec.Status != StatusCompleted || rec.Summary != "completed cleanly" {
 		t.Fatalf("completed record corrupted: ok=%v rec=%+v err=%v", ok, rec, gErr)
@@ -12978,8 +12978,8 @@ func TestManager_CancelQueuedFreshOrphanedLeaseAndAtomicStaleRecheck(t *testing.
 	// Advance past staleAfter again (without heartbeat) -> idHB is now genuinely stale and cancels cleanly,
 	// rotating ClaimToken so a zombie worker holding the old ClaimToken cannot clobber the cancellation!
 	clock.Advance(staleAfter + time.Minute)
-	if _, matched, cErr := cancelStaleRunningRecord(st, idHB, clHB.Record.ClaimToken, staleAfter, clock.Now()); cErr != nil || !matched {
-		t.Fatalf("cancelStaleRunningRecord failed on genuinely stale lease: matched=%v err=%v", matched, cErr)
+	if _, matched, cErr := cancelStaleRunningViaStore(st, clHB.Record, leaseTimeout, clock.Now()); cErr != nil || !matched {
+		t.Fatalf("cancelStaleRunningViaStore failed on genuinely stale lease: matched=%v err=%v", matched, cErr)
 	}
 	if rec, ok, gErr := st.Get(idHB); gErr != nil || !ok || rec.Status != StatusSkipped || rec.Error != OperatorCanceledError || rec.ClaimToken == clHB.Record.ClaimToken {
 		t.Fatalf("genuinely stale lease was not marked canceled with rotated token: ok=%v rec=%+v err=%v", ok, rec, gErr)
@@ -13265,11 +13265,15 @@ func TestManager_QueueStaleReclaimRetryPausedResumeGuardRefillBackoffAndPreClaim
 		}); err != nil {
 			t.Fatalf("MarkResult(cancel cPaused): %v", err)
 		}
-		resumeOutcome, rErr := tryClaimPausedResume(st, idPaused, pausedRec, ClaimOptions{
-			BaseSHA: cPaused.BaseSHA, Mode: config.AutoReviewModeShadow,
+		resumeOutcome, rErr := st.TryClaim(cPaused.Repo, cPaused.PRNumber, cPaused.HeadSHA, ClaimOptions{
+			BaseSHA:                 cPaused.BaseSHA,
+			Mode:                    config.AutoReviewModeShadow,
+			AllowResumePausedFailed: true,
+			ExpectedClaimToken:      pausedRec.ClaimToken,
+			ExpectedUpdatedAtISO:    pausedRec.UpdatedAtISO,
 		})
 		if rErr != nil || resumeOutcome.Claimed || resumeOutcome.Record.Status != StatusSkipped {
-			t.Fatalf("tryClaimPausedResume reclaimed operator-canceled record: outcome=%+v err=%v", resumeOutcome, rErr)
+			t.Fatalf("TryClaim(AllowResumePausedFailed) reclaimed operator-canceled record: outcome=%+v err=%v", resumeOutcome, rErr)
 		}
 	})
 
@@ -13408,7 +13412,7 @@ func TestManager_QueueStaleReclaimRetryPausedResumeGuardRefillBackoffAndPreClaim
 
 		// Inject flush failure during rearmPreClaimRetry so BOTH persistence AND timer admission fail.
 		failSync.Store(true)
-		_, pErr := mgr.rearmPreClaimRetry(cPre, cPre.Repo, cPre.BaseSHA, cPre.HeadSHA, idPre, config.AutoReviewModeShadow, ReviewRecord{}, false, false, errors.New("502 bad gateway"), 44)
+		_, _, pErr := mgr.rearmPreClaimRetry(cPre, cPre.Repo, cPre.BaseSHA, cPre.HeadSHA, idPre, config.AutoReviewModeShadow, ReviewRecord{}, false, false, errors.New("502 bad gateway"), 44)
 		if pErr == nil {
 			t.Fatal("expected persist error from rearmPreClaimRetry")
 		}
@@ -14267,6 +14271,182 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			}
 			if time.Now().After(dlPin) {
 				t.Fatalf("execution retry did not persist operator pin/priority override: rec=(%v %+v) q=(%v %+v)", okPin, recPin, qOkPin, qPin)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		// (e) Bounded compact overflowFailedCache cap enforcement (<= maxOverflowFailedCacheEntries).
+		mgrPin.mu.Lock()
+		for i := 0; i < maxOverflowFailedCacheEntries+40; i++ {
+			mgrPin.putOverflowFailedSummaryLocked(overflowFailedSummary{
+				id:         fmt.Sprintf("tree-db/demo#%d@%040x", 2000+i, i+1),
+				repo:       "tree-db/demo",
+				prNumber:   2000 + i,
+				headSHA:    fmt.Sprintf("%040x", i+1),
+				baseSHA:    cPin.BaseSHA,
+				retryAfter: clock.Now().Unix() + int64(i+1),
+			})
+		}
+		cacheLen := len(mgrPin.overflowFailedCache)
+		mgrPin.mu.Unlock()
+		if cacheLen != maxOverflowFailedCacheEntries {
+			t.Fatalf("overflowFailedCache size = %d, want capped at %d", cacheLen, maxOverflowFailedCacheEntries)
+		}
+	})
+
+	// 8. Review 6559138121: Due retry retains durable pin & priority override across BOTH
+	// transient pre-claim rearm (HasPostedReview 502) AND GitHub quota backoff deferral.
+	t.Run("DueRetryRetainsPinAndPriorityAcrossPreClaimRearmAndQuotaDeferral", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		// (a) Due retry hitting transient HasPostedReview 502 retains pinned/priority-overridden queue row.
+		cPre := fx.Cands[0]
+		cPre.Repo = "tree-db/demo"
+		idPre := ReviewRecordID(cPre.Repo, cPre.PRNumber, cPre.HeadSHA)
+		clPre, err := st.TryClaim(cPre.Repo, cPre.PRNumber, cPre.HeadSHA, ClaimOptions{
+			BaseSHA: cPre.BaseSHA, Mode: config.AutoReviewModeComment, Timeout: time.Minute,
+		})
+		if err != nil || !clPre.Claimed {
+			t.Fatalf("TryClaim(cPre): claimed=%v err=%v", clPre.Claimed, err)
+		}
+		if _, err := st.MarkResult(idPre, ResultUpdate{
+			ExpectedClaimToken: clPre.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeComment,
+			Error:              "prior infra failure",
+			RetryCount:         1,
+			RetryAfter:         clock.Now().Unix() - 5,
+		}); err != nil {
+			t.Fatalf("MarkResult(cPre): %v", err)
+		}
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: idPre, Repo: cPre.Repo, PRNumber: cPre.PRNumber, BaseSHA: cPre.BaseSHA, HeadSHA: cPre.HeadSHA,
+			Priority: ReviewPriorityHigh, PriorityOverride: true, PinnedTop: true, PinSeq: 12,
+			EnqueueSeq: 10, EnqueuedAt: clock.Now().Unix() - 30, IsPersistedRetry: true, DeferredUntil: clock.Now().Unix() - 5,
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(cPre): %v", err)
+		}
+
+		ghOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"ready","base":{"ref":"main","sha":%q}}`, cPre.BaseSHA))
+		}))
+		defer ghOK.Close()
+
+		var postChecks atomic.Int32
+		mgrPre, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			GitHubAPIBase:   ghOK.URL,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster: preflightErrPoster{
+				hasPostedFn: func(context.Context, string, int, string) (bool, error) {
+					postChecks.Add(1)
+					return false, &GitHubAPIError{StatusCode: http.StatusBadGateway, Message: "502 bad gateway"}
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(pre): %v", err)
+		}
+		mgrPre.retryBackoffFn = func(int, error) time.Duration { return time.Hour }
+		ctxPre, cancelPre := context.WithCancel(context.Background())
+		mgrPre.Start(ctxPre)
+
+		dlPre := time.Now().Add(5 * time.Second)
+		for {
+			rec, ok, _ := st.Get(idPre)
+			q, qOk, _ := st.GetQueueItem(idPre)
+			if postChecks.Load() >= 1 && ok && rec.RetryCount == 2 && rec.RetryAfter > clock.Now().Unix() &&
+				qOk && q.IsPersistedRetry && q.PinnedTop && q.PriorityOverride && q.Priority == ReviewPriorityHigh && q.DeferredUntil == rec.RetryAfter {
+				break
+			}
+			if time.Now().After(dlPre) {
+				t.Fatalf("due retry pre-claim rearm lost durable pin/priority: checks=%d rec=(%v %+v) q=(%v %+v)", postChecks.Load(), ok, rec, qOk, q)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		cancelPre()
+		mgrPre.Close()
+
+		// (b) Due retry deferred by active GitHubQuotaGovernor persists pin & priority override with updated DeferredUntil.
+		gov := NewGitHubQuotaGovernor()
+		gov.Observe(http.StatusTooManyRequests, http.Header{"Retry-After": []string{"300"}}, "rate limit")
+		quotaUntil, limited := gov.BackoffUntil()
+		if !limited {
+			t.Fatal("expected quota backoff active")
+		}
+		cQ := fx.Cands[1]
+		cQ.Repo = "tree-db/demo"
+		idQ := ReviewRecordID(cQ.Repo, cQ.PRNumber, cQ.HeadSHA)
+		clQ, err := st.TryClaim(cQ.Repo, cQ.PRNumber, cQ.HeadSHA, ClaimOptions{
+			BaseSHA: cQ.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !clQ.Claimed {
+			t.Fatalf("TryClaim(cQ): claimed=%v err=%v", clQ.Claimed, err)
+		}
+		if _, err := st.MarkResult(idQ, ResultUpdate{
+			ExpectedClaimToken: clQ.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeShadow,
+			Error:              "prior infra failure",
+			RetryCount:         1,
+			RetryAfter:         clock.Now().Unix() - 5,
+		}); err != nil {
+			t.Fatalf("MarkResult(cQ): %v", err)
+		}
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: idQ, Repo: cQ.Repo, PRNumber: cQ.PRNumber, BaseSHA: cQ.BaseSHA, HeadSHA: cQ.HeadSHA,
+			Priority: ReviewPriorityHigh, PriorityOverride: true, PinnedTop: true, PinSeq: 15,
+			EnqueueSeq: 20, EnqueuedAt: clock.Now().Unix() - 30, IsPersistedRetry: true, DeferredUntil: clock.Now().Unix() - 5,
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(cQ): %v", err)
+		}
+
+		mgrQ, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			GitHubAPIBase:   ghOK.URL,
+			QuotaGovernor:   gov,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(quota): %v", err)
+		}
+		ctxQ, cancelQ := context.WithCancel(context.Background())
+		defer cancelQ()
+		mgrQ.Start(ctxQ)
+		defer mgrQ.Close()
+
+		dlQ := time.Now().Add(5 * time.Second)
+		for {
+			rec, ok, _ := st.Get(idQ)
+			q, qOk, _ := st.GetQueueItem(idQ)
+			if ok && rec.RetryAfter >= quotaUntil.Unix() &&
+				qOk && q.IsPersistedRetry && q.PinnedTop && q.PriorityOverride && q.Priority == ReviewPriorityHigh && q.DeferredUntil == rec.RetryAfter {
+				break
+			}
+			if time.Now().After(dlQ) {
+				t.Fatalf("due retry quota deferral lost durable pin/priority: rec=(%v %+v) q=(%v %+v)", ok, rec, qOk, q)
 			}
 			time.Sleep(15 * time.Millisecond)
 		}

@@ -131,21 +131,24 @@ type ReviewRecord struct {
 
 // ClaimOptions supplies optional metadata and timeout settings for TryClaim.
 type ClaimOptions struct {
-	BaseSHA          string
-	BaseRef          string
-	PRTitle          string
-	PRAuthor         string
-	PRURL            string
-	Mode             string
-	Runner           string
-	Provider         string
-	Model            string
-	Effort           string
-	TraceID          string
-	Timeout          time.Duration // defaults to config.DefaultAutoReviewTimeout (8m) if <= 0
-	Now              time.Time     // defaults to current UTC time if zero
-	AllowRetryFailed bool
-	ForceRetryFailed bool // manually re-claim StatusFailed (including exhausted/future-backoff/stale-reclaimed) or StatusSkipped; never steals active StatusRunning or overwrites completed/shadow/dry_run/skipped_already_posted
+	BaseSHA                 string
+	BaseRef                 string
+	PRTitle                 string
+	PRAuthor                string
+	PRURL                   string
+	Mode                    string
+	Runner                  string
+	Provider                string
+	Model                   string
+	Effort                  string
+	TraceID                 string
+	Timeout                 time.Duration // defaults to config.DefaultAutoReviewTimeout (8m) if <= 0
+	Now                     time.Time     // defaults to current UTC time if zero
+	AllowRetryFailed        bool
+	AllowResumePausedFailed bool // atomically re-claim StatusFailed only when IsReopenablePausedFailedRecord matches optional ExpectedClaimToken/ExpectedUpdatedAtISO
+	ExpectedClaimToken      string
+	ExpectedUpdatedAtISO    string
+	ForceRetryFailed        bool // manually re-claim StatusFailed (including exhausted/future-backoff/stale-reclaimed) or StatusSkipped; never steals active StatusRunning or overwrites completed/shadow/dry_run/skipped_already_posted
 }
 
 // ClaimOutcome reports the result of an atomic TryClaim call.
@@ -726,7 +729,10 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 				return nil
 			}
 		}
-		canRetryFailed := existing.Status == StatusFailed && (opts.ForceRetryFailed || (!existing.StaleReclaimed && opts.AllowRetryFailed && IsRetryableFailedRecord(existing, now)))
+		canResumePaused := existing.Status == StatusFailed && opts.AllowResumePausedFailed && IsReopenablePausedFailedRecord(existing) &&
+			(opts.ExpectedUpdatedAtISO == "" || existing.UpdatedAtISO == opts.ExpectedUpdatedAtISO) &&
+			(opts.ExpectedClaimToken == "" || existing.ClaimToken == opts.ExpectedClaimToken)
+		canRetryFailed := existing.Status == StatusFailed && (opts.ForceRetryFailed || canResumePaused || (!existing.StaleReclaimed && opts.AllowRetryFailed && IsRetryableFailedRecord(existing, now)))
 		canRetrySkipped := existing.Status == StatusSkipped && opts.ForceRetryFailed
 		if canRetryFailed || canRetrySkipped {
 			prevCopy := existing
