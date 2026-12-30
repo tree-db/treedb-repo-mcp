@@ -14320,50 +14320,37 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			time.Sleep(15 * time.Millisecond)
 		}
 
-		// (e) Bounded compact overflowFailedCache cap enforcement (<= maxOverflowFailedCacheEntries)
-		// AND distinct persisted DeferredOmittedCount / DeferredTruncated reporting in QueueSnapshot!
-		for i := 0; i < 40; i++ {
-			prNum := 2000 + maxOverflowFailedCacheEntries + i
-			sha := fmt.Sprintf("%040x", maxOverflowFailedCacheEntries+i+1)
+		// (e) TreeDB-native overflow failed-record query caps displayed snapshot entries at
+		// maxOverflowFailedSnapshotEntries (256) and reports exact DeferredOmittedCount / DeferredTruncated.
+		for i := 0; i < maxOverflowFailedSnapshotEntries+40; i++ {
+			prNum := 2000 + i
+			sha := fmt.Sprintf("%040x", i+1)
 			cl, cErr := st.TryClaim("tree-db/demo", prNum, sha, ClaimOptions{
 				BaseSHA: cPin.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
 			})
 			if cErr != nil || !cl.Claimed {
-				t.Fatalf("TryClaim(omitted %d): claimed=%v err=%v", i, cl.Claimed, cErr)
+				t.Fatalf("TryClaim(overflow %d): claimed=%v err=%v", i, cl.Claimed, cErr)
 			}
 			if _, mErr := st.MarkResult(cl.Record.ID, ResultUpdate{
 				ExpectedClaimToken: cl.Record.ClaimToken,
 				Status:             StatusFailed,
 				Mode:               config.AutoReviewModeShadow,
 				RetryCount:         1,
-				RetryAfter:         clock.Now().Unix() + int64(maxOverflowFailedCacheEntries+i+10),
+				RetryAfter:         clock.Now().Unix() + int64(i+10),
 				Error:              "transient overflow",
 			}); mErr != nil {
-				t.Fatalf("MarkResult(omitted %d): %v", i, mErr)
+				t.Fatalf("MarkResult(overflow %d): %v", i, mErr)
 			}
 		}
 		mgrPin.mu.Lock()
-		mgrPin.overflowFailedCache = nil
-		mgrPin.overflowFailedOmitted = 0
-		mgrPin.overflowFailedTruncated = false
-		for i := 0; i < maxOverflowFailedCacheEntries+40; i++ {
-			mgrPin.putOverflowFailedSummaryLocked(overflowFailedSummary{
-				id:         fmt.Sprintf("tree-db/demo#%d@%040x", 2000+i, i+1),
-				repo:       "tree-db/demo",
-				prNumber:   2000 + i,
-				headSHA:    fmt.Sprintf("%040x", i+1),
-				baseSHA:    cPin.BaseSHA,
-				retryAfter: clock.Now().Unix() + int64(i+1),
-			})
-		}
-		cacheLen := len(mgrPin.overflowFailedCache)
+		mgrPin.retryOverflowPending = true
 		mgrPin.mu.Unlock()
-		if cacheLen != maxOverflowFailedCacheEntries {
-			t.Fatalf("overflowFailedCache size = %d, want capped at %d", cacheLen, maxOverflowFailedCacheEntries)
-		}
 		snapTrunc := mgrPin.QueueSnapshot()
-		if !snapTrunc.Counts.DeferredTruncated || snapTrunc.Counts.DeferredOmittedCount != 40 || snapTrunc.Counts.DeferredCount < maxOverflowFailedCacheEntries+40 {
+		if !snapTrunc.Counts.DeferredTruncated || snapTrunc.Counts.DeferredOmittedCount != 40 || snapTrunc.Counts.DeferredCount < maxOverflowFailedSnapshotEntries+40 {
 			t.Fatalf("overflow truncation metadata incorrect: counts=%+v", snapTrunc.Counts)
+		}
+		if len(snapTrunc.Queued) < maxOverflowFailedSnapshotEntries {
+			t.Fatalf("expected at least %d displayed overflow entries, got %d", maxOverflowFailedSnapshotEntries, len(snapTrunc.Queued))
 		}
 	})
 
@@ -16293,7 +16280,8 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		mgr.Start(ctx)
 		defer mgr.Close()
 
-		// Seed 1 extra persisted retryable failed record and fill overflowFailedCache to 256 earlier entries.
+		// Seed maxOverflowFailedSnapshotEntries + 1 persisted retryable failed records in TreeDB
+		// and verify QueueSnapshot queries TreeDB directly with exact distinct omitted count = 1.
 		cExtra := fx.Cands[2]
 		cExtra.Repo = "tree-db/demo"
 		idExtra := ReviewRecordID(cExtra.Repo, cExtra.PRNumber, cExtra.HeadSHA)
@@ -16310,24 +16298,32 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}); err != nil {
 			t.Fatalf("MarkResult(cExtra): %v", err)
 		}
-		mgr.mu.Lock()
-		mgr.overflowFailedCache = make(map[string]overflowFailedSummary, maxOverflowFailedCacheEntries)
-		for i := 0; i < maxOverflowFailedCacheEntries; i++ {
-			id := fmt.Sprintf("tree-db/demo#%d@%040x", 50000+i, i+1)
-			mgr.overflowFailedCache[id] = overflowFailedSummary{
-				id: id, repo: "tree-db/demo", prNumber: 50000 + i,
-				headSHA: fmt.Sprintf("%040x", i+1), baseSHA: cExtra.BaseSHA,
-				mode: config.AutoReviewModeShadow, retryAfter: clock.Now().Add(time.Duration(i+1) * time.Second).Unix(),
+		for i := 0; i < maxOverflowFailedSnapshotEntries; i++ {
+			prNum := 50000 + i
+			sha := fmt.Sprintf("%040x", i+1)
+			cl, cErr := st.TryClaim("tree-db/demo", prNum, sha, ClaimOptions{
+				BaseSHA: cExtra.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+			})
+			if cErr != nil || !cl.Claimed {
+				t.Fatalf("TryClaim(overflow %d): claimed=%v err=%v", i, cl.Claimed, cErr)
+			}
+			if _, mErr := st.MarkResult(cl.Record.ID, ResultUpdate{
+				ExpectedClaimToken: cl.Record.ClaimToken,
+				Status:             StatusFailed, Mode: config.AutoReviewModeShadow,
+				RetryCount: 1, RetryAfter: clock.Now().Add(time.Duration(i+1) * time.Second).Unix(), Error: "transient",
+			}); mErr != nil {
+				t.Fatalf("MarkResult(overflow %d): %v", i, mErr)
 			}
 		}
-		// Reject the same later retry ID 10 times; distinct omitted count must stay 1, never 10.
-		for i := 0; i < 10; i++ {
-			mgr.recordOverflowFailedLocked(idExtra, cExtra, clock.Now().Add(2*time.Hour), clock.Now().Unix())
-		}
+		mgr.mu.Lock()
+		mgr.retryOverflowPending = true
 		mgr.mu.Unlock()
-		snap := mgr.QueueSnapshot()
-		if snap.Counts.DeferredOmittedCount != 1 || !snap.Counts.DeferredTruncated {
-			t.Fatalf("repeated cache rejections inflated omitted count: omitted=%d truncated=%v, want 1/true", snap.Counts.DeferredOmittedCount, snap.Counts.DeferredTruncated)
+		// Repeated QueueSnapshot calls must consistently report omitted=1 without inflation.
+		for i := 0; i < 3; i++ {
+			snap := mgr.QueueSnapshot()
+			if snap.Counts.DeferredOmittedCount != 1 || !snap.Counts.DeferredTruncated {
+				t.Fatalf("snapshot %d: omitted=%d truncated=%v, want 1/true", i, snap.Counts.DeferredOmittedCount, snap.Counts.DeferredTruncated)
+			}
 		}
 
 		// (d) PRRT_kwDOV7_xSs7KfGZZ: Exhausting pre-claim retries on an authenticated non-transient
@@ -17631,29 +17627,47 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}
 		ctxSnap, cancelSnap := context.WithCancel(context.Background())
 		mgrSnap.Start(ctxSnap)
-		mgrSnap.mu.Lock()
-		mgrSnap.overflowFailedCache = make(map[string]overflowFailedSummary, maxOverflowFailedCacheEntries)
-		for i := 0; i < maxOverflowFailedCacheEntries; i++ {
-			id := fmt.Sprintf("tree-db/demo#%d@%040x", 60000+i, i+1)
-			mgrSnap.overflowFailedCache[id] = overflowFailedSummary{
-				id: id, repo: "tree-db/demo", prNumber: 60000 + i,
-				headSHA: fmt.Sprintf("%040x", i+1), baseSHA: cCons.BaseSHA,
-				mode: config.AutoReviewModeShadow, retryAfter: clock.Now().Add(time.Duration(i+1) * time.Second).Unix(),
+		// Seed maxOverflowFailedSnapshotEntries + 1 persisted failed records directly in TreeDB
+		// and confirm QueueSnapshot reads TreeDB natively (no duplicate in-memory cache),
+		// displaying the earliest 256 and reporting omitted=1, truncated=true.
+		for i := 0; i < maxOverflowFailedSnapshotEntries; i++ {
+			prNum := 60000 + i
+			sha := fmt.Sprintf("%040x", i+1)
+			cl, cErr := stSnap.TryClaim("tree-db/demo", prNum, sha, ClaimOptions{
+				BaseSHA: cCons.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+			})
+			if cErr != nil || !cl.Claimed {
+				t.Fatalf("TryClaim(snap %d): claimed=%v err=%v", i, cl.Claimed, cErr)
+			}
+			if _, mErr := stSnap.MarkResult(cl.Record.ID, ResultUpdate{
+				ExpectedClaimToken: cl.Record.ClaimToken,
+				Status:             StatusFailed, Mode: config.AutoReviewModeShadow,
+				RetryCount: 1, RetryAfter: clock.Now().Add(time.Duration(i+1) * time.Second).Unix(), Error: "transient",
+			}); mErr != nil {
+				t.Fatalf("MarkResult(snap %d): %v", i, mErr)
 			}
 		}
-		omittedID := fmt.Sprintf("tree-db/demo#70001@%040x", 70001)
-		// Not even persisted in Store — proves QueueSnapshot counts distinct omitted IDs purely in memory without Store.List!
-		for i := 0; i < 5; i++ {
-			mgrSnap.putOverflowFailedSummaryLocked(overflowFailedSummary{
-				id: omittedID, repo: "tree-db/demo", prNumber: 70001,
-				headSHA: fmt.Sprintf("%040x", 70001), baseSHA: cCons.BaseSHA,
-				mode: config.AutoReviewModeShadow, retryAfter: clock.Now().Add(2 * time.Hour).Unix(),
-			})
+		omittedSHA := fmt.Sprintf("%040x", 70001)
+		clOmit, cErr := stSnap.TryClaim("tree-db/demo", 70001, omittedSHA, ClaimOptions{
+			BaseSHA: cCons.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if cErr != nil || !clOmit.Claimed {
+			t.Fatalf("TryClaim(omitted): claimed=%v err=%v", clOmit.Claimed, cErr)
 		}
+		if _, mErr := stSnap.MarkResult(clOmit.Record.ID, ResultUpdate{
+			ExpectedClaimToken: clOmit.Record.ClaimToken,
+			Status:             StatusFailed, Mode: config.AutoReviewModeShadow,
+			RetryCount: 1, RetryAfter: clock.Now().Add(2 * time.Hour).Unix(), Error: "transient",
+		}); mErr != nil {
+			t.Fatalf("MarkResult(omitted): %v", mErr)
+		}
+		mgrSnap.mu.Lock()
+		mgrSnap.retryOverflowPending = true
 		mgrSnap.mu.Unlock()
 		snapMem := mgrSnap.QueueSnapshot()
-		if !snapMem.Counts.DeferredTruncated || snapMem.Counts.DeferredOmittedCount != 1 {
-			t.Fatalf("expected in-memory distinct omitted count=1 without Store scan, got omitted=%d truncated=%v", snapMem.Counts.DeferredOmittedCount, snapMem.Counts.DeferredTruncated)
+		if !snapMem.Counts.DeferredTruncated || snapMem.Counts.DeferredOmittedCount != 1 || len(snapMem.Queued) != maxOverflowFailedSnapshotEntries {
+			t.Fatalf("expected TreeDB-native overflow cap=%d omitted=1 truncated=true, got queued=%d omitted=%d truncated=%v",
+				maxOverflowFailedSnapshotEntries, len(snapMem.Queued), snapMem.Counts.DeferredOmittedCount, snapMem.Counts.DeferredTruncated)
 		}
 		cancelSnap()
 		mgrSnap.Close()
@@ -20386,6 +20400,255 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 		}
 		if _, limited := gov.BackoffUntil(); !limited {
 			t.Fatal("expected QuotaGovernor backoff activated on headerless 403 abuse detection")
+		}
+	})
+
+	// (23) PRRT_kwDOV7_xSs7KmAF8: Parked credential-blocked rows are accounted per priority tier
+	// (low vs high/normal), so a parked low-priority review does not consume non-low queueCap
+	// (and vice versa), while each tier still enforces queueCap independently.
+	t.Run("parked_credential_rows_accounted_per_priority_tier", func(t *testing.T) {
+		var authFail atomic.Bool
+		authFail.Store(true)
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if authFail.Load() {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"message":"Bad credentials"}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"state":"open","draft":false,"head":{"sha":"`+fx.Cands[0].HeadSHA+`"}}`)
+		}))
+		defer gh.Close()
+
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		var ran sync.Map
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:          true,
+				Mode:             config.AutoReviewModeShadow,
+				Allowlist:        []string{"tree-db/*"},
+				MaxConcurrency:   1,
+				LowPriorityRepos: []string{"tree-db/low-repo"},
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    gh.URL,
+			GitHubHTTPClient: gh.Client(),
+			GitHubToken:      "tok-tier",
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+				ran.Store(ReviewRecordID(req.Repo, req.PRNumber, req.HeadSHA), true)
+				return ReviewOutput{Summary: "ok"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.queueCap = 1
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		cNorm := fx.Cands[0]
+		cNorm.Repo = "tree-db/norm-repo"
+		cNorm.fromPersistedQueue = true
+		idNorm := ReviewRecordID(cNorm.Repo, cNorm.PRNumber, cNorm.HeadSHA)
+		cLow := fx.Cands[1]
+		cLow.Repo = "tree-db/low-repo"
+		cLow.fromPersistedQueue = true
+		idLow := ReviewRecordID(cLow.Repo, cLow.PRNumber, cLow.HeadSHA)
+		cNorm2 := fx.Cands[2]
+		cNorm2.Repo = "tree-db/norm-repo"
+		cNorm2.fromPersistedQueue = true
+
+		if res, _ := mgr.TrySubmitWithSource(cNorm, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("submit cNorm: got %s, want queued", res)
+		}
+		// Wait for cNorm to park as credential-blocked in the non-low tier.
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			meta, ok := mgr.parkedCredQueueIDs[idNorm]
+			mgr.mu.Unlock()
+			if ok && meta.priority == ReviewPriorityNormal {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("cNorm did not park in normal tier: snap=%+v", mgr.QueueSnapshot())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		// A second normal-tier item must be rejected (normal tier at queueCap=1).
+		if res, _ := mgr.TrySubmitWithSource(cNorm2, config.AutoReviewModeShadow, "poll"); res != SubmitQueueFull {
+			t.Fatalf("second normal-tier submit while normal parked at cap=1: got %s, want queue_full", res)
+		}
+		// A low-tier item MUST still be accepted because parked normal rows do not charge low tier!
+		if res, _ := mgr.TrySubmitWithSource(cLow, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("low-tier submit while normal parked at cap=1: got %s, want queued", res)
+		}
+		// Wait for cLow to park in the low tier as well.
+		dl = time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			meta, ok := mgr.parkedCredQueueIDs[idLow]
+			mgr.mu.Unlock()
+			if ok && meta.priority == ReviewPriorityLow {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("cLow did not park in low tier: snap=%+v", mgr.QueueSnapshot())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		// Both parked items are visible in QueueSnapshot and BOTH can be explicitly retried
+		// without blocking each other across tiers!
+		snap := mgr.QueueSnapshot()
+		if snap.Counts.ParkedCount != 2 || len(snap.Parked) != 2 {
+			t.Fatalf("expected 2 parked rows across tiers, got count=%d len=%d", snap.Counts.ParkedCount, len(snap.Parked))
+		}
+		// Pause queue so we can verify both retries are admitted simultaneously (1 per tier).
+		if err := mgr.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused: %v", err)
+		}
+		cNormRetry := cNorm
+		cNormRetry.ForceRetryFailed = true
+		if res, _ := mgr.TrySubmitWithSource(cNormRetry, config.AutoReviewModeShadow, "manual"); res != SubmitQueued {
+			t.Fatalf("explicit retry of parked normal row while low is parked: got %s, want queued", res)
+		}
+		cLowRetry := cLow
+		cLowRetry.ForceRetryFailed = true
+		if res, _ := mgr.TrySubmitWithSource(cLowRetry, config.AutoReviewModeShadow, "manual"); res != SubmitQueued {
+			t.Fatalf("explicit retry of parked low row while normal is queued: got %s, want queued", res)
+		}
+		// Promoting the queued low item to normal while normal tier is full must fail with ErrQueueFull.
+		if _, err := mgr.SetQueuePriority(idLow, ReviewPriorityNormal); !errors.Is(err, ErrQueueFull) {
+			t.Fatalf("SetQueuePriority(low->normal) when normal full: got %v, want ErrQueueFull", err)
+		}
+	})
+
+	// (24) PRRT_kwDOV7_xSs7KmAGB: resolveTrustedAuthors resolves GET /user via resolveToken
+	// (supporting TokenProvider-only PATs) and binds the cached login to the exact token used
+	// by doJSONWithToken so mid-call token rotation/refresh never caches a login under a wrong token.
+	t.Run("poster_resolve_trusted_authors_token_provider_and_rotation_binding", func(t *testing.T) {
+		var userCalls atomic.Int32
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/user" {
+				userCalls.Add(1)
+				switch r.Header.Get("Authorization") {
+				case "Bearer tok-stale":
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(w, `{"message":"Bad credentials"}`)
+				case "Bearer tok-fresh":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"login":"alice-bot"}`)
+				case "Bearer tok-next":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"login":"bob-bot"}`)
+				default:
+					w.WriteHeader(http.StatusUnauthorized)
+				}
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer gh.Close()
+
+		var curTok atomic.Value
+		curTok.Store("tok-stale")
+		p := &GitHubPoster{
+			APIBase:    gh.URL,
+			HTTPClient: gh.Client(),
+			TokenProvider: func(context.Context) (string, error) {
+				return curTok.Load().(string), nil
+			},
+			TokenInvalidator: func(rejected string) {
+				if rejected == "tok-stale" {
+					curTok.Store("tok-fresh")
+				}
+			},
+			nowFn: clock.Now,
+		}
+		authors, err := p.resolveTrustedAuthors(context.Background(), gh.URL)
+		if err != nil {
+			t.Fatalf("resolveTrustedAuthors(refresh): %v", err)
+		}
+		if _, ok := authors["alice-bot"]; !ok {
+			t.Fatalf("expected alice-bot after 401 refresh, got %v", authors)
+		}
+		if got := userCalls.Load(); got != 2 {
+			t.Fatalf("expected 2 /user calls (stale 401 + fresh 200), got %d", got)
+		}
+		// Calling again with the SAME refreshed token hits cache (still 2 /user calls).
+		authors2, err := p.resolveTrustedAuthors(context.Background(), gh.URL)
+		if err != nil || authors2["alice-bot"] != struct{}{} {
+			t.Fatalf("cached resolveTrustedAuthors failed: authors=%v err=%v", authors2, err)
+		}
+		if got := userCalls.Load(); got != 2 {
+			t.Fatalf("expected cached hit for tok-fresh (2 /user calls), got %d", got)
+		}
+		// Rotating provider to a different token MUST invalidate cache and fetch bob-bot!
+		curTok.Store("tok-next")
+		authors3, err := p.resolveTrustedAuthors(context.Background(), gh.URL)
+		if err != nil {
+			t.Fatalf("resolveTrustedAuthors(tok-next): %v", err)
+		}
+		if _, ok := authors3["bob-bot"]; !ok {
+			t.Fatalf("expected bob-bot after token rotation, got %v", authors3)
+		}
+		if got := userCalls.Load(); got != 3 {
+			t.Fatalf("expected 3 /user calls after rotation, got %d", got)
+		}
+	})
+
+	// (25) Cross-file finding (poster.go:1107-1114): Rate-limited HTTP 403 from GET /user
+	// preserves typed *GitHubAPIError (IsRateLimited=true) instead of replacing with
+	// ErrUntrustedPosterIdentity, so HasPostedReview defers rather than discarding the review.
+	t.Run("poster_get_user_rate_limited_403_preserves_rate_limit_error", func(t *testing.T) {
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/user" {
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				w.Header().Set("Retry-After", "120")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, `{"message":"API rate limit exceeded"}`)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `[]`)
+		}))
+		defer gh.Close()
+
+		gov := NewGitHubQuotaGovernor()
+		gov.nowFn = clock.Now
+		p := &GitHubPoster{
+			APIBase:       gh.URL,
+			HTTPClient:    gh.Client(),
+			Token:         "pat-rate-limited",
+			QuotaGovernor: gov,
+			nowFn:         clock.Now,
+		}
+		c := fx.Cands[2]
+		c.Repo = "tree-db/demo"
+		_, err := p.HasPostedReview(context.Background(), c.Repo, c.PRNumber, c.HeadSHA)
+		if errors.Is(err, ErrUntrustedPosterIdentity) {
+			t.Fatalf("rate-limited GET /user 403 must NOT map to ErrUntrustedPosterIdentity, got %v", err)
+		}
+		var apiErr *GitHubAPIError
+		if !errors.As(err, &apiErr) || !apiErr.IsRateLimited || apiErr.RateLimitReset.IsZero() {
+			t.Fatalf("expected typed rate-limited GitHubAPIError from GET /user 403, got %v", err)
+		}
+		if !IsRetryableInfraError(err) || isCredentialBlockedAPIError(err) {
+			t.Fatalf("rate-limited GET /user 403 must be retryable and not credential-blocked: retryable=%v cred=%v",
+				IsRetryableInfraError(err), isCredentialBlockedAPIError(err))
 		}
 	})
 }

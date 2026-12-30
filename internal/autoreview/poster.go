@@ -851,13 +851,18 @@ func (p *GitHubPoster) observeTokenExchangeBackoff(err error) {
 }
 
 func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payload []byte) ([]byte, http.Header, int, error) {
+	body, hdr, status, _, err := p.doJSONWithToken(ctx, method, rawURL, payload, "")
+	return body, hdr, status, err
+}
+
+func (p *GitHubPoster) doJSONWithToken(ctx context.Context, method, rawURL string, payload []byte, initialToken string) ([]byte, http.Header, int, string, error) {
 	var (
 		retriedAuthRefresh bool
 		prevRejectedToken  string
 	)
 	for {
 		if until, limited := p.activeRateLimitUntil(); limited {
-			return nil, nil, http.StatusTooManyRequests, &GitHubAPIError{
+			return nil, nil, http.StatusTooManyRequests, "", &GitHubAPIError{
 				Method:         method,
 				URL:            sanitizeURLForErr(rawURL),
 				StatusCode:     http.StatusTooManyRequests,
@@ -866,13 +871,21 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 				Message:        fmt.Sprintf("github REST rate limit backoff active until %s", until.UTC().Format(time.RFC3339)),
 			}
 		}
-		tok, err := p.resolveToken(ctx)
-		if err != nil {
-			p.observeTokenExchangeBackoff(err)
-			return nil, nil, 0, fmt.Errorf("autoreview: resolve github token: %w", err)
+		var (
+			tok string
+			err error
+		)
+		if !retriedAuthRefresh && strings.TrimSpace(initialToken) != "" {
+			tok = strings.TrimSpace(initialToken)
+		} else {
+			tok, err = p.resolveToken(ctx)
+			if err != nil {
+				p.observeTokenExchangeBackoff(err)
+				return nil, nil, 0, "", fmt.Errorf("autoreview: resolve github token: %w", err)
+			}
 		}
 		if retriedAuthRefresh && (tok == "" || tok == prevRejectedToken) {
-			return nil, nil, http.StatusUnauthorized, &GitHubAPIError{
+			return nil, nil, http.StatusUnauthorized, tok, &GitHubAPIError{
 				Method:     method,
 				URL:        sanitizeURLForErr(rawURL),
 				StatusCode: http.StatusUnauthorized,
@@ -881,7 +894,7 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 		}
 		req, err := p.newRequest(ctx, method, rawURL, payload, tok)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, 0, tok, err
 		}
 		var cachedBody []byte
 		var cachedLink string
@@ -897,11 +910,11 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 		hasToken := tok != ""
 		resp, err := p.clientForRequest(hasToken).Do(req)
 		if err != nil {
-			return nil, nil, 0, fmt.Errorf("autoreview: github %s %s: %w", method, sanitizeURLForErr(rawURL), err)
+			return nil, nil, 0, tok, fmt.Errorf("autoreview: github %s %s: %w", method, sanitizeURLForErr(rawURL), err)
 		}
 		if resp.Request != nil && resp.Request.Method != method {
 			_ = resp.Body.Close()
-			return nil, resp.Header, resp.StatusCode, fmt.Errorf("autoreview: github %s %s was redirected to %s", method, sanitizeURLForErr(rawURL), resp.Request.Method)
+			return nil, resp.Header, resp.StatusCode, tok, fmt.Errorf("autoreview: github %s %s was redirected to %s", method, sanitizeURLForErr(rawURL), resp.Request.Method)
 		}
 
 		if resp.StatusCode == http.StatusUnauthorized && method == http.MethodGet &&
@@ -927,13 +940,13 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 			if hdr.Get("Link") == "" && cachedLink != "" {
 				hdr.Set("Link", cachedLink)
 			}
-			return cachedBody, hdr, http.StatusOK, nil
+			return cachedBody, hdr, http.StatusOK, tok, nil
 		}
 
 		respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubResponseBytes))
 		_ = resp.Body.Close()
 		if err != nil {
-			return nil, resp.Header, resp.StatusCode, fmt.Errorf("autoreview: read github response: %w", err)
+			return nil, resp.Header, resp.StatusCode, tok, fmt.Errorf("autoreview: read github response: %w", err)
 		}
 		if method == http.MethodGet && resp.StatusCode == http.StatusOK {
 			if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
@@ -958,9 +971,9 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 				apiErr.IsRateLimited = true
 				apiErr.RateLimitReset = until
 			}
-			return respBody, resp.Header, resp.StatusCode, apiErr
+			return respBody, resp.Header, resp.StatusCode, tok, apiErr
 		}
-		return respBody, resp.Header, resp.StatusCode, nil
+		return respBody, resp.Header, resp.StatusCode, tok, nil
 	}
 }
 
@@ -1085,16 +1098,29 @@ func (p *GitHubPoster) resolveTrustedAuthors(ctx context.Context, baseOrigin str
 		}
 		return set, nil
 	}
-	staticTok := strings.TrimSpace(p.Token)
-	if p.TokenResolver != nil {
-		staticTok = strings.TrimSpace(p.TokenResolver())
+	if p.TokenProvider != nil {
+		if until, limited := p.activeRateLimitUntil(); limited {
+			return nil, &GitHubAPIError{
+				Method:         http.MethodGet,
+				URL:            sanitizeURLForErr(baseOrigin + "/user"),
+				StatusCode:     http.StatusTooManyRequests,
+				IsRateLimited:  true,
+				RateLimitReset: until,
+				Message:        fmt.Sprintf("github REST rate limit backoff active until %s", until.UTC().Format(time.RFC3339)),
+			}
+		}
 	}
-	if staticTok == "" {
+	authTok, tokErr := p.resolveToken(ctx)
+	if tokErr != nil {
+		p.observeTokenExchangeBackoff(tokErr)
+		return nil, fmt.Errorf("autoreview: resolve github token: %w", tokErr)
+	}
+	if authTok == "" {
 		return nil, ErrUntrustedPosterIdentity
 	}
 
 	p.mu.Lock()
-	if p.loginResolved && p.resolvedLoginTok == staticTok {
+	if p.loginResolved && p.resolvedLoginTok == authTok {
 		login := p.resolvedLogin
 		p.mu.Unlock()
 		if login == "" {
@@ -1104,12 +1130,13 @@ func (p *GitHubPoster) resolveTrustedAuthors(ctx context.Context, baseOrigin str
 	}
 	p.mu.Unlock()
 
-	raw, _, statusCode, err := p.doJSON(ctx, http.MethodGet, baseOrigin+"/user", nil)
+	raw, _, statusCode, usedTok, err := p.doJSONWithToken(ctx, http.MethodGet, baseOrigin+"/user", nil, authTok)
 	if err != nil {
-		// GitHub App installation tokens cannot call GET /user (HTTP 403).
-		// Fail closed so callers do not treat an unknown identity as proof that
-		// no review exists and post duplicates.
-		if statusCode == http.StatusForbidden {
+		// GitHub App installation tokens cannot call GET /user (non-rate-limited HTTP 403).
+		// Preserve rate-limited 403 responses so the worker defers until reset instead of
+		// discarding the queued review; fail closed in all cases.
+		var apiErr *GitHubAPIError
+		if statusCode == http.StatusForbidden && errors.As(err, &apiErr) && !apiErr.IsRateLimited {
 			return nil, fmt.Errorf("%w: GET /user returned HTTP 403", ErrUntrustedPosterIdentity)
 		}
 		return nil, err
@@ -1128,9 +1155,12 @@ func (p *GitHubPoster) resolveTrustedAuthors(ctx context.Context, baseOrigin str
 		return nil, fmt.Errorf("%w: GET /user returned empty login", ErrUntrustedPosterIdentity)
 	}
 
+	if usedTok == "" {
+		usedTok = authTok
+	}
 	p.mu.Lock()
 	p.resolvedLogin = norm
-	p.resolvedLoginTok = staticTok
+	p.resolvedLoginTok = usedTok
 	p.loginResolved = true
 	p.mu.Unlock()
 
