@@ -2620,22 +2620,14 @@ func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
 		hasStored  bool
 	)
 	if m.store != nil {
-		m.mu.Lock()
-		_, isIndet := m.indeterminateQueueIDs[recID]
-		m.mu.Unlock()
-		expectedSeq := qItem.EnqueueSeq
-		if isIndet {
-			if cur, ok, gErr := m.store.GetQueueItem(recID); gErr == nil && ok && !cur.IsPersistedRetry && cur.EnqueueSeq >= qItem.EnqueueSeq {
-				expectedSeq = cur.EnqueueSeq
-			}
-		}
-		updated, err := m.store.PromoteQueueItemTopIfSeq(recID, expectedSeq)
+		updated, err := m.store.PromoteQueueItemTop(recID)
 		if errors.Is(err, ErrQueueItemNotFound) && inQuotaDeferred {
-			qItem.PinnedTop = true
-			updated, _, err = m.store.UpsertQueueItemWithOptions(qItem, QueueUpsertOptions{
-				RequireAbsent:  true,
-				AllocatePinSeq: true,
-			})
+			seq, sErr := m.store.NextPinSeq()
+			if sErr != nil {
+				return QueueEntrySnapshot{}, sErr
+			}
+			qItem.PinnedTop, qItem.PinSeq = true, seq
+			updated, err = m.store.UpsertQueueItem(qItem)
 		}
 		if err != nil {
 			if errors.Is(err, ErrQueueSyncIndeterminate) {
@@ -2754,21 +2746,10 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 		hasStored  bool
 	)
 	if m.store != nil {
-		m.mu.Lock()
-		_, isIndet := m.indeterminateQueueIDs[recID]
-		m.mu.Unlock()
-		expectedSeq := qItem.EnqueueSeq
-		if isIndet {
-			if cur, ok, gErr := m.store.GetQueueItem(recID); gErr == nil && ok && !cur.IsPersistedRetry && cur.EnqueueSeq >= qItem.EnqueueSeq {
-				expectedSeq = cur.EnqueueSeq
-			}
-		}
-		updated, err := m.store.UpdateQueueItemPriorityIfSeq(recID, normPrio, true, expectedSeq)
+		updated, err := m.store.UpdateQueueItemPriority(recID, normPrio, true)
 		if errors.Is(err, ErrQueueItemNotFound) && inQuotaDeferred {
 			qItem.Priority, qItem.PriorityOverride = normPrio, true
-			updated, _, err = m.store.UpsertQueueItemWithOptions(qItem, QueueUpsertOptions{
-				RequireAbsent: true,
-			})
+			updated, err = m.store.UpsertQueueItem(qItem)
 		}
 		if err != nil {
 			if errors.Is(err, ErrQueueSyncIndeterminate) {
@@ -2934,11 +2915,7 @@ func (m *Manager) CancelQueued(recID string) error {
 			timerOnly = true
 			prio := m.repoPriorityLocked(rt.cand.Repo)
 			nowUnix := m.now().Unix()
-			seq := rt.cand.persistedRetrySeq
-			if seq == 0 {
-				seq = rt.cand.retryMeta.enqueueSeq
-			}
-			qItem = buildQueueItemFromCandidate(rt.cand, recID, prio, false, false, 0, seq, "retry", rt.enqueuedAt, nowUnix)
+			qItem = buildQueueItemFromCandidate(rt.cand, recID, prio, false, false, 0, rt.cand.persistedRetrySeq, "retry", rt.enqueuedAt, nowUnix)
 			if m.mutatingQueueIDs == nil {
 				m.mutatingQueueIDs = make(map[string]struct{})
 			}
@@ -2948,14 +2925,7 @@ func (m *Manager) CancelQueued(recID string) error {
 			timerOnly = true
 			prio := m.repoPriorityLocked(od.cand.Repo)
 			nowUnix := m.now().Unix()
-			seq := od.enqueueSeq
-			if seq == 0 {
-				seq = od.cand.persistedRetrySeq
-			}
-			if seq == 0 {
-				seq = od.cand.retryMeta.enqueueSeq
-			}
-			qItem = buildQueueItemFromCandidate(od.cand, recID, prio, false, false, 0, seq, "retry", nowUnix, nowUnix)
+			qItem = buildQueueItemFromCandidate(od.cand, recID, prio, false, false, 0, od.enqueueSeq, "retry", nowUnix, nowUnix)
 			if m.mutatingQueueIDs == nil {
 				m.mutatingQueueIDs = make(map[string]struct{})
 			}
@@ -2965,11 +2935,7 @@ func (m *Manager) CancelQueued(recID string) error {
 			timerOnly = true
 			prio := m.repoPriorityLocked(ir.cand.Repo)
 			nowUnix := m.now().Unix()
-			seq := ir.cand.persistedRetrySeq
-			if seq == 0 {
-				seq = ir.cand.retryMeta.enqueueSeq
-			}
-			qItem = buildQueueItemFromCandidate(ir.cand, recID, prio, false, false, 0, seq, "retry", ir.enqueuedAt, nowUnix)
+			qItem = buildQueueItemFromCandidate(ir.cand, recID, prio, false, false, 0, ir.cand.persistedRetrySeq, "retry", ir.enqueuedAt, nowUnix)
 			if m.mutatingQueueIDs == nil {
 				m.mutatingQueueIDs = make(map[string]struct{})
 			}
@@ -3038,12 +3004,6 @@ func (m *Manager) CancelQueued(recID string) error {
 		hadPersistedRow := !timerOnly
 		if !persistedRetryOnly {
 			if cur, ok, gErr := m.store.GetQueueItem(recID); gErr == nil && ok {
-				if failedRecordRetryOnly || (timerOnly && qItem.EnqueueSeq == 0 && !cur.IsPersistedRetry) {
-					return fmt.Errorf("%w: id=%s unexpected concurrent queue row seq=%d", ErrQueueOwnershipMismatch, recID, cur.EnqueueSeq)
-				}
-				if qItem.EnqueueSeq > 0 && cur.EnqueueSeq != qItem.EnqueueSeq {
-					return fmt.Errorf("%w: id=%s got_seq=%d want_seq=%d", ErrQueueOwnershipMismatch, recID, cur.EnqueueSeq, qItem.EnqueueSeq)
-				}
 				prevItem = cur
 				hadPersistedRow = true
 			} else if gErr != nil {
@@ -3078,21 +3038,20 @@ func (m *Manager) CancelQueued(recID string) error {
 		// If a persisted queue row carries ForceRetryFailed, durably clear it
 		// BEFORE writing the OperatorCanceledError tombstone so a crash or
 		// failed DeleteQueueItem cannot replay ForceRetryFailed and reopen the
-		// canceled review on restart. Fence every store mutation to the observed
-		// EnqueueSeq under the shared store write lock so a concurrent enqueue
-		// through another Store handle is never disarmed, tombstoned, or deleted.
+		// canceled review on restart. Atomic multi-collection rollback belongs
+		// upstream in tree-db/treedb (#1093).
 		if hadPersistedRow && prevItem.ForceRetryFailed {
-			if _, err := m.store.DisarmQueueItemForceRetryOwned(recID, prevItem.EnqueueSeq); err != nil {
+			prevItem.ForceRetryFailed = false
+			if _, err := m.store.UpsertQueueItem(prevItem); err != nil {
 				return err
 			}
-			prevItem.ForceRetryFailed = false
 		}
 		// Write the cancellation tombstone in auto_reviews BEFORE deleting the
 		// queue row so a failed cancellation never strands the head without its
 		// queue item, and a subsequent queue-delete failure cannot execute the PR.
 		// Atomic multi-collection rollback belongs upstream in tree-db/treedb (#1093).
 		if isOrphanedStaleRunning {
-			curRec, matched, cErr := cancelStaleRunningViaStoreOwned(m.store, existing, leaseTimeout, m.now(), hadPersistedRow, prevItem.EnqueueSeq, !hadPersistedRow)
+			curRec, matched, cErr := cancelStaleRunningViaStore(m.store, existing, leaseTimeout, m.now())
 			if cErr != nil {
 				return cErr
 			}
@@ -3116,14 +3075,8 @@ func (m *Manager) CancelQueued(recID string) error {
 		}
 		if !isOrphanedStaleRunning && isCancelableFailed {
 			upd := resultUpdateFromRecord(existing, StatusSkipped, 0, OperatorCanceledError, false)
-			if hadPersistedRow {
-				if prevItem.EnqueueSeq > upd.ConsumedForceEnqueueSeq {
-					upd.ConsumedForceEnqueueSeq = prevItem.EnqueueSeq
-				}
-				upd.RequireQueueItemSeq = true
-				upd.ExpectedQueueItemSeq = prevItem.EnqueueSeq
-			} else {
-				upd.RequireQueueItemAbsent = true
+			if hadPersistedRow && prevItem.EnqueueSeq > upd.ConsumedForceEnqueueSeq {
+				upd.ConsumedForceEnqueueSeq = prevItem.EnqueueSeq
 			}
 			if _, mErr := m.store.MarkResult(recID, upd); mErr != nil {
 				if errors.Is(mErr, ErrClaimSuperseded) {
@@ -3146,9 +3099,6 @@ func (m *Manager) CancelQueued(recID string) error {
 				PRURL:                   prevItem.PRURL,
 				Mode:                    cancelMode,
 				ConsumedForceEnqueueSeq: prevItem.EnqueueSeq,
-				RequireQueueItemSeq:     hadPersistedRow,
-				ExpectedQueueItemSeq:    prevItem.EnqueueSeq,
-				RequireQueueItemAbsent:  !hadPersistedRow,
 			})
 			if cErr != nil {
 				return cErr
@@ -3160,14 +3110,8 @@ func (m *Manager) CancelQueued(recID string) error {
 				if existingRec.Status == StatusFailed &&
 					(existingRec.RetryAfter > 0 || IsReopenablePausedFailedRecord(existingRec) || IsCredentialBlockedFailedRecord(existingRec) || existingRec.StaleReclaimed) {
 					upd := resultUpdateFromRecord(existingRec, StatusSkipped, 0, OperatorCanceledError, false)
-					if hadPersistedRow {
-						if prevItem.EnqueueSeq > upd.ConsumedForceEnqueueSeq {
-							upd.ConsumedForceEnqueueSeq = prevItem.EnqueueSeq
-						}
-						upd.RequireQueueItemSeq = true
-						upd.ExpectedQueueItemSeq = prevItem.EnqueueSeq
-					} else {
-						upd.RequireQueueItemAbsent = true
+					if hadPersistedRow && prevItem.EnqueueSeq > upd.ConsumedForceEnqueueSeq {
+						upd.ConsumedForceEnqueueSeq = prevItem.EnqueueSeq
 					}
 					if _, mErr := m.store.MarkResult(recID, upd); mErr != nil {
 						if errors.Is(mErr, ErrClaimSuperseded) {
@@ -3178,15 +3122,6 @@ func (m *Manager) CancelQueued(recID string) error {
 				}
 			}
 		} else if !isOrphanedStaleRunning && ok {
-			if hadPersistedRow {
-				if vErr := m.store.VerifyQueueItemSeq(recID, prevItem.EnqueueSeq); vErr != nil {
-					return vErr
-				}
-			} else {
-				if vErr := m.store.VerifyQueueItemAbsent(recID); vErr != nil {
-					return vErr
-				}
-			}
 			// A prior CancelQueued attempt may have written the tombstone in memory
 			// and failed its durability flush. Confirm durability before deleting the
 			// queue row or evicting the live entry on a subsequent delete failure.
@@ -3195,13 +3130,10 @@ func (m *Manager) CancelQueued(recID string) error {
 			}
 		}
 		if hadPersistedRow {
-			if _, err := m.store.DeleteQueueItemIfSeqExact(recID, prevItem.EnqueueSeq); err != nil {
-				// The cancellation tombstone is already durable (and if another
-				// handle replaced the queue row in the window after tombstone
-				// persistence, DeleteQueueItemIfSeqExact leaves the replacement
-				// intact): still evict the stale live in-memory entry below so
-				// unpausing/resuming cannot dispatch the canceled enqueue, then
-				// surface the delete error to the caller.
+			if _, err := m.store.DeleteQueueItem(recID); err != nil {
+				// The cancellation tombstone is already durable: still evict the
+				// live in-memory entry below so unpausing/resuming before restart
+				// cannot dispatch it, then surface the delete error to the caller.
 				deleteErr = err
 			}
 		}
@@ -4315,7 +4247,7 @@ func (m *Manager) discardMalformedPersistedQueueItems(ids []string) {
 		if id == "" {
 			continue
 		}
-		if _, err := m.store.DeleteQueueItemIfInvalid(id, isMalformedPersistedQueueItem); err != nil && !errors.Is(err, ErrStoreClosed) {
+		if _, err := m.store.DeleteQueueItem(id); err != nil && !errors.Is(err, ErrStoreClosed) {
 			m.log("autoreview: failed to discard malformed persisted queue item %s: %v", id, err)
 		}
 	}
@@ -4630,14 +4562,8 @@ func (m *Manager) persistOrphanedRunningDeferral(recKey string, deferredUntil in
 	item.IsPersistedRetry = true
 	item.DeferredUntil = deferredUntil
 	item.UpdatedAt = nowUnix
-	persisted, _, uErr := m.store.UpsertQueueItemWithOptions(item, QueueUpsertOptions{
-		RequireExpectedSeq: true,
-		ExpectedSeq:        item.EnqueueSeq,
-	})
+	persisted, uErr := m.store.UpsertQueueItem(item)
 	if uErr != nil {
-		if errors.Is(uErr, ErrQueueOwnershipMismatch) {
-			return 0, true
-		}
 		if !errors.Is(uErr, ErrStoreClosed) {
 			m.log("autoreview: failed to persist orphaned running deferral for %s: %v", recKey, uErr)
 		}
@@ -4752,7 +4678,16 @@ func (m *Manager) disarmPersistedForceRetryBeforeResult(recID string, expectedEn
 	if stillQueued || stillDeferred || hasFallback {
 		return
 	}
-	if _, err := m.store.DisarmQueueItemForceRetryIfMatch(recID, expectedEnqueueSeq); err != nil && !errors.Is(err, ErrStoreClosed) {
+	cur, ok, err := m.store.GetQueueItem(recID)
+	if err != nil || !ok || !cur.ForceRetryFailed {
+		return
+	}
+	if expectedEnqueueSeq > 0 && cur.EnqueueSeq != expectedEnqueueSeq {
+		return
+	}
+	cur.ForceRetryFailed = false
+	cur.UpdatedAt = m.now().Unix()
+	if _, err := m.store.UpsertQueueItem(cur); err != nil && !errors.Is(err, ErrStoreClosed) {
 		m.log("autoreview: failed to disarm force_retry_failed for %s: %v", recID, err)
 	}
 }
@@ -5686,23 +5621,22 @@ func (m *Manager) deletePersistedQueueItemOnDispatch(ctx context.Context, recID 
 		return
 	}
 	if expectedEnqueueSeq > 0 {
-		deleted, err := m.store.DeleteQueueItemIfSeqMatch(recID, expectedEnqueueSeq)
-		if err != nil {
-			if !errors.Is(err, ErrStoreClosed) {
-				m.log("autoreview: failed to delete dispatched queue item %s: %v", recID, err)
+		cur, ok, gErr := m.store.GetQueueItem(recID)
+		if gErr != nil {
+			if !errors.Is(gErr, ErrStoreClosed) {
+				m.log("autoreview: failed to verify queue item %s before delete: %v", recID, gErr)
 			}
 			return
 		}
-		if !deleted {
+		if !ok || cur.EnqueueSeq != expectedEnqueueSeq {
 			return
 		}
-	} else {
-		if _, err := m.store.DeleteQueueItem(recID); err != nil {
-			if !errors.Is(err, ErrStoreClosed) {
-				m.log("autoreview: failed to delete dispatched queue item %s: %v", recID, err)
-			}
-			return
+	}
+	if _, err := m.store.DeleteQueueItem(recID); err != nil {
+		if !errors.Is(err, ErrStoreClosed) {
+			m.log("autoreview: failed to delete dispatched queue item %s: %v", recID, err)
 		}
+		return
 	}
 	m.mu.Lock()
 	m.clearIndeterminateQueueIDLocked(recID)
@@ -5934,42 +5868,29 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			effStoredUpForceRt bool
 		)
 		if m.store != nil {
-			localSeq := prevItem.EnqueueSeq
-			m.mu.Lock()
-			_, isIndet := m.indeterminateQueueIDs[recID]
-			m.mu.Unlock()
 			rec, hasRec, _ := m.store.Get(recID)
-			curStored, ok, gErr := m.store.GetQueueItem(recID)
-			if gErr != nil {
+			if curStored, ok, gErr := m.store.GetQueueItem(recID); gErr != nil {
 				if errors.Is(gErr, ErrStoreClosed) {
 					return SubmitClosed, "", false
 				}
 				m.log("autoreview: failed to read stored queue row for duplicate upgrade %s: %v", recID, gErr)
 				return SubmitStoreError, "", false
+			} else if ok {
+				upgradedItem = curStored
+				upgradedItem.IsPersistedRetry = false
+				upgradedItem.DeferredUntil = 0
+				upgradedItem.Force = upgradedItem.Force || cand.Force
+				upgradedItem.ForceRetryFailed = effectiveStoredQueueForceRetry(curStored, rec, hasRec) || cand.ForceRetryFailed
+				upgradedItem.UpdatedAt = nowUnix
 			}
-			if !ok || (curStored.EnqueueSeq != localSeq && !(isIndet && !curStored.IsPersistedRetry && curStored.EnqueueSeq >= localSeq)) {
-				return SubmitStoreError, "", false
-			}
-			upgradedItem = curStored
-			upgradedItem.IsPersistedRetry = false
-			upgradedItem.DeferredUntil = 0
-			upgradedItem.Force = upgradedItem.Force || cand.Force
-			upgradedItem.ForceRetryFailed = effectiveStoredQueueForceRetry(curStored, rec, hasRec) || cand.ForceRetryFailed
-			upgradedItem.UpdatedAt = nowUnix
 			allocSeq := upgradedItem.EnqueueSeq == 0 || (cand.ForceRetryFailed && hasRec && rec.ConsumedForceEnqueueSeq >= upgradedItem.EnqueueSeq)
 			var err error
 			persistedUp, _, err = m.store.UpsertQueueItemWithOptions(upgradedItem, QueueUpsertOptions{
 				AllocateEnqueueSeq: allocSeq,
-				RequireExpectedSeq: true,
-				ExpectedSeq:        curStored.EnqueueSeq,
-				RequireUnchanged:   &curStored,
 			})
 			if err != nil {
 				if errors.Is(err, ErrStoreClosed) {
 					return SubmitClosed, "", false
-				}
-				if errors.Is(err, ErrQueueOwnershipMismatch) {
-					return SubmitStoreError, "", false
 				}
 				m.log("autoreview: failed to persist duplicate upgrade for %s: %v", recID, err)
 				if errors.Is(err, ErrQueueSyncIndeterminate) {
@@ -6055,45 +5976,29 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			effStoredDefForceRt bool
 		)
 		if m.store != nil {
-			localSeq := prevItem.EnqueueSeq
-			m.mu.Lock()
-			_, isIndet := m.indeterminateQueueIDs[recID]
-			m.mu.Unlock()
 			rec, hasRec, _ := m.store.Get(recID)
-			curStored, ok, gErr := m.store.GetQueueItem(recID)
-			if gErr != nil {
+			if curStored, ok, gErr := m.store.GetQueueItem(recID); gErr != nil {
 				if errors.Is(gErr, ErrStoreClosed) {
 					return SubmitClosed, "", false
 				}
 				m.log("autoreview: failed to read stored queue row for quota-deferred upgrade %s: %v", recID, gErr)
 				return SubmitStoreError, "", false
-			}
-			var upsertOpts QueueUpsertOptions
-			if ok {
-				if curStored.EnqueueSeq != localSeq && !(isIndet && !curStored.IsPersistedRetry && curStored.EnqueueSeq >= localSeq) {
-					return SubmitStoreError, "", false
-				}
+			} else if ok {
 				upgradedItem = curStored
 				upgradedItem.IsPersistedRetry = false
 				upgradedItem.DeferredUntil = 0
 				upgradedItem.Force = upgradedItem.Force || cand.Force
 				upgradedItem.ForceRetryFailed = effectiveStoredQueueForceRetry(curStored, rec, hasRec) || cand.ForceRetryFailed
 				upgradedItem.UpdatedAt = nowUnix
-				upsertOpts.RequireExpectedSeq = true
-				upsertOpts.ExpectedSeq = curStored.EnqueueSeq
-				upsertOpts.RequireUnchanged = &curStored
-			} else {
-				upsertOpts.RequireAbsent = true
 			}
-			upsertOpts.AllocateEnqueueSeq = upgradedItem.EnqueueSeq == 0 || (cand.ForceRetryFailed && hasRec && rec.ConsumedForceEnqueueSeq >= upgradedItem.EnqueueSeq)
+			allocSeq := upgradedItem.EnqueueSeq == 0 || (cand.ForceRetryFailed && hasRec && rec.ConsumedForceEnqueueSeq >= upgradedItem.EnqueueSeq)
 			var err error
-			persistedDef, _, err = m.store.UpsertQueueItemWithOptions(upgradedItem, upsertOpts)
+			persistedDef, _, err = m.store.UpsertQueueItemWithOptions(upgradedItem, QueueUpsertOptions{
+				AllocateEnqueueSeq: allocSeq,
+			})
 			if err != nil {
 				if errors.Is(err, ErrStoreClosed) {
 					return SubmitClosed, "", false
-				}
-				if errors.Is(err, ErrQueueOwnershipMismatch) {
-					return SubmitStoreError, "", false
 				}
 				m.log("autoreview: failed to persist quota-deferred upgrade for %s: %v", recID, err)
 				if errors.Is(err, ErrQueueSyncIndeterminate) {
@@ -6156,7 +6061,6 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				m.mu.Unlock()
 				return SubmitDuplicate, retMode, false
 			}
-			permitSeq := p.enqueueSeq
 			permitMeta := p.meta
 			permitPrio := permitMeta.priority
 			if permitPrio == "" {
@@ -6177,9 +6081,6 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			m.mu.Unlock()
 			defer m.releaseMutatingQueueID(recID)
 
-			m.mu.Lock()
-			_, isIndet := m.indeterminateQueueIDs[recID]
-			m.mu.Unlock()
 			existingItem, existedBefore, gErr := m.store.GetQueueItem(recID)
 			if gErr != nil {
 				if errors.Is(gErr, ErrStoreClosed) {
@@ -6188,23 +6089,14 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				m.log("autoreview: failed to load queue item for quota-winding upgrade %s: %v", recID, gErr)
 				return SubmitStoreError, "", false
 			}
-			var (
-				upgradedItem QueueItem
-				upsertOpts   = QueueUpsertOptions{AllocateEnqueueSeq: true}
-			)
+			var upgradedItem QueueItem
 			if existedBefore {
-				if existingItem.EnqueueSeq != permitSeq && !(isIndet && !existingItem.IsPersistedRetry && existingItem.EnqueueSeq >= permitSeq) {
-					return SubmitStoreError, "", false
-				}
 				upgradedItem = existingItem
 				upgradedItem.Force = upgradedItem.Force || fallback.Force
 				upgradedItem.ForceRetryFailed = upgradedItem.ForceRetryFailed || fallback.ForceRetryFailed
 				upgradedItem.IsPersistedRetry = false
 				upgradedItem.DeferredUntil = 0
 				upgradedItem.UpdatedAt = nowUnix
-				upsertOpts.RequireExpectedSeq = true
-				upsertOpts.ExpectedSeq = existingItem.EnqueueSeq
-				upsertOpts.RequireUnchanged = &existingItem
 			} else {
 				upgradedItem = buildQueueItemFromCandidate(
 					fallback,
@@ -6218,15 +6110,13 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 					enqAt,
 					nowUnix,
 				)
-				upsertOpts.RequireAbsent = true
 			}
-			persisted, _, uErr := m.store.UpsertQueueItemWithOptions(upgradedItem, upsertOpts)
+			persisted, _, uErr := m.store.UpsertQueueItemWithOptions(upgradedItem, QueueUpsertOptions{
+				AllocateEnqueueSeq: true,
+			})
 			if uErr != nil {
 				if errors.Is(uErr, ErrStoreClosed) {
 					return SubmitClosed, "", false
-				}
-				if errors.Is(uErr, ErrQueueOwnershipMismatch) {
-					return SubmitStoreError, "", false
 				}
 				m.log("autoreview: failed to persist quota-winding upgrade for %s: %v", recID, uErr)
 				if errors.Is(uErr, ErrQueueSyncIndeterminate) {
@@ -6434,357 +6324,251 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	runningBefore := m.isRunningLocked(recID)
 	m.mu.Unlock()
 
-	origCand := cand
-	origEffMode := effMode
-	var (
-		persisted       QueueItem
-		effPrio         ReviewPriority
-		effPrioOverride bool
-		effPinnedTop    bool
-		effPinSeq       uint64
-		effEnqueuedAt   int64
-	)
-	for submitAttempt := 0; submitAttempt < 3; submitAttempt++ {
-		if submitAttempt > 0 {
-			cand = origCand
-			effMode = origEffMode
-			m.mu.Lock()
-			if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
-				m.mu.Unlock()
-				return SubmitClosed, "", false
-			}
-			if existingMode, exists := m.inQueued[recID]; exists {
-				ptr := m.findPendingEntryPtrLocked(recID)
-				needUpgrade := ptr != nil &&
-					((origCand.Force && !ptr.cand.Force) ||
-						(origCand.ForceRetryFailed && !ptr.cand.ForceRetryFailed && !m.inQueuedForce[recID]))
-				if needUpgrade {
-					m.mu.Unlock()
-					return SubmitStoreError, "", false
-				}
-				retainedCand := origCand
-				forceRetry := origCand.ForceRetryFailed || m.inQueuedForce[recID]
-				if ptr != nil {
-					retainedCand = ptr.cand
-					forceRetry = forceRetry || ptr.cand.ForceRetryFailed
-				}
-				cfgMode := m.cfg.EffectiveMode()
-				m.mu.Unlock()
-				return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, retainedCand, forceRetry, cfgMode, existingMode), false
-			}
-			if existingMode, exists := m.quotaDeferredModes[recID]; exists {
-				defIdx := -1
-				for i := range m.quotaDeferred {
-					if candidateRecordID(m.quotaDeferred[i]) == recID {
-						defIdx = i
-						break
-					}
-				}
-				needUpgrade := defIdx >= 0 &&
-					((origCand.Force && !m.quotaDeferred[defIdx].Force) ||
-						(origCand.ForceRetryFailed && !m.quotaDeferred[defIdx].ForceRetryFailed && !m.inQueuedForce[recID]))
-				if needUpgrade {
-					m.mu.Unlock()
-					return SubmitStoreError, "", false
-				}
-				retainedCand := origCand
-				forceRetry := origCand.ForceRetryFailed || m.inQueuedForce[recID]
-				if defIdx >= 0 {
-					retainedCand = m.quotaDeferred[defIdx]
-					forceRetry = forceRetry || retainedCand.ForceRetryFailed
-				}
-				cfgMode := m.cfg.EffectiveMode()
-				m.mu.Unlock()
-				return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, retainedCand, forceRetry, cfgMode, existingMode), false
-			}
-			if m.quotaTripped {
-				if p := m.findWindingDownQuotaPermitLocked(recID); p != nil {
-					fallback := p.cand
-					if p.hasFallbackResubmit {
-						fallback = p.fallbackCand
-					}
-					needUpgrade := (origCand.Force && !fallback.Force) || (origCand.ForceRetryFailed && !fallback.ForceRetryFailed)
-					if needUpgrade {
-						m.mu.Unlock()
-						return SubmitStoreError, "", false
-					}
-					retMode := p.effMode
-					m.mu.Unlock()
-					return SubmitDuplicate, retMode, false
-				}
-			}
-			runningBefore = m.isRunningLocked(recID)
-			m.mu.Unlock()
+	existingItem, existedBefore, gErr := m.store.GetQueueItem(recID)
+	if gErr != nil {
+		if errors.Is(gErr, ErrStoreClosed) {
+			return SubmitClosed, "", false
 		}
-		existingItem, existedBefore, gErr := m.store.GetQueueItem(recID)
-		if gErr != nil {
-			if errors.Is(gErr, ErrStoreClosed) {
-				return SubmitClosed, "", false
-			}
-			m.log("autoreview: failed to check existing queue item %s: %v", recID, gErr)
-			return SubmitStoreError, "", false
+		m.log("autoreview: failed to check existing queue item %s: %v", recID, gErr)
+		return SubmitStoreError, "", false
+	}
+	if requirePersistedRetrySeq > 0 {
+		if !existedBefore || existingItem.EnqueueSeq != requirePersistedRetrySeq ||
+			(!existingItem.IsPersistedRetry && !(retrySeqGuard > 0 && existingItem.DeferredUntil == 0 && !runningBefore)) ||
+			(retrySeqGuard == 0 && normSource == "retry" && existingItem.DeferredUntil > m.now().Unix()) {
+			return SubmitDuplicate, "", false
 		}
-		if requirePersistedRetrySeq > 0 {
-			if !existedBefore || existingItem.EnqueueSeq != requirePersistedRetrySeq ||
-				(!existingItem.IsPersistedRetry && !(retrySeqGuard > 0 && existingItem.DeferredUntil == 0 && !runningBefore)) ||
-				(retrySeqGuard == 0 && normSource == "retry" && existingItem.DeferredUntil > m.now().Unix()) {
-				return SubmitDuplicate, "", false
-			}
+	}
+	if existedBefore && existingItem.IsPersistedRetry && existingItem.DeferredUntil > m.now().Unix() &&
+		!cand.Force && !cand.ForceRetryFailed && normSource != "manual" && retrySeqGuard == 0 {
+		existingMode := strings.ToLower(strings.TrimSpace(existingItem.Mode))
+		if existingMode == "" {
+			existingMode = effMode
 		}
-		if existedBefore && existingItem.IsPersistedRetry && existingItem.DeferredUntil > m.now().Unix() &&
-			!cand.Force && !cand.ForceRetryFailed && normSource != "manual" && retrySeqGuard == 0 {
-			existingMode := strings.ToLower(strings.TrimSpace(existingItem.Mode))
-			if existingMode == "" {
-				existingMode = effMode
-			}
-			m.mu.Lock()
-			_, alreadyArmed := m.retryTimers[recID]
-			m.mu.Unlock()
-			if !alreadyArmed {
-				retryCand := cand
-				retryCand.Repo = normRepo
-				if base := strings.ToLower(strings.TrimSpace(existingItem.BaseSHA)); IsValidCommitSHA(base) {
-					retryCand.BaseSHA = base
-					retryCand.BaseRef = strings.TrimSpace(existingItem.BaseRef)
-				} else {
-					retryCand.BaseSHA = strings.ToLower(strings.TrimSpace(cand.BaseSHA))
-					if baseRef := strings.TrimSpace(existingItem.BaseRef); baseRef != "" && strings.TrimSpace(cand.BaseRef) == "" {
-						retryCand.BaseRef = baseRef
-					}
-				}
-				retryCand.HeadSHA = strings.ToLower(strings.TrimSpace(cand.HeadSHA))
-				if existingModeRaw := strings.ToLower(strings.TrimSpace(existingItem.Mode)); existingModeRaw != "" {
-					retryCand.Mode = existingModeRaw
-				}
-				if title := strings.TrimSpace(existingItem.PRTitle); title != "" {
-					retryCand.PRTitle = title
-				}
-				if prURL := strings.TrimSpace(existingItem.PRURL); prURL != "" {
-					retryCand.PRURL = prURL
-				}
-				existingForceRetry := existingItem.ForceRetryFailed
-				if existingForceRetry && existingItem.EnqueueSeq > 0 && m.store != nil {
-					if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.ConsumedForceEnqueueSeq >= existingItem.EnqueueSeq {
-						existingForceRetry = false
-					}
-				}
-				retryCand.Force = existingItem.Force
-				retryCand.ForceRetryFailed = existingForceRetry
-				retryCand.preClaimRetries = existingItem.PreClaimRetries
-				retryCand.metadataFailureStreak = existingItem.MetadataFailureStreak
-				retryCand.fromPersistedQueue = true
-				retryCand.persistedRetrySeq = existingItem.EnqueueSeq
-				itemPrio := ReviewPriorityNormal
-				if normPrio, pErr := normalizeReviewPriority(existingItem.Priority); pErr == nil {
-					itemPrio = normPrio
-				}
-				retryCand.retryMeta = queuedMeta{
-					priority:         itemPrio,
-					priorityOverride: existingItem.PriorityOverride,
-					pinnedTop:        existingItem.PinnedTop,
-					pinSeq:           existingItem.PinSeq,
-					enqueueSeq:       existingItem.EnqueueSeq,
-					source:           existingItem.Source,
-					enqueuedAt:       existingItem.EnqueuedAt,
-				}
-				fireAt := time.Unix(existingItem.DeferredUntil, 0).UTC()
-				if _, _, armed := m.scheduleRetryAt(retryCand, recID, retryCand.HeadSHA, fireAt, 0, true, false, false); !armed {
-					m.markRetryOverflow()
+		m.mu.Lock()
+		_, alreadyArmed := m.retryTimers[recID]
+		m.mu.Unlock()
+		if !alreadyArmed {
+			retryCand := cand
+			retryCand.Repo = normRepo
+			if base := strings.ToLower(strings.TrimSpace(existingItem.BaseSHA)); IsValidCommitSHA(base) {
+				retryCand.BaseSHA = base
+				retryCand.BaseRef = strings.TrimSpace(existingItem.BaseRef)
+			} else {
+				retryCand.BaseSHA = strings.ToLower(strings.TrimSpace(cand.BaseSHA))
+				if baseRef := strings.TrimSpace(existingItem.BaseRef); baseRef != "" && strings.TrimSpace(cand.BaseRef) == "" {
+					retryCand.BaseRef = baseRef
 				}
 			}
-			m.mu.Lock()
-			cfgMode := m.cfg.EffectiveMode()
-			m.mu.Unlock()
-			dupCand := cand
-			dupCand.Mode = strings.ToLower(strings.TrimSpace(existingItem.Mode))
-			dupCand.IsDraft = existingItem.IsDraft
-			dupForceRetry := existingItem.ForceRetryFailed
-			if dupForceRetry && existingItem.EnqueueSeq > 0 && m.store != nil {
+			retryCand.HeadSHA = strings.ToLower(strings.TrimSpace(cand.HeadSHA))
+			if existingModeRaw := strings.ToLower(strings.TrimSpace(existingItem.Mode)); existingModeRaw != "" {
+				retryCand.Mode = existingModeRaw
+			}
+			if title := strings.TrimSpace(existingItem.PRTitle); title != "" {
+				retryCand.PRTitle = title
+			}
+			if prURL := strings.TrimSpace(existingItem.PRURL); prURL != "" {
+				retryCand.PRURL = prURL
+			}
+			existingForceRetry := existingItem.ForceRetryFailed
+			if existingForceRetry && existingItem.EnqueueSeq > 0 && m.store != nil {
 				if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.ConsumedForceEnqueueSeq >= existingItem.EnqueueSeq {
-					dupForceRetry = false
+					existingForceRetry = false
 				}
 			}
-			return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, dupCand, dupForceRetry, cfgMode, existingMode), false
+			retryCand.Force = existingItem.Force
+			retryCand.ForceRetryFailed = existingForceRetry
+			retryCand.preClaimRetries = existingItem.PreClaimRetries
+			retryCand.metadataFailureStreak = existingItem.MetadataFailureStreak
+			retryCand.fromPersistedQueue = true
+			retryCand.persistedRetrySeq = existingItem.EnqueueSeq
+			itemPrio := ReviewPriorityNormal
+			if normPrio, pErr := normalizeReviewPriority(existingItem.Priority); pErr == nil {
+				itemPrio = normPrio
+			}
+			retryCand.retryMeta = queuedMeta{
+				priority:         itemPrio,
+				priorityOverride: existingItem.PriorityOverride,
+				pinnedTop:        existingItem.PinnedTop,
+				pinSeq:           existingItem.PinSeq,
+				enqueueSeq:       existingItem.EnqueueSeq,
+				source:           existingItem.Source,
+				enqueuedAt:       existingItem.EnqueuedAt,
+			}
+			fireAt := time.Unix(existingItem.DeferredUntil, 0).UTC()
+			if _, _, armed := m.scheduleRetryAt(retryCand, recID, retryCand.HeadSHA, fireAt, 0, true, false, false); !armed {
+				m.markRetryOverflow()
+			}
 		}
+		m.mu.Lock()
+		cfgMode := m.cfg.EffectiveMode()
+		m.mu.Unlock()
+		dupCand := cand
+		dupCand.Mode = strings.ToLower(strings.TrimSpace(existingItem.Mode))
+		dupCand.IsDraft = existingItem.IsDraft
+		dupForceRetry := existingItem.ForceRetryFailed
+		if dupForceRetry && existingItem.EnqueueSeq > 0 && m.store != nil {
+			if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.ConsumedForceEnqueueSeq >= existingItem.EnqueueSeq {
+				dupForceRetry = false
+			}
+		}
+		return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, dupCand, dupForceRetry, cfgMode, existingMode), false
+	}
 
-		// Resolve final effective mode, priority, pin, and force flags BEFORE checking tier capacity.
-		explicitForce := cand.Force
-		explicitForceRetry := cand.ForceRetryFailed
-		effPrio = prio
-		effPrioOverride = false
-		effPinnedTop = false
-		effPinSeq = 0
-		effEnqueuedAt = enqueuedAt
-		continuingExisting := existedBefore && (existingItem.IsPersistedRetry || !runningBefore)
-		if continuingExisting && strings.TrimSpace(cand.Mode) == "" {
-			if preservedMode := strings.ToLower(strings.TrimSpace(existingItem.Mode)); preservedMode != "" {
-				cand.Mode = preservedMode
-				effMode = preservedMode
+	// Resolve final effective mode, priority, pin, and force flags BEFORE checking tier capacity.
+	explicitForce := cand.Force
+	explicitForceRetry := cand.ForceRetryFailed
+	effPrio := prio
+	effPrioOverride := false
+	effPinnedTop := false
+	effPinSeq := uint64(0)
+	effEnqueuedAt := enqueuedAt
+	continuingExisting := existedBefore && (existingItem.IsPersistedRetry || !runningBefore)
+	if continuingExisting && strings.TrimSpace(cand.Mode) == "" {
+		if preservedMode := strings.ToLower(strings.TrimSpace(existingItem.Mode)); preservedMode != "" {
+			cand.Mode = preservedMode
+			effMode = preservedMode
+		}
+	}
+	if continuingExisting {
+		cand.fromPersistedQueue = true
+		if strings.TrimSpace(cand.BaseRef) == "" &&
+			(strings.TrimSpace(cand.BaseSHA) == "" || strings.EqualFold(strings.TrimSpace(cand.BaseSHA), strings.TrimSpace(existingItem.BaseSHA))) {
+			if preservedBaseRef := strings.TrimSpace(existingItem.BaseRef); preservedBaseRef != "" {
+				cand.BaseRef = preservedBaseRef
 			}
 		}
-		if continuingExisting {
-			cand.fromPersistedQueue = true
-			if strings.TrimSpace(cand.BaseRef) == "" &&
-				(strings.TrimSpace(cand.BaseSHA) == "" || strings.EqualFold(strings.TrimSpace(cand.BaseSHA), strings.TrimSpace(existingItem.BaseSHA))) {
-				if preservedBaseRef := strings.TrimSpace(existingItem.BaseRef); preservedBaseRef != "" {
-					cand.BaseRef = preservedBaseRef
-				}
-			}
-			if existingItem.PinnedTop {
-				effPinnedTop = true
-				effPinSeq = existingItem.PinSeq
-			}
-			if existingItem.PriorityOverride {
-				if normPrio, pErr := normalizeReviewPriority(existingItem.Priority); pErr == nil {
-					effPrio = normPrio
-					effPrioOverride = true
-				}
-			}
-			if existingItem.EnqueuedAt > 0 {
-				effEnqueuedAt = existingItem.EnqueuedAt
-			}
-			cand.Force = cand.Force || existingItem.Force
-			if !runningBefore && existingItem.ForceRetryFailed && !cand.ForceRetryFailed {
-				inheritForceRetry := true
-				if existingItem.EnqueueSeq > 0 && m.store != nil {
-					if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.ConsumedForceEnqueueSeq >= existingItem.EnqueueSeq {
-						inheritForceRetry = false
-					}
-				}
-				if inheritForceRetry {
-					cand.ForceRetryFailed = true
-				}
-			}
-		}
-		if existedBefore && runningBefore {
-			if existingItem.PinnedTop {
-				effPinnedTop = true
-				if existingItem.PinSeq > effPinSeq {
-					effPinSeq = existingItem.PinSeq
-				}
-			}
-			if existingItem.PriorityOverride {
-				if normPrio, pErr := normalizeReviewPriority(existingItem.Priority); pErr == nil {
-					effPrio = normPrio
-					effPrioOverride = true
-				}
-			}
-			if existingItem.PreClaimRetries > cand.preClaimRetries {
-				cand.preClaimRetries = existingItem.PreClaimRetries
-			}
-			if normSource == "retry" && existingItem.MetadataFailureStreak > cand.metadataFailureStreak {
-				cand.metadataFailureStreak = existingItem.MetadataFailureStreak
-			}
-		}
-		if existedBefore && (normSource == "retry" || (!explicitForce && !explicitForceRetry)) {
-			if existingItem.PreClaimRetries > cand.preClaimRetries {
-				cand.preClaimRetries = existingItem.PreClaimRetries
-			}
-			if existingItem.MetadataFailureStreak > cand.metadataFailureStreak {
-				cand.metadataFailureStreak = existingItem.MetadataFailureStreak
-			}
-		}
-		if !effPinnedTop && cand.retryMeta.pinnedTop {
+		if existingItem.PinnedTop {
 			effPinnedTop = true
-			effPinSeq = cand.retryMeta.pinSeq
+			effPinSeq = existingItem.PinSeq
 		}
-		if !effPrioOverride && cand.retryMeta.priorityOverride {
-			if normPrio, pErr := normalizeReviewPriority(cand.retryMeta.priority); pErr == nil {
+		if existingItem.PriorityOverride {
+			if normPrio, pErr := normalizeReviewPriority(existingItem.Priority); pErr == nil {
 				effPrio = normPrio
 				effPrioOverride = true
 			}
 		}
-		if effEnqueuedAt <= 0 && cand.retryMeta.enqueuedAt > 0 {
-			effEnqueuedAt = cand.retryMeta.enqueuedAt
+		if existingItem.EnqueuedAt > 0 {
+			effEnqueuedAt = existingItem.EnqueuedAt
 		}
-
-		m.mu.Lock()
-		if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
-			m.mu.Unlock()
-			return SubmitClosed, "", false
-		}
-		if !effPrioOverride {
-			effPrio = m.repoPriorityLocked(normRepo)
-		}
-		isLow := effPrio == ReviewPriorityLow
-		var tierFull bool
-		wasParkedSameTier := false
-		if meta, ok := m.parkedCredQueueIDs[recID]; ok {
-			if !explicitForce && !explicitForceRetry && normSource != "manual" && normSource != "retry" && retrySeqGuard == 0 {
-				cfgMode := m.cfg.EffectiveMode()
-				m.mu.Unlock()
-				dupCand := cand
-				if existedBefore {
-					if mStr := strings.ToLower(strings.TrimSpace(existingItem.Mode)); mStr != "" {
-						dupCand.Mode = mStr
-					}
-					dupCand.IsDraft = existingItem.IsDraft
+		cand.Force = cand.Force || existingItem.Force
+		if !runningBefore && existingItem.ForceRetryFailed && !cand.ForceRetryFailed {
+			inheritForceRetry := true
+			if existingItem.EnqueueSeq > 0 && m.store != nil {
+				if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.ConsumedForceEnqueueSeq >= existingItem.EnqueueSeq {
+					inheritForceRetry = false
 				}
-				return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, dupCand, false, cfgMode, effMode), false
 			}
-			pPrio := meta.priority
-			if !meta.priorityOverride {
-				pPrio = m.repoPriorityLocked(meta.repo)
+			if inheritForceRetry {
+				cand.ForceRetryFailed = true
 			}
-			wasParkedSameTier = (pPrio == ReviewPriorityLow) == isLow && !m.isParkedIDActiveLocked(recID)
 		}
-		if wasParkedSameTier {
-			// Re-queueing an already-parked row in the same tier is a 1-for-1 swap
-			// (parked -> queued) and never increases retained backlog; only require
-			// room in the live pending queue itself.
-			liveBase := m.queuedNonLowCountLocked()
-			if isLow {
-				liveBase = m.queuedLowCountLocked()
+	}
+	if existedBefore && runningBefore {
+		if existingItem.PinnedTop {
+			effPinnedTop = true
+			if existingItem.PinSeq > effPinSeq {
+				effPinSeq = existingItem.PinSeq
 			}
-			tierFull = liveBase+m.indeterminateUnqueuedCountLocked(recID)+m.indeterminateTierReserveCountLocked(isLow, recID) >= m.queueCap
-		} else {
-			tierFull = m.tierOccupiedCountLocked(isLow, recID) >= m.queueCap
 		}
-		m.mu.Unlock()
-		if tierFull {
-			return SubmitQueueFull, "", false
+		if existingItem.PriorityOverride {
+			if normPrio, pErr := normalizeReviewPriority(existingItem.Priority); pErr == nil {
+				effPrio = normPrio
+				effPrioOverride = true
+			}
 		}
+		if existingItem.PreClaimRetries > cand.preClaimRetries {
+			cand.preClaimRetries = existingItem.PreClaimRetries
+		}
+		if normSource == "retry" && existingItem.MetadataFailureStreak > cand.metadataFailureStreak {
+			cand.metadataFailureStreak = existingItem.MetadataFailureStreak
+		}
+	}
+	if existedBefore && (normSource == "retry" || (!explicitForce && !explicitForceRetry)) {
+		if existingItem.PreClaimRetries > cand.preClaimRetries {
+			cand.preClaimRetries = existingItem.PreClaimRetries
+		}
+		if existingItem.MetadataFailureStreak > cand.metadataFailureStreak {
+			cand.metadataFailureStreak = existingItem.MetadataFailureStreak
+		}
+	}
+	if !effPinnedTop && cand.retryMeta.pinnedTop {
+		effPinnedTop = true
+		effPinSeq = cand.retryMeta.pinSeq
+	}
+	if !effPrioOverride && cand.retryMeta.priorityOverride {
+		if normPrio, pErr := normalizeReviewPriority(cand.retryMeta.priority); pErr == nil {
+			effPrio = normPrio
+			effPrioOverride = true
+		}
+	}
+	if effEnqueuedAt <= 0 && cand.retryMeta.enqueuedAt > 0 {
+		effEnqueuedAt = cand.retryMeta.enqueuedAt
+	}
 
-		var (
-			seq         uint64
-			allocateSeq bool
-		)
-		if existedBefore && (!existingItem.IsPersistedRetry || normSource == "retry") && existingItem.EnqueueSeq > 0 && !runningBefore && (!explicitForceRetry || normSource == "retry") {
-			seq = existingItem.EnqueueSeq
-		} else {
-			allocateSeq = true
+	m.mu.Lock()
+	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		m.mu.Unlock()
+		return SubmitClosed, "", false
+	}
+	if !effPrioOverride {
+		effPrio = m.repoPriorityLocked(normRepo)
+	}
+	isLow := effPrio == ReviewPriorityLow
+	var tierFull bool
+	wasParkedSameTier := false
+	if meta, ok := m.parkedCredQueueIDs[recID]; ok {
+		if !explicitForce && !explicitForceRetry && normSource != "manual" && normSource != "retry" && retrySeqGuard == 0 {
+			cfgMode := m.cfg.EffectiveMode()
+			m.mu.Unlock()
+			dupCand := cand
+			if existedBefore {
+				if mStr := strings.ToLower(strings.TrimSpace(existingItem.Mode)); mStr != "" {
+					dupCand.Mode = mStr
+				}
+				dupCand.IsDraft = existingItem.IsDraft
+			}
+			return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, dupCand, false, cfgMode, effMode), false
 		}
-		qItem := buildQueueItemFromCandidate(cand, recID, effPrio, effPrioOverride, effPinnedTop, effPinSeq, seq, normSource, effEnqueuedAt, enqueuedAt)
-		upsertOpts := QueueUpsertOptions{
-			AllocateEnqueueSeq: allocateSeq,
+		pPrio := meta.priority
+		if !meta.priorityOverride {
+			pPrio = m.repoPriorityLocked(meta.repo)
 		}
-		if requirePersistedRetrySeq > 0 {
-			upsertOpts.RequireExpectedSeq = true
-			upsertOpts.ExpectedSeq = requirePersistedRetrySeq
-			upsertOpts.RequireUnchanged = &existingItem
-		} else if existedBefore {
-			upsertOpts.RequireExpectedSeq = true
-			upsertOpts.ExpectedSeq = existingItem.EnqueueSeq
-			upsertOpts.RequireUnchanged = &existingItem
-		} else {
-			upsertOpts.RequireAbsent = true
+		wasParkedSameTier = (pPrio == ReviewPriorityLow) == isLow && !m.isParkedIDActiveLocked(recID)
+	}
+	if wasParkedSameTier {
+		// Re-queueing an already-parked row in the same tier is a 1-for-1 swap
+		// (parked -> queued) and never increases retained backlog; only require
+		// room in the live pending queue itself.
+		liveBase := m.queuedNonLowCountLocked()
+		if isLow {
+			liveBase = m.queuedLowCountLocked()
 		}
-		var uErr error
-		persisted, _, uErr = m.store.UpsertQueueItemWithOptions(qItem, upsertOpts)
-		if uErr == nil {
-			break
-		}
+		tierFull = liveBase+m.indeterminateUnqueuedCountLocked(recID)+m.indeterminateTierReserveCountLocked(isLow, recID) >= m.queueCap
+	} else {
+		tierFull = m.tierOccupiedCountLocked(isLow, recID) >= m.queueCap
+	}
+	m.mu.Unlock()
+	if tierFull {
+		return SubmitQueueFull, "", false
+	}
+
+	var (
+		seq         uint64
+		allocateSeq bool
+	)
+	if existedBefore && (!existingItem.IsPersistedRetry || normSource == "retry") && existingItem.EnqueueSeq > 0 && !runningBefore && (!explicitForceRetry || normSource == "retry") {
+		seq = existingItem.EnqueueSeq
+	} else {
+		allocateSeq = true
+	}
+	qItem := buildQueueItemFromCandidate(cand, recID, effPrio, effPrioOverride, effPinnedTop, effPinSeq, seq, normSource, effEnqueuedAt, enqueuedAt)
+	persisted, _, uErr := m.store.UpsertQueueItemWithOptions(qItem, QueueUpsertOptions{
+		AllocateEnqueueSeq: allocateSeq,
+	})
+	if uErr != nil {
 		if errors.Is(uErr, ErrStoreClosed) {
 			return SubmitClosed, "", false
-		}
-		if errors.Is(uErr, ErrQueueOwnershipMismatch) {
-			if requirePersistedRetrySeq > 0 {
-				return SubmitDuplicate, "", false
-			}
-			if submitAttempt < 2 {
-				continue
-			}
-			return SubmitStoreError, "", false
 		}
 		m.log("autoreview: failed to persist queue item %s: %v", recID, uErr)
 		if errors.Is(uErr, ErrQueueSyncIndeterminate) {
@@ -6802,37 +6586,14 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		return SubmitQueued, effMode, false
 	}
 	if existingMode, exists := m.inQueued[recID]; exists {
-		if persisted.EnqueueSeq > m.enqueueSeq {
-			m.enqueueSeq = persisted.EnqueueSeq
-		}
-		if persisted.PinSeq > m.pinSeq {
-			m.pinSeq = persisted.PinSeq
-		}
-		ptr := m.findPendingEntryPtrLocked(recID)
-		effForceRetry := cand.ForceRetryFailed || persisted.ForceRetryFailed || m.inQueuedForce[recID]
-		if ptr != nil {
-			if persisted.EnqueueSeq > ptr.seq {
-				m.reconcileLiveEntryFromStoredLocked(recID, persisted, effForceRetry)
-			} else if persisted.EnqueueSeq == ptr.seq {
-				if cand.Force || persisted.Force {
-					ptr.cand.Force = true
-				}
-				if effForceRetry {
-					ptr.cand.ForceRetryFailed = true
-				}
-				if persisted.PinnedTop && persisted.PinSeq > ptr.pinSeq {
-					m.reconcileLiveEntryFromStoredLocked(recID, persisted, effForceRetry)
-				}
-			}
-		}
-		if effForceRetry && (ptr == nil || persisted.EnqueueSeq >= ptr.seq) {
+		if cand.ForceRetryFailed {
 			m.inQueuedForce[recID] = true
 		}
 		retainedCand := cand
-		forceRetry := effForceRetry
-		if cur := m.findPendingEntryPtrLocked(recID); cur != nil {
-			retainedCand = cur.cand
-			forceRetry = cur.cand.ForceRetryFailed || m.inQueuedForce[recID]
+		forceRetry := cand.ForceRetryFailed || m.inQueuedForce[recID]
+		if ptr := m.findPendingEntryPtrLocked(recID); ptr != nil {
+			retainedCand = ptr.cand
+			forceRetry = forceRetry || ptr.cand.ForceRetryFailed
 		}
 		cfgMode := m.cfg.EffectiveMode()
 		m.mu.Unlock()
@@ -8732,8 +8493,14 @@ func (m *Manager) persistExecutionRetryMeta(cand PRCandidate, rec ReviewRecord, 
 			prio = normPrio
 		}
 	}
-	var upsertOpts QueueUpsertOptions
 	if !found {
+		seq, sErr := m.store.NextEnqueueSeq()
+		if sErr != nil {
+			if !errors.Is(sErr, ErrStoreClosed) {
+				m.log("autoreview: warning: allocate sequence for execution retry %s failed: %v", rec.ID, sErr)
+			}
+			return 0, false
+		}
 		enqAt := cand.retryMeta.enqueuedAt
 		if enqAt <= 0 {
 			enqAt = nowUnix
@@ -8742,16 +8509,7 @@ func (m *Manager) persistExecutionRetryMeta(cand PRCandidate, rec ReviewRecord, 
 		if strings.TrimSpace(src) == "" {
 			src = "retry"
 		}
-		item = buildQueueItemFromCandidate(cand, rec.ID, prio, cand.retryMeta.priorityOverride, cand.retryMeta.pinnedTop, cand.retryMeta.pinSeq, 0, src, enqAt, nowUnix)
-		upsertOpts = QueueUpsertOptions{
-			AllocateEnqueueSeq: true,
-			RequireAbsent:      true,
-		}
-	} else {
-		upsertOpts = QueueUpsertOptions{
-			RequireExpectedSeq: true,
-			ExpectedSeq:        item.EnqueueSeq,
-		}
+		item = buildQueueItemFromCandidate(cand, rec.ID, prio, cand.retryMeta.priorityOverride, cand.retryMeta.pinnedTop, cand.retryMeta.pinSeq, seq, src, enqAt, nowUnix)
 	}
 	if cand.retryMeta.priorityOverride {
 		item.Priority = prio
@@ -8769,11 +8527,8 @@ func (m *Manager) persistExecutionRetryMeta(cand PRCandidate, rec ReviewRecord, 
 	item.IsPersistedRetry = true
 	item.DeferredUntil = rec.RetryAfter
 	item.UpdatedAt = nowUnix
-	persisted, _, uErr := m.store.UpsertQueueItemWithOptions(item, upsertOpts)
+	persisted, uErr := m.store.UpsertQueueItem(item)
 	if uErr != nil {
-		if errors.Is(uErr, ErrQueueOwnershipMismatch) {
-			return 0, false
-		}
 		if !errors.Is(uErr, ErrStoreClosed) {
 			m.log("autoreview: warning: persist execution retry metadata for %s failed: %v", rec.ID, uErr)
 		}
@@ -8830,21 +8585,15 @@ func (m *Manager) persistPreClaimRetryProgressWithGuard(cand PRCandidate, recKey
 	if gErr != nil {
 		return 0, gErr
 	}
-	if expectedEnqueueSeq > 0 && (!found || item.EnqueueSeq != expectedEnqueueSeq) {
+	if found && expectedEnqueueSeq > 0 && item.EnqueueSeq != expectedEnqueueSeq {
 		return 0, errStaleQueueOwner
 	}
-	var upsertOpts QueueUpsertOptions
 	if !found {
-		item = buildQueueItemFromCandidate(cand, recKey, prio, false, false, 0, 0, "retry", nowUnix, nowUnix)
-		upsertOpts = QueueUpsertOptions{
-			AllocateEnqueueSeq: true,
-			RequireAbsent:      true,
+		seq, sErr := m.store.NextEnqueueSeq()
+		if sErr != nil {
+			return 0, sErr
 		}
-	} else {
-		upsertOpts = QueueUpsertOptions{
-			RequireExpectedSeq: true,
-			ExpectedSeq:        item.EnqueueSeq,
-		}
+		item = buildQueueItemFromCandidate(cand, recKey, prio, false, false, 0, seq, "retry", nowUnix, nowUnix)
 	}
 	item.PreClaimRetries = cand.preClaimRetries
 	item.MetadataFailureStreak = cand.metadataFailureStreak
@@ -8853,11 +8602,8 @@ func (m *Manager) persistPreClaimRetryProgressWithGuard(cand PRCandidate, recKey
 	item.IsPersistedRetry = true
 	item.DeferredUntil = deferredUntil
 	item.UpdatedAt = nowUnix
-	persisted, _, uErr := m.store.UpsertQueueItemWithOptions(item, upsertOpts)
+	persisted, uErr := m.store.UpsertQueueItem(item)
 	if uErr != nil {
-		if errors.Is(uErr, ErrQueueOwnershipMismatch) {
-			return 0, errStaleQueueOwner
-		}
 		return 0, uErr
 	}
 	return persisted.EnqueueSeq, nil
@@ -8977,13 +8723,7 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 		parkCand.metadataFailureStreak = 0
 		parkCand.ForceRetryFailed = false
 		item = buildQueueItemFromCandidate(parkCand, recKey, effPrio, effPrioOverride, effPinnedTop, effPinSeq, 0, "retry", nowUnix, nowUnix)
-		if _, _, uErr := m.store.UpsertQueueItemWithOptions(item, QueueUpsertOptions{
-			AllocateEnqueueSeq: true,
-			RequireAbsent:      true,
-		}); uErr != nil {
-			if errors.Is(uErr, ErrQueueOwnershipMismatch) {
-				return
-			}
+		if _, _, uErr := m.store.UpsertQueueItemWithOptions(item, QueueUpsertOptions{AllocateEnqueueSeq: true}); uErr != nil {
 			if errors.Is(uErr, ErrQueueSyncIndeterminate) {
 				markParkIndeterminate()
 			}
@@ -9015,13 +8755,7 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 	item.PreClaimRetries = 0
 	item.MetadataFailureStreak = 0
 	item.UpdatedAt = nowUnix
-	if _, _, uErr := m.store.UpsertQueueItemWithOptions(item, QueueUpsertOptions{
-		RequireExpectedSeq: true,
-		ExpectedSeq:        item.EnqueueSeq,
-	}); uErr != nil {
-		if errors.Is(uErr, ErrQueueOwnershipMismatch) {
-			return
-		}
+	if _, uErr := m.store.UpsertQueueItem(item); uErr != nil {
 		if errors.Is(uErr, ErrQueueSyncIndeterminate) {
 			markParkIndeterminate()
 		}
@@ -9255,13 +8989,8 @@ func (m *Manager) recordTerminalPreClaimMetadataFailure(
 		Effort:                  effortName,
 		ForceRetryFailed:        cand.ForceRetryFailed,
 		ConsumedForceEnqueueSeq: preClaimConsumedForceSeq,
-		RequireQueueItemSeq:     wctx.queueEnqueueSeq > 0,
-		ExpectedQueueItemSeq:    wctx.queueEnqueueSeq,
 	}, refreshErr.Error(), cand.preClaimRetries)
 	if fErr != nil {
-		if errors.Is(fErr, ErrQueueOwnershipMismatch) {
-			return false, nil
-		}
 		return false, fErr
 	}
 	if !inserted {
@@ -9271,10 +9000,6 @@ func (m *Manager) recordTerminalPreClaimMetadataFailure(
 }
 
 func cancelStaleRunningViaStore(s *Store, existing ReviewRecord, leaseTimeout time.Duration, now time.Time) (ReviewRecord, bool, error) {
-	return cancelStaleRunningViaStoreOwned(s, existing, leaseTimeout, now, false, 0, false)
-}
-
-func cancelStaleRunningViaStoreOwned(s *Store, existing ReviewRecord, leaseTimeout time.Duration, now time.Time, requireQueueSeq bool, expectedQueueSeq uint64, requireQueueAbsent bool) (ReviewRecord, bool, error) {
 	if s == nil {
 		return ReviewRecord{}, false, ErrStoreClosed
 	}
@@ -9282,51 +9007,32 @@ func cancelStaleRunningViaStoreOwned(s *Store, existing ReviewRecord, leaseTimeo
 		return ReviewRecord{}, false, nil
 	}
 	reclaim, err := s.TryClaim(existing.Repo, existing.PRNumber, existing.HeadSHA, ClaimOptions{
-		BaseSHA:                 existing.BaseSHA,
-		BaseRef:                 existing.BaseRef,
-		PRTitle:                 existing.PRTitle,
-		PRAuthor:                existing.PRAuthor,
-		PRURL:                   existing.PRURL,
-		Mode:                    existing.Mode,
-		Timeout:                 leaseTimeout,
-		Now:                     now,
-		OnlyReclaimStaleRunning: true,
-		RequireQueueItemSeq:     requireQueueSeq,
-		ExpectedQueueItemSeq:    expectedQueueSeq,
-		RequireQueueItemAbsent:  requireQueueAbsent,
+		BaseSHA:  existing.BaseSHA,
+		BaseRef:  existing.BaseRef,
+		PRTitle:  existing.PRTitle,
+		PRAuthor: existing.PRAuthor,
+		PRURL:    existing.PRURL,
+		Mode:     existing.Mode,
+		Timeout:  leaseTimeout,
+		Now:      now,
 	})
 	if err != nil {
 		return ReviewRecord{}, false, err
 	}
 	if reclaim.StaleReclaimed {
-		upd := resultUpdateFromRecord(reclaim.Record, StatusSkipped, 0, OperatorCanceledError, false)
-		if requireQueueSeq {
-			if expectedQueueSeq > upd.ConsumedForceEnqueueSeq {
-				upd.ConsumedForceEnqueueSeq = expectedQueueSeq
-			}
-			upd.RequireQueueItemSeq = true
-			upd.ExpectedQueueItemSeq = expectedQueueSeq
-		} else if requireQueueAbsent {
-			upd.RequireQueueItemAbsent = true
-		}
-		canceled, mErr := s.MarkResult(reclaim.Record.ID, upd)
+		canceled, mErr := s.MarkResult(reclaim.Record.ID, resultUpdateFromRecord(reclaim.Record, StatusSkipped, 0, OperatorCanceledError, false))
 		if mErr != nil {
 			return reclaim.Record, true, mErr
 		}
 		return canceled, true, nil
 	}
 	if reclaim.Claimed {
-		upd := ResultUpdate{
-			ExpectedClaimToken:     reclaim.Record.ClaimToken,
-			Status:                 StatusSkipped,
-			Mode:                   reclaim.Record.Mode,
-			Error:                  OperatorCanceledError,
-			RequireQueueItemAbsent: requireQueueAbsent,
-		}
-		if requireQueueSeq {
-			upd.ConsumedForceEnqueueSeq = expectedQueueSeq
-		}
-		canceled, mErr := s.MarkResult(reclaim.Record.ID, upd)
+		canceled, mErr := s.MarkResult(reclaim.Record.ID, ResultUpdate{
+			ExpectedClaimToken: reclaim.Record.ClaimToken,
+			Status:             StatusSkipped,
+			Mode:               reclaim.Record.Mode,
+			Error:              OperatorCanceledError,
+		})
 		if mErr != nil {
 			return reclaim.Record, true, mErr
 		}
@@ -10273,14 +9979,14 @@ func (m *Manager) deleteStaleQueueRowBySeq(recID string, expectedSeq, callbackSe
 	if closing || canceled || queued || deferred || armed || inFlight {
 		return
 	}
-	deleted, dErr := m.store.DeleteQueueItemIfSeqMatch(recID, expectedSeq)
-	if dErr != nil {
+	cur, ok, err := m.store.GetQueueItem(recID)
+	if err != nil || !ok || cur.EnqueueSeq != expectedSeq {
+		return
+	}
+	if _, dErr := m.store.DeleteQueueItem(recID); dErr != nil {
 		if !errors.Is(dErr, ErrStoreClosed) {
 			m.log("autoreview: failed to delete terminal queue row %s: %v", recID, dErr)
 		}
-		return
-	}
-	if !deleted {
 		return
 	}
 	m.mu.Lock()
