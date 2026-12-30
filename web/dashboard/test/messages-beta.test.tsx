@@ -2712,4 +2712,54 @@ test('quarantines colliding reply drafts from new alias owners and ties composer
     expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe('Canonical draft kept on remount');
     expect($('[data-conflicting-draft]')?.textContent).toContain('Alias draft open during hydration');
   });
+
+  // 4. After initial overview hydration migrates a pre-overview composer draft from
+  // legacy/redir-a -> org/redir-a, mounting a standalone repo literally named legacy/redir-a
+  // and sending a new message there MUST clear legacy/redir-a's draft without erasing org/redir-a.
+  page.unmount();
+  at({ overview: undefined, repo: '', params: {} });
+  page.mount(t.frame);
+  await show(
+    answer([message('rd-1', { repo: 'legacy/redir-a', from_agent_id: 'agent-a', body: 'hi', created_at: NOW - 10 })]),
+    { overview: undefined, repo: '', params: {} },
+  );
+  $$('[data-channel]').find((b) => (b.textContent || '').includes('legacy/redir-a'))!.click();
+  await tick();
+  await setVal('msgBetaBody', 'Original draft migrated to org/redir-a');
+  const ovRedir1 = {
+    repos_list: [
+      { name: 'org/redir-a', github_repo: 'org/redir-a', aliases: ['legacy/redir-a'], lookup_keys: ['org/redir-a', 'legacy/redir-a'] },
+    ],
+  };
+  await show(
+    answer([message('rd-1', { repo: 'legacy/redir-a', from_agent_id: 'agent-a', body: 'hi', created_at: NOW - 10 })]),
+    { overview: ovRedir1, repo: '', params: {} },
+  );
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Original draft migrated to org/redir-a');
+
+  // Now mount standalone legacy/redir-a alongside org/redir-a.
+  const ovRedir2 = {
+    repos_list: [
+      { name: 'org/redir-a', github_repo: 'org/redir-a', lookup_keys: ['org/redir-a'] },
+      { name: 'legacy/redir-a', github_repo: 'legacy/redir-a', lookup_keys: ['legacy/redir-a'] },
+    ],
+  };
+  await show(
+    answer([
+      message('rd-1', { repo: 'legacy/redir-a', from_agent_id: 'agent-a', body: 'standalone', created_at: NOW - 5 }),
+      message('rd-2', { repo: 'org/redir-a', from_agent_id: 'agent-b', body: 'canon', created_at: NOW - 3 }),
+    ]),
+    { overview: ovRedir2, repo: '', params: {} },
+  );
+  $$('[data-channel]').find((b) => (b.textContent || '').includes('legacy/redir-a'))!.click();
+  await tick();
+  // Send identical text on standalone legacy/redir-a -> MUST clear legacy/redir-a, keep org/redir-a!
+  await setVal('msgBetaBody', 'Original draft migrated to org/redir-a');
+  api.post.mockReset();
+  api.post.mockResolvedValueOnce({ delivery_mode: 'queued' });
+  $('#msgBetaComposer').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await vi.waitFor(() => expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe(''));
+  $$('[data-channel]').find((b) => (b.textContent || '').includes('org/redir-a'))!.click();
+  await tick();
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Original draft migrated to org/redir-a');
 });

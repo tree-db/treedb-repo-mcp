@@ -2086,6 +2086,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     if (composerBusy.current) return;
     const submittedKey = draftKey;
     const submittedDraft = draft;
+    const submittedBeforeOverview = !composerHydratedRef.current;
     const body = submittedDraft.body.trim();
     if (!body) {
       setStatusFor(submittedKey, { text: 'Message body is required.', tone: 'danger' });
@@ -2108,7 +2109,10 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       if (submittedDraft.taskRef.trim()) payload.task_ref = submittedDraft.taskRef.trim();
       const receipt = formatSendReceipt(await api.post('/api/messages', payload));
       if (!here.current) return;
-      const clearKey = composerDraftKeyMapRef.current.get(submittedKey) || submittedKey;
+      const clearKey = (submittedBeforeOverview ? composerDraftKeyMapRef.current.get(submittedKey) : undefined) || submittedKey;
+      if (submittedBeforeOverview) {
+        composerDraftKeyMapRef.current.delete(submittedKey);
+      }
       setDraftsByKey((prev) => {
         const cur = prev[clearKey] || EMPTY_DRAFT;
         return {
