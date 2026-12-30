@@ -2409,7 +2409,7 @@ func (m *Manager) releaseWorkerPermit(permit workerPermit, reQueueForQuota, trig
 			m.inFlightRetries[permit.recID] = n - 1
 		}
 	}
-	if triggerRefill && m.retryOverflowPending && m.started && liveMgr && len(m.retryTimers) < limit {
+	if triggerRefill && m.retryOverflowPending && m.started && liveMgr && (len(m.retryTimers) < limit || len(m.orphanedDeferrals) > 0) {
 		shouldRefill = true
 	}
 	m.mu.Unlock()
@@ -3887,23 +3887,6 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 
 	// Non-persistent pre-claim skips (so a draft PR can still be reviewed once marked ready).
 	rehydratedMetadata := false
-	if !cand.Force && cand.fromPersistedQueue && arCfg.EffectiveSkipDrafts() &&
-		!(cand.IsBot && arCfg.EffectiveSkipBots()) &&
-		((len(arCfg.Allowlist) == 0 && len(arCfg.Denylist) == 0) || MatchAllowlist(normRepo, arCfg.Allowlist, arCfg.Denylist)) {
-		draftKnown := m.rehydratePersistedPRMetadata(ctx, normRepo, &cand, true)
-		rehydratedMetadata = true
-		if cErr := ctx.Err(); cErr != nil {
-			return ReviewRecord{}, false, cErr
-		}
-		if !draftKnown {
-			draftErr := fmt.Errorf("autoreview: unable to verify PR draft status for %s#%d", normRepo, cand.PRNumber)
-			rearmed, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, arCfg.EffectiveMode(), ReviewRecord{}, false, false, draftErr)
-			if persistErr == nil && !rearmed {
-				deleteQueueOnTerminal(recKey)
-			}
-			return ReviewRecord{}, false, draftErr
-		}
-	}
 	if !cand.Force {
 		if cand.IsDraft && arCfg.EffectiveSkipDrafts() {
 			deleteQueueOnTerminal(recKey)
@@ -4070,6 +4053,42 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 
 	if !m.allowRunnerInvoke(activeProbe, probeEpoch) {
 		return ReviewRecord{}, true, ErrProviderQuotaPaused
+	}
+
+	if !cand.Force && cand.fromPersistedQueue && arCfg.EffectiveSkipDrafts() {
+		draftKnown := m.rehydratePersistedPRMetadata(ctx, normRepo, &cand, true)
+		rehydratedMetadata = true
+		if cErr := ctx.Err(); cErr != nil {
+			return ReviewRecord{}, false, cErr
+		}
+		if !draftKnown {
+			draftErr := fmt.Errorf("autoreview: unable to verify PR draft status for %s#%d", normRepo, cand.PRNumber)
+			rearmed, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, draftErr)
+			if persistErr == nil && (isDueRetryableExisting || !rearmed) {
+				deleteQueueOnTerminal(recKey)
+			}
+			return ReviewRecord{}, false, draftErr
+		}
+		if cand.IsDraft {
+			if isDueRetryableExisting {
+				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, "draft PR skipped"); aErr != nil {
+					return ReviewRecord{}, false, aErr
+				}
+			}
+			deleteQueueOnTerminal(recKey)
+			return ReviewRecord{
+				ID:       recKey,
+				Repo:     normRepo,
+				PRNumber: cand.PRNumber,
+				HeadSHA:  headNorm,
+				BaseSHA:  baseNorm,
+				Status:   StatusSkipped,
+				Error:    "draft PR skipped",
+			}, false, nil
+		}
+		if !m.allowRunnerInvoke(activeProbe, probeEpoch) {
+			return ReviewRecord{}, true, ErrProviderQuotaPaused
+		}
 	}
 
 	// In comment mode for a new claim, resolve trusted GitHub identity and check
@@ -5304,7 +5323,6 @@ func (m *Manager) refillRetryTimersFromStore() {
 			m.mu.Unlock()
 			return
 		}
-		m.retryRefillFailures = 0
 		if m.retryRefillTimer != nil {
 			if m.retryRefillTimer.Stop() {
 				m.wg.Done()
@@ -5530,12 +5548,24 @@ func (m *Manager) refillRetryTimersFromStore() {
 			_, armed := m.retryTimers[po.recID]
 			_, queued := m.inQueued[po.recID]
 			_, deferred := m.quotaDeferredModes[po.recID]
+			newerPermitInFlight := false
+			for _, p := range m.inFlightPermits[po.recID] {
+				if p != nil && p.enqueueSeq > po.entry.enqueueSeq {
+					newerPermitInFlight = true
+					break
+				}
+			}
 			inFlight := m.inFlightRetries[po.recID] > 0
-			if !stopped && (armed || queued || deferred || inFlight) {
+			if !stopped && (armed || queued || deferred || newerPermitInFlight) {
 				if cur, ok := m.orphanedDeferrals[po.recID]; ok && cur.enqueueSeq == po.entry.enqueueSeq {
 					delete(m.orphanedDeferrals, po.recID)
 				}
 				m.mu.Unlock()
+				continue
+			}
+			if !stopped && inFlight {
+				m.mu.Unlock()
+				orphanBackoffNeeded = true
 				continue
 			}
 			m.mu.Unlock()
@@ -5574,6 +5604,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 		}
 
 		m.mu.Lock()
+		m.retryRefillFailures = 0
 		stopped := !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
 		if stopped {
 			m.retryRefilling = false
