@@ -1092,4 +1092,65 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 	if err != nil || !out2.Claimed || out2.Record.BaseRef != "release/1.0" {
 		t.Fatalf("retry TryClaim dropped BaseRef=%q claimed=%v err=%v", out2.Record.BaseRef, out2.Claimed, err)
 	}
+
+	// Verify seedBoundedTargetBranchIntoShallowRepo copies mirror-local git config
+	// (so url.<insteadOf> / auth headers work) and passes named remote "origin"
+	// rather than a credential-bearing URL in args or errors.
+	authDir := filepath.Join(tmp, "managed-auth-config")
+	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", longOriginURL, authDir)
+	const fakeCredURL = "https://ghs_secret_token_do_not_leak@example.invalid/tree-db/demo.git"
+	runGitTest(t, authDir, "config", "--local", "remote.origin.url", fakeCredURL)
+	runGitTest(t, authDir, "config", "--local", "url."+longOriginURL+".insteadOf", fakeCredURL)
+	var sawOriginArg atomic.Bool
+	var sawSecretInArg atomic.Bool
+	runGitFetchFn = func(fctx context.Context, dir string, args ...string) ([]byte, error) {
+		for _, a := range args {
+			if strings.Contains(a, "ghs_secret_token_do_not_leak") {
+				sawSecretInArg.Store(true)
+			}
+		}
+		if len(args) >= 5 && args[0] == "fetch" && args[2] == "--depth=50" && args[3] == "origin" && strings.HasPrefix(args[4], "refs/heads/release/long:") {
+			sawOriginArg.Store(true)
+		}
+		return origFetchFn(fctx, dir, args...)
+	}
+	if err := seedBoundedTargetBranchIntoShallowRepo(ctx, authDir, "refs/heads/release/long", 50); err != nil {
+		t.Fatalf("seedBoundedTargetBranchIntoShallowRepo with mirror-local insteadOf failed: %v", err)
+	}
+	if !sawOriginArg.Load() || sawSecretInArg.Load() {
+		t.Fatalf("seed fetch must use named remote origin without leaking URL credentials (sawOrigin=%v sawSecret=%v)", sawOriginArg.Load(), sawSecretInArg.Load())
+	}
+
+	// Verify fallback deepen issues a single combined fetch per step (target branch +
+	// PR ref together) instead of two separate --deepen=N fetches that double the budget.
+	comboDir := filepath.Join(tmp, "managed-combined-deepen")
+	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", originURL, comboDir)
+	runGitTest(t, comboDir, "fetch", "--no-tags", "--depth=1", "origin", "refs/pull/606/head:refs/treedb-pr/606")
+	runGitTest(t, comboDir, "fetch", "--no-tags", "--depth=1", "origin", "refs/heads/release/1.0")
+	var combinedDeepenCalls atomic.Int32
+	var separateDeepenCalls atomic.Int32
+	runGitFetchFn = func(fctx context.Context, dir string, args ...string) ([]byte, error) {
+		if len(args) >= 6 && args[0] == "fetch" && args[4] == targetTip && args[5] == prHead {
+			return nil, errors.New("git fetch: exit status 128: error: Server does not allow request for unadvertised object")
+		}
+		if len(args) >= 5 && args[0] == "fetch" && strings.HasPrefix(args[2], "--deepen=") {
+			if len(args) == 6 && args[3] == "origin" && args[4] == "refs/heads/release/1.0" && args[5] == "refs/pull/606/head" {
+				combinedDeepenCalls.Add(1)
+			} else {
+				separateDeepenCalls.Add(1)
+			}
+		}
+		return origFetchFn(fctx, dir, args...)
+	}
+	mbCombo, err := deepenManagedMirrorForMergeBase(ctx, comboDir, 606, "release/1.0", targetTip, prHead)
+	if err != nil {
+		t.Fatalf("deepenManagedMirrorForMergeBase combined fallback failed: %v", err)
+	}
+	if mbCombo != m0 {
+		t.Fatalf("deepenManagedMirrorForMergeBase combined merge-base = %s, want %s", mbCombo, m0)
+	}
+	if combinedDeepenCalls.Load() != 1 || separateDeepenCalls.Load() != 0 {
+		t.Fatalf("expected 1 combined deepen fetch and 0 separate fetches, got combined=%d separate=%d", combinedDeepenCalls.Load(), separateDeepenCalls.Load())
+	}
+	runGitFetchFn = origFetchFn
 }

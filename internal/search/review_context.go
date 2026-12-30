@@ -1906,6 +1906,9 @@ func scrubbedGitEnv() []string {
 		if strings.HasPrefix(key, "GIT_CONFIG_KEY_") || strings.HasPrefix(key, "GIT_CONFIG_VALUE_") {
 			continue
 		}
+		if strings.HasPrefix(key, "GIT_TRACE") {
+			continue
+		}
 		switch key {
 		case "GIT_DIR",
 			"GIT_WORK_TREE",

@@ -105,15 +105,33 @@ func ensureBaseCommitAvailable(ctx context.Context, repoDir, baseNorm string) er
 	return ensureBaseCommitAvailableWithRef(ctx, repoDir, baseNorm, "")
 }
 
-func seedBoundedTargetBranchIntoShallowRepo(ctx context.Context, repoDir, targetRef string, depth int) error {
-	originOut, err := runGitCommand(ctx, repoDir, "config", "--get", "remote.origin.url")
+func copyGitConfigForBareSeed(ctx context.Context, srcRepoDir, seedDir string) error {
+	cfgOut, err := runGitCommand(ctx, srcRepoDir, "rev-parse", "--git-path", "config")
 	if err != nil {
 		return err
 	}
-	originURL := strings.TrimSpace(string(originOut))
-	if originURL == "" {
-		return errors.New("autoreview: remote.origin.url is empty")
+	cfgPath := strings.TrimSpace(string(cfgOut))
+	if cfgPath == "" {
+		return errors.New("autoreview: empty git config path")
 	}
+	if !filepath.IsAbs(cfgPath) {
+		cfgPath = filepath.Join(srcRepoDir, cfgPath)
+	}
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(seedDir, "config"), data, 0o600); err != nil {
+		return err
+	}
+	if _, err := runGitCommand(ctx, seedDir, "config", "--local", "core.bare", "true"); err != nil {
+		return err
+	}
+	_, _ = runGitCommand(ctx, seedDir, "config", "--local", "--unset-all", "core.worktree")
+	return nil
+}
+
+func seedBoundedTargetBranchIntoShallowRepo(ctx context.Context, repoDir, targetRef string, depth int) error {
 	seedDir, err := os.MkdirTemp("", "treedb-base-seed-*")
 	if err != nil {
 		return err
@@ -123,8 +141,14 @@ func seedBoundedTargetBranchIntoShallowRepo(ctx context.Context, repoDir, target
 	if _, err := runGitCommand(ctx, seedDir, "init", "--bare"); err != nil {
 		return err
 	}
+	if err := copyGitConfigForBareSeed(ctx, repoDir, seedDir); err != nil {
+		return err
+	}
 	depthFlag := fmt.Sprintf("--depth=%d", depth)
-	if _, err := runGitFetchFn(ctx, seedDir, "fetch", "--no-tags", depthFlag, originURL, targetRef+":refs/heads/seed"); err != nil {
+	// Fetch through the copied named remote "origin" so mirror-local transport/auth
+	// config (http.extraHeader, core.sshCommand, credential helpers) is preserved
+	// and raw credential-bearing URLs never appear in command arguments or errors.
+	if _, err := runGitFetchFn(ctx, seedDir, "fetch", "--no-tags", depthFlag, "origin", targetRef+":refs/heads/seed"); err != nil {
 		return err
 	}
 	if _, err := runGitCommand(ctx, repoDir, "fetch", "--no-tags", "--update-shallow", seedDir, "refs/heads/seed"); err != nil {
@@ -532,6 +556,11 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 		return "", err
 	}
 	targetBranchRef, hasTargetBranchRef := normalizeGitBranchRef(baseRef)
+	if !hasTargetBranchRef {
+		if symOut, symErr := runGitCommand(ctx, cleanDir, "symbolic-ref", "-q", "HEAD"); symErr == nil {
+			targetBranchRef, hasTargetBranchRef = normalizeGitBranchRef(strings.TrimSpace(string(symOut)))
+		}
+	}
 	shallowPath := resolveGitShallowFilePath(ctx, cleanDir)
 	var lastErr error
 	for _, step := range managedMirrorDeepenSteps {
@@ -561,30 +590,32 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 			if IsRetryableInfraError(fErr) {
 				return "", fmt.Errorf("autoreview: deepen managed mirror %s: %w", cleanDir, fErr)
 			}
-			// Fall back to deepening via the PR's explicit target branch (or origin
-			// default refspec when target branch is unknown) + remote PR ref
-			// (without writing any local branch or PR ref) when the remote forbids
-			// direct SHA wants.
+			// Fall back to deepening via a single combined fetch of the PR's explicit
+			// target branch + remote PR ref (so shared shallow boundaries are only
+			// deepened once per step, never twice) when the remote forbids direct SHA wants.
 			prRef := fmt.Sprintf("refs/pull/%d/head", prNumber)
-			targetArgs := []string{"fetch", "--no-tags", deepenFlag, "origin"}
+			fallbackArgs := []string{"fetch", "--no-tags", deepenFlag, "origin"}
 			if hasTargetBranchRef {
-				targetArgs = append(targetArgs, targetBranchRef)
+				fallbackArgs = append(fallbackArgs, targetBranchRef, prRef)
+			} else {
+				fallbackArgs = append(fallbackArgs, prRef)
 			}
-			if _, dErr := runGitFetchFn(ctx, cleanDir, targetArgs...); dErr != nil {
+			if _, dErr := runGitFetchFn(ctx, cleanDir, fallbackArgs...); dErr != nil {
 				if cErr := ctx.Err(); cErr != nil {
 					return "", cErr
 				}
 				if IsRetryableInfraError(dErr) {
 					retryableFetchErr = dErr
-				}
-			}
-			if retryableFetchErr == nil {
-				if _, pErr := runGitFetchFn(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", prRef); pErr != nil {
-					if cErr := ctx.Err(); cErr != nil {
-						return "", cErr
-					}
-					if IsRetryableInfraError(pErr) {
-						retryableFetchErr = pErr
+				} else if hasTargetBranchRef {
+					// If one of the combined refs failed (e.g., deleted PR ref),
+					// still try the target branch ref once on its own.
+					if _, tErr := runGitFetchFn(ctx, cleanDir, "fetch", "--no-tags", deepenFlag, "origin", targetBranchRef); tErr != nil {
+						if cErr := ctx.Err(); cErr != nil {
+							return "", cErr
+						}
+						if IsRetryableInfraError(tErr) {
+							retryableFetchErr = tErr
+						}
 					}
 				}
 			}

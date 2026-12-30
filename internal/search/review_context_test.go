@@ -3,6 +3,7 @@ package search_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -2976,5 +2977,60 @@ func TestReviewContext_DefaultBaseRefRejectsStrictAncestorHead(t *testing.T) {
 	}
 	if len(reverseExplicitRes.ChangedFiles) != 2 {
 		t.Fatalf("expected 2 changed files in explicit indexedSHA..ancestorSHA diff, got: %+v", reverseExplicitRes.ChangedFiles)
+	}
+}
+
+func TestResolveUniqueMergeBase_ScrubsGitTraceEnv(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	originDir := filepath.Join(tmp, "origin.git")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(originDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, originDir, "init", "--bare")
+	runGitCommit(t, tmp, "clone", originDir, workDir)
+	runGitCommit(t, workDir, "checkout", "-b", "main")
+	if err := os.WriteFile(filepath.Join(workDir, "a.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, workDir, "add", "a.go")
+	runGitCommit(t, workDir, "commit", "-m", "m0")
+	base0 := runGitCommit(t, workDir, "rev-parse", "HEAD")
+
+	for i := 1; i <= 3; i++ {
+		if err := os.WriteFile(filepath.Join(workDir, "a.go"), []byte(fmt.Sprintf("package a\n// %d\n", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, workDir, "add", "a.go")
+		runGitCommit(t, workDir, "commit", "-m", fmt.Sprintf("m%d", i))
+	}
+	mainTip := runGitCommit(t, workDir, "rev-parse", "HEAD")
+	runGitCommit(t, workDir, "push", "origin", "main")
+
+	runGitCommit(t, workDir, "checkout", "-b", "feat", base0)
+	for i := 1; i <= 3; i++ {
+		if err := os.WriteFile(filepath.Join(workDir, "b.go"), []byte(fmt.Sprintf("package a\n// f%d\n", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCommit(t, workDir, "add", "b.go")
+		runGitCommit(t, workDir, "commit", "-m", fmt.Sprintf("f%d", i))
+	}
+	featTip := runGitCommit(t, workDir, "rev-parse", "HEAD")
+	runGitCommit(t, workDir, "push", "origin", "feat")
+
+	shallowDir := filepath.Join(tmp, "shallow")
+	runGitCommit(t, tmp, "clone", "--depth=1", "--branch", "main", "file://"+originDir, shallowDir)
+	runGitCommit(t, shallowDir, "fetch", "--no-tags", "--depth=1", "origin", "refs/heads/feat:refs/heads/feat")
+
+	// With GIT_TRACE enabled in the parent process, scrubbedGitEnv must strip
+	// GIT_TRACE* so stderr trace lines never cause empty-stdout merge-base
+	// status=1 to be misclassified as an unexpected git error instead of
+	// ErrShallowHistoryUncertain.
+	t.Setenv("GIT_TRACE", "1")
+	t.Setenv("GIT_TRACE_SETUP", "1")
+	_, err := search.ResolveUniqueMergeBase(ctx, shallowDir, mainTip, featTip)
+	if !errors.Is(err, search.ErrShallowHistoryUncertain) {
+		t.Fatalf("expected ErrShallowHistoryUncertain with GIT_TRACE=1 set, got: %v", err)
 	}
 }
