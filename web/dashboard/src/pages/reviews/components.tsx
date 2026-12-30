@@ -6,6 +6,8 @@ import { ADMIN_DISABLED_TIP, pullRequest } from '../../rules/repos-rules';
 import {
   type AutoReviewsResponse,
   counted,
+  extractQueueCounts,
+  formatLowSlots,
   REVIEW_COUNTERS,
   REVIEW_PAGE_SIZES,
   type ReviewItem,
@@ -29,10 +31,20 @@ export function ReviewSetup({
   data,
   activeStatus,
   onStatus,
+  onOpenQueue,
+  onResumeQueue,
+  admin = true,
+  queueOpen = false,
+  queueBusy = false,
 }: {
   data: AutoReviewsResponse;
   activeStatus?: string;
   onStatus?: (status: string) => void;
+  onOpenQueue?: () => void;
+  onResumeQueue?: () => void;
+  admin?: boolean;
+  queueOpen?: boolean;
+  queueBusy?: boolean;
 }) {
   const runnerParts = [data.runner, data.runner_provider, data.runner_model, data.runner_effort].filter(Boolean);
   const runnerLabel = runnerParts.length > 0
@@ -43,6 +55,58 @@ export function ReviewSetup({
   const cooldownLabel = data.quota_cooldown_until
     ? `until ${fmtLocalTime(data.quota_cooldown_until) || String(data.quota_cooldown_until)}`
     : '';
+  const qCounts = extractQueueCounts(data);
+  const showQueuedChip = Boolean(onOpenQueue) || [
+    data.queued_total,
+    data.queued_high,
+    data.queued_normal,
+    data.queued_low,
+    data.queued_pinned,
+    data.deferred_count,
+  ].some((v) => typeof v === 'number');
+  const tierLabel = `H ${qCounts.high} / N ${qCounts.normal} / L ${qCounts.low}`;
+  const lowSlotsText = formatLowSlots(data.running_low, data.low_priority_max_concurrency);
+  const lowOverCap = typeof data.low_priority_max_concurrency === 'number'
+    && data.low_priority_max_concurrency > 0
+    && (data.running_low || 0) > data.low_priority_max_concurrency;
+  const queuedTitle = [
+    `${qCounts.total} queued`,
+    `high: ${qCounts.high}, normal: ${qCounts.normal}, low: ${qCounts.low}`,
+    qCounts.pinned > 0 ? `pinned: ${qCounts.pinned}` : '',
+    qCounts.deferred > 0 ? `deferred: ${qCounts.deferred}` : '',
+  ].filter(Boolean).join(' · ');
+
+  const renderQueuedChip = (interactive: boolean) => {
+    if (interactive && onOpenQueue) {
+      return (
+        <button
+          key="queued"
+          type="button"
+          className={`reviews-status-chip reviews-queued-chip tone-info${queueOpen ? ' is-active' : ''}`}
+          data-queue-chip=""
+          aria-expanded={queueOpen}
+          title={queuedTitle}
+          onClick={onOpenQueue}
+        >
+          <span className="repos-counter-label">Queued</span>
+          <strong className="repos-counter-val tabular">{qCounts.total}</strong>
+          <span className="reviews-tier-summary mono tabular">{tierLabel}</span>
+        </button>
+      );
+    }
+    return (
+      <div
+        key="queued"
+        className="repos-counter reviews-queued-counter tone-info"
+        data-queue-chip=""
+        title={queuedTitle}
+      >
+        <span className="repos-counter-label">Queued</span>
+        <strong className="repos-counter-val tabular">{qCounts.total}</strong>
+        <span className="reviews-tier-summary mono tabular">{tierLabel}</span>
+      </div>
+    );
+  };
 
   return (
     <>
@@ -52,9 +116,23 @@ export function ReviewSetup({
           <code className="mono">[auto_review] enabled = true</code> in <code className="mono">repos.toml</code>.
         </div>
       )}
-      {data.paused && (
-        <div className="repos-hint-banner" role="status">
-          <strong>Auto Reviews queue paused.</strong> Queued reviews are held until an operator resumes dispatch.
+      {(data.queue_paused || data.paused) && (
+        <div className="repos-hint-banner reviews-queue-paused-banner" role="status">
+          <span>
+            <strong>Auto Reviews queue paused.</strong> Pending PR reviews remain queued until resumed.
+          </span>
+          {onResumeQueue && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              data-action="resume-queue-banner"
+              disabled={!admin || queueBusy}
+              title={admin ? 'Resume dispatching queued reviews' : ADMIN_DISABLED_TIP}
+              onClick={onResumeQueue}
+            >
+              Resume Queue
+            </button>
+          )}
         </div>
       )}
       {data.quota_paused && (
@@ -70,10 +148,17 @@ export function ReviewSetup({
         <span className={data.running_manager ? 'badge badge-info' : 'badge'}>
           {data.running_manager ? 'Manager active' : 'Manager idle'}
         </span>
-        {data.paused && <span className="badge badge-warn">Queue paused</span>}
+        {(data.queue_paused || data.paused) && (
+          <span className="badge badge-warn">Queue paused</span>
+        )}
         {data.quota_paused && (
           <span className="badge badge-warn">
             {cooldownLabel ? `Quota paused (${cooldownLabel})` : 'Quota paused'}
+          </span>
+        )}
+        {lowSlotsText && (
+          <span className={lowOverCap ? 'badge badge-warn tabular' : 'badge tabular'}>
+            {lowSlotsText}
           </span>
         )}
         {data.mode && <span className="badge">{`mode: ${data.mode}`}</span>}
@@ -82,6 +167,12 @@ export function ReviewSetup({
           <span className="badge">{`max_followups: ${data.max_followup_rounds}`}</span>
         )}
         {data.skip_existing_before && <span className="badge">{`skip_before: ${data.skip_existing_before}`}</span>}
+        {[...new Set(data.high_priority_repos)].map((name) => (
+          <span key={`hi-${name}`} className="badge badge-warn">{`high: ${name}`}</span>
+        ))}
+        {[...new Set(data.low_priority_repos)].map((name) => (
+          <span key={`lo-${name}`} className="badge">{`low: ${name}`}</span>
+        ))}
         {[...new Set(data.allowlist)].map((name) => (
           <span key={`+${name}`} className="badge badge-ok">{`allow: ${name}`}</span>
         ))}
@@ -97,22 +188,22 @@ export function ReviewSetup({
       )}
       {onStatus ? (
         <div className="repos-counters-bar reviews-status-chips" role="group" aria-label="Filter reviews by status">
-          {REVIEW_COUNTERS.map(([label, name, tone]) => {
+          {REVIEW_COUNTERS.flatMap(([label, name, tone]) => {
             const unavailable = data.rollups_available === false;
             const count = unavailable ? '—' : (data.counts?.[name] ?? 0);
             const countTitle = unavailable ? (data.rollups_error || 'Counts unavailable') : undefined;
             if (name === 'total_findings' || name === 'skipped') {
               const title = countTitle || (name === 'skipped' ? 'Counts both skipped and skipped_already_posted records' : undefined);
-              return (
+              return [(
                 <div key={name} className={`repos-counter tone-${tone}`} title={title}>
                   <span className="repos-counter-label">{label}</span>
                   <strong className="repos-counter-val tabular">{count}</strong>
                 </div>
-              );
+              )];
             }
             const chipValue = name === 'total' ? '' : name;
             const selected = (activeStatus || '') === chipValue;
-            return (
+            const el = (
               <button
                 key={name}
                 type="button"
@@ -126,19 +217,21 @@ export function ReviewSetup({
                 <strong className="repos-counter-val tabular">{count}</strong>
               </button>
             );
+            return name === 'running' && showQueuedChip ? [el, renderQueuedChip(Boolean(onOpenQueue))] : [el];
           })}
         </div>
       ) : (
         <div className="repos-counters-bar">
-          {REVIEW_COUNTERS.map(([label, name, tone]) => {
+          {REVIEW_COUNTERS.flatMap(([label, name, tone]) => {
             const unavailable = data.rollups_available === false;
             const count = unavailable ? '—' : (data.counts?.[name] ?? 0);
-            return (
+            const el = (
               <div key={name} className={`repos-counter tone-${tone}`} title={unavailable ? (data.rollups_error || 'Counts unavailable') : undefined}>
                 <span className="repos-counter-label">{label}</span>
                 <strong className="repos-counter-val tabular">{count}</strong>
               </div>
             );
+            return name === 'running' && showQueuedChip ? [el, renderQueuedChip(Boolean(onOpenQueue))] : [el];
           })}
         </div>
       )}
