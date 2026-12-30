@@ -348,6 +348,7 @@ type Manager struct {
 	retryScheduleCalls   uint64
 	retryTimerSeq        uint64
 	retryTimers          map[string]*retryTimerEntry
+	canceledRetrySeq     map[string]uint64
 	retryOverflowPending bool
 	retryOverflowGen     uint64
 	retryRefilling       bool
@@ -556,6 +557,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		runningEntries:        make(map[*inFlightWorkerPermit]*runningEntry),
 		pendingReleases:       make(map[string]pendingReleaseEntry),
 		retryTimers:           make(map[string]*retryTimerEntry),
+		canceledRetrySeq:      make(map[string]uint64),
 		quotaNotifyCh:         make(chan struct{}),
 		quotaDeferredModes:    make(map[string]string),
 		quotaDeferredMeta:     make(map[string]queuedMeta),
@@ -1289,15 +1291,19 @@ func (m *Manager) SetQueuePaused(paused bool) error {
 		}
 	}
 
+	var deferredRetries []QueueItem
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if needRetryHydrate {
-		m.hydrateQueueItemsLocked(hydratedItems)
+		deferredRetries = m.hydrateQueueItemsLocked(hydratedItems)
 		m.hydrationFailed = false
 	}
 	m.queuePaused = paused
 	if !paused && !m.closed {
 		m.notifyQuotaWaitersLocked()
+	}
+	m.mu.Unlock()
+	if len(deferredRetries) > 0 {
+		m.armHydratedDeferredRetries(deferredRetries)
 	}
 	return nil
 }
@@ -1585,6 +1591,15 @@ func (m *Manager) CancelQueued(recID string) error {
 	}
 	defer m.releaseMutatingQueueID(recID)
 	if m.store != nil {
+		existing, ok, gErr := m.store.Get(recID)
+		if gErr != nil {
+			return gErr
+		}
+		if ok && existing.Status == StatusFailed && !existing.StaleReclaimed && existing.RetryAfter > 0 {
+			if _, _, aErr := advanceDuePreClaimRetry(m.store, existing, existing.Mode, existing.RetryCount, 0, existing.Error); aErr != nil {
+				return aErr
+			}
+		}
 		if _, err := m.store.DeleteQueueItem(recID); err != nil {
 			return err
 		}
@@ -1595,10 +1610,24 @@ func (m *Manager) CancelQueued(recID string) error {
 	if m.isRunningLocked(recID) {
 		return ErrQueueItemRunning
 	}
+	suppressRetryLocked := func() {
+		m.retryTimerSeq++
+		if m.canceledRetrySeq == nil {
+			m.canceledRetrySeq = make(map[string]uint64)
+		}
+		m.canceledRetrySeq[recID] = m.retryTimerSeq
+		if entry, ok := m.retryTimers[recID]; ok {
+			if entry != nil && entry.timer != nil && entry.timer.Stop() {
+				m.wg.Done()
+			}
+			delete(m.retryTimers, recID)
+		}
+	}
 	for _, tier := range []*[]queuedCandidate{&m.pendingPinned, &m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
 		if _, ok := removeQueuedByID(tier, recID); ok {
 			delete(m.inQueued, recID)
 			delete(m.inQueuedForce, recID)
+			suppressRetryLocked()
 			return nil
 		}
 	}
@@ -1610,6 +1639,7 @@ func (m *Manager) CancelQueued(recID string) error {
 			delete(m.quotaDeferredModes, recID)
 			delete(m.quotaDeferredMeta, recID)
 			delete(m.inQueuedForce, recID)
+			suppressRetryLocked()
 			return nil
 		}
 	}
@@ -2590,10 +2620,11 @@ func detectDistinctCodeLanguages(files []string) []string {
 	return langs
 }
 
-func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) {
+func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) []QueueItem {
 	if len(items) == 0 {
-		return
+		return nil
 	}
+	nowUnix := m.now().Unix()
 	sorted := make([]QueueItem, len(items))
 	copy(sorted, items)
 	for i := range sorted {
@@ -2611,6 +2642,7 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) {
 	}
 	SortQueueItems(sorted)
 
+	var deferredRetries []QueueItem
 	for _, item := range sorted {
 		if item.EnqueueSeq > m.enqueueSeq {
 			m.enqueueSeq = item.EnqueueSeq
@@ -2627,6 +2659,10 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) {
 			continue
 		}
 		if _, exists := m.quotaDeferredModes[recID]; exists {
+			continue
+		}
+		if item.IsPersistedRetry && item.DeferredUntil > nowUnix {
+			deferredRetries = append(deferredRetries, item)
 			continue
 		}
 		prio, pErr := normalizeReviewPriority(item.Priority)
@@ -2682,6 +2718,41 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) {
 	sortQueuedTierBySeq(m.pendingHigh)
 	sortQueuedTierBySeq(m.pendingNormal)
 	sortQueuedTierBySeq(m.pendingLow)
+	return deferredRetries
+}
+
+func (m *Manager) armHydratedDeferredRetries(items []QueueItem) {
+	for _, item := range items {
+		normRepo := NormalizeRepoPattern(item.Repo)
+		if normRepo == "" || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+			continue
+		}
+		recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
+		cand := PRCandidate{
+			Repo:               normRepo,
+			PRNumber:           item.PRNumber,
+			BaseSHA:            strings.ToLower(strings.TrimSpace(item.BaseSHA)),
+			HeadSHA:            strings.ToLower(strings.TrimSpace(item.HeadSHA)),
+			PRTitle:            strings.TrimSpace(item.PRTitle),
+			PRAuthor:           strings.TrimSpace(item.PRAuthor),
+			PRURL:              strings.TrimSpace(item.PRURL),
+			IsDraft:            item.IsDraft,
+			IsBot:              item.IsBot,
+			Mode:               strings.ToLower(strings.TrimSpace(item.Mode)),
+			Force:              item.Force,
+			ForceRetryFailed:   item.ForceRetryFailed,
+			preClaimRetries:    item.PreClaimRetries,
+			fromPersistedQueue: true,
+		}
+		if item.PRCreatedAt > 0 {
+			cand.CreatedAt = time.Unix(item.PRCreatedAt, 0).UTC()
+		}
+		if item.PRUpdatedAt > 0 {
+			cand.UpdatedAt = time.Unix(item.PRUpdatedAt, 0).UTC()
+		}
+		fireAt := time.Unix(item.DeferredUntil, 0).UTC()
+		_, _, _ = m.scheduleRetryAt(cand, recID, cand.HeadSHA, fireAt, 0, true, false, false)
+	}
 }
 
 func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo string, cand *PRCandidate) {
@@ -2732,6 +2803,10 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("User-Agent", "treedb-repo-mcp-autoreview")
 	if token != "" {
+		if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
+			m.log("autoreview: warning: refusing to send GitHub token over non-HTTPS URL for PR body rehydration %s#%d", normRepo, cand.PRNumber)
+			return
+		}
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
@@ -2856,6 +2931,7 @@ func (m *Manager) Start(ctx context.Context) {
 		}
 	}
 
+	var deferredRetries []QueueItem
 	m.mu.Lock()
 	if m.started || m.closed {
 		m.mu.Unlock()
@@ -2867,7 +2943,7 @@ func (m *Manager) Start(ctx context.Context) {
 	} else if hydrateOK {
 		m.queuePaused = loadedPaused
 		m.hydrationFailed = false
-		m.hydrateQueueItemsLocked(loadedItems)
+		deferredRetries = m.hydrateQueueItemsLocked(loadedItems)
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
 	m.workerCtx = workerCtx
@@ -2886,6 +2962,9 @@ func (m *Manager) Start(ctx context.Context) {
 		m.refillRetryTimersFromStore()
 	}()
 	m.mu.Unlock()
+	if len(deferredRetries) > 0 {
+		m.armHydratedDeferredRetries(deferredRetries)
+	}
 }
 
 func (m *Manager) workerLoop(ctx context.Context) {
@@ -2985,12 +3064,17 @@ func (m *Manager) findPendingEntryPtrLocked(recID string) *queuedCandidate {
 // recording the submission source ("poll", "webhook", "manual", "retry", or "")
 // and writing through to TreeDB when a store is configured.
 func (m *Manager) TrySubmitWithSource(cand PRCandidate, displayMode, source string) (SubmitResult, string) {
+	res, mode, _ := m.trySubmitWithSource(cand, displayMode, source, 0)
+	return res, mode
+}
+
+func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source string, retrySeqGuard uint64) (SubmitResult, string, bool) {
 	if m == nil {
-		return SubmitClosed, ""
+		return SubmitClosed, "", false
 	}
 	normRepo := NormalizeRepoPattern(cand.Repo)
 	if normRepo == "" || cand.PRNumber <= 0 || !IsValidCommitSHA(cand.HeadSHA) || !IsValidCommitSHA(cand.BaseSHA) {
-		return SubmitInvalid, ""
+		return SubmitInvalid, "", false
 	}
 	recID := ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
 	if m.onSubmitHook != nil {
@@ -3011,7 +3095,11 @@ func (m *Manager) TrySubmitWithSource(cand PRCandidate, displayMode, source stri
 	}
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 		m.mu.Unlock()
-		return SubmitClosed, ""
+		return SubmitClosed, "", false
+	}
+	if retrySeqGuard > 0 && retrySeqGuard <= m.canceledRetrySeq[recID] {
+		m.mu.Unlock()
+		return SubmitClosed, "", true
 	}
 	if existingMode, exists := m.inQueued[recID]; exists {
 		ptr := m.findPendingEntryPtrLocked(recID)
@@ -3022,7 +3110,7 @@ func (m *Manager) TrySubmitWithSource(cand PRCandidate, displayMode, source stri
 				m.inQueuedForce[recID] = true
 			}
 			m.mu.Unlock()
-			return SubmitDuplicate, existingMode
+			return SubmitDuplicate, existingMode, false
 		}
 		mergedCand := ptr.cand
 		mergedCand.Force = mergedCand.Force || cand.Force
@@ -3049,10 +3137,10 @@ func (m *Manager) TrySubmitWithSource(cand PRCandidate, displayMode, source stri
 		if m.store != nil {
 			if _, err := m.store.UpsertQueueItem(upgradedItem); err != nil {
 				if errors.Is(err, ErrStoreClosed) {
-					return SubmitClosed, ""
+					return SubmitClosed, "", false
 				}
 				m.log("autoreview: failed to persist duplicate upgrade for %s: %v", recID, err)
-				return SubmitQueueFull, ""
+				return SubmitQueueFull, "", false
 			}
 		}
 
@@ -3067,22 +3155,66 @@ func (m *Manager) TrySubmitWithSource(cand PRCandidate, displayMode, source stri
 			}
 		}
 		m.mu.Unlock()
-		return SubmitDuplicate, existingMode
+		return SubmitDuplicate, existingMode, false
 	}
 	if existingMode, exists := m.quotaDeferredModes[recID]; exists {
-		if cand.ForceRetryFailed {
-			m.inQueuedForce[recID] = true
+		defIdx := -1
+		for i := range m.quotaDeferred {
+			if candidateRecordID(m.quotaDeferred[i]) == recID {
+				defIdx = i
+				break
+			}
 		}
-		if cand.Force {
-			for i := range m.quotaDeferred {
-				if candidateRecordID(m.quotaDeferred[i]) == recID {
-					m.quotaDeferred[i].Force = true
-					break
+		needUpgrade := defIdx >= 0 &&
+			((cand.Force && !m.quotaDeferred[defIdx].Force) ||
+				(cand.ForceRetryFailed && !m.quotaDeferred[defIdx].ForceRetryFailed && !m.inQueuedForce[recID]))
+		if !needUpgrade {
+			if cand.ForceRetryFailed {
+				m.inQueuedForce[recID] = true
+			}
+			m.mu.Unlock()
+			return SubmitDuplicate, existingMode, false
+		}
+		upgradedItem, _, _ := m.findLiveQueuedItemLocked(recID)
+		upgradedItem.Force = upgradedItem.Force || cand.Force
+		upgradedItem.ForceRetryFailed = upgradedItem.ForceRetryFailed || cand.ForceRetryFailed
+		if m.mutatingQueueIDs == nil {
+			m.mutatingQueueIDs = make(map[string]struct{})
+		}
+		m.mutatingQueueIDs[recID] = struct{}{}
+		m.mu.Unlock()
+		defer m.releaseMutatingQueueID(recID)
+
+		if m.store != nil {
+			if upgradedItem.EnqueueSeq == 0 {
+				if seq, sErr := m.store.NextEnqueueSeq(); sErr == nil {
+					upgradedItem.EnqueueSeq = seq
 				}
+			}
+			if _, err := m.store.UpsertQueueItem(upgradedItem); err != nil {
+				if errors.Is(err, ErrStoreClosed) {
+					return SubmitClosed, "", false
+				}
+				m.log("autoreview: failed to persist quota-deferred upgrade for %s: %v", recID, err)
+				return SubmitQueueFull, "", false
+			}
+		}
+
+		m.mu.Lock()
+		for i := range m.quotaDeferred {
+			if candidateRecordID(m.quotaDeferred[i]) == recID {
+				m.quotaDeferred[i].Force = m.quotaDeferred[i].Force || cand.Force
+				m.quotaDeferred[i].ForceRetryFailed = m.quotaDeferred[i].ForceRetryFailed || cand.ForceRetryFailed
+				break
+			}
+		}
+		if cand.ForceRetryFailed {
+			if _, stillDef := m.quotaDeferredModes[recID]; stillDef {
+				m.inQueuedForce[recID] = true
 			}
 		}
 		m.mu.Unlock()
-		return SubmitDuplicate, existingMode
+		return SubmitDuplicate, existingMode, false
 	}
 	if m.quotaTripped {
 		if p := m.findWindingDownQuotaPermitLocked(recID); p != nil {
@@ -3097,19 +3229,19 @@ func (m *Manager) TrySubmitWithSource(cand PRCandidate, displayMode, source stri
 			p.fallbackEffMode = p.effMode
 			retMode := p.effMode
 			m.mu.Unlock()
-			return SubmitDuplicate, retMode
+			return SubmitDuplicate, retMode, false
 		}
 	}
 	prio := m.repoPriorityLocked(normRepo)
 	if prio == ReviewPriorityLow {
 		if m.queuedLowCountLocked() >= m.queueCap {
 			m.mu.Unlock()
-			return SubmitQueueFull, ""
+			return SubmitQueueFull, "", false
 		}
 	} else {
 		if m.queuedNonLowCountLocked() >= m.queueCap {
 			m.mu.Unlock()
-			return SubmitQueueFull, ""
+			return SubmitQueueFull, "", false
 		}
 	}
 	now := m.now()
@@ -3132,41 +3264,57 @@ func (m *Manager) TrySubmitWithSource(cand PRCandidate, displayMode, source stri
 		}
 		m.notifyQuotaWaitersLocked()
 		m.mu.Unlock()
-		return SubmitQueued, effMode
+		return SubmitQueued, effMode, false
 	}
 	m.mu.Unlock()
 
+	_, existedBefore, gErr := m.store.GetQueueItem(recID)
+	if gErr != nil {
+		if errors.Is(gErr, ErrStoreClosed) {
+			return SubmitClosed, "", false
+		}
+		m.log("autoreview: failed to check existing queue item %s: %v", recID, gErr)
+		return SubmitQueueFull, "", false
+	}
 	seq, sErr := m.store.NextEnqueueSeq()
 	if sErr != nil {
 		if errors.Is(sErr, ErrStoreClosed) {
-			return SubmitClosed, ""
+			return SubmitClosed, "", false
 		}
 		m.log("autoreview: failed to allocate queue sequence for %s: %v", recID, sErr)
-		return SubmitQueueFull, ""
+		return SubmitQueueFull, "", false
 	}
 	qItem := buildQueueItemFromCandidate(cand, recID, prio, false, false, 0, seq, normSource, enqueuedAt, enqueuedAt)
 	persisted, uErr := m.store.UpsertQueueItem(qItem)
 	if uErr != nil {
 		if errors.Is(uErr, ErrStoreClosed) {
-			return SubmitClosed, ""
+			return SubmitClosed, "", false
 		}
-		_, _ = m.store.DeleteQueueItem(recID)
+		m.mu.Lock()
+		running := m.isRunningLocked(recID)
+		m.mu.Unlock()
+		if !existedBefore && !running {
+			_, _ = m.store.DeleteQueueItem(recID)
+		}
 		m.log("autoreview: failed to persist queue item %s: %v", recID, uErr)
-		return SubmitQueueFull, ""
+		return SubmitQueueFull, "", false
 	}
 
 	m.mu.Lock()
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		running := m.isRunningLocked(recID)
 		m.mu.Unlock()
-		_, _ = m.store.DeleteQueueItem(recID)
-		return SubmitClosed, ""
+		if !existedBefore && !running {
+			_, _ = m.store.DeleteQueueItem(recID)
+		}
+		return SubmitClosed, "", false
 	}
 	defer m.mu.Unlock()
 	if existingMode, exists := m.inQueued[recID]; exists {
 		if cand.ForceRetryFailed {
 			m.inQueuedForce[recID] = true
 		}
-		return SubmitDuplicate, existingMode
+		return SubmitDuplicate, existingMode, false
 	}
 	if existingMode, exists := m.quotaDeferredModes[recID]; exists {
 		if cand.ForceRetryFailed {
@@ -3180,7 +3328,7 @@ func (m *Manager) TrySubmitWithSource(cand PRCandidate, displayMode, source stri
 				}
 			}
 		}
-		return SubmitDuplicate, existingMode
+		return SubmitDuplicate, existingMode, false
 	}
 	if persisted.EnqueueSeq > m.enqueueSeq {
 		m.enqueueSeq = persisted.EnqueueSeq
@@ -3200,7 +3348,7 @@ func (m *Manager) TrySubmitWithSource(cand PRCandidate, displayMode, source stri
 		m.inQueuedForce[recID] = true
 	}
 	m.notifyQuotaWaitersLocked()
-	return SubmitQueued, effMode
+	return SubmitQueued, effMode, false
 }
 
 // Submit performs a non-blocking bounded enqueue of cand for background review.
@@ -3459,11 +3607,19 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		if pErr != nil {
 			if ctx.Err() == nil {
 				if IsRetryableInfraError(pErr) {
-					m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, pErr)
-				} else if isDueRetryableExisting {
-					if _, matched, uErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, pErr.Error()); uErr == nil && matched {
-						m.cancelRetryTimerMaxSeq(recKey, preflightSeq)
+					rearmed, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, pErr)
+					if !rearmed && persistErr == nil {
+						deleteQueueOnTerminal(recKey)
 					}
+				} else if isDueRetryableExisting {
+					if _, matched, uErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, pErr.Error()); uErr == nil {
+						if matched {
+							m.cancelRetryTimerMaxSeq(recKey, preflightSeq)
+						}
+						deleteQueueOnTerminal(recKey)
+					}
+				} else {
+					deleteQueueOnTerminal(recKey)
 				}
 			}
 			return ReviewRecord{}, false, pErr
@@ -3494,7 +3650,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	unlockClaim()
 	if err != nil {
 		if ctx.Err() == nil && IsRetryableInfraError(err) {
-			m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, err)
+			_, _ = m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, err)
 		}
 		return ReviewRecord{}, false, err
 	}
@@ -3801,7 +3957,6 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	if !m.enterRunnerUnderQuotaGate(activeProbe, probeEpoch, wctx.inFlight) {
 		return abortForQuota()
 	}
-	deleteQueueOnTerminal(recID)
 
 	runCtx, cancel := context.WithTimeout(ctx, runTimeout)
 	defer cancel()
@@ -3980,6 +4135,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		return rec, false, markErr
 	}
 	m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
+	deleteQueueOnTerminal(recID)
 
 	if m.remediationDispatcher != nil && m.remediationRecipient != "" && mode != config.AutoReviewModeDryRun && !postRes.AlreadyPosted {
 		var touched []TouchedInvariant
@@ -4216,15 +4372,50 @@ func (m *Manager) ensureRetryTimerForRecord(cand PRCandidate, normRepo, baseNorm
 	}
 }
 
+func (m *Manager) persistPreClaimRetryProgress(cand PRCandidate, recKey string, deferredUntil int64) error {
+	if m == nil || m.store == nil || recKey == "" {
+		return nil
+	}
+	m.queueOpMu.Lock()
+	defer m.queueOpMu.Unlock()
+
+	m.mu.Lock()
+	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		m.mu.Unlock()
+		return ErrStoreClosed
+	}
+	prio := m.repoPriorityLocked(cand.Repo)
+	nowUnix := m.now().Unix()
+	m.mu.Unlock()
+
+	item, found, gErr := m.store.GetQueueItem(recKey)
+	if gErr != nil {
+		return gErr
+	}
+	if !found {
+		seq, sErr := m.store.NextEnqueueSeq()
+		if sErr != nil {
+			return sErr
+		}
+		item = buildQueueItemFromCandidate(cand, recKey, prio, false, false, 0, seq, "retry", nowUnix, nowUnix)
+	}
+	item.PreClaimRetries = cand.preClaimRetries
+	item.IsPersistedRetry = true
+	item.DeferredUntil = deferredUntil
+	item.UpdatedAt = nowUnix
+	_, uErr := m.store.UpsertQueueItem(item)
+	return uErr
+}
+
 func (m *Manager) rearmPreClaimRetry(
 	cand PRCandidate,
 	normRepo, baseNorm, headNorm, recKey, mode string,
 	dueExisting ReviewRecord,
 	isDueRetryableExisting, hasExistingRecord bool,
 	preErr error,
-) {
+) (bool, error) {
 	if m == nil || preErr == nil {
-		return
+		return false, nil
 	}
 	retryCand := cand
 	retryCand.Repo = normRepo
@@ -4247,14 +4438,14 @@ func (m *Manager) rearmPreClaimRetry(
 		updated, matched, uErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, nextCount, retryAfter, preErr.Error())
 		if uErr == nil {
 			if !matched {
-				return
+				return false, nil
 			}
 			if updated.RetryAfter > 0 && updated.RetryCount <= maxInfraRetries {
 				m.scheduleRetry(retryCand, updated, retryAt, maxInfraRetries)
-			} else {
-				m.cancelRetryTimerMaxSeq(recKey, preAdvanceSeq)
+				return true, nil
 			}
-			return
+			m.cancelRetryTimerMaxSeq(recKey, preAdvanceSeq)
+			return false, nil
 		}
 		// Fallback when Store flush itself failed transiently: re-arm bounded in-memory
 		// retry against dueExisting so the due retry is not stranded.
@@ -4262,18 +4453,30 @@ func (m *Manager) rearmPreClaimRetry(
 			retryCand.preClaimRetries = cand.preClaimRetries + 1
 			fbAt, _ := m.computeNextRetryDeadline(retryCand.preClaimRetries, preErr)
 			m.scheduleRetry(retryCand, dueExisting, fbAt, maxInfraRetries)
+			return true, uErr
 		}
-		return
+		return false, uErr
 	}
 
 	if !hasExistingRecord && cand.preClaimRetries < maxInfraRetries {
 		retryCand.preClaimRetries = cand.preClaimRetries + 1
 		retryAt, _ := m.computeNextRetryDeadline(retryCand.preClaimRetries, preErr)
+		var persistErr error
+		if m.store != nil {
+			if err := m.persistPreClaimRetryProgress(retryCand, recKey, retryAt.Unix()); err != nil {
+				persistErr = err
+				if !errors.Is(err, ErrStoreClosed) {
+					m.log("autoreview: warning: persist pre-claim retry progress for %s failed: %v", recKey, err)
+				}
+			}
+		}
 		if delay, inserted, _ := m.scheduleRetryAt(retryCand, recKey, headNorm, retryAt, 0, true, true, false); inserted {
 			m.log("autoreview: scheduled pre-claim retry %d/%d for %s#%d@%s in %s: %v",
 				retryCand.preClaimRetries, maxInfraRetries, normRepo, cand.PRNumber, shortSHA(headNorm), delay.Round(time.Millisecond), preErr)
 		}
+		return true, persistErr
 	}
+	return false, nil
 }
 
 func advanceDuePreClaimRetry(s *Store, expected ReviewRecord, mode string, retryCount int, retryAfter int64, errMsg string) (ReviewRecord, bool, error) {
@@ -4729,7 +4932,11 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 			displayMode = cfgSnap.EffectiveMode()
 		}
 		cand.ForceRetryFailed = false
-		subRes, _ := m.TrySubmitWithSource(cand, displayMode, "retry")
+		subRes, _, canceled := m.trySubmitWithSource(cand, displayMode, "retry", seq)
+		if canceled {
+			releaseInFlight()
+			return
+		}
 		if subRes == SubmitQueueFull {
 			wait := m.effectiveRetryQueueFullWait(queueFullAttempt)
 			nextAttempt := min(queueFullAttempt+1, 32)
@@ -4773,7 +4980,11 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 	}
 
 	cand.ForceRetryFailed = false
-	subRes, _ := m.TrySubmitWithSource(cand, displayMode, "retry")
+	subRes, _, canceled := m.trySubmitWithSource(cand, displayMode, "retry", seq)
+	if canceled {
+		releaseInFlight()
+		return
+	}
 	if subRes == SubmitQueueFull {
 		wait := m.effectiveRetryQueueFullWait(queueFullAttempt)
 		nextAttempt := min(queueFullAttempt+1, 32)
