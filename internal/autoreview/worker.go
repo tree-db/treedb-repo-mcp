@@ -2756,7 +2756,7 @@ func (m *Manager) armHydratedDeferredRetries(items []QueueItem) {
 }
 
 func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo string, cand *PRCandidate) {
-	if m == nil || cand == nil || !cand.fromPersistedQueue || strings.TrimSpace(cand.PRBody) != "" {
+	if m == nil || cand == nil || !cand.fromPersistedQueue || (strings.TrimSpace(cand.PRBody) != "" && strings.TrimSpace(cand.BaseRef) != "") {
 		return
 	}
 	var token string
@@ -2878,6 +2878,13 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 		if val, dt, _, gErr := jsonparser.Get(rawBody, "html_url"); gErr == nil && dt == jsonparser.String {
 			if parsed, pErr := jsonparser.ParseString(val); pErr == nil {
 				cand.PRURL = strings.TrimSpace(parsed)
+			}
+		}
+	}
+	if strings.TrimSpace(cand.BaseRef) == "" {
+		if val, dt, _, gErr := jsonparser.Get(rawBody, "base", "ref"); gErr == nil && dt == jsonparser.String {
+			if parsed, pErr := jsonparser.ParseString(val); pErr == nil {
+				cand.BaseRef = strings.TrimSpace(parsed)
 			}
 		}
 	}
@@ -3858,6 +3865,19 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		return abortForQuota()
 	}
 
+	if cand.fromPersistedQueue && (strings.TrimSpace(cand.PRBody) == "" || strings.TrimSpace(cand.BaseRef) == "") {
+		m.rehydratePersistedPRMetadata(ctx, normRepo, &cand)
+		if cErr := ctx.Err(); cErr != nil {
+			stopHeartbeat()
+			rec, rErr := releaseCanceledClaim(cErr)
+			return rec, false, rErr
+		}
+		if effectiveBaseRef == "" && strings.TrimSpace(cand.BaseRef) != "" {
+			effectiveBaseRef = strings.TrimSpace(cand.BaseRef)
+			retryCand.BaseRef = effectiveBaseRef
+		}
+	}
+
 	repoDir, err := m.repoDirResolver(ctx, normRepo)
 	if err != nil {
 		return handleStepErr(fmt.Errorf("resolve repo dir: %w", err), ReviewOutput{}, nil, "")
@@ -3966,15 +3986,6 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		}
 		staticResults = m.runStaticAnalysis(ctx, normRepo, repoDir, reviewBase, headNorm, diffText, hunks)
 		if cErr := ctx.Err(); cErr != nil {
-			rec, rErr := releaseCanceledClaim(cErr)
-			return rec, false, rErr
-		}
-	}
-
-	if cand.fromPersistedQueue && strings.TrimSpace(cand.PRBody) == "" {
-		m.rehydratePersistedPRMetadata(ctx, normRepo, &cand)
-		if cErr := ctx.Err(); cErr != nil {
-			stopHeartbeat()
 			rec, rErr := releaseCanceledClaim(cErr)
 			return rec, false, rErr
 		}

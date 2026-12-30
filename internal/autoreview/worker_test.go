@@ -7767,7 +7767,7 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 				reqCount.Add(1)
 				gotAuth.Store(r.Header.Get("Authorization"))
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"body":"Restored PR body\nline 2","title":"Restored Title","html_url":"https://github.com/tree-db/demo/pull/9971"}`))
+				_, _ = w.Write([]byte(`{"body":"Restored PR body\nline 2","title":"Restored Title","html_url":"https://github.com/tree-db/demo/pull/9971","base":{"ref":"main"}}`))
 				return
 			}
 			w.WriteHeader(http.StatusNotFound)
@@ -7829,6 +7829,12 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 		}
 		if auth, _ := gotAuth.Load().(string); auth != "Bearer test-tok" {
 			t.Fatalf("Authorization header = %q, want Bearer test-tok", auth)
+		}
+		// Directly verify BaseRef backfill from base.ref in the same GitHub PR JSON.
+		probe := PRCandidate{Repo: "tree-db/demo", PRNumber: 9971, fromPersistedQueue: true}
+		mgr.rehydratePersistedPRMetadata(ctx, "tree-db/demo", &probe)
+		if probe.BaseRef != "main" {
+			t.Fatalf("rehydratePersistedPRMetadata BaseRef = %q, want main", probe.BaseRef)
 		}
 	})
 
