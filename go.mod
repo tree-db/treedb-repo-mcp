@@ -12,7 +12,7 @@ require (
 	github.com/zeebo/xxh3 v1.2.0
 	golang.org/x/sys v0.48.0
 	gopkg.in/yaml.v3 v3.0.1
-	treedb.dev v0.1.26-0.20261228105258-7b7dd2ed161a
+	treedb.dev v0.1.26-0.20261230233349-828e8d0c6d4f
 )
 
 require (
@@ -20,6 +20,7 @@ require (
 	github.com/axiomhq/simd-go v0.0.0-20260109224133-a87ae27ede09 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
+	github.com/jpg/goaring v1.0.0 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/kr/text v0.2.0 // indirect

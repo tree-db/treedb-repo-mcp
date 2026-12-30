@@ -768,6 +768,21 @@ func (c *ControlStore) DBDir() string {
 	return filepath.Join(c.dir, "db")
 }
 
+// DirInfo returns the open-time os.FileInfo of the backing TreeDB directory.
+func (c *ControlStore) DirInfo() os.FileInfo {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	b := c.backend
+	closed := c.closed
+	c.mu.RUnlock()
+	if closed || b == nil {
+		return nil
+	}
+	return b.DirInfo()
+}
+
 // Checkpoint flushes all pending collection writes and commits an explicit
 // TreeDB backend checkpoint barrier. It rejects nil or closed stores so
 // callers cannot silently treat a skipped checkpoint as durable.
