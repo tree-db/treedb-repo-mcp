@@ -9385,7 +9385,7 @@ func TestManager_QueuePreservesExistingMetadataAndCleansStaleRows(t *testing.T) 
 	cUnstarted := fx.Cands[2]
 	cUnstarted.Repo = "tree-db/demo"
 	idUnstarted := ReviewRecordID(cUnstarted.Repo, cUnstarted.PRNumber, cUnstarted.HeadSHA)
-	if rearmed, pErr := mgr.rearmPreClaimRetry(cUnstarted, cUnstarted.Repo, cUnstarted.BaseSHA, cUnstarted.HeadSHA, idUnstarted, config.AutoReviewModeComment, ReviewRecord{}, false, false, &GitHubAPIError{StatusCode: http.StatusBadGateway, Message: "502"}); rearmed || pErr != nil {
+	if rearmed, pErr := mgr.rearmPreClaimRetry(cUnstarted, cUnstarted.Repo, cUnstarted.BaseSHA, cUnstarted.HeadSHA, idUnstarted, config.AutoReviewModeComment, ReviewRecord{}, false, false, &GitHubAPIError{StatusCode: http.StatusBadGateway, Message: "502"}, 0); rearmed || pErr != nil {
 		t.Fatalf("unstarted rearmPreClaimRetry = (%v, %v), want (false, nil)", rearmed, pErr)
 	}
 	if _, found, err := st.GetQueueItem(idUnstarted); err != nil || found {
@@ -9546,20 +9546,21 @@ func TestManager_QueuePreservesRowOnRunningAndDefersOrphanedFreshClaim(t *testin
 			t.Fatal("timed out waiting for worker 1 to enter runner")
 		}
 
-		// Submit a second copy so Worker 2 runs, sees Worker 1's fresh StatusRunning, and returns early.
+		// Submit a second copy while Worker 1 is still running: single-worker-per-recID dispatch
+		// keeps it queued until Worker 1 exits, AND a direct concurrent RunOnce seeing Worker 1's
+		// fresh StatusRunning MUST NOT delete Worker 1's durable queue row.
 		if res, _ := mgr.TrySubmitWithSource(c, "", "poll"); res != SubmitQueued {
 			t.Fatalf("TrySubmit(2) = %q", res)
 		}
-		dl := time.Now().Add(5 * time.Second)
-		for mgr.QueueSnapshot().Counts.QueuedTotal > 0 {
-			if time.Now().After(dl) {
-				t.Fatal("timed out waiting for worker 2 to drain duplicate submission")
-			}
-			time.Sleep(10 * time.Millisecond)
+		if rec, err := mgr.RunOnce(ctx, c); err != nil || rec.Status != StatusRunning {
+			t.Fatalf("concurrent RunOnce = (%+v, %v), want StatusRunning", rec, err)
 		}
-		// Worker 2 MUST NOT have deleted Worker 1's durable queue row.
+		if snap := mgr.QueueSnapshot(); snap.Counts.QueuedTotal != 1 || snap.RunningCount != 1 {
+			t.Fatalf("expected 1 running and 1 queued (single-worker-per-recID), got running=%d queued=%d", snap.RunningCount, snap.Counts.QueuedTotal)
+		}
+		// Durable queue row MUST still exist.
 		if _, found, err := st.GetQueueItem(recID); err != nil || !found {
-			t.Fatalf("duplicate worker deleted running owner's durable queue row: found=%v err=%v", found, err)
+			t.Fatalf("duplicate submission deleted running owner's durable queue row: found=%v err=%v", found, err)
 		}
 		// Graceful shutdown preserves the row because Worker 1 releases its canceled claim.
 		mgr.Close()
@@ -10973,5 +10974,347 @@ func TestManager_QueuePromotionRollbackSeqOwnershipCancelRestoreAndOrphanBackoff
 			t.Fatalf("orphanedDeferrals backoff did not persist id3: found=%v item=%+v stillOrphan=%v err=%v", found, cur3, stillOrphan, gErr)
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestManager_QueueSingleWorkerPerRecIDAndSeqOwnershipFencing(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10035, 10036)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowUnix := time.Now().UTC().Unix()
+	var failNext atomic.Bool
+	origSync := st.syncDurable
+	st.syncDurable = func() error {
+		if failNext.Swap(false) {
+			return errors.New("injected flush failure")
+		}
+		if origSync != nil {
+			return origSync()
+		}
+		return nil
+	}
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 2,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster:          nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		mgr.Close()
+		st.syncDurable = origSync
+	}()
+	mgr.Start(ctx)
+	for dl := time.Now().Add(2 * time.Second); ; {
+		mgr.mu.Lock()
+		done := !mgr.retryOverflowPending && !mgr.retryRefilling
+		mgr.mu.Unlock()
+		if done || time.Now().After(dl) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 1. KVyXj + KVyXp + KVyXs: Expired persisted retry dispatched to Worker 1 (seq 1); replacement
+	// force-retry submitted while Worker 1 is in-flight gets distinct EnqueueSeq > 1, and stale seq 1
+	// cannot overwrite it via persistPreClaimRetryProgress or repersistQuotaDeferredItem.
+	c1 := fx.Cands[0]
+	c1.Repo = "tree-db/demo"
+	id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: id1, Repo: c1.Repo, PRNumber: c1.PRNumber, HeadSHA: c1.HeadSHA, BaseSHA: c1.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: nowUnix - 10,
+		PreClaimRetries: 1, IsPersistedRetry: true, DeferredUntil: nowUnix - 1,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(c1): %v", err)
+	}
+	mgr.mu.Lock()
+	p1 := mgr.newWorkerPermitLocked(c1, id1, config.AutoReviewModeShadow, ReviewPriorityNormal, queuedMeta{enqueueSeq: 1}, false, 1, time.Now().UTC())
+	mgr.mu.Unlock()
+
+	c1Force := c1
+	c1Force.Force = true
+	c1Force.ForceRetryFailed = true
+	if res, _ := mgr.TrySubmitWithSource(c1Force, "", "manual"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(c1Force while running) = %q, want queued", res)
+	}
+	stored1, found, err := st.GetQueueItem(id1)
+	if err != nil || !found || stored1.EnqueueSeq <= 1 || !stored1.ForceRetryFailed {
+		t.Fatalf("replacement while running did not get distinct EnqueueSeq > 1: found=%v item=%+v err=%v", found, stored1, err)
+	}
+	// Verify stale persistPreClaimRetryProgress returns errStaleQueueOwner when item.EnqueueSeq != 1.
+	mgr.mu.Lock()
+	delete(mgr.inQueued, id1) // simulate popped replacement while row has seq > 1
+	mgr.mu.Unlock()
+	if _, pErr := mgr.persistPreClaimRetryProgress(c1, id1, nowUnix+60, 1); !errors.Is(pErr, errStaleQueueOwner) {
+		t.Fatalf("stale persistPreClaimRetryProgress err = %v, want errStaleQueueOwner", pErr)
+	}
+	// Verify repersistQuotaDeferredItem with stale EnqueueSeq=1 does not overwrite stored1.EnqueueSeq > 1.
+	mgr.mu.Lock()
+	mgr.quotaDeferred = append(mgr.quotaDeferred, c1)
+	mgr.quotaDeferredModes[id1] = config.AutoReviewModeShadow
+	mgr.quotaDeferredMeta[id1] = queuedMeta{enqueueSeq: 1, priority: ReviewPriorityNormal}
+	mgr.mu.Unlock()
+	mgr.repersistQuotaDeferredItem(QueueItem{
+		ID: id1, Repo: c1.Repo, PRNumber: c1.PRNumber, HeadSHA: c1.HeadSHA, BaseSHA: c1.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: nowUnix - 10,
+	})
+	if afterQuota, found, err := st.GetQueueItem(id1); err != nil || !found || afterQuota.EnqueueSeq != stored1.EnqueueSeq || !afterQuota.ForceRetryFailed {
+		t.Fatalf("stale repersistQuotaDeferredItem overwrote newer row: found=%v item=%+v err=%v", found, afterQuota, err)
+	}
+	mgr.releaseWorkerPermit(p1, false, false)
+
+	// 2. KVyXk: Failed replacement upsert restores ordinary existing row (IsPersistedRetry == false),
+	// AND failed new insert deletes unadmitted row when !existedBefore even if runningBefore == true!
+	c2 := fx.Cands[1]
+	c2.Repo = "tree-db/demo"
+	id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: id2, Repo: c2.Repo, PRNumber: c2.PRNumber, HeadSHA: c2.HeadSHA, BaseSHA: c2.BaseSHA,
+		Priority: ReviewPriorityHigh, PriorityOverride: true, EnqueueSeq: 10, EnqueuedAt: nowUnix - 5,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(c2): %v", err)
+	}
+	failNext.Store(true)
+	c2Weak := c2
+	c2Weak.Force = true
+	if res, _ := mgr.TrySubmitWithSource(c2Weak, "", "manual"); res != SubmitQueueFull {
+		t.Fatalf("failed replacement upsert = %q, want queue_full", res)
+	}
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("unrelated flush: %v", err)
+	}
+	if cur2, found, err := st.GetQueueItem(id2); err != nil || !found || cur2.EnqueueSeq != 10 || cur2.Force || cur2.Priority != ReviewPriorityHigh {
+		t.Fatalf("failed replacement did not restore ordinary existing row: found=%v item=%+v err=%v", found, cur2, err)
+	}
+	// Now delete id2 so !existedBefore, hold an active permit so runningBefore == true, and fail insert.
+	if _, err := st.DeleteQueueItem(id2); err != nil {
+		t.Fatalf("DeleteQueueItem(id2): %v", err)
+	}
+	mgr.mu.Lock()
+	p2 := mgr.newWorkerPermitLocked(c2, id2, config.AutoReviewModeShadow, ReviewPriorityNormal, queuedMeta{enqueueSeq: 10}, false, 1, time.Now().UTC())
+	mgr.mu.Unlock()
+	failNext.Store(true)
+	if res, _ := mgr.TrySubmitWithSource(c2, "", "poll"); res != SubmitQueueFull {
+		t.Fatalf("failed fresh insert while running = %q, want queue_full", res)
+	}
+	mgr.releaseWorkerPermit(p2, false, false)
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("unrelated flush 2: %v", err)
+	}
+	if _, found, err := st.GetQueueItem(id2); err != nil || found {
+		t.Fatalf("failed fresh insert while running left ghost row on disk: found=%v err=%v", found, err)
+	}
+}
+
+func TestManager_QueueRestoredCachedDraftReadyOfflineQuotaBackoffAndDueRetry(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10037, 10038, 10039)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowUnix := time.Now().UTC().Unix()
+
+	// 1. Cached IsDraft=true restored candidate (including via overflow refill) whose PR became ready offline
+	// must NOT be dropped before live refresh and must run to completion.
+	readySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"draft":false,"body":"ready now","base":{"ref":"main"}}`)
+	}))
+	defer readySrv.Close()
+
+	cReady := fx.Cands[0]
+	cReady.Repo = "tree-db/demo"
+	idReady := ReviewRecordID(cReady.Repo, cReady.PRNumber, cReady.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: idReady, Repo: cReady.Repo, PRNumber: cReady.PRNumber, HeadSHA: cReady.HeadSHA, BaseSHA: cReady.BaseSHA,
+		IsDraft: true, Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: nowUnix - 10,
+		PreClaimRetries: 1, IsPersistedRetry: true, DeferredUntil: nowUnix - 1,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(cReady): %v", err)
+	}
+
+	doneReady := make(chan struct{})
+	var doneReadyOnce sync.Once
+	mgr1, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		GitHubAPIBase:   readySrv.URL,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			doneReadyOnce.Do(func() { close(doneReady) })
+			return ReviewOutput{Summary: "reviewed after becoming ready offline"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(1): %v", err)
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	mgr1.Start(ctx1)
+	select {
+	case <-doneReady:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for restored cached-draft candidate that became ready offline")
+	}
+	cancel1()
+	mgr1.Close()
+
+	// 2. KVyXu: Restored non-forced draft check during active GitHubQuotaGovernor backoff defers to quotaUntil
+	// WITHOUT incrementing PreClaimRetries.
+	gov := NewGitHubQuotaGovernor()
+	gov.Observe(http.StatusTooManyRequests, http.Header{"Retry-After": []string{"120"}}, "rate limit exceeded")
+	quotaUntil, limited := gov.BackoffUntil()
+	if !limited {
+		t.Fatal("expected GitHubQuotaGovernor backoff to be active")
+	}
+
+	cQuota := fx.Cands[1]
+	cQuota.Repo = "tree-db/demo"
+	idQuota := ReviewRecordID(cQuota.Repo, cQuota.PRNumber, cQuota.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: idQuota, Repo: cQuota.Repo, PRNumber: cQuota.PRNumber, HeadSHA: cQuota.HeadSHA, BaseSHA: cQuota.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 2, EnqueuedAt: nowUnix, PreClaimRetries: 0,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(cQuota): %v", err)
+	}
+	var quotaRunnerRan atomic.Bool
+	mgr2, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		GitHubAPIBase:   readySrv.URL,
+		QuotaGovernor:   gov,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			quotaRunnerRan.Store(true)
+			return ReviewOutput{Summary: "should not run during quota backoff"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(2): %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	mgr2.Start(ctx2)
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		cur, found, gErr := st.GetQueueItem(idQuota)
+		if gErr == nil && found && cur.IsPersistedRetry && cur.DeferredUntil >= quotaUntil.Unix() {
+			if cur.PreClaimRetries != 0 {
+				t.Fatalf("GitHub quota backoff burned PreClaimRetries=%d, want 0", cur.PreClaimRetries)
+			}
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("timed out waiting for GitHub quota backoff deferral: found=%v item=%+v err=%v", found, cur, gErr)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel2()
+	mgr2.Close()
+	if quotaRunnerRan.Load() {
+		t.Fatal("runner ran during active GitHubQuotaGovernor backoff")
+	}
+
+	// 3. KVyXx: Live draft check finding draft on isDueRetryableExisting leaves ReviewRecord.RetryAfter intact
+	// so ready_for_review resumes it cleanly.
+	draftSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"draft":true,"body":"converted to draft","base":{"ref":"main"}}`)
+	}))
+	defer draftSrv.Close()
+
+	cDue := fx.Cands[2]
+	cDue.Repo = "tree-db/demo"
+	idDue := ReviewRecordID(cDue.Repo, cDue.PRNumber, cDue.HeadSHA)
+	clDue, err := st.TryClaim(cDue.Repo, cDue.PRNumber, cDue.HeadSHA, ClaimOptions{BaseSHA: cDue.BaseSHA, Mode: config.AutoReviewModeShadow})
+	if err != nil || !clDue.Claimed {
+		t.Fatalf("TryClaim(cDue): claimed=%v err=%v", clDue.Claimed, err)
+	}
+	dueRetryAfter := nowUnix - 5
+	if _, err := st.MarkResult(idDue, ResultUpdate{
+		ExpectedClaimToken: clDue.Record.ClaimToken,
+		Status:             StatusFailed,
+		Mode:               config.AutoReviewModeShadow,
+		Error:              "502 prior",
+		RetryCount:         1,
+		RetryAfter:         dueRetryAfter,
+	}); err != nil {
+		t.Fatalf("MarkResult(cDue): %v", err)
+	}
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: idDue, Repo: cDue.Repo, PRNumber: cDue.PRNumber, HeadSHA: cDue.HeadSHA, BaseSHA: cDue.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 3, EnqueuedAt: nowUnix,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(cDue): %v", err)
+	}
+	mgr3, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		GitHubAPIBase:   draftSrv.URL,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			return ReviewOutput{Summary: "should not run while draft"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(3): %v", err)
+	}
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	defer cancel3()
+	mgr3.Start(ctx3)
+	defer mgr3.Close()
+
+	dl = time.Now().Add(5 * time.Second)
+	for {
+		_, found, gErr := st.GetQueueItem(idDue)
+		if gErr == nil && !found {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("timed out waiting for draft skip to remove QueueItem %s", idDue)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	recDue, ok, err := st.Get(idDue)
+	if err != nil || !ok || recDue.Status != StatusFailed || recDue.RetryAfter != dueRetryAfter || !IsRetryableFailedRecord(recDue, time.Now().UTC()) {
+		t.Fatalf("draft skip wiped due ReviewRecord retry eligibility: ok=%v rec=%+v err=%v", ok, recDue, err)
 	}
 }
