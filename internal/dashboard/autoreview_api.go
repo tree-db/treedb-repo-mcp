@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net/http"
@@ -67,12 +68,18 @@ func (h *Handler) autoReviewSummary() map[string]any {
 			"paused":                       false,
 			"quota_paused":                 false,
 			"quota_cooldown_until":         "",
+			"queue_paused":                 false,
 			"high_priority_repos":          []string{},
 			"low_priority_repos":           []string{},
 			"low_priority_max_concurrency": (&config.AutoReviewConfig{}).EffectiveLowPriorityMaxConcurrency(),
 			"queued_high":                  0,
 			"queued_normal":                0,
 			"queued_low":                   0,
+			"queued_pinned":                0,
+			"deferred_count":               0,
+			"queued_total":                 0,
+			"queue_cap":                    0,
+			"low_pending_cap":              0,
 			"parked_count":                 0,
 			"indeterminate_count":          0,
 			"running_low":                  0,
@@ -109,12 +116,14 @@ func (h *Handler) autoReviewSummary() map[string]any {
 	if mgr != nil && quotaSnap.LowMaxConcurrency > 0 {
 		lowMaxConc = quotaSnap.LowMaxConcurrency
 	}
+	queuedTotal := quotaSnap.QueuedHigh + quotaSnap.QueuedNormal + quotaSnap.QueuedLow
 	out := map[string]any{
 		"enabled":                      cfg.Enabled,
 		"running_manager":              mgr != nil,
 		"paused":                       quotaSnap.Paused,
 		"quota_paused":                 quotaSnap.QuotaPaused,
 		"quota_cooldown_until":         quotaSnap.QuotaCooldownUntil,
+		"queue_paused":                 quotaSnap.Paused,
 		"mode":                         cfg.EffectiveMode(),
 		"allowlist":                    cfg.Allowlist,
 		"denylist":                     cfg.Denylist,
@@ -124,6 +133,11 @@ func (h *Handler) autoReviewSummary() map[string]any {
 		"queued_high":                  quotaSnap.QueuedHigh,
 		"queued_normal":                quotaSnap.QueuedNormal,
 		"queued_low":                   quotaSnap.QueuedLow,
+		"queued_pinned":                quotaSnap.QueuedPinned,
+		"deferred_count":               quotaSnap.DeferredCount,
+		"queued_total":                 queuedTotal,
+		"queue_cap":                    quotaSnap.QueueCap,
+		"low_pending_cap":              quotaSnap.LowPendingCap,
 		"parked_count":                 quotaSnap.ParkedCount,
 		"indeterminate_count":          quotaSnap.IndeterminateCount,
 		"running_low":                  quotaSnap.RunningLow,
@@ -140,6 +154,86 @@ func (h *Handler) autoReviewSummary() map[string]any {
 		out["last_quota_error"] = quotaSnap.LastQuotaError
 	}
 	return out
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseAutoReviewQueuePRQuery(raw string) (string, int, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", 0, false
+	}
+	if idx := strings.LastIndexByte(raw, '#'); idx >= 0 {
+		repoPart := strings.TrimSpace(raw[:idx])
+		numPart := strings.TrimSpace(raw[idx+1:])
+		if !isASCIIDigits(numPart) {
+			return "", 0, false
+		}
+		prNum, err := strconv.Atoi(numPart)
+		if err != nil || prNum <= 0 {
+			return "", 0, false
+		}
+		if repoPart == "" {
+			return "", prNum, true
+		}
+		normRepo := autoreview.NormalizeRepoPattern(repoPart)
+		if normRepo == "" || !strings.Contains(normRepo, "/") {
+			return "", 0, false
+		}
+		return normRepo, prNum, true
+	}
+	if !isASCIIDigits(raw) {
+		return "", 0, false
+	}
+	prNum, err := strconv.Atoi(raw)
+	if err != nil || prNum <= 0 {
+		return "", 0, false
+	}
+	return "", prNum, true
+}
+
+func resolveAutoReviewQueueMatchFilter(repoFilter string, prFilter int, queryFilter string) (matchRepo string, matchPR int, include bool, empty bool) {
+	normRepoFilter := autoreview.NormalizeRepoPattern(repoFilter)
+	qRepo, qPR, qHasPR := parseAutoReviewQueuePRQuery(queryFilter)
+	if prFilter <= 0 && !qHasPR {
+		return "", 0, false, false
+	}
+	if prFilter > 0 {
+		matchPR = prFilter
+		matchRepo = normRepoFilter
+		if qHasPR {
+			if qPR != prFilter {
+				return "", 0, true, true
+			}
+			if qRepo != "" {
+				if matchRepo != "" && !strings.EqualFold(matchRepo, qRepo) {
+					return "", 0, true, true
+				}
+				matchRepo = qRepo
+			}
+		}
+		return matchRepo, matchPR, true, false
+	}
+	matchPR = qPR
+	if normRepoFilter != "" && qRepo != "" && !strings.EqualFold(normRepoFilter, qRepo) {
+		return "", 0, true, true
+	}
+	if qRepo != "" {
+		matchRepo = qRepo
+	} else {
+		matchRepo = normRepoFilter
+	}
+	return matchRepo, matchPR, true, false
 }
 
 func parseSinceParam(raw string, now time.Time) (int64, bool) {
@@ -240,16 +334,19 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		sinceUnix = v
 	}
 
+	matchQueueRepo, matchQueuePR, includeQueueMatches, emptyQueueMatches := resolveAutoReviewQueueMatchFilter(repoFilter, prFilter, queryFilter)
+
 	if h == nil || h.md == nil {
 		nilLimit := 50
 		if rollupsOnly {
 			nilLimit = 0
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"enabled":                      false,
 			"paused":                       false,
 			"quota_paused":                 false,
 			"quota_cooldown_until":         "",
+			"queue_paused":                 false,
 			"mode":                         config.DefaultAutoReviewMode,
 			"allowlist":                    []string{},
 			"denylist":                     []string{},
@@ -259,6 +356,11 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			"queued_high":                  0,
 			"queued_normal":                0,
 			"queued_low":                   0,
+			"queued_pinned":                0,
+			"deferred_count":               0,
+			"queued_total":                 0,
+			"queue_cap":                    0,
+			"low_pending_cap":              0,
 			"parked_count":                 0,
 			"indeterminate_count":          0,
 			"running_low":                  0,
@@ -276,7 +378,11 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			"offset":                       0,
 			"limit":                        nilLimit,
 			"has_more":                     false,
-		})
+		}
+		if includeQueueMatches {
+			resp["queue_matches"] = []autoreview.QueueEntrySnapshot{}
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 
@@ -397,12 +503,14 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 	if mgr != nil && quotaSnap.LowMaxConcurrency > 0 {
 		lowMaxConc = quotaSnap.LowMaxConcurrency
 	}
+	queuedTotal := quotaSnap.QueuedHigh + quotaSnap.QueuedNormal + quotaSnap.QueuedLow
 	resp := map[string]any{
 		"enabled":                      cfg.Enabled,
 		"running_manager":              mgr != nil,
 		"paused":                       quotaSnap.Paused,
 		"quota_paused":                 quotaSnap.QuotaPaused,
 		"quota_cooldown_until":         quotaSnap.QuotaCooldownUntil,
+		"queue_paused":                 quotaSnap.Paused,
 		"mode":                         cfg.EffectiveMode(),
 		"allowlist":                    allowlist,
 		"denylist":                     denylist,
@@ -412,6 +520,11 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		"queued_high":                  quotaSnap.QueuedHigh,
 		"queued_normal":                quotaSnap.QueuedNormal,
 		"queued_low":                   quotaSnap.QueuedLow,
+		"queued_pinned":                quotaSnap.QueuedPinned,
+		"deferred_count":               quotaSnap.DeferredCount,
+		"queued_total":                 queuedTotal,
+		"queue_cap":                    quotaSnap.QueueCap,
+		"low_pending_cap":              quotaSnap.LowPendingCap,
 		"parked_count":                 quotaSnap.ParkedCount,
 		"indeterminate_count":          quotaSnap.IndeterminateCount,
 		"running_low":                  quotaSnap.RunningLow,
@@ -429,6 +542,15 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		"offset":                       offset,
 		"limit":                        limit,
 		"has_more":                     hasMore,
+	}
+	if includeQueueMatches {
+		matches := []autoreview.QueueEntrySnapshot{}
+		if !emptyQueueMatches && mgr != nil {
+			if found := mgr.QueueMatchesForPR(matchQueueRepo, matchQueuePR); found != nil {
+				matches = found
+			}
+		}
+		resp["queue_matches"] = matches
 	}
 	if !rollupsAvailable && rollupsError != "" {
 		resp["rollups_error"] = rollupsError
@@ -546,12 +668,282 @@ func (h *Handler) handleAutoReviewsRun(w http.ResponseWriter, r *http.Request) {
 	if status <= 0 {
 		status = http.StatusAccepted
 	}
-	writeJSON(w, status, map[string]any{
+	resp := map[string]any{
 		"id":       rec.ID,
 		"status":   rec.Status,
 		"repo":     rec.Repo,
 		"pr":       rec.PRNumber,
 		"head_sha": rec.HeadSHA,
 		"mode":     rec.Mode,
+	}
+	if rec.Status == "queued" || rec.Status == "already_queued" {
+		if mgr := h.md.AutoReviewManager(); mgr != nil {
+			snap := mgr.QueueSnapshot()
+			for _, entry := range snap.Queued {
+				if entry.ID == rec.ID {
+					resp["position"] = entry.Position
+					resp["priority"] = entry.Priority
+					resp["pinned_top"] = entry.PinnedTop
+					resp["wait_reason"] = entry.WaitReason
+					break
+				}
+			}
+		}
+	}
+	writeJSON(w, status, resp)
+}
+
+type autoReviewQueueEntryResponse struct {
+	autoreview.QueueEntrySnapshot
+	QueueCounts autoreview.QueueCountsSnapshot `json:"queue_counts"`
+}
+
+func (h *Handler) requireAutoReviewQueueAdminPost(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	if r.Method != http.MethodPost {
+		writeAutoReviewError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return nil, false
+	}
+	if h == nil || h.md == nil {
+		writeAutoReviewError(w, http.StatusServiceUnavailable, "auto-review manager is unavailable")
+		return nil, false
+	}
+	if !h.md.RegistryConfigSnapshot().AllowRepoAdmin {
+		writeAutoReviewError(w, http.StatusForbidden, "auto-review queue controls require allow_repo_admin = true in repos.toml")
+		return nil, false
+	}
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if !strings.HasPrefix(ct, "application/json") {
+		writeAutoReviewError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return nil, false
+	}
+	if r.Body == nil {
+		return nil, true
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxAutoReviewRunBodyBytes+1))
+	if err != nil {
+		writeAutoReviewError(w, http.StatusBadRequest, "read request body: "+err.Error())
+		return nil, false
+	}
+	if len(body) > maxAutoReviewRunBodyBytes {
+		writeAutoReviewError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return nil, false
+	}
+	return body, true
+}
+
+func writeAutoReviewQueueMutationError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, autoreview.ErrQueueItemNotFound):
+		writeAutoReviewError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, autoreview.ErrQueueItemRunning):
+		writeAutoReviewError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, autoreview.ErrQueueFull):
+		writeAutoReviewError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, autoreview.ErrQueueSyncIndeterminate):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":         err.Error(),
+			"indeterminate": true,
+		})
+	case errors.Is(err, autoreview.ErrStoreClosed):
+		writeAutoReviewError(w, http.StatusServiceUnavailable, err.Error())
+	default:
+		writeAutoReviewError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+func decodeAutoReviewQueueID(body []byte) (string, error) {
+	var (
+		id      string
+		scratch []byte
+	)
+	if err := jsoncodec.DecodeObjectStrict(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		var dErr error
+		switch string(key) {
+		case "id":
+			id, dErr = jsoncodec.String(val, dt, &scratch)
+		default:
+			return errors.New("unknown field " + string(key))
+		}
+		return dErr
+	}); err != nil {
+		return "", err
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", errors.New("id is required")
+	}
+	return id, nil
+}
+
+func decodeAutoReviewQueueEmptyObject(body []byte) error {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if trimmed[0] != '{' {
+		return errors.New("expected JSON object")
+	}
+	return jsoncodec.DecodeObjectStrict(trimmed, func(key, _ []byte, _ jsonparser.ValueType) error {
+		return errors.New("unknown field " + string(key))
+	})
+}
+
+func (h *Handler) handleAutoReviewsQueue(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeAutoReviewError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var md *daemon.MultiDaemon
+	if h != nil {
+		md = h.md
+	}
+	snap := md.AutoReviewQueueSnapshot()
+	if snap.Running == nil {
+		snap.Running = []autoreview.RunningEntrySnapshot{}
+	}
+	if snap.Queued == nil {
+		snap.Queued = []autoreview.QueueEntrySnapshot{}
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (h *Handler) handleAutoReviewsQueueMoveTop(w http.ResponseWriter, r *http.Request) {
+	body, ok := h.requireAutoReviewQueueAdminPost(w, r)
+	if !ok {
+		return
+	}
+	id, err := decodeAutoReviewQueueID(body)
+	if err != nil {
+		writeAutoReviewError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
+	}
+	mgr := h.md.AutoReviewManager()
+	if mgr == nil {
+		writeAutoReviewError(w, http.StatusServiceUnavailable, "auto-review manager is unavailable")
+		return
+	}
+	entry, err := mgr.MoveToTop(id)
+	if err != nil {
+		writeAutoReviewQueueMutationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, autoReviewQueueEntryResponse{
+		QueueEntrySnapshot: entry,
+		QueueCounts:        mgr.QueueSnapshot().Counts,
+	})
+}
+
+func (h *Handler) handleAutoReviewsQueuePriority(w http.ResponseWriter, r *http.Request) {
+	body, ok := h.requireAutoReviewQueueAdminPost(w, r)
+	if !ok {
+		return
+	}
+	var (
+		id       string
+		priority string
+		scratch  []byte
+	)
+	if err := jsoncodec.DecodeObjectStrict(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		var dErr error
+		switch string(key) {
+		case "id":
+			id, dErr = jsoncodec.String(val, dt, &scratch)
+		case "priority":
+			priority, dErr = jsoncodec.String(val, dt, &scratch)
+		default:
+			return errors.New("unknown field " + string(key))
+		}
+		return dErr
+	}); err != nil {
+		writeAutoReviewError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		writeAutoReviewError(w, http.StatusBadRequest, "id is required")
+		return
+	}
+	var prio autoreview.ReviewPriority
+	switch strings.ToLower(strings.TrimSpace(priority)) {
+	case string(autoreview.ReviewPriorityHigh):
+		prio = autoreview.ReviewPriorityHigh
+	case string(autoreview.ReviewPriorityNormal):
+		prio = autoreview.ReviewPriorityNormal
+	case string(autoreview.ReviewPriorityLow):
+		prio = autoreview.ReviewPriorityLow
+	default:
+		writeAutoReviewError(w, http.StatusBadRequest, "invalid priority (want high, normal, or low)")
+		return
+	}
+	mgr := h.md.AutoReviewManager()
+	if mgr == nil {
+		writeAutoReviewError(w, http.StatusServiceUnavailable, "auto-review manager is unavailable")
+		return
+	}
+	entry, err := mgr.SetQueuePriority(id, prio)
+	if err != nil {
+		writeAutoReviewQueueMutationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, autoReviewQueueEntryResponse{
+		QueueEntrySnapshot: entry,
+		QueueCounts:        mgr.QueueSnapshot().Counts,
+	})
+}
+
+func (h *Handler) handleAutoReviewsQueueCancel(w http.ResponseWriter, r *http.Request) {
+	body, ok := h.requireAutoReviewQueueAdminPost(w, r)
+	if !ok {
+		return
+	}
+	id, err := decodeAutoReviewQueueID(body)
+	if err != nil {
+		writeAutoReviewError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
+	}
+	mgr := h.md.AutoReviewManager()
+	if mgr == nil {
+		writeAutoReviewError(w, http.StatusServiceUnavailable, "auto-review manager is unavailable")
+		return
+	}
+	if err := mgr.CancelQueued(id); err != nil {
+		writeAutoReviewQueueMutationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true,
+		"id": id,
+	})
+}
+
+func (h *Handler) handleAutoReviewsQueuePause(w http.ResponseWriter, r *http.Request) {
+	h.handleAutoReviewsQueueSetPaused(w, r, true)
+}
+
+func (h *Handler) handleAutoReviewsQueueResume(w http.ResponseWriter, r *http.Request) {
+	h.handleAutoReviewsQueueSetPaused(w, r, false)
+}
+
+func (h *Handler) handleAutoReviewsQueueSetPaused(w http.ResponseWriter, r *http.Request, paused bool) {
+	body, ok := h.requireAutoReviewQueueAdminPost(w, r)
+	if !ok {
+		return
+	}
+	if err := decodeAutoReviewQueueEmptyObject(body); err != nil {
+		writeAutoReviewError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
+	}
+	mgr := h.md.AutoReviewManager()
+	if mgr == nil {
+		writeAutoReviewError(w, http.StatusServiceUnavailable, "auto-review manager is unavailable")
+		return
+	}
+	if err := mgr.SetQueuePaused(paused); err != nil {
+		writeAutoReviewQueueMutationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"paused": paused,
 	})
 }

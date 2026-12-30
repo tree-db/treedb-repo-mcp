@@ -876,3 +876,499 @@ type dashboardBlockingRunner struct {
 func (r dashboardBlockingRunner) Review(ctx context.Context, req autoreview.ReviewRequest) (autoreview.ReviewOutput, error) {
 	return r.onReview(ctx, req)
 }
+
+func TestDashboardAutoReviewsQueueEndpointsAndMatches(t *testing.T) {
+	tmp := t.TempDir()
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	gitRun := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, gErr := cmd.CombinedOutput()
+		if gErr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gErr, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	originDir := filepath.Join(tmp, "origin.git")
+	workDir := filepath.Join(tmp, "work")
+	mirrorDir := filepath.Join(tmp, "demo-mirror")
+	gitRun(tmp, "init", "--bare", originDir)
+	gitRun(tmp, "clone", originDir, workDir)
+	if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(workDir, "add", "main.go")
+	gitRun(workDir, "commit", "-m", "base")
+	baseSHA := gitRun(workDir, "rev-parse", "HEAD")
+	gitRun(workDir, "push", "origin", "HEAD:refs/heads/main")
+
+	headSHAs := map[int]string{}
+	for _, prNum := range []int{1, 2, 3, 4} {
+		content := fmt.Sprintf("package main\nfunc main() { println(%d) }\n", prNum)
+		if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(workDir, "commit", "-am", fmt.Sprintf("pr%d", prNum))
+		sha := gitRun(workDir, "rev-parse", "HEAD")
+		headSHAs[prNum] = sha
+		gitRun(workDir, "push", "origin", fmt.Sprintf("HEAD:refs/pull/%d/head", prNum))
+	}
+	gitRun(tmp, "clone", originDir, mirrorDir)
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for prNum, sha := range headSHAs {
+			if r.URL.Path == fmt.Sprintf("/repos/tree-db/demo/pulls/%d", prNum) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"number":%d,"title":"PR %d","html_url":"https://github.com/tree-db/demo/pull/%d","draft":false,"created_at":%q,"updated_at":%q,"head":{"sha":%q},"base":{"sha":%q},"user":{"login":"alice","type":"User"}}`, prNum, prNum, prNum, nowISO, nowISO, sha, baseSHA)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ghSrv.Close()
+
+	makeRepoCfg := func(name string) []config.NamedRepoConfig {
+		cfg, err := config.DefaultConfig(mirrorDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(tmp, name+"-data")
+		cfg.DisableGitHub = true
+		cfg.DisableWatch = true
+		return []config.NamedRepoConfig{{Name: "tree-db/demo", Config: cfg}}
+	}
+
+	postRoutes := []string{
+		"/api/auto-reviews/queue/move-top",
+		"/api/auto-reviews/queue/priority",
+		"/api/auto-reviews/queue/cancel",
+		"/api/auto-reviews/queue/pause",
+		"/api/auto-reviews/queue/resume",
+	}
+
+	// 1. allow_repo_admin = false -> 403 on every POST queue control route; 405 on GET.
+	regNoAdmin := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl-noadmin"),
+		DisableTracesDB: true,
+		AllowRepoAdmin:  false,
+	}
+	mdNoAdmin, err := daemon.NewMultiWithRegistry("", regNoAdmin, makeRepoCfg("noadmin"), "", "", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry (no admin): %v", err)
+	}
+	defer func() { _ = mdNoAdmin.Close() }()
+	hNoAdmin := dashboard.New(mdNoAdmin)
+
+	for _, route := range postRoutes {
+		rec405 := httptest.NewRecorder()
+		hNoAdmin.ServeHTTP(rec405, httptest.NewRequest(http.MethodGet, route, nil))
+		if rec405.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("GET %s status=%d, want 405", route, rec405.Code)
+		}
+		req403 := httptest.NewRequest(http.MethodPost, route, bytes.NewBufferString(`{}`))
+		req403.Header.Set("Content-Type", "application/json")
+		rec403 := httptest.NewRecorder()
+		hNoAdmin.ServeHTTP(rec403, req403)
+		if rec403.Code != http.StatusForbidden {
+			t.Fatalf("POST %s (no admin) status=%d body=%s, want 403", route, rec403.Code, rec403.Body.String())
+		}
+	}
+
+	// GET /api/auto-reviews/queue non-GET -> 405; when mgr == nil -> clean empty payload.
+	recQ405 := httptest.NewRecorder()
+	hNoAdmin.ServeHTTP(recQ405, httptest.NewRequest(http.MethodPost, "/api/auto-reviews/queue", nil))
+	if recQ405.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/auto-reviews/queue status=%d, want 405", recQ405.Code)
+	}
+	recEmpty := httptest.NewRecorder()
+	hNoAdmin.ServeHTTP(recEmpty, httptest.NewRequest(http.MethodGet, "/api/auto-reviews/queue", nil))
+	if recEmpty.Code != http.StatusOK {
+		t.Fatalf("GET /api/auto-reviews/queue (nil mgr) status=%d body=%s", recEmpty.Code, recEmpty.Body.String())
+	}
+	var emptySnap autoreview.QueueSnapshotResult
+	if err := json.Unmarshal(recEmpty.Body.Bytes(), &emptySnap); err != nil {
+		t.Fatalf("unmarshal empty queue snapshot: %v", err)
+	}
+	if emptySnap.Paused || emptySnap.Running == nil || len(emptySnap.Running) != 0 || emptySnap.Queued == nil || len(emptySnap.Queued) != 0 || emptySnap.Counts.QueuedTotal != 0 {
+		t.Fatalf("unexpected empty queue snapshot: %+v", emptySnap)
+	}
+
+	// 2. allow_repo_admin = true, mgr == nil -> 415 / 413 / 400 / 503.
+	regAdmin := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl-admin"),
+		DisableTracesDB: true,
+		AllowRepoAdmin:  true,
+		AutoReview: &config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"github.com/tree-db/*"},
+			MaxConcurrency: 1,
+		},
+	}
+	mdAdmin, err := daemon.NewMultiWithRegistry("", regAdmin, makeRepoCfg("admin"), "", "127.0.0.1:0", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry (admin): %v", err)
+	}
+	defer func() { _ = mdAdmin.Close() }()
+	hAdmin := dashboard.New(mdAdmin)
+
+	oversized := bytes.NewBufferString(`{"id":"` + strings.Repeat("a", 70*1024) + `"}`)
+	for _, route := range postRoutes {
+		req415 := httptest.NewRequest(http.MethodPost, route, bytes.NewBufferString(`{}`))
+		req415.Header.Set("Content-Type", "text/plain")
+		rec415 := httptest.NewRecorder()
+		hAdmin.ServeHTTP(rec415, req415)
+		if rec415.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("POST %s (text/plain) status=%d, want 415", route, rec415.Code)
+		}
+
+		req413 := httptest.NewRequest(http.MethodPost, route, bytes.NewReader(oversized.Bytes()))
+		req413.Header.Set("Content-Type", "application/json")
+		rec413 := httptest.NewRecorder()
+		hAdmin.ServeHTTP(rec413, req413)
+		if rec413.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("POST %s (oversized) status=%d, want 413", route, rec413.Code)
+		}
+
+		badBody := `{"id":"x","unknown":1}`
+		if route == "/api/auto-reviews/queue/pause" || route == "/api/auto-reviews/queue/resume" {
+			badBody = `{"extra":true}`
+		}
+		req400 := httptest.NewRequest(http.MethodPost, route, bytes.NewBufferString(badBody))
+		req400.Header.Set("Content-Type", "application/json")
+		rec400 := httptest.NewRecorder()
+		hAdmin.ServeHTTP(rec400, req400)
+		if rec400.Code != http.StatusBadRequest {
+			t.Fatalf("POST %s (unknown field) status=%d body=%s, want 400", route, rec400.Code, rec400.Body.String())
+		}
+
+		validBody := `{"id":"tree-db/demo#1@` + headSHAs[1] + `"}`
+		if route == "/api/auto-reviews/queue/priority" {
+			validBody = `{"id":"tree-db/demo#1@` + headSHAs[1] + `","priority":"high"}`
+		} else if route == "/api/auto-reviews/queue/pause" || route == "/api/auto-reviews/queue/resume" {
+			validBody = ``
+		}
+		req503 := httptest.NewRequest(http.MethodPost, route, bytes.NewBufferString(validBody))
+		req503.Header.Set("Content-Type", "application/json")
+		rec503 := httptest.NewRecorder()
+		hAdmin.ServeHTTP(rec503, req503)
+		if rec503.Code != http.StatusServiceUnavailable {
+			t.Fatalf("POST %s (nil mgr) status=%d body=%s, want 503", route, rec503.Code, rec503.Body.String())
+		}
+	}
+
+	// Empty id & invalid priority -> 400.
+	for _, tc := range []struct {
+		route string
+		body  string
+	}{
+		{"/api/auto-reviews/queue/move-top", `{"id":"  "}`},
+		{"/api/auto-reviews/queue/cancel", `{}`},
+		{"/api/auto-reviews/queue/priority", `{"id":"","priority":"high"}`},
+		{"/api/auto-reviews/queue/priority", `{"id":"abc","priority":"urgent"}`},
+		{"/api/auto-reviews/queue/pause", `{bad`},
+		{"/api/auto-reviews/queue/pause", `null`},
+		{"/api/auto-reviews/queue/resume", ` null `},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.route, bytes.NewBufferString(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		hAdmin.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST %s body=%s status=%d resp=%s, want 400", tc.route, tc.body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Start manager with a blocking runner for PR #1 (max_concurrency=1).
+	enteredPR1 := make(chan struct{})
+	releasePR1 := make(chan struct{})
+	mdAdmin.SetAutoReviewTestHooks(ghSrv.URL, ghSrv.Client(), dashboardBlockingRunner{
+		onReview: func(rCtx context.Context, req autoreview.ReviewRequest) (autoreview.ReviewOutput, error) {
+			if req.PRNumber == 1 {
+				close(enteredPR1)
+				select {
+				case <-releasePR1:
+				case <-rCtx.Done():
+					return autoreview.ReviewOutput{}, rCtx.Err()
+				}
+			}
+			return autoreview.ReviewOutput{Summary: "ok"}, nil
+		},
+	}, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = mdAdmin.Serve(ctx, http.NewServeMux())
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for mdAdmin.AutoReviewManager() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for AutoReviewManager")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	defer close(releasePR1)
+
+	postJSON := func(route, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, route, bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		hAdmin.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Start PR #1 so it is actively running (for 409 and running[] assertions).
+	mgr := mdAdmin.AutoReviewManager()
+	if !mgr.Submit(autoreview.PRCandidate{Repo: "tree-db/demo", PRNumber: 1, BaseSHA: baseSHA, HeadSHA: headSHAs[1]}) {
+		t.Fatal("submit PR 1 failed")
+	}
+	select {
+	case <-enteredPR1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for PR 1 to enter runner")
+	}
+
+	// 404 on unknown id, 409 on running id.
+	id1 := autoreview.ReviewRecordID("tree-db/demo", 1, headSHAs[1])
+	for _, tc := range []struct {
+		route string
+		id    string
+		extra string
+		want  int
+	}{
+		{"/api/auto-reviews/queue/move-top", "missing-id", "", http.StatusNotFound},
+		{"/api/auto-reviews/queue/priority", "missing-id", `,"priority":"high"`, http.StatusNotFound},
+		{"/api/auto-reviews/queue/cancel", "missing-id", "", http.StatusNotFound},
+		{"/api/auto-reviews/queue/move-top", id1, "", http.StatusConflict},
+		{"/api/auto-reviews/queue/priority", id1, `,"priority":"low"`, http.StatusConflict},
+		{"/api/auto-reviews/queue/cancel", id1, "", http.StatusConflict},
+	} {
+		rec := postJSON(tc.route, fmt.Sprintf(`{"id":%q%s}`, tc.id, tc.extra))
+		if rec.Code != tc.want {
+			t.Fatalf("POST %s id=%s status=%d body=%s, want %d", tc.route, tc.id, rec.Code, rec.Body.String(), tc.want)
+		}
+	}
+
+	// /pause with empty body & /resume with {} & /pause with empty body again.
+	recPause := postJSON("/api/auto-reviews/queue/pause", "")
+	if recPause.Code != http.StatusOK || !strings.Contains(recPause.Body.String(), `"paused":true`) {
+		t.Fatalf("POST /pause status=%d body=%s", recPause.Code, recPause.Body.String())
+	}
+	recResume := postJSON("/api/auto-reviews/queue/resume", "{}")
+	if recResume.Code != http.StatusOK || !strings.Contains(recResume.Body.String(), `"paused":false`) {
+		t.Fatalf("POST /resume status=%d body=%s", recResume.Code, recResume.Body.String())
+	}
+	recPause2 := postJSON("/api/auto-reviews/queue/pause", "")
+	if recPause2.Code != http.StatusOK {
+		t.Fatalf("POST /pause (2) status=%d body=%s", recPause2.Code, recPause2.Body.String())
+	}
+
+	// Submit PR #2 and PR #3 via POST /api/auto-reviews/run and verify queue metadata.
+	id2 := autoreview.ReviewRecordID("tree-db/demo", 2, headSHAs[2])
+	id3 := autoreview.ReviewRecordID("tree-db/demo", 3, headSHAs[3])
+	recRun2 := postJSON("/api/auto-reviews/run", `{"repo":"tree-db/demo","pr":2}`)
+	if recRun2.Code != http.StatusAccepted {
+		t.Fatalf("POST /run PR 2 status=%d body=%s", recRun2.Code, recRun2.Body.String())
+	}
+	var run2Resp struct {
+		ID         string `json:"id"`
+		Status     string `json:"status"`
+		Position   int    `json:"position"`
+		Priority   string `json:"priority"`
+		PinnedTop  bool   `json:"pinned_top"`
+		WaitReason string `json:"wait_reason"`
+	}
+	if err := json.Unmarshal(recRun2.Body.Bytes(), &run2Resp); err != nil {
+		t.Fatalf("unmarshal run2: %v", err)
+	}
+	if run2Resp.ID != id2 || run2Resp.Status != "queued" || run2Resp.Position != 1 || run2Resp.Priority != "normal" || run2Resp.PinnedTop || run2Resp.WaitReason == "" {
+		t.Fatalf("unexpected run2 response: %+v", run2Resp)
+	}
+
+	// Re-submitting PR #2 returns already_queued with queue metadata too.
+	recRun2Dup := postJSON("/api/auto-reviews/run", `{"repo":"tree-db/demo","pr":2}`)
+	if recRun2Dup.Code != http.StatusAccepted {
+		t.Fatalf("POST /run PR 2 dup status=%d body=%s", recRun2Dup.Code, recRun2Dup.Body.String())
+	}
+	var run2DupResp struct {
+		Status     string `json:"status"`
+		Position   int    `json:"position"`
+		Priority   string `json:"priority"`
+		WaitReason string `json:"wait_reason"`
+	}
+	if err := json.Unmarshal(recRun2Dup.Body.Bytes(), &run2DupResp); err != nil {
+		t.Fatalf("unmarshal run2 dup: %v", err)
+	}
+	if run2DupResp.Status != "already_queued" || run2DupResp.Position != 1 || run2DupResp.Priority != "normal" || run2DupResp.WaitReason == "" {
+		t.Fatalf("unexpected run2 dup response: %+v", run2DupResp)
+	}
+
+	recRun3 := postJSON("/api/auto-reviews/run", `{"repo":"tree-db/demo","pr":3}`)
+	if recRun3.Code != http.StatusAccepted {
+		t.Fatalf("POST /run PR 3 status=%d body=%s", recRun3.Code, recRun3.Body.String())
+	}
+
+	// Verify GET /api/auto-reviews/queue full schema & ordering.
+	recSnap := httptest.NewRecorder()
+	hAdmin.ServeHTTP(recSnap, httptest.NewRequest(http.MethodGet, "/api/auto-reviews/queue", nil))
+	if recSnap.Code != http.StatusOK {
+		t.Fatalf("GET /api/auto-reviews/queue status=%d body=%s", recSnap.Code, recSnap.Body.String())
+	}
+	var rawSnap map[string]any
+	if err := json.Unmarshal(recSnap.Body.Bytes(), &rawSnap); err != nil {
+		t.Fatalf("unmarshal raw queue snapshot: %v", err)
+	}
+	for _, key := range []string{"paused", "quota_paused", "quota_cooldown_until", "max_concurrency", "low_max_concurrency", "queue_cap", "low_pending_cap", "running_count", "running_low", "wait_p50_ms", "wait_p95_ms", "wait_sample_count", "running", "queued", "counts"} {
+		if _, ok := rawSnap[key]; !ok {
+			t.Fatalf("GET /api/auto-reviews/queue missing key %q: %s", key, recSnap.Body.String())
+		}
+	}
+	var snap autoreview.QueueSnapshotResult
+	if err := json.Unmarshal(recSnap.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("unmarshal queue snapshot: %v", err)
+	}
+	if !snap.Paused || snap.RunningCount != 1 || len(snap.Running) != 1 || snap.Running[0].ID != id1 || len(snap.Queued) != 2 || snap.Counts.QueuedTotal != 2 {
+		t.Fatalf("unexpected live queue snapshot: %+v", snap)
+	}
+	if snap.Queued[0].ID != id2 || snap.Queued[0].Position != 1 || snap.Queued[0].Source != "manual" || snap.Queued[0].WaitReason == "" || snap.Queued[0].EtaMs < 0 {
+		t.Fatalf("unexpected queued[0]: %+v", snap.Queued[0])
+	}
+	if snap.Queued[1].ID != id3 || snap.Queued[1].Position != 2 {
+		t.Fatalf("unexpected queued[1]: %+v", snap.Queued[1])
+	}
+
+	// Move PR #3 to top -> position=1, pinned_top=true, queue_counts present.
+	recMove := postJSON("/api/auto-reviews/queue/move-top", fmt.Sprintf(`{"id":%q}`, id3))
+	if recMove.Code != http.StatusOK {
+		t.Fatalf("POST /move-top status=%d body=%s", recMove.Code, recMove.Body.String())
+	}
+	var moveResp struct {
+		ID          string                         `json:"id"`
+		Position    int                            `json:"position"`
+		PinnedTop   bool                           `json:"pinned_top"`
+		QueueCounts autoreview.QueueCountsSnapshot `json:"queue_counts"`
+	}
+	if err := json.Unmarshal(recMove.Body.Bytes(), &moveResp); err != nil {
+		t.Fatalf("unmarshal move-top: %v", err)
+	}
+	if moveResp.ID != id3 || moveResp.Position != 1 || !moveResp.PinnedTop || moveResp.QueueCounts.QueuedPinned != 1 || moveResp.QueueCounts.QueuedTotal != 2 {
+		t.Fatalf("unexpected move-top response: %+v", moveResp)
+	}
+
+	// Change PR #2 priority to high -> priority=high, priority_override=true, queue_counts updated.
+	recPrio := postJSON("/api/auto-reviews/queue/priority", fmt.Sprintf(`{"id":%q,"priority":"HIGH"}`, id2))
+	if recPrio.Code != http.StatusOK {
+		t.Fatalf("POST /priority status=%d body=%s", recPrio.Code, recPrio.Body.String())
+	}
+	var prioResp struct {
+		ID               string                         `json:"id"`
+		Priority         autoreview.ReviewPriority      `json:"priority"`
+		PriorityOverride bool                           `json:"priority_override"`
+		QueueCounts      autoreview.QueueCountsSnapshot `json:"queue_counts"`
+	}
+	if err := json.Unmarshal(recPrio.Body.Bytes(), &prioResp); err != nil {
+		t.Fatalf("unmarshal priority: %v", err)
+	}
+	if prioResp.ID != id2 || prioResp.Priority != autoreview.ReviewPriorityHigh || !prioResp.PriorityOverride || prioResp.QueueCounts.QueuedHigh != 1 {
+		t.Fatalf("unexpected priority response: %+v", prioResp)
+	}
+
+	// GET /api/auto-reviews additive fields and queue_matches semantics.
+	getRaw := func(path string) map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		hAdmin.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		var m map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+			t.Fatalf("unmarshal %s: %v", path, err)
+		}
+		return m
+	}
+
+	listBase := getRaw("/api/auto-reviews")
+	if _, hasQM := listBase["queue_matches"]; hasQM {
+		t.Fatalf("plain GET /api/auto-reviews should omit queue_matches: %+v", listBase["queue_matches"])
+	}
+	if listBase["queue_paused"] != true || listBase["queued_pinned"] != float64(1) || listBase["queued_total"] != float64(2) || listBase["queued_high"] != float64(1) {
+		t.Fatalf("unexpected additive queue summary fields: paused=%v pinned=%v total=%v high=%v", listBase["queue_paused"], listBase["queued_pinned"], listBase["queued_total"], listBase["queued_high"])
+	}
+	for _, k := range []string{"deferred_count", "queue_cap", "low_pending_cap"} {
+		if _, ok := listBase[k]; !ok {
+			t.Fatalf("GET /api/auto-reviews missing %q", k)
+		}
+	}
+
+	for _, tc := range []struct {
+		path   string
+		wantID string
+		wantN  int
+	}{
+		{"/api/auto-reviews?pr=3", id3, 1},
+		{"/api/auto-reviews?q=3", id3, 1},
+		{"/api/auto-reviews?q=tree-db/demo%233", id3, 1},
+		{"/api/auto-reviews?repo=tree-db/demo&q=tree-db/demo%233", id3, 1},
+		{"/api/auto-reviews?repo=tree-db/other&q=tree-db/demo%233", "", 0},
+		{"/api/auto-reviews?pr=3&q=tree-db/other%233", "", 0},
+		{"/api/auto-reviews?pr=999", "", 0},
+	} {
+		rec := httptest.NewRecorder()
+		hAdmin.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", tc.path, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			QueueMatches []autoreview.QueueEntrySnapshot `json:"queue_matches"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal %s: %v", tc.path, err)
+		}
+		if resp.QueueMatches == nil {
+			t.Fatalf("GET %s returned nil queue_matches, want non-nil slice", tc.path)
+		}
+		if len(resp.QueueMatches) != tc.wantN {
+			t.Fatalf("GET %s queue_matches len=%d (%+v), want %d", tc.path, len(resp.QueueMatches), resp.QueueMatches, tc.wantN)
+		}
+		if tc.wantN == 1 && resp.QueueMatches[0].ID != tc.wantID {
+			t.Fatalf("GET %s queue_matches[0].ID=%q, want %q", tc.path, resp.QueueMatches[0].ID, tc.wantID)
+		}
+	}
+
+	// Cancel PR #3 -> ok=true, id=id3, then disappears from queue.
+	recCancel := postJSON("/api/auto-reviews/queue/cancel", fmt.Sprintf(`{"id":%q}`, id3))
+	if recCancel.Code != http.StatusOK {
+		t.Fatalf("POST /cancel status=%d body=%s", recCancel.Code, recCancel.Body.String())
+	}
+	var cancelResp struct {
+		OK bool   `json:"ok"`
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(recCancel.Body.Bytes(), &cancelResp); err != nil {
+		t.Fatalf("unmarshal cancel: %v", err)
+	}
+	if !cancelResp.OK || cancelResp.ID != id3 {
+		t.Fatalf("unexpected cancel response: %+v", cancelResp)
+	}
+	recAfter := httptest.NewRecorder()
+	hAdmin.ServeHTTP(recAfter, httptest.NewRequest(http.MethodGet, "/api/auto-reviews/queue", nil))
+	var afterSnap autoreview.QueueSnapshotResult
+	if err := json.Unmarshal(recAfter.Body.Bytes(), &afterSnap); err != nil {
+		t.Fatalf("unmarshal after cancel snapshot: %v", err)
+	}
+	if len(afterSnap.Queued) != 1 || afterSnap.Queued[0].ID != id2 || afterSnap.Counts.QueuedTotal != 1 || afterSnap.Counts.QueuedPinned != 0 {
+		t.Fatalf("unexpected queue after cancel: %+v", afterSnap)
+	}
+}
