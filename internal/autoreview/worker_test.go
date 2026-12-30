@@ -7964,3 +7964,561 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 		}
 	})
 }
+
+func TestManager_QueueDeleteDeferredUntilClaimSurvivesCancelBeforeClaim(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9981)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	inResolver := make(chan struct{})
+	var ctx1Cancel context.CancelFunc
+	mgr1, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(ctx context.Context, _ string) (string, error) {
+			close(inResolver)
+			if ctx1Cancel != nil {
+				ctx1Cancel()
+			}
+			<-ctx.Done()
+			return "", ctx.Err()
+		},
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			t.Error("mgr1 runner should not execute on canceled ctx")
+			return ReviewOutput{}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(1): %v", err)
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	ctx1Cancel = cancel1
+	mgr1.Start(ctx1)
+
+	c := fx.Cands[0]
+	c.Repo = "tree-db/demo"
+	recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+	if res, _ := mgr1.TrySubmitWithSource(c, "", "manual"); res != SubmitQueued {
+		t.Fatalf("TrySubmit = %q, want queued", res)
+	}
+	select {
+	case <-inResolver:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for RepoDirResolver")
+	}
+	mgr1.Close()
+
+	// Durable queue row MUST survive cancellation before runner entry.
+	if _, found, err := st.GetQueueItem(recID); err != nil || !found {
+		t.Fatalf("persisted queue item missing after cancel before runner: found=%v err=%v", found, err)
+	}
+
+	// Restarted manager replays and completes it, then deletes the queue row.
+	ran := make(chan int, 1)
+	mgr2, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+			ran <- req.PRNumber
+			return ReviewOutput{Summary: "replayed"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(2): %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	mgr2.Start(ctx2)
+	defer mgr2.Close()
+
+	select {
+	case got := <-ran:
+		if got != 9981 {
+			t.Fatalf("replayed PR = %d, want 9981", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for restarted manager to replay canceled item")
+	}
+}
+
+func TestManager_QueueQuotaDeferredSurvivesRestart(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9982, 9983)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// PR 9982 trips quota inside runner (post-enterRunnerUnderQuotaGate);
+	// PR 9983 trips quota before runner entry (inside RepoDirResolver).
+	var (
+		mgr1     *Manager
+		tripped1 = make(chan struct{})
+		tripped2 = make(chan struct{})
+	)
+	mgr1, err = NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(_ context.Context, _ string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+			if req.PRNumber == 9982 {
+				close(tripped1)
+				return ReviewOutput{}, errors.New("Codex error: The usage limit has been reached")
+			}
+			return ReviewOutput{Summary: "unexpected"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(1): %v", err)
+	}
+	if err := mgr1.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	mgr1.Start(ctx1)
+
+	c1 := fx.Cands[0]
+	c1.Repo = "tree-db/demo"
+	id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+	if res, _ := mgr1.TrySubmitWithSource(c1, "", "manual"); res != SubmitQueued {
+		t.Fatalf("submit c1 = %q", res)
+	}
+	if _, err := mgr1.MoveToTop(id1); err != nil {
+		t.Fatalf("MoveToTop(c1): %v", err)
+	}
+	if err := mgr1.SetQueuePaused(false); err != nil {
+		t.Fatalf("SetQueuePaused(false): %v", err)
+	}
+	select {
+	case <-tripped1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for PR 9982 to trip quota in runner")
+	}
+	// Wait for releaseWorkerPermit to re-persist c1 into TreeDB.
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		if item, found, gErr := st.GetQueueItem(id1); gErr == nil && found && item.PinnedTop && item.PinSeq > 0 {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatal("timed out waiting for quota-deferred pinned PR 9982 to be re-persisted in TreeDB")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel1()
+	mgr1.Close()
+
+	// Also verify pre-runner quota abort (inside RepoDirResolver) retains persisted row for PR 9983.
+	var mgrPre *Manager
+	mgrPre, err = NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(_ context.Context, _ string) (string, error) {
+			mgrPre.tripQuotaCircuitBreaker(errors.New("quota exhausted mid-preflight"))
+			select {
+			case <-tripped2:
+			default:
+				close(tripped2)
+			}
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			t.Error("runner should not execute after pre-runner quota trip")
+			return ReviewOutput{}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(pre): %v", err)
+	}
+	c2 := fx.Cands[1]
+	c2.Repo = "tree-db/demo"
+	id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+	if res, _ := mgrPre.TrySubmitWithSource(c2, "", "poll"); res != SubmitQueued {
+		t.Fatalf("submit c2 = %q", res)
+	}
+	ctxPre, cancelPre := context.WithCancel(context.Background())
+	mgrPre.Start(ctxPre)
+	select {
+	case <-tripped2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pre-runner quota trip")
+	}
+	cancelPre()
+	mgrPre.Close()
+
+	for _, id := range []string{id1, id2} {
+		if _, found, err := st.GetQueueItem(id); err != nil || !found {
+			t.Fatalf("quota-deferred item %s missing from TreeDB before restart: found=%v err=%v", id, found, err)
+		}
+	}
+
+	// Fresh manager after restart replays BOTH quota-deferred items with pinned PR 9982 first.
+	var (
+		mu      sync.Mutex
+		order   []int
+		doneAll = make(chan struct{})
+	)
+	mgr2, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+			mu.Lock()
+			order = append(order, req.PRNumber)
+			if len(order) == 2 {
+				close(doneAll)
+			}
+			mu.Unlock()
+			return ReviewOutput{Summary: fmt.Sprintf("recovered-%d", req.PRNumber)}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(2): %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	mgr2.Start(ctx2)
+	defer mgr2.Close()
+
+	select {
+	case <-doneAll:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out draining quota-deferred items after restart")
+	}
+	mu.Lock()
+	got := append([]int(nil), order...)
+	mu.Unlock()
+	if len(got) != 2 || got[0] != 9982 || got[1] != 9983 {
+		t.Fatalf("restarted quota-deferred order = %v, want [9982 9983]", got)
+	}
+}
+
+func TestManager_QueueMutatingReservationAndForceUpgradeError(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9984, 9985, 9986)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	c1 := fx.Cands[0]
+	c1.Repo = "tree-db/demo"
+	c2 := fx.Cands[1]
+	c2.Repo = "tree-db/demo"
+	c3 := fx.Cands[2]
+	c3.Repo = "tree-db/demo"
+	id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+	id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+	id3 := ReviewRecordID(c3.Repo, c3.PRNumber, c3.HeadSHA)
+
+	if res, _ := mgr.TrySubmit(c1); res != SubmitQueued {
+		t.Fatalf("submit c1 = %q", res)
+	}
+	if res, _ := mgr.TrySubmit(c2); res != SubmitQueued {
+		t.Fatalf("submit c2 = %q", res)
+	}
+
+	// 1. Reserving id1 in mutatingQueueIDs causes popReadyCandidateLocked to skip id1 and pop id2.
+	mgr.mu.Lock()
+	mgr.mutatingQueueIDs[id1] = struct{}{}
+	_, poppedID, _, _, _, ok := mgr.popReadyCandidateLocked()
+	delete(mgr.mutatingQueueIDs, id1)
+	mgr.mu.Unlock()
+	if !ok || poppedID != id2 {
+		t.Fatalf("expected popReadyCandidateLocked to skip reserved %s and pop %s, got ok=%v id=%s", id1, id2, ok, poppedID)
+	}
+
+	// 2. Reserving a quotaDeferred item also skips it during quota-probe pop.
+	mgr.mu.Lock()
+	mgr.deferQuotaCandidateLocked(c3, id3, config.AutoReviewModeShadow)
+	mgr.mutatingQueueIDs[id3] = struct{}{}
+	_, poppedDefID, _, _, _, okDef := mgr.popReadyCandidateLocked()
+	delete(mgr.mutatingQueueIDs, id3)
+	mgr.mu.Unlock()
+	if !okDef || poppedDefID != id1 {
+		t.Fatalf("expected popReadyCandidateLocked to skip reserved quotaDeferred %s and pop %s, got ok=%v id=%s", id3, id1, okDef, poppedDefID)
+	}
+
+	// 3. Duplicate force-upgrade failing store flush MUST return SubmitQueueFull and NOT mutate memory.
+	if res, _ := mgr.TrySubmit(c1); res != SubmitQueued {
+		t.Fatalf("re-submit c1 = %q", res)
+	}
+	origSync := st.syncDurable
+	st.syncDurable = func() error { return errors.New("injected flush failure") }
+	dupForce := c1
+	dupForce.Force = true
+	dupForce.ForceRetryFailed = true
+	res, _ := mgr.TrySubmitWithSource(dupForce, "", "manual")
+	st.syncDurable = origSync
+	if res != SubmitQueueFull {
+		t.Fatalf("failed duplicate force-upgrade returned %q, want queue_full", res)
+	}
+	snap := mgr.QueueSnapshot()
+	for _, entry := range snap.Queued {
+		if entry.ID == id1 && (entry.Force || entry.ForceRetry) {
+			t.Fatalf("failed duplicate force-upgrade mutated in-memory flags: %+v", entry)
+		}
+	}
+}
+
+func TestManager_QueueHydrationFailedRetriesOnResume(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9987)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	c := fx.Cands[0]
+	c.Repo = "tree-db/demo"
+	recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: recID, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem: %v", err)
+	}
+	// Corrupt queue meta so Start() fails closed with hydrationFailed=true.
+	if err := upsertJSONWithRetry(st.metaCol, []byte(autoReviewQueueMetaDocID), []byte(`{"id":"auto_review_queue_meta","paused":"bad-type"}`)); err != nil {
+		t.Fatalf("corrupt queue meta: %v", err)
+	}
+
+	ran := make(chan int, 1)
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+			ran <- req.PRNumber
+			return ReviewOutput{Summary: "recovered-on-resume"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	if !mgr.QueuePaused() {
+		t.Fatal("expected manager to fail closed on corrupt queue meta")
+	}
+	// Resume while store still corrupt MUST fail and remain paused.
+	if err := mgr.SetQueuePaused(false); err == nil {
+		t.Fatal("expected SetQueuePaused(false) to fail while queue meta is still corrupt")
+	}
+	if !mgr.QueuePaused() {
+		t.Fatal("manager must stay paused after failed hydration retry")
+	}
+
+	// Repair queue meta -> SetQueuePaused(false) retries hydration, installs recID, and dispatches it!
+	if err := upsertJSONWithRetry(st.metaCol, []byte(autoReviewQueueMetaDocID), []byte(`{"id":"auto_review_queue_meta","paused":true,"enqueue_seq":1}`)); err != nil {
+		t.Fatalf("repair queue meta: %v", err)
+	}
+	if err := mgr.SetQueuePaused(false); err != nil {
+		t.Fatalf("SetQueuePaused(false) after repair: %v", err)
+	}
+	select {
+	case got := <-ran:
+		if got != 9987 {
+			t.Fatalf("ran PR = %d, want 9987", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for hydrated item to run after resume retry")
+	}
+}
+
+func TestManager_RestartHydrationEnforcesPolicyOnPersistedForcedReview(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9988)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	c := fx.Cands[0]
+	c.Repo = "tree-db/denied-repo"
+	recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: recID, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
+		Force: true, Priority: ReviewPriorityHigh, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem: %v", err)
+	}
+
+	var ran atomic.Bool
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			Denylist:       []string{"tree-db/denied-repo"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			ran.Store(true)
+			return ReviewOutput{Summary: "should-not-run"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	// Wait for the persisted forced item to be terminally skipped and deleted from TreeDB.
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		_, found, gErr := st.GetQueueItem(recID)
+		if gErr == nil && !found {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("timed out waiting for denied persisted forced review to be skipped and removed (found=%v err=%v)", found, gErr)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if ran.Load() {
+		t.Fatal("persisted forced review for newly denied repo must not execute after restart")
+	}
+}
+
+func TestManager_QueueFailedInsertCleanupPreventsGhostReplay(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9989)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Allow NextEnqueueSeq() flush (1st call) to succeed, fail UpsertQueueItem() flush (2nd call)
+	// after the collection buffer was mutated, then allow subsequent flushes to succeed.
+	var syncCalls atomic.Int32
+	origSync := st.syncDurable
+	st.syncDurable = func() error {
+		if syncCalls.Add(1) == 2 {
+			return errors.New("injected upsert SyncDurable failure")
+		}
+		if origSync != nil {
+			return origSync()
+		}
+		return nil
+	}
+
+	c := fx.Cands[0]
+	c.Repo = "tree-db/demo"
+	res, _ := mgr.TrySubmitWithSource(c, "", "manual")
+	st.syncDurable = origSync
+	if res != SubmitQueueFull {
+		t.Fatalf("TrySubmitWithSource on failed UpsertQueueItem flush = %q, want queue_full", res)
+	}
+
+	// Perform an unrelated durable sync; the rejected item MUST NOT remain in TreeDB.
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+	items, err := st.ListQueueItems()
+	if err != nil {
+		t.Fatalf("ListQueueItems: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("rejected queue item leaked into TreeDB after failed flush: %+v", items)
+	}
+}

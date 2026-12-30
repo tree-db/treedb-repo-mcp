@@ -263,10 +263,11 @@ type workerPermit struct {
 }
 
 type workerRunContext struct {
-	fromWorker bool
-	isProbe    bool
-	probeEpoch uint64
-	inFlight   *inFlightWorkerPermit
+	fromWorker         bool
+	deleteQueueOnClaim bool
+	isProbe            bool
+	probeEpoch         uint64
+	inFlight           *inFlightWorkerPermit
 }
 
 type recordLockEntry struct {
@@ -322,6 +323,7 @@ type Manager struct {
 	started              bool
 	closed               bool
 	queuePaused          bool
+	hydrationFailed      bool
 	workerCtx            context.Context
 	cancel               context.CancelFunc
 	stopRetryWatch       func() bool
@@ -335,6 +337,7 @@ type Manager struct {
 	lowMaxConcurrency    int
 	inQueued             map[string]string
 	inQueuedForce        map[string]bool
+	mutatingQueueIDs     map[string]struct{}
 	inFlightRetries      map[string]int
 	inFlightPermits      map[string][]*inFlightWorkerPermit
 	runningEntries       map[*inFlightWorkerPermit]*runningEntry
@@ -547,6 +550,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		stopCh:                make(chan struct{}),
 		inQueued:              make(map[string]string),
 		inQueuedForce:         make(map[string]bool),
+		mutatingQueueIDs:      make(map[string]struct{}),
 		inFlightRetries:       make(map[string]int),
 		inFlightPermits:       make(map[string][]*inFlightWorkerPermit),
 		runningEntries:        make(map[*inFlightWorkerPermit]*runningEntry),
@@ -1267,7 +1271,17 @@ func (m *Manager) SetQueuePaused(paused bool) error {
 		m.mu.Unlock()
 		return ErrStoreClosed
 	}
+	needRetryHydrate := !paused && m.hydrationFailed && m.store != nil
 	m.mu.Unlock()
+
+	var hydratedItems []QueueItem
+	if needRetryHydrate {
+		items, err := m.store.ListQueueItems()
+		if err != nil {
+			return err
+		}
+		hydratedItems = items
+	}
 
 	if m.store != nil {
 		if err := m.store.SetQueuePaused(paused); err != nil {
@@ -1277,11 +1291,12 @@ func (m *Manager) SetQueuePaused(paused bool) error {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
-		return ErrStoreClosed
+	if needRetryHydrate {
+		m.hydrateQueueItemsLocked(hydratedItems)
+		m.hydrationFailed = false
 	}
 	m.queuePaused = paused
-	if !paused {
+	if !paused && !m.closed {
 		m.notifyQuotaWaitersLocked()
 	}
 	return nil
@@ -1312,6 +1327,28 @@ func (m *Manager) findLiveQueuedItemLocked(recID string) (QueueItem, bool, bool)
 	return QueueItem{}, false, false
 }
 
+func (m *Manager) isMutatingQueueIDLocked(recID string) bool {
+	if recID == "" || len(m.mutatingQueueIDs) == 0 {
+		return false
+	}
+	_, ok := m.mutatingQueueIDs[recID]
+	return ok
+}
+
+func (m *Manager) releaseMutatingQueueID(recID string) {
+	if recID == "" {
+		return
+	}
+	m.mu.Lock()
+	if len(m.mutatingQueueIDs) > 0 {
+		delete(m.mutatingQueueIDs, recID)
+	}
+	if !m.closed {
+		m.notifyQuotaWaitersLocked()
+	}
+	m.mu.Unlock()
+}
+
 func (m *Manager) precheckQueueMutation(recID string) (QueueItem, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1325,6 +1362,10 @@ func (m *Manager) precheckQueueMutation(recID string) (QueueItem, bool, error) {
 	if !found {
 		return QueueItem{}, false, ErrQueueItemNotFound
 	}
+	if m.mutatingQueueIDs == nil {
+		m.mutatingQueueIDs = make(map[string]struct{})
+	}
+	m.mutatingQueueIDs[recID] = struct{}{}
 	return item, inQuotaDeferred, nil
 }
 
@@ -1371,6 +1412,7 @@ func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
 	if err != nil {
 		return QueueEntrySnapshot{}, err
 	}
+	defer m.releaseMutatingQueueID(recID)
 	var newPinSeq uint64
 	if m.store != nil {
 		updated, err := m.store.PromoteQueueItemTop(recID)
@@ -1390,9 +1432,6 @@ func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
-		return QueueEntrySnapshot{}, ErrStoreClosed
-	}
 	if m.isRunningLocked(recID) {
 		return QueueEntrySnapshot{}, ErrQueueItemRunning
 	}
@@ -1468,6 +1507,7 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 	if err != nil {
 		return QueueEntrySnapshot{}, err
 	}
+	defer m.releaseMutatingQueueID(recID)
 	if m.store != nil {
 		_, err := m.store.UpdateQueueItemPriority(recID, normPrio, true)
 		if errors.Is(err, ErrQueueItemNotFound) && inQuotaDeferred {
@@ -1481,9 +1521,6 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
-		return QueueEntrySnapshot{}, ErrStoreClosed
-	}
 	if m.isRunningLocked(recID) {
 		return QueueEntrySnapshot{}, ErrQueueItemRunning
 	}
@@ -1546,6 +1583,7 @@ func (m *Manager) CancelQueued(recID string) error {
 	if _, _, err := m.precheckQueueMutation(recID); err != nil {
 		return err
 	}
+	defer m.releaseMutatingQueueID(recID)
 	if m.store != nil {
 		if _, err := m.store.DeleteQueueItem(recID); err != nil {
 			return err
@@ -1554,9 +1592,6 @@ func (m *Manager) CancelQueued(recID string) error {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
-		return ErrStoreClosed
-	}
 	if m.isRunningLocked(recID) {
 		return ErrQueueItemRunning
 	}
@@ -1956,6 +1991,9 @@ func (m *Manager) popQuotaDeferredTierLocked(target ReviewPriority) (PRCandidate
 	idx := -1
 	for i := range m.quotaDeferred {
 		recID := candidateRecordID(m.quotaDeferred[i])
+		if m.isMutatingQueueIDLocked(recID) {
+			continue
+		}
 		if m.quotaDeferredMeta[recID].pinnedTop {
 			continue
 		}
@@ -1971,11 +2009,13 @@ func (m *Manager) popQuotaDeferredTierLocked(target ReviewPriority) (PRCandidate
 	return cand, recID, effMode, meta, true
 }
 
-func (m *Manager) popPendingTierLocked(tier *[]queuedCandidate) (PRCandidate, string, string, ReviewPriority, queuedMeta, bool) {
-	item, ok := popQueuedSliceHead(tier)
-	if !ok {
-		return PRCandidate{}, "", "", "", queuedMeta{}, false
-	}
+func (m *Manager) popPendingTierAtLocked(tier *[]queuedCandidate, idx int) (PRCandidate, string, string, ReviewPriority, queuedMeta) {
+	s := *tier
+	item := s[idx]
+	copy(s[idx:], s[idx+1:])
+	s[len(s)-1] = queuedCandidate{}
+	*tier = s[:len(s)-1]
+
 	cand := item.cand
 	recID := item.recID
 	if recID == "" {
@@ -2007,7 +2047,23 @@ func (m *Manager) popPendingTierLocked(tier *[]queuedCandidate) (PRCandidate, st
 		enqueuedAt:       item.enqueuedAt,
 		enqueuedAtMs:     item.enqueuedAtMs,
 	}
-	return cand, recID, effMode, prio, meta, true
+	return cand, recID, effMode, prio, meta
+}
+
+func (m *Manager) popPendingTierLocked(tier *[]queuedCandidate) (PRCandidate, string, string, ReviewPriority, queuedMeta, bool) {
+	s := *tier
+	for i := range s {
+		recID := s[i].recID
+		if recID == "" {
+			recID = candidateRecordID(s[i].cand)
+		}
+		if m.isMutatingQueueIDLocked(recID) {
+			continue
+		}
+		cand, id, effMode, prio, meta := m.popPendingTierAtLocked(tier, i)
+		return cand, id, effMode, prio, meta, true
+	}
+	return PRCandidate{}, "", "", "", queuedMeta{}, false
 }
 
 func (m *Manager) popPinnedCandidateLocked() (PRCandidate, string, string, ReviewPriority, queuedMeta, bool) {
@@ -2016,6 +2072,9 @@ func (m *Manager) popPinnedCandidateLocked() (PRCandidate, string, string, Revie
 	var bestDefID string
 	for i := range m.quotaDeferred {
 		recID := candidateRecordID(m.quotaDeferred[i])
+		if m.isMutatingQueueIDLocked(recID) {
+			continue
+		}
 		meta, ok := m.quotaDeferredMeta[recID]
 		if !ok || !meta.pinnedTop {
 			continue
@@ -2029,17 +2088,29 @@ func (m *Manager) popPinnedCandidateLocked() (PRCandidate, string, string, Revie
 			bestDefID = recID
 		}
 	}
-	hasPendingPinned := len(m.pendingPinned) > 0
-	if bestDefIdx < 0 && !hasPendingPinned {
+	bestPendingIdx := -1
+	for i := range m.pendingPinned {
+		recID := m.pendingPinned[i].recID
+		if recID == "" {
+			recID = candidateRecordID(m.pendingPinned[i].cand)
+		}
+		if m.isMutatingQueueIDLocked(recID) {
+			continue
+		}
+		bestPendingIdx = i
+		break
+	}
+	if bestDefIdx < 0 && bestPendingIdx < 0 {
 		return PRCandidate{}, "", "", "", queuedMeta{}, false
 	}
-	if bestDefIdx >= 0 && (!hasPendingPinned ||
-		bestDefMeta.pinSeq > m.pendingPinned[0].pinSeq ||
-		(bestDefMeta.pinSeq == m.pendingPinned[0].pinSeq && bestDefMeta.enqueueSeq <= m.pendingPinned[0].seq)) {
+	if bestDefIdx >= 0 && (bestPendingIdx < 0 ||
+		bestDefMeta.pinSeq > m.pendingPinned[bestPendingIdx].pinSeq ||
+		(bestDefMeta.pinSeq == m.pendingPinned[bestPendingIdx].pinSeq && bestDefMeta.enqueueSeq <= m.pendingPinned[bestPendingIdx].seq)) {
 		cand, recID, effMode, prio, meta := m.popQuotaDeferredAtLocked(bestDefIdx)
 		return cand, recID, effMode, prio, meta, true
 	}
-	return m.popPendingTierLocked(&m.pendingPinned)
+	cand, recID, effMode, prio, meta := m.popPendingTierAtLocked(&m.pendingPinned, bestPendingIdx)
+	return cand, recID, effMode, prio, meta, true
 }
 
 func (m *Manager) popReadyCandidateLocked() (PRCandidate, string, string, ReviewPriority, queuedMeta, bool) {
@@ -2173,13 +2244,51 @@ func (m *Manager) releaseWorkerPermit(permit workerPermit, reQueueForQuota, trig
 		}
 	}
 	liveMgr := !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil)
+	var (
+		rePersistQuota bool
+		rePersistItem  QueueItem
+	)
+	buildRePersistItemLocked := func(c PRCandidate) QueueItem {
+		prio := permit.meta.priority
+		if prio == "" {
+			prio = permit.priority
+		}
+		if prio == "" {
+			prio = m.repoPriorityLocked(c.Repo)
+		}
+		nowUnix := m.now().Unix()
+		enqAt := permit.meta.enqueuedAt
+		if enqAt <= 0 {
+			enqAt = nowUnix
+		}
+		return buildQueueItemFromCandidate(
+			c,
+			permit.recID,
+			prio,
+			permit.meta.priorityOverride,
+			permit.meta.pinnedTop,
+			permit.meta.pinSeq,
+			permit.meta.enqueueSeq,
+			permit.meta.source,
+			enqAt,
+			nowUnix,
+		)
+	}
 	if reQueueForQuota && liveMgr {
 		m.deferQuotaCandidateWithMetaLocked(permit.cand, permit.recID, permit.effMode, permit.meta)
+		if m.store != nil && permit.recID != "" {
+			rePersistItem = buildRePersistItemLocked(permit.cand)
+			rePersistQuota = true
+		}
 		if !m.quotaTripped || (!m.quotaProbeInFlight && !m.now().Before(m.quotaCooldownUntil)) {
 			m.notifyQuotaWaitersLocked()
 		}
 	} else if !reQueueForQuota && p != nil && p.hasFallbackResubmit && (!p.enteredRunner || p.quotaAborting) && liveMgr {
 		m.deferQuotaCandidateWithMetaLocked(p.fallbackCand, permit.recID, p.fallbackEffMode, permit.meta)
+		if m.store != nil && permit.recID != "" {
+			rePersistItem = buildRePersistItemLocked(p.fallbackCand)
+			rePersistQuota = true
+		}
 		m.notifyQuotaWaitersLocked()
 	}
 	m.removeInFlightPermitLocked(permit.recID, p)
@@ -2207,8 +2316,37 @@ func (m *Manager) releaseWorkerPermit(permit workerPermit, reQueueForQuota, trig
 		shouldRefill = true
 	}
 	m.mu.Unlock()
+	if rePersistQuota {
+		m.repersistQuotaDeferredItem(rePersistItem)
+	}
 	if shouldRefill {
 		m.refillRetryTimersFromStore()
+	}
+}
+
+func (m *Manager) repersistQuotaDeferredItem(item QueueItem) {
+	if m == nil || m.store == nil || item.ID == "" {
+		return
+	}
+	m.queueOpMu.Lock()
+	defer m.queueOpMu.Unlock()
+
+	m.mu.Lock()
+	_, stillDeferred := m.quotaDeferredModes[item.ID]
+	if stillDeferred && m.inQueuedForce[item.ID] {
+		item.ForceRetryFailed = true
+	}
+	m.mu.Unlock()
+	if !stillDeferred {
+		return
+	}
+	if item.EnqueueSeq == 0 {
+		if seq, err := m.store.NextEnqueueSeq(); err == nil {
+			item.EnqueueSeq = seq
+		}
+	}
+	if _, err := m.store.UpsertQueueItem(item); err != nil && !errors.Is(err, ErrStoreClosed) {
+		m.log("autoreview: failed to repersist quota-deferred queue item %s: %v", item.ID, err)
 	}
 }
 
@@ -2720,8 +2858,10 @@ func (m *Manager) Start(ctx context.Context) {
 	}
 	if failClosed {
 		m.queuePaused = true
+		m.hydrationFailed = true
 	} else if hydrateOK {
 		m.queuePaused = loadedPaused
+		m.hydrationFailed = false
 		m.hydrateQueueItemsLocked(loadedItems)
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
@@ -2785,16 +2925,13 @@ func (m *Manager) runWorkerPermit(ctx context.Context, permit workerPermit) bool
 	if ctx.Err() != nil {
 		return false
 	}
-	m.deletePersistedQueueItemOnDispatch(ctx, permit.recID)
-	if ctx.Err() != nil {
-		return false
-	}
 	triggerRefill = true
 	_, deferred, err := m.runOnceInternal(ctx, permit.cand, workerRunContext{
-		fromWorker: true,
-		isProbe:    permit.isProbe,
-		probeEpoch: permit.epoch,
-		inFlight:   permit.inFlight,
+		fromWorker:         true,
+		deleteQueueOnClaim: true,
+		isProbe:            permit.isProbe,
+		probeEpoch:         permit.epoch,
+		inFlight:           permit.inFlight,
 	})
 	quotaDeferred = deferred
 	if err != nil && !errors.Is(err, ErrHeadSHAMismatch) && !errors.Is(err, ErrProviderQuotaPaused) && !errors.Is(err, ErrClaimSuperseded) && !quotaDeferred {
@@ -2897,14 +3034,20 @@ func (m *Manager) TrySubmitWithSource(cand PRCandidate, displayMode, source stri
 			ptr.enqueuedAt,
 			m.now().Unix(),
 		)
+		if m.mutatingQueueIDs == nil {
+			m.mutatingQueueIDs = make(map[string]struct{})
+		}
+		m.mutatingQueueIDs[recID] = struct{}{}
 		m.mu.Unlock()
+		defer m.releaseMutatingQueueID(recID)
 
 		if m.store != nil {
 			if _, err := m.store.UpsertQueueItem(upgradedItem); err != nil {
-				if !errors.Is(err, ErrStoreClosed) {
-					m.log("autoreview: failed to persist duplicate upgrade for %s: %v", recID, err)
+				if errors.Is(err, ErrStoreClosed) {
+					return SubmitClosed, ""
 				}
-				return SubmitDuplicate, existingMode
+				m.log("autoreview: failed to persist duplicate upgrade for %s: %v", recID, err)
+				return SubmitQueueFull, ""
 			}
 		}
 
@@ -3002,6 +3145,7 @@ func (m *Manager) TrySubmitWithSource(cand PRCandidate, displayMode, source stri
 		if errors.Is(uErr, ErrStoreClosed) {
 			return SubmitClosed, ""
 		}
+		_, _ = m.store.DeleteQueueItem(recID)
 		m.log("autoreview: failed to persist queue item %s: %v", recID, uErr)
 		return SubmitQueueFull, ""
 	}
@@ -3128,12 +3272,19 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	}
 
 	arCfg, runTimeout, curRunner := m.runtimeConfigSnapshot()
+	recKey := ReviewRecordID(normRepo, cand.PRNumber, headNorm)
+	deleteQueueOnTerminal := func(id string) {
+		if wctx.deleteQueueOnClaim && id != "" {
+			m.deletePersistedQueueItemOnDispatch(ctx, id)
+		}
+	}
 
 	// Non-persistent pre-claim skips (so a draft PR can still be reviewed once marked ready).
 	if !cand.Force {
 		if cand.IsDraft && arCfg.EffectiveSkipDrafts() {
+			deleteQueueOnTerminal(recKey)
 			return ReviewRecord{
-				ID:       ReviewRecordID(normRepo, cand.PRNumber, headNorm),
+				ID:       recKey,
 				Repo:     normRepo,
 				PRNumber: cand.PRNumber,
 				HeadSHA:  headNorm,
@@ -3143,8 +3294,9 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			}, false, nil
 		}
 		if cand.IsBot && arCfg.EffectiveSkipBots() {
+			deleteQueueOnTerminal(recKey)
 			return ReviewRecord{
-				ID:       ReviewRecordID(normRepo, cand.PRNumber, headNorm),
+				ID:       recKey,
 				Repo:     normRepo,
 				PRNumber: cand.PRNumber,
 				HeadSHA:  headNorm,
@@ -3153,18 +3305,22 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				Error:    "bot-authored PR skipped",
 			}, false, nil
 		}
-		if (len(arCfg.Allowlist) > 0 || len(arCfg.Denylist) > 0) &&
-			!MatchAllowlist(normRepo, arCfg.Allowlist, arCfg.Denylist) {
-			return ReviewRecord{
-				ID:       ReviewRecordID(normRepo, cand.PRNumber, headNorm),
-				Repo:     normRepo,
-				PRNumber: cand.PRNumber,
-				HeadSHA:  headNorm,
-				BaseSHA:  baseNorm,
-				Status:   StatusSkipped,
-				Error:    "repo not matched by allowlist/denylist",
-			}, false, nil
-		}
+	}
+	// Enforce repository allowlist/denylist on non-forced reviews AND on persisted
+	// reviews hydrated across restarts (so newly denied repos cannot execute after restart).
+	if (!cand.Force || cand.fromPersistedQueue) &&
+		(len(arCfg.Allowlist) > 0 || len(arCfg.Denylist) > 0) &&
+		!MatchAllowlist(normRepo, arCfg.Allowlist, arCfg.Denylist) {
+		deleteQueueOnTerminal(recKey)
+		return ReviewRecord{
+			ID:       recKey,
+			Repo:     normRepo,
+			PRNumber: cand.PRNumber,
+			HeadSHA:  headNorm,
+			BaseSHA:  baseNorm,
+			Status:   StatusSkipped,
+			Error:    "repo not matched by allowlist/denylist",
+		}, false, nil
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -3206,8 +3362,6 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	leaseTimeout, hbInterval := claimLeasePolicy(runTimeout)
 	staleAfter := staleThreshold(leaseTimeout)
 
-	recKey := ReviewRecordID(normRepo, cand.PRNumber, headNorm)
-
 	// Retry any previously failed canceled-claim release for this head before
 	// inspecting or claiming it. releaseRunningClaim only deletes the exact
 	// orphaned running record (matching StatusRunning + CreatedAtISO).
@@ -3232,6 +3386,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		if existing.Status == StatusRunning {
 			refTime := recordReferenceTime(existing)
 			if refTime.IsZero() || nowRef.Sub(refTime) <= staleAfter {
+				deleteQueueOnTerminal(recKey)
 				return existing, false, nil
 			}
 			isExistingStaleRunning = true
@@ -3259,6 +3414,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				if pErr != nil {
 					if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
 						(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != existing.UpdatedAtISO) {
+						deleteQueueOnTerminal(recKey)
 						return cur, false, nil
 					}
 					return existing, false, pErr
@@ -3268,16 +3424,19 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 					if mErr != nil {
 						return existing, false, mErr
 					}
+					deleteQueueOnTerminal(recKey)
 					return updated, false, nil
 				}
 				if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
 					(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != existing.UpdatedAtISO) {
+					deleteQueueOnTerminal(recKey)
 					return cur, false, nil
 				}
 			}
 			if existing.Status == StatusFailed && !existing.StaleReclaimed && existing.RetryAfter > 0 && existing.RetryCount <= maxInfraRetries {
 				m.ensureRetryTimerForRecord(cand, normRepo, baseNorm, headNorm, existing)
 			}
+			deleteQueueOnTerminal(recKey)
 			return existing, false, nil
 		}
 	}
@@ -3340,6 +3499,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			if pErr != nil {
 				if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
 					(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != outcome.Record.UpdatedAtISO) {
+					deleteQueueOnTerminal(recKey)
 					return cur, false, nil
 				}
 				return outcome.Record, false, pErr
@@ -3349,13 +3509,16 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				if mErr != nil {
 					return outcome.Record, false, mErr
 				}
+				deleteQueueOnTerminal(recKey)
 				return updated, false, nil
 			}
 			if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
 				(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != outcome.Record.UpdatedAtISO) {
+				deleteQueueOnTerminal(recKey)
 				return cur, false, nil
 			}
 		}
+		deleteQueueOnTerminal(recKey)
 		return outcome.Record, false, nil
 	}
 
@@ -3407,6 +3570,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		}
 		if mErr == nil {
 			m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
+			deleteQueueOnTerminal(recID)
 		}
 		return rec, false, mErr
 	}
@@ -3493,6 +3657,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		} else {
 			m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
 		}
+		deleteQueueOnTerminal(recID)
 		return rec, false, stepErr
 	}
 
@@ -3552,6 +3717,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				if rec.RetryAfter > 0 && rec.RetryCount <= maxInfraRetries {
 					m.scheduleRetry(retryCand, rec, retryAt, maxHeadSHAMismatchRetries)
 				}
+				deleteQueueOnTerminal(recID)
 				m.log("autoreview: PR ref lag for %s#%d@%s (retry %d/%d scheduled): %v", normRepo, cand.PRNumber, shortSHA(headNorm), retryCount, maxHeadSHAMismatchRetries, err)
 				return rec, false, err
 			}
@@ -3572,6 +3738,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				return outcome.Record, false, errors.Join(err, mErr)
 			}
 			m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
+			deleteQueueOnTerminal(recID)
 			return rec, false, err
 		}
 		return handleStepErr(err, ReviewOutput{}, nil, "")
@@ -3629,6 +3796,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	if !m.enterRunnerUnderQuotaGate(activeProbe, probeEpoch, wctx.inFlight) {
 		return abortForQuota()
 	}
+	deleteQueueOnTerminal(recID)
 
 	runCtx, cancel := context.WithTimeout(ctx, runTimeout)
 	defer cancel()
