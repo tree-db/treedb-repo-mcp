@@ -53,7 +53,7 @@ const answer = (messages: object[] | string, agents: object[] | null = [agent('w
 });
 
 const show = async (one: object, change = {}) => {
-  api.batch.mockResolvedValueOnce(one);
+  api.batch.mockResolvedValue(one);
   await page.refresh(at(change));
   await tick();
 };
@@ -129,9 +129,9 @@ test('pure rules build channels, group threads, classify presence, and sort pins
   expect(mixed[0].id).toBe('Build-CI');
   expect(mixed[0].replyCount).toBe(1);
 
-  // buildMessagesPath keeps priority/search client-side and skips full-archive totals.
+  // buildMessagesPath forwards priority/search server-side and requests exact totals for filtered queries.
   expect(buildMessagesPath({ state: { repo: 'org/a', search: 'urgent-word', window: '24h' } }, { priority: 'urgent', includeExpired: false }))
-    .toBe('/api/messages?limit=200&include_total=false&repo=org%2Fa&window=24h');
+    .toBe('/api/messages?limit=200&repo=org%2Fa&priority=urgent&q=urgent-word&window=24h&include_total=true');
 
   // Legacy string-only pin storage migrates cleanly alongside metadata entries.
   localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(['legacy-id', { id: 'saved-1', subject: 'Saved', channel: '#all', replyCount: 2, lastAt: 100 }]));
@@ -233,7 +233,7 @@ test('renders 3-pane board with channels, live agents, grouped threads, and safe
   expect($('[data-open-thread="root1"]').textContent).toContain('1 reply');
   expect($('[data-thread-card="root1"]').textContent).toContain('human');
   expect($('[data-thread-card="root1"] a.ref-link').getAttribute('href')).toBe('https://github.com/tree-db/treedb/issues/42');
-  expect(ui.setSearchSummary).toHaveBeenLastCalledWith(2, 2, 'threads');
+  expect(ui.setSearchSummary).toHaveBeenLastCalledWith(3, 3, 'messages');
 });
 
 test('supports channel switching, DM scoping, sender filter, pin persistence, and density toggle', async () => {
@@ -3060,4 +3060,120 @@ test('quarantines colliding reply drafts from new alias owners and ties composer
   expect(recoverBack?.textContent).toContain('Canonical #all draft');
   recoverBack!.querySelector('button')!.click();
   await vi.waitFor(() => expect($<HTMLTextAreaElement>('#msgBody').value).toBe('Canonical #all draft'));
+});
+
+test('server-backed full-history search, keyset cursor pagination, offset fallback, and scope widening (#1072)', async () => {
+  // 1. Route search queries /api/messages with q= & include_total=true.
+  const oldMatch = message('old-42', {
+    from_agent_id: 'worker-old',
+    to_agent_id: 'owner',
+    repo: 'org/archive',
+    subject: 'Deep archive needle',
+    body: 'Found beyond the latest 200 messages',
+    created_at: NOW - 86400 * 40,
+  });
+  api.batch.mockResolvedValue(answer([oldMatch]));
+  await page.refresh(at({ repo: '', window: '7d', search: 'needle' }));
+  await tick();
+  const batchCalls = api.batch.mock.calls.at(-1)![0] as Array<{ id: string; path: string }>;
+  const msgReq = batchCalls.find((c) => c.id === 'messages')!.path;
+  const u = new URL(msgReq, 'http://localhost');
+  expect(u.searchParams.get('q')).toBe('needle');
+  expect(u.searchParams.get('window')).toBe('7d');
+  expect(u.searchParams.get('include_total')).toBe('true');
+  expect($('#msgScopeNotice').textContent).toMatch(/past 7d.*expired excluded/i);
+  expect($('#msgFeed').textContent).toContain('Deep archive needle');
+
+  // 2. Clicking "Search all time & expired" sets include_expired=true and patches window='all'.
+  $('#msgWidenScopeBtn').click();
+  await tick();
+  expect(ui.patchRoute).toHaveBeenCalledWith('messages', expect.any(Function));
+  const patched = ui.patchRoute.mock.calls.at(-1)![1]({ repo: '', search: 'needle', window: '7d', params: {} });
+  expect(patched.window).toBe('all');
+  expect(patched.search).toBe('needle');
+
+  // 3. Unfiltered feed with omitted total & has_more=true shows "Showing N+ messages"
+  // and paginates via keyset cursor (before_created_at + before_id + include_total=false).
+  page.unmount();
+  at({ repo: '', window: 'all', search: '' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [
+            message('p0-a', { created_at: NOW - 10, subject: 'Newest' }),
+            message('p0-b', { created_at: NOW - 20, subject: 'Second' }),
+          ],
+          has_more: true,
+          next_before_created_at: NOW - 20,
+          next_before_id: 'p0-b',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  await page.refresh(at({ repo: '', window: 'all', search: '' }));
+  await tick();
+  expect($('#msgFeedCount').textContent).toBe('Showing 2+ messages');
+  expect($('#msgLoadMoreBtn')).toBeTruthy();
+
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [
+      message('p0-b', { created_at: NOW - 20, subject: 'Second dup' }),
+      message('p1-c', { created_at: NOW - 30, subject: 'Third older' }),
+    ],
+    has_more: false,
+  });
+  $('#msgLoadMoreBtn').click();
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Third older'));
+  const cursorURL = new URL(String(api.get.mock.calls[0][0]), 'http://localhost');
+  expect(cursorURL.searchParams.get('before_created_at')).toBe(String(NOW - 20));
+  expect(cursorURL.searchParams.get('before_id')).toBe('p0-b');
+  expect(cursorURL.searchParams.get('include_total')).toBe('false');
+  expect(cursorURL.searchParams.has('offset')).toBe(false);
+  expect($$('[data-thread-card]')).toHaveLength(3);
+  expect($('#msgLoadMoreBtn')).toBeNull();
+
+  // 4. Load-more failure surfaces error + Retry, and falls back to offset when no cursor is emitted.
+  page.unmount();
+  at({ repo: '', window: 'all', search: 'retry-me' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('r0-a', { created_at: NOW - 10, subject: 'retry-me hit 1' })],
+          total: 2,
+          offset: 0,
+          limit: 1,
+          has_more: true,
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  await page.refresh(at({ repo: '', window: 'all', search: 'retry-me' }));
+  await tick();
+  expect($('#msgFeedCount').textContent).toBe('Showing 1 of 2 messages');
+  api.get.mockReset();
+  api.get.mockRejectedValueOnce(new Error('backend timeout'));
+  $('#msgLoadMoreBtn').click();
+  await vi.waitFor(() => expect($('#msgLoadMore').textContent).toContain('backend timeout'));
+  api.get.mockResolvedValueOnce({
+    messages: [message('r1-b', { created_at: NOW - 20, subject: 'retry-me hit 2' })],
+    total: 2,
+    offset: 1,
+    limit: 1,
+    has_more: false,
+  });
+  ($('#msgLoadMore [role="alert"] button') as HTMLButtonElement).click();
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('retry-me hit 2'));
+  const offsetURL = new URL(String(api.get.mock.calls[1][0]), 'http://localhost');
+  expect(offsetURL.searchParams.get('offset')).toBe('1');
+  expect(offsetURL.searchParams.get('q')).toBe('retry-me');
+  expect(offsetURL.searchParams.get('include_total')).toBe('false');
 });

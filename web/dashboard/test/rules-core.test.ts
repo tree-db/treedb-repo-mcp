@@ -14,7 +14,13 @@ import { affected, filterCount, FILTERS, isLow, notesFor, paramsFor, placeFrom, 
 import {
   buildActivityLogURL, buildMemoriesURL, KB_FETCH_LIMIT, memoryTotal, VALID_KINDS, VALID_TIERS, VALID_VERIFICATIONS,
 } from '../src/rules/knowledge-rules';
-import { buildMessagesPath } from '../src/rules/message-rules';
+import {
+  buildMessagesPath,
+  describeSearchScope,
+  isUnfilteredMessageScope,
+  mergeMessagesById,
+  parseMessagesPage,
+} from '../src/rules/message-rules';
 import { syncLabel } from '../src/rules/repos-rules';
 
 describe('agent-rules and agent-facts', () => {
@@ -440,37 +446,117 @@ describe('knowledge-rules, message-rules, and repos-rules', () => {
     assert.deepEqual(asked(buildActivityLogURL({ type: 'embed' }, { mode: 'memory-serve' })), ['/api/activity-log', { limit: '200' }], 'nothing is embedded there');
   });
 
-  test('the request for messages follows scope and expiry, keeping priority/search client-side and omitting window for all', () => {
+  test('the request for messages follows scope, server filters, cursor/offset pagination, and smart include_total', () => {
     const p1 = buildMessagesPath({
       state: { repo: 'tree-db/treedb', window: '24h', search: 'urgent fix' },
     }, {
+      channel: '#broadcasts',
+      sender: 'worker-a',
       priority: 'urgent',
       includeExpired: true,
-    });
+    }, 200);
     const u1 = new URL(p1, 'http://localhost');
     assert.equal(u1.pathname, '/api/messages');
     assert.equal(u1.searchParams.get('limit'), '200');
+    assert.equal(u1.searchParams.get('offset'), '200');
     assert.equal(u1.searchParams.get('include_total'), 'false');
     assert.equal(u1.searchParams.get('repo'), 'tree-db/treedb');
+    assert.equal(u1.searchParams.get('sender'), 'worker-a');
+    assert.equal(u1.searchParams.get('priority'), 'urgent');
+    assert.equal(u1.searchParams.get('q'), 'urgent fix');
     assert.equal(u1.searchParams.get('window'), '24h');
     assert.equal(u1.searchParams.get('include_expired'), 'true');
-    assert.equal(u1.searchParams.has('priority'), false);
-    assert.equal(u1.searchParams.has('q'), false);
+    assert.equal(u1.searchParams.has('participant'), false);
 
-    const p2 = buildMessagesPath({
-      state: { repo: '', window: 'all', search: '' },
-    }, {
-      priority: 'all',
-      includeExpired: false,
-    });
-    const u2 = new URL(p2, 'http://localhost');
-    assert.equal(u2.searchParams.get('limit'), '200');
-    assert.equal(u2.searchParams.has('repo'), false);
-    assert.equal(u2.searchParams.has('window'), false);
-    assert.equal(u2.searchParams.has('priority'), false);
-    assert.equal(u2.searchParams.has('thread_id'), false);
-    assert.equal(u2.searchParams.has('preserve_root'), false);
-    assert.equal(u2.searchParams.has('include_expired'), false);
+    // Keyset cursor pagination omits offset and passes before_created_at/before_id.
+    assert.deepEqual(
+      asked(buildMessagesPath(
+        { state: { repo: '', window: 'all', search: 'needle' } },
+        { channel: '#all', priority: 'all', includeExpired: false },
+        { beforeCreatedAt: 1700000123, beforeId: 'msg-9' },
+      )),
+      ['/api/messages', {
+        limit: '200',
+        before_created_at: '1700000123',
+        before_id: 'msg-9',
+        q: 'needle',
+        include_total: 'false',
+      }],
+    );
+
+    // Filtered page 0 requests exact total; unfiltered page 0 uses bounded include_total=false.
+    assert.deepEqual(
+      asked(buildMessagesPath({ state: { repo: '', window: 'all', search: '' } }, { channel: '#all', priority: 'all', includeExpired: false })),
+      ['/api/messages', { limit: '200', include_total: 'false' }],
+    );
+    assert.deepEqual(
+      asked(buildMessagesPath({ state: { repo: '', window: 'all', search: '' } }, { channel: 'org/alpha', priority: 'all', includeExpired: false })),
+      ['/api/messages', { limit: '200', repo: 'org/alpha', include_total: 'true' }],
+    );
+    // Bijective special-channel repo encoding (repo:#all / repo:#broadcasts).
+    assert.deepEqual(
+      asked(buildMessagesPath({ state: { repo: '', window: 'all', search: '' } }, { channel: 'repo:#all' })),
+      ['/api/messages', { limit: '200', repo: '#all', include_total: 'true' }],
+    );
+    assert.deepEqual(
+      asked(buildMessagesPath({ state: { repo: '', window: 'all', search: '' } }, { channel: '#broadcasts' })),
+      ['/api/messages', { limit: '200', broadcast: 'true', include_total: 'true' }],
+    );
+    assert.deepEqual(
+      asked(buildMessagesPath({ state: { repo: '', window: 'all', search: '' } }, { channel: 'org/alpha', dmAgent: 'worker-b' })),
+      ['/api/messages', { limit: '200', participant: 'worker-b', include_total: 'true' }],
+    );
+    assert.deepEqual(
+      asked(buildMessagesPath({ state: { repo: 'org/global', window: 'all', search: '' } }, { channel: 'org/alpha', dmAgent: 'worker-b' })),
+      ['/api/messages', { limit: '200', repo: 'org/global', participant: 'worker-b', include_total: 'true' }],
+    );
+
+    const parsed = parseMessagesPage({
+      messages: [{ id: 'm1' }, { id: 'm2' }],
+      total: 5,
+      offset: 2,
+      limit: 2,
+      has_more: true,
+      next_before_created_at: 1700000001,
+      next_before_id: 'm2',
+    }, 2);
+    assert.deepEqual(
+      {
+        total: parsed.total,
+        hasExplicitTotal: parsed.hasExplicitTotal,
+        offset: parsed.offset,
+        limit: parsed.limit,
+        hasMore: parsed.hasMore,
+        nextOffset: parsed.nextOffset,
+        nextBeforeCreatedAt: parsed.nextBeforeCreatedAt,
+        nextBeforeId: parsed.nextBeforeId,
+      },
+      {
+        total: 5,
+        hasExplicitTotal: true,
+        offset: 2,
+        limit: 2,
+        hasMore: true,
+        nextOffset: 4,
+        nextBeforeCreatedAt: 1700000001,
+        nextBeforeId: 'm2',
+      },
+    );
+    const omittedTotal = parseMessagesPage({ messages: [{ id: 'm1' }], has_more: true });
+    assert.deepEqual(
+      { total: omittedTotal.total, hasExplicitTotal: omittedTotal.hasExplicitTotal, hasMore: omittedTotal.hasMore },
+      { total: 1, hasExplicitTotal: false, hasMore: true },
+    );
+    assert.deepEqual(
+      mergeMessagesById([{ id: 'm1', body: 'fresh' }, { id: 'm2', body: 'two' }], [{ id: 'm2', body: 'stale' }, { id: 'm3', body: 'three' }]),
+      [{ id: 'm1', body: 'fresh' }, { id: 'm2', body: 'two' }, { id: 'm3', body: 'three' }],
+    );
+    assert.equal(isUnfilteredMessageScope('', { channel: '#all', dmAgent: '', sender: '', priority: 'all', includeExpired: true }), true);
+    assert.equal(isUnfilteredMessageScope('', { channel: 'repo:#all' }), false);
+    assert.equal(isUnfilteredMessageScope('needle', { channel: '#all' }), false);
+    assert.equal(isUnfilteredMessageScope('', { channel: 'org/a' }), false);
+    assert.match(describeSearchScope('24h', false), /past 24h.*expired excluded/i);
+    assert.match(describeSearchScope('all', false), /all time.*expired excluded/i);
   });
 
   test('a project is called empty only when nothing else explains it', () => {
