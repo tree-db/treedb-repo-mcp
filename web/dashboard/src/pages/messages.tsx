@@ -279,6 +279,8 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
       if (hasMovingCutoff) {
         // Re-fetch retained older pages up to the oldest displayed row's sort boundary
         // (created_at DESC, id DESC) with O(N) Set dedupe, leaving older rows for Load older.
+        // We intentionally complete boundary revalidation rather than truncating retained rows
+        // (Codex P2); head-first out-of-band refresh budgeting is tracked in #1097.
         const pageSize = Math.max(page0.limit || 200, 1);
         const targetLen = retained.messages.length;
         const maxPages = Math.max(Math.ceil((targetLen - page0.messages.length) / pageSize), 1) + 4;
@@ -311,84 +313,90 @@ async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData>
           }
         };
         pushCapped(page0.messages);
-        let curHasMore: boolean = page0.hasMore || crossedBoundary;
-        let curOffset = crossedBoundary ? acc.length : page0.nextOffset;
-        let curBeforeAt = page0.nextBeforeCreatedAt;
-        let curBeforeId = page0.nextBeforeId;
-        if (crossedBoundary) {
-          const lastKept = acc.length > 0 ? acc[acc.length - 1] : null;
-          curBeforeAt = lastKept ? Number(lastKept.created_at || 0) : 0;
-          curBeforeId = lastKept ? String(lastKept.id || '') : '';
-        }
-        const isDone = (): boolean => {
-          if (crossedBoundary || !curHasMore) return true;
-          if (hasBoundary) return isAtOrOlder(curBeforeAt, curBeforeId);
-          return acc.length >= targetLen;
-        };
-        for (let i = 0; i < maxPages && !isDone(); i += 1) {
+        if (crossedBoundary && acc.length === 0) {
+          // Every row in the fresh first page sorts strictly older than the retained boundary
+          // (e.g., newer rows expired/deleted). Discard the obsolete boundary and keep page 0.
+          olderPages = null;
+        } else {
+          let curHasMore: boolean = page0.hasMore || crossedBoundary;
+          let curOffset = crossedBoundary ? acc.length : page0.nextOffset;
+          let curBeforeAt = page0.nextBeforeCreatedAt;
+          let curBeforeId = page0.nextBeforeId;
+          if (crossedBoundary) {
+            const lastKept = acc[acc.length - 1];
+            curBeforeAt = Number(lastKept.created_at || 0);
+            curBeforeId = String(lastKept.id || '');
+          }
+          const isDone = (): boolean => {
+            if (crossedBoundary || !curHasMore) return true;
+            if (hasBoundary) return isAtOrOlder(curBeforeAt, curBeforeId);
+            return acc.length >= targetLen;
+          };
+          for (let i = 0; i < maxPages && !isDone(); i += 1) {
+            if (signal?.aborted || olderPages !== retained) {
+              return { ...still(loading.shown, frame), error: '' };
+            }
+            const useCursor = curBeforeAt > 0 && curBeforeId !== '';
+            const contPath = buildMessagesPath(
+              frame,
+              snapshotFilters,
+              useCursor
+                ? { beforeCreatedAt: curBeforeAt, beforeId: curBeforeId, includeTotal: false }
+                : { offset: curOffset, includeTotal: false },
+            );
+            try {
+              const contBody = await frame.api.get(contPath, { signal });
+              if (signal?.aborted || olderPages !== retained) {
+                return { ...still(loading.shown, frame), error: '' };
+              }
+              const contPage = parseMessagesPage(contBody, curOffset);
+              const prevLen = acc.length;
+              pushCapped(contPage.messages);
+              if (crossedBoundary) {
+                curHasMore = true;
+                curOffset = acc.length;
+                const lastKept = acc.length > 0 ? acc[acc.length - 1] : null;
+                curBeforeAt = lastKept ? Number(lastKept.created_at || 0) : 0;
+                curBeforeId = lastKept ? String(lastKept.id || '') : '';
+                break;
+              }
+              curOffset = useCursor ? curOffset + contPage.messages.length : contPage.nextOffset;
+              curBeforeAt = contPage.nextBeforeCreatedAt;
+              curBeforeId = contPage.nextBeforeId;
+              curHasMore = contPage.hasMore && contPage.messages.length > 0;
+              if (contPage.messages.length === 0 || (acc.length === prevLen && !curHasMore)) break;
+            } catch (contErr) {
+              if (signal?.aborted || olderPages !== retained) {
+                return { ...still(loading.shown, frame), error: '' };
+              }
+              // Preserve the displayed paginated feed and continuation boundary; report the error.
+              return {
+                ...still(loading.shown, frame),
+                agents: nextAgents,
+                error: (contErr as Error)?.message || 'Unable to refresh older messages',
+              };
+            }
+          }
           if (signal?.aborted || olderPages !== retained) {
             return { ...still(loading.shown, frame), error: '' };
           }
-          const useCursor = curBeforeAt > 0 && curBeforeId !== '';
-          const contPath = buildMessagesPath(
-            frame,
-            snapshotFilters,
-            useCursor
-              ? { beforeCreatedAt: curBeforeAt, beforeId: curBeforeId, includeTotal: false }
-              : { offset: curOffset, includeTotal: false },
-          );
-          try {
-            const contBody = await frame.api.get(contPath, { signal });
-            if (signal?.aborted || olderPages !== retained) {
-              return { ...still(loading.shown, frame), error: '' };
-            }
-            const contPage = parseMessagesPage(contBody, curOffset);
-            const prevLen = acc.length;
-            pushCapped(contPage.messages);
-            if (crossedBoundary) {
-              curHasMore = true;
-              curOffset = acc.length;
-              const lastKept = acc.length > 0 ? acc[acc.length - 1] : null;
-              curBeforeAt = lastKept ? Number(lastKept.created_at || 0) : 0;
-              curBeforeId = lastKept ? String(lastKept.id || '') : '';
-              break;
-            }
-            curOffset = useCursor ? curOffset + contPage.messages.length : contPage.nextOffset;
-            curBeforeAt = contPage.nextBeforeCreatedAt;
-            curBeforeId = contPage.nextBeforeId;
-            curHasMore = contPage.hasMore && contPage.messages.length > 0;
-            if (contPage.messages.length === 0 || (acc.length === prevLen && !curHasMore)) break;
-          } catch (contErr) {
-            if (signal?.aborted || olderPages !== retained) {
-              return { ...still(loading.shown, frame), error: '' };
-            }
-            // Preserve the displayed paginated feed and continuation boundary; report the error.
+          if (!isDone()) {
+            // Request budget exhausted before reaching the retained boundary or server end:
+            // preserve the displayed history and its cursor instead of committing a partial refresh.
             return {
               ...still(loading.shown, frame),
               agents: nextAgents,
-              error: (contErr as Error)?.message || 'Unable to refresh older messages',
+              error: 'Unable to refresh all loaded older messages; keeping previous view.',
             };
           }
+          messages = acc;
+          hasMore = curHasMore;
+          nextOffset = curOffset;
+          nextBeforeCreatedAt = curBeforeAt;
+          nextBeforeId = curBeforeId;
+          total = hasExplicitTotal ? Math.max(total, messages.length) : messages.length;
+          olderPages = { path, messages, total, hasExplicitTotal, hasMore, nextOffset, nextBeforeCreatedAt, nextBeforeId };
         }
-        if (signal?.aborted || olderPages !== retained) {
-          return { ...still(loading.shown, frame), error: '' };
-        }
-        if (!isDone()) {
-          // Request budget exhausted before reaching the retained boundary or server end:
-          // preserve the displayed history and its cursor instead of committing a partial refresh.
-          return {
-            ...still(loading.shown, frame),
-            agents: nextAgents,
-            error: 'Unable to refresh all loaded older messages; keeping previous view.',
-          };
-        }
-        messages = acc;
-        hasMore = curHasMore;
-        nextOffset = curOffset;
-        nextBeforeCreatedAt = curBeforeAt;
-        nextBeforeId = curBeforeId;
-        total = hasExplicitTotal ? Math.max(total, messages.length) : messages.length;
-        olderPages = { path, messages, total, hasExplicitTotal, hasMore, nextOffset, nextBeforeCreatedAt, nextBeforeId };
       } else {
         const page0Ids = new Set(page0.messages.map((m) => m.id));
         const isContiguous = retained.messages.some((m) => page0Ids.has(m.id));
@@ -2577,35 +2585,57 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
     }
     // Never infer ack_count increments from acked membership: AckMessages is idempotent,
     // lowercases bare agent keys, and may write ack_by_session. If the row is cached in
-    // olderPages, refresh its authoritative record from the server.
+    // olderPages, refresh its authoritative record from the server (paginating repo-scoped
+    // threads by cursor); if it cannot be refreshed, invalidate olderPages rather than
+    // keeping a stale ack count in an all-time/include-expired feed.
     if (olderPages && olderPages.messages.some((row) => row.id === m.id)) {
       const snapOlder = olderPages;
       const tid = String(m.thread_id || m.id || '').trim();
+      const repoScope = String(m.repo || '').trim();
+      let freshRow: BoardMessage | undefined;
       if (tid) {
         try {
-          const params = new URLSearchParams();
-          params.set('thread_id', tid);
-          if (m.repo && m.repo.trim()) {
-            params.set('repo', m.repo.trim());
-          } else {
-            params.set('discover_repos', 'true');
-          }
-          params.set('window', 'all');
-          params.set('include_expired', 'true');
-          params.set('include_total', 'false');
-          params.set('limit', '200');
-          const freshBody = await currentFrame.api.get(`/api/messages?${params.toString()}`);
-          if (!here.current) return;
-          const freshRows: BoardMessage[] = Array.isArray(freshBody?.messages) ? freshBody.messages : [];
-          const freshRow = freshRows.find((r) => r && r.id === m.id);
-          if (freshRow && olderPages === snapOlder) {
-            olderPages = {
-              ...olderPages,
-              messages: olderPages.messages.map((row) => (row.id === m.id ? freshRow : row)),
-            };
+          const maxLookupPages = repoScope ? 10 : 1;
+          let beforeAt = 0;
+          let beforeId = '';
+          for (let i = 0; i < maxLookupPages; i += 1) {
+            const params = new URLSearchParams();
+            params.set('thread_id', tid);
+            if (repoScope) {
+              params.set('repo', repoScope);
+              if (beforeAt > 0 && beforeId) {
+                params.set('before_created_at', String(beforeAt));
+                params.set('before_id', beforeId);
+              }
+            } else {
+              params.set('discover_repos', 'true');
+            }
+            params.set('window', 'all');
+            params.set('include_expired', 'true');
+            params.set('include_total', 'false');
+            params.set('limit', '200');
+            const freshBody = await currentFrame.api.get(`/api/messages?${params.toString()}`);
+            if (!here.current) return;
+            const freshPage = parseMessagesPage(freshBody, 0);
+            freshRow = freshPage.messages.find((r) => r && r.id === m.id);
+            if (freshRow || !repoScope || !freshPage.hasMore || freshPage.nextBeforeCreatedAt <= 0 || !freshPage.nextBeforeId) {
+              break;
+            }
+            beforeAt = freshPage.nextBeforeCreatedAt;
+            beforeId = freshPage.nextBeforeId;
           }
         } catch {
-          // Leave cached row untouched rather than guessing an unverified count.
+          freshRow = undefined;
+        }
+      }
+      if (olderPages === snapOlder) {
+        if (freshRow) {
+          olderPages = {
+            ...olderPages,
+            messages: olderPages.messages.map((row) => (row.id === m.id ? freshRow : row)),
+          };
+        } else {
+          olderPages = null;
         }
       }
     }

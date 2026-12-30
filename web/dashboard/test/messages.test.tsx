@@ -3838,4 +3838,108 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
   await tick();
   expect($('[data-thread-card="ak-old"]').textContent).toContain('1 ack');
   expect($('[data-thread-card="ak-old"]').textContent).not.toContain('2 ack');
+
+  // 22. If a fresh nonempty first page sorts entirely below the retained boundary, discard
+  // the obsolete boundary and keep page 0 with its own cursor instead of rendering empty.
+  page.unmount();
+  at({ overview: undefined, repo: '', window: '1h', search: '' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('exp-1', { subject: 'Retained newer row', created_at: NOW - 10 })],
+          has_more: true,
+          next_before_created_at: NOW - 10,
+          next_before_id: 'exp-1',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  await page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
+  await tick();
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [message('exp-2', { subject: 'Retained older row', created_at: NOW - 50 })],
+    has_more: false,
+  });
+  $('#msgLoadMoreBtn').click();
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Retained older row'));
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('exp-3', { subject: 'Fresh page below old boundary', created_at: NOW - 500 })],
+          has_more: true,
+          next_before_created_at: NOW - 500,
+          next_before_id: 'exp-3',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  await page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
+  await tick();
+  expect($('#msgFeed').textContent).toContain('Fresh page below old boundary');
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [message('exp-4', { subject: 'Next page after exp-3', created_at: NOW - 600 })],
+    has_more: false,
+  });
+  $('#msgLoadMoreBtn').click();
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Next page after exp-3'));
+  const expContURL = new URL(String(api.get.mock.calls[0][0]), 'http://localhost');
+  expect(expContURL.searchParams.get('before_id')).toBe('exp-3');
+  expect(expContURL.searchParams.get('before_created_at')).toBe(String(NOW - 500));
+
+  // 23. When an acked cached row cannot be found in a discover_repos thread lookup, invalidate
+  // olderPages instead of keeping a stale acknowledgement count.
+  page.unmount();
+  at({ overview: undefined, repo: '', window: 'all', search: '' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('ak2-head', { subject: 'Ack2 head', created_at: NOW - 10 })],
+          has_more: true,
+          next_before_created_at: NOW - 10,
+          next_before_id: 'ak2-head',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  await page.refresh(at({ overview: undefined, repo: '', window: 'all', search: '' }));
+  await tick();
+  const olderAck2Row = message('ak2-old', {
+    subject: 'Ack2 older row',
+    to_agent_id: 'worker-alpha',
+    created_at: NOW - 200,
+    ack_count: 0,
+    ack_by: {},
+  });
+  api.get.mockReset();
+  api.get.mockResolvedValue({ messages: [olderAck2Row], has_more: false });
+  $('#msgLoadMoreBtn').click();
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Ack2 older row'));
+  $('[data-open-thread="ak2-old"]').click();
+  await vi.waitFor(() => {
+    const btn = $$('#msgThread .msgb-act-btn').find((el) => el.textContent?.trim() === 'Ack');
+    expect(btn).toBeTruthy();
+  });
+  api.post.mockReset();
+  api.post.mockResolvedValueOnce({ acked: ['ak2-old'] });
+  api.get.mockReset();
+  // Simulate row missing from the first 200 discover_repos rows (returns empty).
+  api.get.mockResolvedValueOnce({ messages: [], has_more: false });
+  const ack2Btn = $$('#msgThread .msgb-act-btn').find((el) => el.textContent?.trim() === 'Ack')!;
+  ack2Btn.click();
+  await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith('/api/messages/ack', expect.objectContaining({ message_id: 'ak2-old' })));
+  await vi.waitFor(() => expect($('#msgFeed').textContent).not.toContain('Ack2 older row'));
+  expect($('#msgFeed').textContent).toContain('Ack2 head');
 });
