@@ -22,13 +22,16 @@ import {
 import { headerModel, pillDestination } from '../src/shell/header-model';
 import {
   LEGACY_HASH_TO_VIEW,
+  VALID_VIEWS,
   activeNavId,
   buildURL,
   createStore,
   historyMode,
   isViewVisibleInMode,
   navTarget,
+  normalizeView,
   parseRoute,
+  viewHeading,
 } from '../src/shell/state';
 import { AppShell } from '../src/shell/AppShell';
 
@@ -399,6 +402,60 @@ describe('shell state, api, formatters, and header model', () => {
     expect(staleUpdater).not.toHaveBeenCalled();
     expect(store.getState().view).toBe('agents');
     expect(store.getState().params).toEqual({});
+  });
+
+  test('messages_beta is retired from VALID_VIEWS and aliases cleanly to messages across parseRoute, navigate, and restore', () => {
+    expect(VALID_VIEWS).toContain('messages');
+    expect(VALID_VIEWS as readonly string[]).not.toContain('messages_beta');
+    expect(viewHeading({ view: 'messages' })).toBe('Messages');
+    expect(normalizeView('messages_beta')).toBe('messages');
+    expect(normalizeView(' MESSAGES_BETA ')).toBe('messages');
+    expect(normalizeView('messages')).toBe('messages');
+    expect(normalizeView('agents')).toBe('agents');
+
+    // parseRoute maps ?view=messages_beta -> view: 'messages' preserving all query/hash fields.
+    const parsed = parseRoute('/dashboard', '?view=messages_beta&repo=tree-db/treedb&window=7d&q=needle&thread_id=t1', '#messagesPanel');
+    expect(parsed).toEqual({
+      view: 'messages',
+      subview: '',
+      repo: 'tree-db/treedb',
+      window: '7d',
+      search: 'needle',
+      anchor: 'messagesPanel',
+      params: { thread_id: 't1' },
+    });
+
+    // createStore normalizes initial.view (including messages_beta and invalid views).
+    expect(createStore({ view: 'messages_beta' }).getState().view).toBe('messages');
+    expect(createStore({ view: 'nonexistent_view' }).getState().view).toBe('agents');
+
+    // store.navigate normalizes messages_beta -> messages while preserving opts.
+    const store = createStore(parseRoute('/dashboard', '', ''));
+    store.navigate('messages_beta', { repo: 'org/a', window: '30d', search: 'hi', anchor: 'messagesPanel', params: { thread_id: 't2' } });
+    expect(store.getState().view).toBe('messages');
+    expect(store.getState().repo).toBe('org/a');
+    expect(store.getState().window).toBe('30d');
+    expect(store.getState().search).toBe('hi');
+    expect(store.getState().anchor).toBe('messagesPanel');
+    expect(store.getState().params).toEqual({ thread_id: 't2' });
+
+    // store.restore normalizes messages_beta -> messages directly.
+    store.navigate('agents');
+    store.restore({
+      view: 'messages_beta',
+      subview: '',
+      repo: 'org/b',
+      window: '7d',
+      search: 'restored',
+      anchor: 'messagesPanel',
+      params: { thread_id: 't3' },
+    });
+    expect(store.getState().view).toBe('messages');
+    expect(store.getState().repo).toBe('org/b');
+    expect(store.getState().window).toBe('7d');
+    expect(store.getState().search).toBe('restored');
+    expect(store.getState().anchor).toBe('messagesPanel');
+    expect(store.getState().params).toEqual({ thread_id: 't3' });
   });
 });
 
@@ -1033,6 +1090,40 @@ describe('AppShell React SPA', () => {
     expect((document.getElementById('globalSearch') as HTMLInputElement).value).toBe('timeout');
     expect(onSearchSpy).toHaveBeenLastCalledWith('timeout');
     expect(fake.getOverviewCalls()).toBe(ovBefore);
+  });
+
+  test('AppShell retires messages_beta nav entry and aliases ?view=messages_beta and window.__treedbNavigate to messages', async () => {
+    history.replaceState(null, '', '/dashboard?view=messages_beta&repo=tree-db%2Ftreedb&thread_id=t9');
+    await mountShell();
+
+    // Primary nav has a single Messages entry and no messages_beta entry.
+    expect(document.querySelector('#primaryNav a[data-view="messages_beta"]')).toBeNull();
+    const messagesLink = document.querySelector<HTMLAnchorElement>('#primaryNav a[data-view="messages"]');
+    expect(messagesLink).not.toBeNull();
+    expect(messagesLink?.getAttribute('aria-current')).toBe('page');
+    expect(document.getElementById('viewHeading')?.textContent).toBe('Messages');
+    expect(location.search).toContain('view=messages');
+    expect(location.search).not.toContain('messages_beta');
+    expect(location.search).toContain('repo=tree-db%2Ftreedb');
+    expect(location.search).toContain('thread_id=t9');
+    expect(document.getElementById('messagesPanel')).not.toBeNull();
+
+    // Navigate away, then call window.__treedbNavigate('messages_beta', ...) and verify alias normalization.
+    await act(async () => {
+      window.__treedbNavigate?.('agents');
+    });
+    expect(document.getElementById('viewHeading')?.textContent).toBe('Agents');
+
+    let navResult: ReturnType<NonNullable<typeof window.__treedbNavigate>> | undefined;
+    await act(async () => {
+      navResult = window.__treedbNavigate?.('messages_beta', { repo: 'tree-db/treedb-repo-mcp', params: { thread_id: 't10' } });
+    });
+    expect(navResult?.view).toBe('messages');
+    expect(navResult?.repo).toBe('tree-db/treedb-repo-mcp');
+    expect(navResult?.params).toEqual({ thread_id: 't10' });
+    expect(document.getElementById('viewHeading')?.textContent).toBe('Messages');
+    expect(location.search).toContain('view=messages');
+    expect(location.search).not.toContain('messages_beta');
   });
 
   test('zero legacy app-alias externals remain in web/dashboard config or source', () => {

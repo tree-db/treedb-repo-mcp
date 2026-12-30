@@ -29,6 +29,7 @@ import {
   historyMode,
   isViewVisibleInMode,
   navTarget,
+  normalizeView,
   parseRoute,
   viewHeading,
 } from './state';
@@ -47,7 +48,6 @@ const PRIMARY_NAV: { id: NavId; label: string; multiOnly?: boolean }[] = [
   { id: 'runs', label: 'Runs' },
   { id: 'compute', label: 'Compute' },
   { id: 'messages', label: 'Messages' },
-  { id: 'messages_beta', label: 'Messages (Beta)' },
   { id: 'knowledge', label: 'Knowledge' },
   { id: 'repos', label: 'Repos', multiOnly: true },
   { id: 'reviews', label: 'Reviews', multiOnly: true },
@@ -500,8 +500,9 @@ export function AppShell({ pageLoaders, onReload }: AppShellProps = {}) {
         document.documentElement.dataset.theme = opts.theme;
         try { localStorage.setItem('treedb-theme', opts.theme); } catch {}
       }
-      if (view && (VALID_VIEWS as readonly string[]).includes(view)) {
-        store.navigate(view, opts);
+      const normalized = view ? normalizeView(view) : '';
+      if (normalized && (VALID_VIEWS as readonly string[]).includes(normalized)) {
+        store.navigate(normalized, opts);
       }
       return store.getState();
     };
