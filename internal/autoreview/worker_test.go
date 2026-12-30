@@ -14309,8 +14309,11 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			time.Sleep(15 * time.Millisecond)
 		}
 
-		// (e) Bounded compact overflowFailedCache cap enforcement (<= maxOverflowFailedCacheEntries).
+		// (e) Bounded compact overflowFailedCache cap enforcement (<= maxOverflowFailedCacheEntries)
+		// AND DeferredOmittedCount / DeferredTruncated reporting in QueueSnapshot!
 		mgrPin.mu.Lock()
+		mgrPin.overflowFailedCache = nil
+		mgrPin.overflowFailedOmitted = 0
 		for i := 0; i < maxOverflowFailedCacheEntries+40; i++ {
 			mgrPin.putOverflowFailedSummaryLocked(overflowFailedSummary{
 				id:         fmt.Sprintf("tree-db/demo#%d@%040x", 2000+i, i+1),
@@ -14325,6 +14328,10 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		mgrPin.mu.Unlock()
 		if cacheLen != maxOverflowFailedCacheEntries {
 			t.Fatalf("overflowFailedCache size = %d, want capped at %d", cacheLen, maxOverflowFailedCacheEntries)
+		}
+		snapTrunc := mgrPin.QueueSnapshot()
+		if !snapTrunc.Counts.DeferredTruncated || snapTrunc.Counts.DeferredOmittedCount != 40 || snapTrunc.Counts.DeferredCount < maxOverflowFailedCacheEntries+40 {
+			t.Fatalf("overflow truncation metadata incorrect: counts=%+v", snapTrunc.Counts)
 		}
 	})
 
@@ -15018,6 +15025,72 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			}
 			time.Sleep(15 * time.Millisecond)
 		}
-		_ = idWait
+
+		// PRRT_kwDOV7_xSs7Kchuu: Overflowed pinned execution retry with empty explicit Mode
+		// under default comment config reports the prior failed record's restrictive shadow mode.
+		clW, err := st.TryClaim(cWait.Repo, cWait.PRNumber, cWait.HeadSHA, ClaimOptions{
+			BaseSHA: cWait.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !clW.Claimed {
+			t.Fatalf("TryClaim(cWait): claimed=%v err=%v", clW.Claimed, err)
+		}
+		waitDeferred := clock.Now().Add(2 * time.Hour).Unix()
+		if _, err := st.MarkResult(idWait, ResultUpdate{
+			ExpectedClaimToken: clW.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeShadow,
+			Error:              "502 shadow",
+			RetryCount:         1,
+			RetryAfter:         waitDeferred,
+		}); err != nil {
+			t.Fatalf("MarkResult(cWait): %v", err)
+		}
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: idWait, Repo: cWait.Repo, PRNumber: cWait.PRNumber, BaseSHA: cWait.BaseSHA, HeadSHA: cWait.HeadSHA,
+			Priority: ReviewPriorityHigh, PriorityOverride: true, PinnedTop: true, PinSeq: 33,
+			EnqueueSeq: 99, EnqueuedAt: clock.Now().Unix(), IsPersistedRetry: true, DeferredUntil: waitDeferred,
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(cWait): %v", err)
+		}
+		mgrMode, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(mode): %v", err)
+		}
+		mgrMode.maxRetryTimers = 1
+		if err := mgrMode.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(true): %v", err)
+		}
+		ctxM, cancelM := context.WithCancel(context.Background())
+		defer cancelM()
+		mgrMode.Start(ctxM)
+		defer mgrMode.Close()
+		// Wait until single slot is occupied by an earlier retry (cOverdue) while cWait is in overflow.
+		dlMode := time.Now().Add(5 * time.Second)
+		for {
+			snapM := mgrMode.QueueSnapshot()
+			for _, e := range snapM.Queued {
+				if e.ID == idWait {
+					if e.Mode != config.AutoReviewModeShadow || !e.PinnedTop || !e.PriorityOverride {
+						t.Fatalf("overflowed pinned execution retry did not merge restrictive shadow mode: %+v", e)
+					}
+					return
+				}
+			}
+			if time.Now().After(dlMode) {
+				t.Fatalf("timed out waiting for cWait in QueueSnapshot: queued=%+v", snapM.Queued)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
 	})
 }

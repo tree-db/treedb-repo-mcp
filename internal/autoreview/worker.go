@@ -196,12 +196,14 @@ type QueueEntrySnapshot struct {
 
 // QueueCountsSnapshot summarizes live queue and retry-backoff depths.
 type QueueCountsSnapshot struct {
-	QueuedTotal   int `json:"queued_total"`
-	QueuedPinned  int `json:"queued_pinned"`
-	QueuedHigh    int `json:"queued_high"`
-	QueuedNormal  int `json:"queued_normal"`
-	QueuedLow     int `json:"queued_low"`
-	DeferredCount int `json:"deferred_count"`
+	QueuedTotal          int  `json:"queued_total"`
+	QueuedPinned         int  `json:"queued_pinned"`
+	QueuedHigh           int  `json:"queued_high"`
+	QueuedNormal         int  `json:"queued_normal"`
+	QueuedLow            int  `json:"queued_low"`
+	DeferredCount        int  `json:"deferred_count"`
+	DeferredOmittedCount int  `json:"deferred_omitted_count,omitempty"`
+	DeferredTruncated    bool `json:"deferred_truncated,omitempty"`
 }
 
 // QueueSnapshotResult reports the full live auto-review queue state for
@@ -435,6 +437,7 @@ type Manager struct {
 	canceledRetrySeq       map[string]uint64
 	orphanedDeferrals      map[string]orphanedDeferralEntry
 	overflowFailedCache    map[string]overflowFailedSummary
+	overflowFailedOmitted  int
 	retryOverflowPending   bool
 	retryOverflowGen       uint64
 	retryRefilling         bool
@@ -1144,24 +1147,42 @@ func (m *Manager) effectiveDisplayModeLocked(recID string, cand PRCandidate, mod
 	return m.cfg.EffectiveMode()
 }
 
-func (m *Manager) loadSnapshotOverflowInputs() []QueueItem {
+func (m *Manager) loadSnapshotOverflowInputs() ([]QueueItem, map[string]string) {
 	if m == nil || m.store == nil {
-		return nil
+		return nil, nil
 	}
 	limit := m.effectiveMaxRetryTimers()
 	m.mu.Lock()
 	canScan := m.started && !m.closed && (m.retryOverflowPending || len(m.retryTimers) >= limit)
 	m.mu.Unlock()
 	if !canScan {
-		return nil
+		return nil, nil
 	}
-	if items, err := m.store.ListQueueItems(); err == nil {
-		return items
+	items, err := m.store.ListQueueItems()
+	if err != nil {
+		return nil, nil
 	}
-	return nil
+	var failedModes map[string]string
+	for _, item := range items {
+		if !item.IsPersistedRetry || item.DeferredUntil <= 0 || strings.TrimSpace(item.Mode) != "" {
+			continue
+		}
+		normRepo := NormalizeRepoPattern(item.Repo)
+		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+			continue
+		}
+		recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
+		if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.Status == StatusFailed && !rec.StaleReclaimed && rec.RetryAfter > 0 && strings.TrimSpace(rec.Mode) != "" {
+			if failedModes == nil {
+				failedModes = make(map[string]string)
+			}
+			failedModes[recID] = strings.TrimSpace(rec.Mode)
+		}
+	}
+	return items, failedModes
 }
 
-func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems []QueueItem) []QueueEntrySnapshot {
+func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems []QueueItem, persistedFailedModes map[string]string) []QueueEntrySnapshot {
 	if m == nil || m.closed || (len(m.orphanedDeferrals) == 0 && len(persistedQueueItems) == 0 && len(m.overflowFailedCache) == 0) {
 		return nil
 	}
@@ -1276,6 +1297,11 @@ func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems 
 		mode := strings.ToLower(strings.TrimSpace(item.Mode))
 		if mode == "" {
 			mode = m.cfg.EffectiveMode()
+			if storedMode := strings.TrimSpace(persistedFailedModes[recID]); storedMode != "" {
+				mode = MoreRestrictiveReviewMode(mode, storedMode)
+			} else if cached, ok := m.overflowFailedCache[recID]; ok && strings.TrimSpace(cached.mode) != "" {
+				mode = MoreRestrictiveReviewMode(mode, cached.mode)
+			}
 		}
 		fireAt := time.Unix(item.DeferredUntil, 0).UTC()
 		overflow = append(overflow, QueueEntrySnapshot{
@@ -1362,7 +1388,7 @@ func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems 
 	return overflow
 }
 
-func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []QueueItem) QueueSnapshotResult {
+func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []QueueItem, persistedFailedModes map[string]string) QueueSnapshotResult {
 	counts := m.queueCountsLocked()
 	p50, p95, sampleCount := m.waitPercentilesLocked()
 
@@ -1599,7 +1625,7 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 			mode := strings.ToLower(strings.TrimSpace(ri.cand.Mode))
 			if mode == "" {
 				mode = m.cfg.EffectiveMode()
-				if !ri.allowUnclaimed && strings.TrimSpace(ri.cand.storedRetryMode) != "" {
+				if strings.TrimSpace(ri.cand.storedRetryMode) != "" {
 					mode = MoreRestrictiveReviewMode(mode, ri.cand.storedRetryMode)
 				}
 			}
@@ -1632,12 +1658,17 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 		}
 	}
 
-	if overflow := m.overflowRetryEntriesLocked(now, persistedQueueItems); len(overflow) > 0 {
+	if overflow := m.overflowRetryEntriesLocked(now, persistedQueueItems, persistedFailedModes); len(overflow) > 0 {
 		for i := range overflow {
 			overflow[i].Position = len(queued) + 1
 			queued = append(queued, overflow[i])
 		}
 		counts.DeferredCount += len(overflow)
+	}
+	if m.overflowFailedOmitted > 0 {
+		counts.DeferredOmittedCount = m.overflowFailedOmitted
+		counts.DeferredTruncated = true
+		counts.DeferredCount += m.overflowFailedOmitted
 	}
 
 	return QueueSnapshotResult{
@@ -1651,7 +1682,7 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 }
 
 func (m *Manager) queueEntrySnapshotLocked(recID string, now time.Time) (QueueEntrySnapshot, bool) {
-	for _, e := range m.buildQueueSnapshotLocked(now, nil).Queued {
+	for _, e := range m.buildQueueSnapshotLocked(now, nil, nil).Queued {
 		if e.ID == recID {
 			return e, true
 		}
@@ -1666,10 +1697,10 @@ func (m *Manager) QueueSnapshot() QueueSnapshotResult {
 	if m == nil {
 		return QueueSnapshotResult{Running: []RunningEntrySnapshot{}, Queued: []QueueEntrySnapshot{}}
 	}
-	persistedItems := m.loadSnapshotOverflowInputs()
+	persistedItems, persistedFailedModes := m.loadSnapshotOverflowInputs()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.buildQueueSnapshotLocked(m.now(), persistedItems)
+	return m.buildQueueSnapshotLocked(m.now(), persistedItems, persistedFailedModes)
 }
 
 // QueueMatchesForPR returns all queued entries matching prNumber (and normalized
@@ -3615,6 +3646,11 @@ func (m *Manager) armHydratedDeferredRetries(items []QueueItem) {
 		}
 		if item.PRUpdatedAt > 0 {
 			cand.UpdatedAt = time.Unix(item.PRUpdatedAt, 0).UTC()
+		}
+		if cand.Mode == "" && m.store != nil {
+			if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.Status == StatusFailed && !rec.StaleReclaimed && rec.RetryAfter > 0 && strings.TrimSpace(rec.Mode) != "" {
+				cand.storedRetryMode = strings.TrimSpace(rec.Mode)
+			}
 		}
 		fireAt := time.Unix(item.DeferredUntil, 0).UTC()
 		if _, _, armed := m.scheduleRetryAt(cand, recID, cand.HeadSHA, fireAt, 0, true, false, false); !armed {
@@ -6248,6 +6284,7 @@ func (m *Manager) cancelRetryTimersLocked() {
 		delete(m.retryTimers, id)
 	}
 	m.overflowFailedCache = nil
+	m.overflowFailedOmitted = 0
 }
 
 func (m *Manager) releaseInFlightRetry(recID string, triggerRefill bool) {
@@ -6899,9 +6936,11 @@ func (m *Manager) putOverflowFailedSummaryLocked(summary overflowFailedSummary) 
 			return
 		}
 		if summary.retryAfter > worst.retryAfter || (summary.retryAfter == worst.retryAfter && summary.id >= worstID) {
+			m.overflowFailedOmitted++
 			return
 		}
 		delete(m.overflowFailedCache, worstID)
+		m.overflowFailedOmitted++
 	}
 	m.overflowFailedCache[summary.id] = summary
 }
@@ -7303,17 +7342,40 @@ func (m *Manager) refillRetryTimersFromStore() {
 			}
 			m.queueOpMu.Unlock()
 		}
+		persistedRetryIDs := make(map[string]struct{}, len(queueItems))
+		for _, item := range queueItems {
+			if !item.IsPersistedRetry || item.DeferredUntil <= 0 {
+				continue
+			}
+			normRepo := NormalizeRepoPattern(item.Repo)
+			if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+				continue
+			}
+			persistedRetryIDs[ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)] = struct{}{}
+		}
 		m.queueOpMu.Lock()
 		m.mu.Lock()
 		if !m.closed && m.retryOverflowGen == gen {
 			if len(unscheduledFailedIDs) == 0 {
 				m.overflowFailedCache = nil
+				m.overflowFailedOmitted = 0
 			} else {
 				for id := range m.overflowFailedCache {
 					if _, keep := unscheduledFailedIDs[id]; !keep {
 						delete(m.overflowFailedCache, id)
 					}
 				}
+				omitted := 0
+				for id := range unscheduledFailedIDs {
+					if _, cached := m.overflowFailedCache[id]; cached {
+						continue
+					}
+					if _, hasQueueRow := persistedRetryIDs[id]; hasQueueRow {
+						continue
+					}
+					omitted++
+				}
+				m.overflowFailedOmitted = omitted
 			}
 		}
 		m.mu.Unlock()
