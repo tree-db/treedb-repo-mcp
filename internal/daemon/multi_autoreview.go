@@ -278,7 +278,8 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 		}
 	} else {
 		token = m.resolveStaticGitHubToken()
-		tokenResolver = m.resolveStaticGitHubToken
+		tokenProvider = m.resolveStaticGitHubTokenWithErr
+		tokenInvalidator = m.invalidateStaticGitHubToken
 	}
 
 	guardWriter := autoreview.GuardMemoryWriterFunc(func(wctx context.Context, cand autoreview.GuardMemoryCandidate) error {
@@ -900,29 +901,50 @@ func (m *MultiDaemon) autoReviewAPIClient() (string, *http.Client, string) {
 }
 
 func (m *MultiDaemon) resolveStaticGitHubToken() string {
+	tok, _ := m.resolveStaticGitHubTokenWithErr(context.Background())
+	return tok
+}
+
+func (m *MultiDaemon) resolveStaticGitHubTokenWithErr(ctx context.Context) (string, error) {
 	for _, k := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
 		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-			return v
+			return v, nil
 		}
 	}
 	if m == nil {
-		return resolveAutoReviewGitHubToken()
+		return resolveAutoReviewGitHubTokenErr(ctx)
 	}
 	now := time.Now()
 	m.autoReviewMu.Lock()
 	if !m.autoReviewGHCLITokAt.IsZero() && now.Sub(m.autoReviewGHCLITokAt) < 30*time.Second {
 		tok := m.autoReviewGHCLITok
 		m.autoReviewMu.Unlock()
-		return tok
+		return tok, nil
 	}
 	m.autoReviewMu.Unlock()
 
-	tok := resolveAutoReviewGitHubToken()
+	tok, err := resolveAutoReviewGitHubTokenErr(ctx)
+	if err != nil {
+		return "", err
+	}
 	m.autoReviewMu.Lock()
 	m.autoReviewGHCLITok = tok
 	m.autoReviewGHCLITokAt = time.Now()
 	m.autoReviewMu.Unlock()
-	return tok
+	return tok, nil
+}
+
+func (m *MultiDaemon) invalidateStaticGitHubToken(rejected string) {
+	if m == nil {
+		return
+	}
+	rejected = strings.TrimSpace(rejected)
+	m.autoReviewMu.Lock()
+	if rejected == "" || m.autoReviewGHCLITok == rejected {
+		m.autoReviewGHCLITok = ""
+		m.autoReviewGHCLITokAt = time.Time{}
+	}
+	m.autoReviewMu.Unlock()
 }
 
 func (m *MultiDaemon) resolveGitHubAppProvider() (*githubauth.AppTokenProvider, bool, error) {
@@ -989,7 +1011,13 @@ func (m *MultiDaemon) autoReviewETags() *autoreview.ETagCache {
 
 func (m *MultiDaemon) doGitHubGET(ctx context.Context, rawURL string) ([]byte, int, error) {
 	gov := m.autoReviewQuotaGovernor()
-	apiBase, baseClient, staticToken := m.autoReviewAPIClient()
+	m.autoReviewMu.Lock()
+	baseClient := m.autoReviewHTTPClient
+	m.autoReviewMu.Unlock()
+	apiBase := m.effectiveGitHubAPIBase()
+	if baseClient == nil {
+		baseClient = &http.Client{Timeout: 20 * time.Second}
+	}
 	appProv, isAppMode, appErr := m.resolveGitHubAppProvider()
 	if isAppMode && appErr != nil {
 		return nil, http.StatusUnauthorized, appErr
@@ -1005,7 +1033,7 @@ func (m *MultiDaemon) doGitHubGET(ctx context.Context, rawURL string) ([]byte, i
 		if until, limited := gov.BackoffUntil(); limited {
 			return nil, http.StatusTooManyRequests, fmt.Errorf("github REST rate limit backoff active until %s", until.UTC().Format(time.RFC3339))
 		}
-		token := staticToken
+		var token string
 		if isAppMode {
 			appTok, err := appProv.Token(ctx)
 			if err != nil {
@@ -1017,6 +1045,15 @@ func (m *MultiDaemon) doGitHubGET(ctx context.Context, rawURL string) ([]byte, i
 			token = strings.TrimSpace(appTok)
 			if retriedAuthRefresh && (token == "" || token == prevRejectedToken) {
 				return nil, http.StatusUnauthorized, fmt.Errorf("github GET %s returned HTTP 401 (refreshed GitHub App token unavailable or unchanged)", rawURL)
+			}
+		} else {
+			staticTok, err := m.resolveStaticGitHubTokenWithErr(ctx)
+			if err != nil {
+				return nil, 0, err
+			}
+			token = strings.TrimSpace(staticTok)
+			if retriedAuthRefresh && (token == "" || token == prevRejectedToken) {
+				return nil, http.StatusUnauthorized, fmt.Errorf("github GET %s returned HTTP 401 (refreshed GitHub token unavailable or unchanged)", rawURL)
 			}
 		}
 		copied := *baseClient
@@ -1058,13 +1095,23 @@ func (m *MultiDaemon) doGitHubGET(ctx context.Context, rawURL string) ([]byte, i
 		if err != nil {
 			return nil, 0, err
 		}
-		if resp.StatusCode == http.StatusUnauthorized && isAppMode && appProv != nil && token != "" && !retriedAuthRefresh {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			appProv.InvalidateToken(token)
-			prevRejectedToken = token
-			retriedAuthRefresh = true
-			continue
+		if resp.StatusCode == http.StatusUnauthorized && token != "" && !retriedAuthRefresh {
+			if isAppMode && appProv != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				appProv.InvalidateToken(token)
+				prevRejectedToken = token
+				retriedAuthRefresh = true
+				continue
+			}
+			if !isAppMode {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				m.invalidateStaticGitHubToken(token)
+				prevRejectedToken = token
+				retriedAuthRefresh = true
+				continue
+			}
 		}
 		if resp.StatusCode == http.StatusNotModified && hasCachedETag {
 			gov.Observe(resp.StatusCode, resp.Header, "")
@@ -1396,18 +1443,49 @@ func parseRFC3339Loose(s string) time.Time {
 }
 
 func resolveAutoReviewGitHubToken() string {
+	tok, _ := resolveAutoReviewGitHubTokenErr(context.Background())
+	return tok
+}
+
+func resolveAutoReviewGitHubTokenErr(ctx context.Context) (string, error) {
 	for _, k := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
 		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-			return v
+			return v, nil
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "gh", "auth", "token").Output()
+	out, err := exec.CommandContext(cmdCtx, "gh", "auth", "token").Output()
 	if err == nil {
-		if tok := strings.TrimSpace(string(out)); tok != "" {
-			return tok
+		return strings.TrimSpace(string(out)), nil
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if errors.Is(err, exec.ErrNotFound) {
+		return "", nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		stderr := strings.ToLower(strings.TrimSpace(string(exitErr.Stderr)))
+		if strings.Contains(stderr, "not logged in") ||
+			strings.Contains(stderr, "no oauth token") ||
+			strings.Contains(stderr, "no token found") ||
+			strings.Contains(stderr, "not authenticated") ||
+			strings.Contains(stderr, "gh auth login") {
+			return "", nil
 		}
 	}
-	return ""
+	statusCode := http.StatusServiceUnavailable
+	if errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
+		statusCode = http.StatusRequestTimeout
+	}
+	return "", &githubauth.TokenExchangeError{
+		Endpoint:   "gh auth token",
+		StatusCode: statusCode,
+		Body:       err.Error(),
+	}
 }

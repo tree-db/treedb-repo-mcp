@@ -20962,4 +20962,262 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 			t.Fatalf("manual force takeover should reset streak/retries on id1: ok=%v streak=%d retries=%d", ok1, q1.MetadataFailureStreak, q1.PreClaimRetries)
 		}
 	})
+
+	// (28) PRRT_kwDOV7_xSs7Km1pe + PRRT_kwDOV7_xSs7Km1pj: Cross-tier SetQueuePriority
+	// accounts for unqueued indeterminate submissions AND reserves destination tier capacity
+	// when a cross-tier write returns ErrQueueSyncIndeterminate.
+	t.Run("indeterminate_tier_reservation_and_capacity_accounting", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+		if err := st.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused: %v", err)
+		}
+		origSync := st.syncDurable
+		var curSync atomic.Pointer[func() error]
+		st.syncDurable = func() error {
+			if fn := curSync.Load(); fn != nil && *fn != nil {
+				return (*fn)()
+			}
+			if origSync != nil {
+				return origSync()
+			}
+			return nil
+		}
+		setSync := func(fn func() error) {
+			if fn == nil {
+				curSync.Store(nil)
+				return
+			}
+			curSync.Store(&fn)
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:          true,
+				Mode:             config.AutoReviewModeShadow,
+				Allowlist:        []string{"tree-db/*"},
+				MaxConcurrency:   1,
+				LowPriorityRepos: []string{"tree-db/low-repo"},
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.queueCap = 1
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		cLow := fx.Cands[0]
+		cLow.Repo = "tree-db/low-repo"
+		idLow := ReviewRecordID(cLow.Repo, cLow.PRNumber, cLow.HeadSHA)
+		cNorm := fx.Cands[1]
+		cNorm.Repo = "tree-db/norm-repo"
+		idNorm := ReviewRecordID(cNorm.Repo, cNorm.PRNumber, cNorm.HeadSHA)
+
+		// Enqueue cLow in low tier, then fail flush on SetQueuePriority(cLow -> normal).
+		if res, _ := mgr.TrySubmitWithSource(cLow, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("submit cLow: got %s, want queued", res)
+		}
+		setSync(func() error { return errors.New("injected flush failure") })
+		if _, err := mgr.SetQueuePriority(idLow, ReviewPriorityNormal); !errors.Is(err, ErrQueueSyncIndeterminate) {
+			t.Fatalf("SetQueuePriority(cLow->normal) flush fail: got %v, want ErrQueueSyncIndeterminate", err)
+		}
+		setSync(origSync)
+
+		// Because cLow reserved the 1 non-low slot while indeterminate, cNorm MUST be rejected!
+		if res, _ := mgr.TrySubmitWithSource(cNorm, config.AutoReviewModeShadow, "poll"); res != SubmitQueueFull {
+			t.Fatalf("normal submit while indeterminate cross-tier reservation occupies cap=1: got %s, want queue_full", res)
+		}
+		// Reconciling cLow via MoveToTop moves it cleanly into normal tier (pinned) without exceeding cap=1.
+		entLow, err := mgr.MoveToTop(idLow)
+		if err != nil {
+			t.Fatalf("MoveToTop(cLow): %v", err)
+		}
+		if entLow.Priority != ReviewPriorityNormal || entLow.SyncIndeterminate {
+			t.Fatalf("MoveToTop did not reconcile cLow to normal: %+v", entLow)
+		}
+		// Now cancel cLow so both tiers are empty, then inject an unqueued indeterminate submission
+		// and verify SetQueuePriority into low tier counts that unqueued indeterminate reservation!
+		if err := mgr.CancelQueued(idLow); err != nil {
+			t.Fatalf("CancelQueued(idLow): %v", err)
+		}
+		mgr.queueCap = 2
+		if res, _ := mgr.TrySubmitWithSource(cNorm, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("submit cNorm: got %s, want queued", res)
+		}
+		cIndet := fx.Cands[2]
+		cIndet.Repo = "tree-db/low-repo"
+		setSync(func() error { return errors.New("injected flush failure") })
+		if res, _ := mgr.TrySubmitWithSource(cIndet, config.AutoReviewModeShadow, "poll"); res != SubmitSyncIndeterminate {
+			t.Fatalf("submit cIndet flush fail: got %s, want sync_indeterminate", res)
+		}
+		setSync(origSync)
+		// With queueCap=1 now, moving cNorm into low tier MUST fail with ErrQueueFull because cIndet occupies the unqueued indeterminate slot!
+		mgr.mu.Lock()
+		mgr.queueCap = 1
+		mgr.mu.Unlock()
+		if _, err := mgr.SetQueuePriority(idNorm, ReviewPriorityLow); !errors.Is(err, ErrQueueFull) {
+			t.Fatalf("SetQueuePriority(cNorm->low) with unqueued indeterminate row at cap=1: got %v, want ErrQueueFull", err)
+		}
+	})
+
+	// (29) PRRT_kwDOV7_xSs7Km1po: Dynamic TokenResolver/TokenProvider returning empty token
+	// yields typed 401 TokenExchangeError (credential-blocked, NOT ErrUntrustedPosterIdentity)
+	// so comment-mode reviews park instead of being deleted.
+	t.Run("poster_dynamic_empty_token_parks_instead_of_discarding", func(t *testing.T) {
+		pResolver := &GitHubPoster{
+			APIBase:       "https://127.0.0.1:1",
+			TokenResolver: func() string { return "" },
+			nowFn:         clock.Now,
+		}
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		_, err := pResolver.HasPostedReview(context.Background(), c.Repo, c.PRNumber, c.HeadSHA)
+		if errors.Is(err, ErrUntrustedPosterIdentity) {
+			t.Fatalf("dynamic TokenResolver returning empty token must NOT map to ErrUntrustedPosterIdentity, got %v", err)
+		}
+		if !isCredentialBlockedAPIError(err) {
+			t.Fatalf("expected credential-blocked token error for empty TokenResolver, got %v", err)
+		}
+	})
+
+	// (30) Cross-file finding (poster.go:1336-1342): PostReview pins one token across
+	// HasPostedReview and all POST attempts (including 422 fallback), and restarts
+	// duplicate checking if a 401 refresh switches token identity mid-scan.
+	t.Run("poster_pins_identity_across_dedup_and_post_and_restarts_on_refresh", func(t *testing.T) {
+		// Part A: TokenResolver rotates from tok-A (account-a) to tok-B (account-b) right after /user;
+		// PostReview MUST keep posting with tok-A (including 422 fallback), never tok-B!
+		var postAuths []string
+		var postMu sync.Mutex
+		var curTok atomic.Value
+		curTok.Store("tok-a")
+		ghA := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			auth := r.Header.Get("Authorization")
+			switch {
+			case r.URL.Path == "/user":
+				// Simulate credential switch happening immediately after /user!
+				curTok.Store("tok-b")
+				w.Header().Set("Content-Type", "application/json")
+				if auth == "Bearer tok-a" {
+					_, _ = io.WriteString(w, `{"login":"account-a"}`)
+				} else {
+					_, _ = io.WriteString(w, `{"login":"account-b"}`)
+				}
+			case r.Method == http.MethodGet:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[]`)
+			case r.Method == http.MethodPost:
+				postMu.Lock()
+				postAuths = append(postAuths, auth)
+				attempt := len(postAuths)
+				postMu.Unlock()
+				if attempt == 1 {
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					_, _ = io.WriteString(w, `{"message":"Unprocessable Entity"}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":99,"html_url":"https://github.com/tree-db/demo/pull/1#pullrequestreview-99"}`)
+			}
+		}))
+		defer ghA.Close()
+
+		pA := &GitHubPoster{
+			APIBase:       ghA.URL,
+			HTTPClient:    ghA.Client(),
+			TokenResolver: func() string { return curTok.Load().(string) },
+			nowFn:         clock.Now,
+		}
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		res, err := pA.PostReview(context.Background(), PostRequest{
+			Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
+			Mode: config.AutoReviewModeComment, Summary: "found issue",
+			Findings: []ReviewFinding{{Path: "a.go", Line: 1, Severity: "MEDIUM", Title: "t", Body: "b", InDiffHunk: true}},
+			DiffHunks: map[string][]DiffHunk{
+				"a.go": {{NewStart: 1, NewCount: 5}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("PostReview(pinned): %v", err)
+		}
+		if res.GitHubReviewID != 99 {
+			t.Fatalf("expected review id 99, got %+v", res)
+		}
+		postMu.Lock()
+		gotAuths := append([]string(nil), postAuths...)
+		postMu.Unlock()
+		if len(gotAuths) != 2 || gotAuths[0] != "Bearer tok-a" || gotAuths[1] != "Bearer tok-a" {
+			t.Fatalf("PostReview/422-fallback did not stay pinned to tok-a: got %v", gotAuths)
+		}
+
+		// Part B: 401 refresh during marker scan switches from tok-old (account-a) to tok-new (account-b),
+		// where account-b already posted the marker on issues/comments -> must restart /user + scan and
+		// detect AlreadyPosted=true with 0 POST calls!
+		var postCountB atomic.Int32
+		var tokB atomic.Value
+		tokB.Store("tok-old")
+		markerBody := fmt.Sprintf("<!-- treedb-code-review:v1 {\"commit_sha\":\"%s\",\"status\":\"completed\",\"findings\":0} -->", c.HeadSHA)
+		ghB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			auth := r.Header.Get("Authorization")
+			switch {
+			case r.URL.Path == "/user":
+				w.Header().Set("Content-Type", "application/json")
+				if auth == "Bearer tok-old" {
+					_, _ = io.WriteString(w, `{"login":"account-a"}`)
+				} else {
+					_, _ = io.WriteString(w, `{"login":"account-b"}`)
+				}
+			case strings.Contains(r.URL.Path, "/issues/") && strings.HasSuffix(r.URL.Path, "/comments"):
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `[{"user":{"login":"account-b"},"body":%q}]`, markerBody)
+			case strings.Contains(r.URL.Path, "/pulls/") && strings.HasSuffix(r.URL.Path, "/reviews"):
+				if auth == "Bearer tok-old" {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(w, `{"message":"Bad credentials"}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[]`)
+			case r.Method == http.MethodPost:
+				postCountB.Add(1)
+				w.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(w, `{"id":100}`)
+			}
+		}))
+		defer ghB.Close()
+
+		pB := &GitHubPoster{
+			APIBase:       ghB.URL,
+			HTTPClient:    ghB.Client(),
+			TokenProvider: func(context.Context) (string, error) { return tokB.Load().(string), nil },
+			TokenInvalidator: func(rejected string) {
+				if rejected == "tok-old" {
+					tokB.Store("tok-new")
+				}
+			},
+			nowFn: clock.Now,
+		}
+		resB, err := pB.PostReview(context.Background(), PostRequest{
+			Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
+			Mode: config.AutoReviewModeComment, Summary: "clean",
+		})
+		if err != nil {
+			t.Fatalf("PostReview(refresh-restart): %v", err)
+		}
+		if !resB.AlreadyPosted || postCountB.Load() != 0 {
+			t.Fatalf("expected AlreadyPosted=true and 0 POSTs after refresh identity restart, got res=%+v posts=%d", resB, postCountB.Load())
+		}
+	})
 }

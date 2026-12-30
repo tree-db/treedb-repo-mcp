@@ -439,64 +439,65 @@ type Manager struct {
 	// Lock hierarchy: queueOpMu -> mu. NEVER hold mu across m.store calls.
 	queueOpMu sync.Mutex
 
-	mu                     sync.Mutex
-	started                bool
-	closed                 bool
-	queuePaused            bool
-	hydrationFailed        bool
-	workerCtx              context.Context
-	cancel                 context.CancelFunc
-	stopRetryWatch         func() bool
-	pendingPinned          []queuedCandidate
-	pendingHigh            []queuedCandidate
-	pendingNormal          []queuedCandidate
-	pendingLow             []queuedCandidate
-	enqueueSeq             uint64
-	pinSeq                 uint64
-	lowInFlight            int
-	lowMaxConcurrency      int
-	inQueued               map[string]string
-	inQueuedForce          map[string]bool
-	mutatingQueueIDs       map[string]struct{}
-	inFlightRetries        map[string]int
-	inFlightRetryCallbacks map[string]int
-	inFlightRetryCands     map[string]inFlightRetryEntry
-	inFlightPermits        map[string][]*inFlightWorkerPermit
-	postingRuns            map[string]int
-	runningEntries         map[*inFlightWorkerPermit]*runningEntry
-	waitSamples            [64]int64
-	waitSamplePos          int
-	waitSampleCount        int
-	pendingReleases        map[string]pendingReleaseEntry
-	retryScheduleCalls     uint64
-	retryTimerSeq          uint64
-	retryTimers            map[string]*retryTimerEntry
-	canceledRetrySeq       map[string]uint64
-	orphanedDeferrals      map[string]orphanedDeferralEntry
-	retryOverflowPending   bool
-	retryOverflowGen       uint64
-	retryRefilling         bool
-	retryRefillRequested   bool
-	retryRefillTimerSeq    uint64
-	retryRefillTimer       *time.Timer
-	retryRefillFireAt      time.Time
-	retryRefillFailures    int
-	quotaTripped           bool
-	quotaCooldownUntil     time.Time
-	quotaProbeInFlight     bool
-	quotaEpoch             uint64
-	lastQuotaError         string
-	quotaTimerSeq          uint64
-	quotaTimer             *time.Timer
-	quotaNotifyCh          chan struct{}
-	quotaDeferred          []PRCandidate
-	quotaDeferredModes     map[string]string
-	quotaDeferredMeta      map[string]queuedMeta
-	indeterminateQueueIDs  map[string]struct{}
-	parkedCredQueueIDs     map[string]parkedCredMeta
-	pauseSyncIndeterminate bool
-	rejectedStaticToken    string
-	wg                     sync.WaitGroup
+	mu                        sync.Mutex
+	started                   bool
+	closed                    bool
+	queuePaused               bool
+	hydrationFailed           bool
+	workerCtx                 context.Context
+	cancel                    context.CancelFunc
+	stopRetryWatch            func() bool
+	pendingPinned             []queuedCandidate
+	pendingHigh               []queuedCandidate
+	pendingNormal             []queuedCandidate
+	pendingLow                []queuedCandidate
+	enqueueSeq                uint64
+	pinSeq                    uint64
+	lowInFlight               int
+	lowMaxConcurrency         int
+	inQueued                  map[string]string
+	inQueuedForce             map[string]bool
+	mutatingQueueIDs          map[string]struct{}
+	inFlightRetries           map[string]int
+	inFlightRetryCallbacks    map[string]int
+	inFlightRetryCands        map[string]inFlightRetryEntry
+	inFlightPermits           map[string][]*inFlightWorkerPermit
+	postingRuns               map[string]int
+	runningEntries            map[*inFlightWorkerPermit]*runningEntry
+	waitSamples               [64]int64
+	waitSamplePos             int
+	waitSampleCount           int
+	pendingReleases           map[string]pendingReleaseEntry
+	retryScheduleCalls        uint64
+	retryTimerSeq             uint64
+	retryTimers               map[string]*retryTimerEntry
+	canceledRetrySeq          map[string]uint64
+	orphanedDeferrals         map[string]orphanedDeferralEntry
+	retryOverflowPending      bool
+	retryOverflowGen          uint64
+	retryRefilling            bool
+	retryRefillRequested      bool
+	retryRefillTimerSeq       uint64
+	retryRefillTimer          *time.Timer
+	retryRefillFireAt         time.Time
+	retryRefillFailures       int
+	quotaTripped              bool
+	quotaCooldownUntil        time.Time
+	quotaProbeInFlight        bool
+	quotaEpoch                uint64
+	lastQuotaError            string
+	quotaTimerSeq             uint64
+	quotaTimer                *time.Timer
+	quotaNotifyCh             chan struct{}
+	quotaDeferred             []PRCandidate
+	quotaDeferredModes        map[string]string
+	quotaDeferredMeta         map[string]queuedMeta
+	indeterminateQueueIDs     map[string]struct{}
+	indeterminateTierReserves map[string]ReviewPriority
+	parkedCredQueueIDs        map[string]parkedCredMeta
+	pauseSyncIndeterminate    bool
+	rejectedStaticToken       string
+	wg                        sync.WaitGroup
 
 	// claimPostMu / recordLocks serialize per-record Store.TryClaim against
 	// VerifyActiveClaim + Poster.PostReview + final Store.MarkResult so a
@@ -2155,6 +2156,68 @@ func (m *Manager) parkedUnqueuedCountLocked(excludeID string) int {
 	return n
 }
 
+func (m *Manager) isLiveInTierLocked(id string, lowTier bool) bool {
+	if ptr := m.findPendingEntryPtrLocked(id); ptr != nil {
+		return (ptr.priority == ReviewPriorityLow) == lowTier
+	}
+	if _, inDef := m.quotaDeferredModes[id]; inDef {
+		for i := range m.quotaDeferred {
+			if candidateRecordID(m.quotaDeferred[i]) == id {
+				return (m.quotaDeferredPriorityLocked(m.quotaDeferred[i], id) == ReviewPriorityLow) == lowTier
+			}
+		}
+	}
+	return false
+}
+
+// indeterminateTierReserveCountLocked counts live queued/quota-deferred entries
+// whose cross-tier SetQueuePriority write returned ErrQueueSyncIndeterminate
+// and therefore reserve a slot in the attempted destination tier until their
+// stored priority is reconciled or the entry leaves the queue.
+func (m *Manager) indeterminateTierReserveCountLocked(lowTier bool, excludeID string) int {
+	if m == nil || len(m.indeterminateTierReserves) == 0 {
+		return 0
+	}
+	n := 0
+	for id, targetPrio := range m.indeterminateTierReserves {
+		if id == excludeID {
+			continue
+		}
+		if (targetPrio == ReviewPriorityLow) != lowTier {
+			continue
+		}
+		if _, stillIndet := m.indeterminateQueueIDs[id]; !stillIndet {
+			continue
+		}
+		_, inQ := m.inQueued[id]
+		_, inDef := m.quotaDeferredModes[id]
+		if !inQ && !inDef {
+			// Unqueued indeterminate entries are already counted by indeterminateUnqueuedCountLocked.
+			continue
+		}
+		if m.isLiveInTierLocked(id, lowTier) {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// tierOccupiedCountLocked computes the total retained backlog occupancy for
+// lowTier (ReviewPriorityLow) or non-low (high/normal), counting live queued
+// entries, unqueued indeterminate writes, parked credential-blocked rows in
+// that tier, and cross-tier indeterminate priority reservations targeting that tier.
+func (m *Manager) tierOccupiedCountLocked(lowTier bool, excludeID string) int {
+	base := m.queuedNonLowCountLocked()
+	if lowTier {
+		base = m.queuedLowCountLocked()
+	}
+	return base +
+		m.indeterminateUnqueuedCountLocked(excludeID) +
+		m.parkedUnqueuedCountForTierLocked(lowTier, excludeID) +
+		m.indeterminateTierReserveCountLocked(lowTier, excludeID)
+}
+
 // markIndeterminateQueueID annotates recID as having an unconfirmed durability
 // sync so QueueSnapshot exposes the uncertainty until the caller retries,
 // cancels, or restarts. Consumer-side durability recovery/rollback loops are
@@ -2169,6 +2232,27 @@ func (m *Manager) markIndeterminateQueueID(recID string) {
 	}
 	m.indeterminateQueueIDs[recID] = struct{}{}
 	m.mu.Unlock()
+}
+
+func (m *Manager) markIndeterminateQueueTier(recID string, targetPrio ReviewPriority) {
+	if m == nil || recID == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.indeterminateQueueIDs == nil {
+		m.indeterminateQueueIDs = make(map[string]struct{})
+	}
+	m.indeterminateQueueIDs[recID] = struct{}{}
+	if m.indeterminateTierReserves == nil {
+		m.indeterminateTierReserves = make(map[string]ReviewPriority)
+	}
+	m.indeterminateTierReserves[recID] = targetPrio
+	m.mu.Unlock()
+}
+
+func (m *Manager) clearIndeterminateQueueIDLocked(recID string) {
+	delete(m.indeterminateQueueIDs, recID)
+	delete(m.indeterminateTierReserves, recID)
 }
 
 func (m *Manager) queueEntrySnapshotLocked(recID string, now time.Time, existingRecs map[string]ReviewRecord) (QueueEntrySnapshot, bool) {
@@ -2612,7 +2696,7 @@ func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
 		return QueueEntrySnapshot{}, ErrQueueItemNotFound
 	}
 	delete(m.mutatingQueueIDs, recID)
-	delete(m.indeterminateQueueIDs, recID)
+	m.clearIndeterminateQueueIDLocked(recID)
 	m.notifyQuotaWaitersLocked()
 	entry, ok := m.queueEntrySnapshotLocked(recID, m.now(), existingRecs)
 	if !ok {
@@ -2645,13 +2729,7 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 	if (qItem.Priority == ReviewPriorityLow) != (normPrio == ReviewPriorityLow) {
 		m.mu.Lock()
 		isLow := normPrio == ReviewPriorityLow
-		parkedTier := m.parkedUnqueuedCountForTierLocked(isLow, recID)
-		var destFull bool
-		if isLow {
-			destFull = m.queuedLowCountLocked()+parkedTier >= m.queueCap
-		} else {
-			destFull = m.queuedNonLowCountLocked()+parkedTier >= m.queueCap
-		}
+		destFull := m.tierOccupiedCountLocked(isLow, recID) >= m.queueCap
 		m.mu.Unlock()
 		if destFull {
 			return QueueEntrySnapshot{}, ErrQueueFull
@@ -2669,7 +2747,11 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 		}
 		if err != nil {
 			if errors.Is(err, ErrQueueSyncIndeterminate) {
-				m.markIndeterminateQueueID(recID)
+				if (qItem.Priority == ReviewPriorityLow) != (normPrio == ReviewPriorityLow) {
+					m.markIndeterminateQueueTier(recID, normPrio)
+				} else {
+					m.markIndeterminateQueueID(recID)
+				}
 			}
 			return QueueEntrySnapshot{}, m.mapStoreNotFoundErr(recID, err)
 		}
@@ -2735,7 +2817,7 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 		return QueueEntrySnapshot{}, ErrQueueItemNotFound
 	}
 	delete(m.mutatingQueueIDs, recID)
-	delete(m.indeterminateQueueIDs, recID)
+	m.clearIndeterminateQueueIDLocked(recID)
 	m.notifyQuotaWaitersLocked()
 	entry, ok := m.queueEntrySnapshotLocked(recID, m.now(), existingRecs)
 	if !ok {
@@ -3076,7 +3158,7 @@ func (m *Manager) CancelQueued(recID string) error {
 		}
 		delete(m.inFlightRetryCands, recID)
 		delete(m.orphanedDeferrals, recID)
-		delete(m.indeterminateQueueIDs, recID)
+		m.clearIndeterminateQueueIDLocked(recID)
 		delete(m.parkedCredQueueIDs, recID)
 	}
 	for _, tier := range []*[]queuedCandidate{&m.pendingPinned, &m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
@@ -5525,7 +5607,7 @@ func (m *Manager) deletePersistedQueueItemOnDispatch(ctx context.Context, recID 
 		return
 	}
 	m.mu.Lock()
-	delete(m.indeterminateQueueIDs, recID)
+	m.clearIndeterminateQueueIDLocked(recID)
 	delete(m.parkedCredQueueIDs, recID)
 	m.mu.Unlock()
 }
@@ -5812,7 +5894,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				}
 			}
 		}
-		delete(m.indeterminateQueueIDs, recID)
+		m.clearIndeterminateQueueIDLocked(recID)
 		forceRetry := retainedCand.ForceRetryFailed || m.inQueuedForce[recID]
 		cfgMode := m.cfg.EffectiveMode()
 		m.mu.Unlock()
@@ -5921,7 +6003,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				}
 			}
 		}
-		delete(m.indeterminateQueueIDs, recID)
+		m.clearIndeterminateQueueIDLocked(recID)
 		forceRetry := retainedCand.ForceRetryFailed || m.inQueuedForce[recID]
 		cfgMode := m.cfg.EffectiveMode()
 		m.mu.Unlock()
@@ -6012,7 +6094,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			}
 
 			m.mu.Lock()
-			delete(m.indeterminateQueueIDs, recID)
+			m.clearIndeterminateQueueIDLocked(recID)
 			if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 				m.mu.Unlock()
 				return SubmitDuplicate, retMode, false
@@ -6395,13 +6477,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		effPrio = m.repoPriorityLocked(normRepo)
 	}
 	isLow := effPrio == ReviewPriorityLow
-	extraUnqueued := m.indeterminateUnqueuedCountLocked(recID) + m.parkedUnqueuedCountForTierLocked(isLow, recID)
-	var tierFull bool
-	if isLow {
-		tierFull = m.queuedLowCountLocked()+extraUnqueued >= m.queueCap
-	} else {
-		tierFull = m.queuedNonLowCountLocked()+extraUnqueued >= m.queueCap
-	}
+	tierFull := m.tierOccupiedCountLocked(isLow, recID) >= m.queueCap
 	m.mu.Unlock()
 	if tierFull {
 		return SubmitQueueFull, "", false
@@ -6433,7 +6509,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	}
 
 	m.mu.Lock()
-	delete(m.indeterminateQueueIDs, recID)
+	m.clearIndeterminateQueueIDLocked(recID)
 	delete(m.parkedCredQueueIDs, recID)
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 		m.mu.Unlock()
@@ -8388,13 +8464,7 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 			return
 		}
 		isLow := effPrio == ReviewPriorityLow
-		extraUnqueued := m.indeterminateUnqueuedCountLocked(recKey) + m.parkedUnqueuedCountForTierLocked(isLow, recKey)
-		var parkedAtCap bool
-		if isLow {
-			parkedAtCap = m.queuedLowCountLocked()+extraUnqueued >= m.queueCap
-		} else {
-			parkedAtCap = m.queuedNonLowCountLocked()+extraUnqueued >= m.queueCap
-		}
+		parkedAtCap := m.tierOccupiedCountLocked(isLow, recKey) >= m.queueCap
 		m.mu.Unlock()
 		if parkedAtCap {
 			return
