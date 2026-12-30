@@ -76,6 +76,9 @@ describe('review-rules helpers', () => {
     expect(buildAutoReviewsPath({ runner: 'pi', emptyModel: true })).toBe('/api/auto-reviews?limit=50&runner=pi&empty_model=1');
     expect(buildAutoReviewsPath({ emptyModel: true })).toBe('/api/auto-reviews?limit=50&empty_model=1');
     expect(buildAutoReviewsPath({ runner: 'pi', model: 'gpt-5', emptyModel: true })).toBe('/api/auto-reviews?limit=50&runner=pi&model=gpt-5');
+    expect(buildAutoReviewsPath({ q: 'https://github.com/tree-db/treedb/pull/1933' })).toBe('/api/auto-reviews?limit=50&repo=tree-db%2Ftreedb&pr=1933');
+    expect(buildAutoReviewsPath({ q: 'tree-db/treedb#1933' })).toBe('/api/auto-reviews?limit=50&repo=tree-db%2Ftreedb&pr=1933');
+    expect(buildAutoReviewsPath({ repo: 'tree-db/other', q: 'https://github.com/tree-db/treedb/pull/1933' })).toBe('/api/auto-reviews?limit=50&repo=tree-db%2Fother&pr=1933&q=tree-db%2Ftreedb%231933');
   });
 
   test('normalize helpers clamp invalid inputs', () => {
@@ -995,11 +998,9 @@ describe('queue helpers and UI (#1082)', () => {
 
   test('shows inline PR-search queued banner with Move to Top and empty note when unmatched', async () => {
     api.post.mockResolvedValue({ ok: true });
-    await show({
-      enabled: true,
-      items: [],
-      total: 0,
-      queue_matches: [{
+    let snap = queueSnapshot({
+      running: [],
+      queued: [{
         id: 'q-1933',
         repo: 'tree-db/treedb',
         pr_number: 1933,
@@ -1008,26 +1009,67 @@ describe('queue helpers and UI (#1082)', () => {
         wait_ms: 240_000,
         wait_reason: 'low_priority_cap',
       }],
-    }, { overview: { allow_repo_admin: true }, search: 'tree-db/treedb#1933', params: {} });
+    });
+    api.get.mockImplementation(async (url: string) => {
+      if (url === '/api/auto-reviews/queue') return snap;
+      return {
+        enabled: true,
+        items: [],
+        total: 0,
+        queue_matches: [{
+          id: 'q-1933',
+          repo: 'tree-db/treedb',
+          pr_number: 1933,
+          head_sha: '455c8512abcd',
+          position: 3,
+          wait_ms: 240_000,
+          wait_reason: 'low_priority_cap',
+        }],
+      };
+    });
+    await page.refresh(at({ overview: { allow_repo_admin: true }, search: 'https://github.com/tree-db/treedb/pull/1933', params: {} }));
+    await tick();
 
+    // URL search was translated into structured repo + pr filters for both history and queue matching.
+    expect(api.get).toHaveBeenCalledWith('/api/auto-reviews?limit=50&repo=tree-db%2Ftreedb&pr=1933', { signal: expect.any(AbortSignal) });
     const matched = $('[data-queue-search-banner="matched"]');
     expect(matched.textContent).toContain('tree-db/treedb#1933@455c8512 is queued at #3 (low-priority cap, waiting 4m)');
     await press($('[data-action="search-match-move-top"]'));
     expect(api.post).toHaveBeenCalledWith('/api/auto-reviews/queue/move-top', { id: 'q-1933' });
 
-    await show({ enabled: true, items: [], total: 0, queue_matches: [] }, {
-      overview: { allow_repo_admin: true },
-      search: '#9999',
-      params: {},
+    // Refreshed queue snapshot moving #1933 from queued -> running updates the banner immediately.
+    snap = queueSnapshot({
+      running: [{ id: 'run-1933', repo: 'tree-db/treedb', pr_number: 1933, head_sha: '455c8512abcd' }],
+      queued: [],
     });
+    await press($('[data-queue-chip]'));
+    await tick();
+    expect($('[data-queue-search-banner="running"]').textContent).toContain('tree-db/treedb#1933@455c8512 is currently running.');
+
+    // Selected repository scope suppresses cross-repo running matches on bare #PR searches.
+    api.get.mockImplementation(async (url: string) => {
+      if (url === '/api/auto-reviews/queue') {
+        return queueSnapshot({
+          running: [{ id: 'run-1933', repo: 'tree-db/treedb', pr_number: 1933, head_sha: '455c8512abcd' }],
+          queued: [],
+        });
+      }
+      return { enabled: true, items: [], total: 0, queue_matches: [] };
+    });
+    await page.refresh(at({ overview: { allow_repo_admin: true }, repo: 'tree-db/other', search: '#1933', params: {} }));
+    await tick();
+    expect($('[data-queue-search-banner="running"]')).toBeNull();
     expect($('[data-queue-search-banner="none"]').textContent).toBe('Not currently queued or running.');
 
-    // Omitted queue_matches does not render a false-negative "Not currently queued or running." banner.
-    await show({ enabled: true, items: [], total: 0 }, {
-      overview: { allow_repo_admin: true },
-      search: '#9999',
-      params: {},
+    // Truncated deferred snapshot without server queue_matches suppresses false-negative "none" banner.
+    api.get.mockImplementation(async (url: string) => {
+      if (url === '/api/auto-reviews/queue') {
+        return queueSnapshot({ running: [], queued: [], counts: { deferred_truncated: true } });
+      }
+      return { enabled: true, items: [], total: 0 };
     });
+    await page.refresh(at({ overview: { allow_repo_admin: true }, repo: '', search: '#9999', params: {} }));
+    await tick();
     expect($('[data-queue-search-banner="none"]')).toBeNull();
 
     // Deferred retry_backoff rows disable Move to Top and Priority but keep Cancel enabled.
@@ -1063,7 +1105,8 @@ describe('queue helpers and UI (#1082)', () => {
         }],
       };
     });
-    await page.refresh(at({ overview: { allow_repo_admin: true }, search: '#204', params: {} }));
+    await page.refresh(at({ overview: { allow_repo_admin: true }, repo: '', search: '#204', params: {} }));
+    await tick();
     expect($<HTMLButtonElement>('[data-action="search-match-move-top"]').disabled).toBe(true);
     await press($('[data-queue-chip]'));
     await tick();

@@ -289,14 +289,32 @@ export function normalizeReviewSince(raw: unknown): string {
   return 'all';
 }
 
+export function resolveReviewSearchFilter(
+  rawRepo?: string,
+  rawQ?: string,
+): { repo: string; pr?: number; q: string; repoConflict: boolean } {
+  const repo = String(rawRepo || '').trim();
+  const q = String(rawQ || '').trim();
+  const parsed = parsePRSearchQuery(q);
+  if (!parsed?.repo) {
+    return { repo, q, repoConflict: false };
+  }
+  if (repo && repo.toLowerCase() !== parsed.repo.toLowerCase()) {
+    return { repo, pr: parsed.pr, q: `${parsed.repo}#${parsed.pr}`, repoConflict: true };
+  }
+  return { repo: repo || parsed.repo, pr: parsed.pr, q: '', repoConflict: false };
+}
+
 export function buildAutoReviewsPath(filter: Partial<ReviewFilter>): string {
   const limit = normalizeReviewLimit(filter.limit);
   const offset = normalizeReviewOffset(filter.offset);
   const query = new URLSearchParams({ limit: String(limit) });
   if (offset > 0) query.set('offset', String(offset));
-  if (filter.repo?.trim()) query.set('repo', filter.repo.trim());
+  const resolved = resolveReviewSearchFilter(filter.repo, filter.q);
+  if (resolved.repo) query.set('repo', resolved.repo);
+  if (typeof resolved.pr === 'number' && resolved.pr > 0) query.set('pr', String(resolved.pr));
   if (filter.status?.trim()) query.set('status', filter.status.trim());
-  if (filter.q?.trim()) query.set('q', filter.q.trim());
+  if (resolved.q) query.set('q', resolved.q);
   const since = filter.since?.trim().toLowerCase();
   if (since && since !== 'all') query.set('since', since);
   if (filter.runner?.trim()) query.set('runner', filter.runner.trim());
