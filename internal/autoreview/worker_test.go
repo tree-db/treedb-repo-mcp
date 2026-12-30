@@ -13658,4 +13658,80 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			}
 		}
 	})
+
+	// 3. KZn8v: Forced retry with no explicit override against a prior dry_run failure under
+	// comment default config updates RunningEntrySnapshot.Mode to dry_run during execution.
+	t.Run("RunningSnapshotReflectsDowngradedExecutionMode", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		cl, err := st.TryClaim(c.Repo, c.PRNumber, c.HeadSHA, ClaimOptions{
+			BaseSHA: c.BaseSHA, Mode: config.AutoReviewModeDryRun, Timeout: time.Minute,
+		})
+		if err != nil || !cl.Claimed {
+			t.Fatalf("TryClaim: claimed=%v err=%v", cl.Claimed, err)
+		}
+		if _, err := st.MarkResult(recID, ResultUpdate{
+			ExpectedClaimToken: cl.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeDryRun,
+			Error:              "prior dry_run failure",
+		}); err != nil {
+			t.Fatalf("MarkResult: %v", err)
+		}
+
+		runnerStarted := make(chan struct{})
+		releaseRunner := make(chan struct{})
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				close(runnerStarted)
+				<-releaseRunner
+				return ReviewOutput{Summary: "downgraded dry_run"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+		waitStartupRefill(t, mgr)
+
+		forced := c
+		forced.Force = true
+		forced.ForceRetryFailed = true
+		if res, _ := mgr.TrySubmitWithSource(forced, config.AutoReviewModeComment, "manual"); res != SubmitQueued {
+			t.Fatalf("TrySubmitWithSource = %q, want queued", res)
+		}
+
+		select {
+		case <-runnerStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for forced retry runner to start")
+		}
+		snap := mgr.QueueSnapshot()
+		close(releaseRunner)
+		if len(snap.Running) != 1 || snap.Running[0].ID != recID || snap.Running[0].Mode != config.AutoReviewModeDryRun {
+			t.Fatalf("expected Running snapshot to reflect downgraded mode=dry_run, got %+v", snap.Running)
+		}
+	})
 }
