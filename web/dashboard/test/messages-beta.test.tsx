@@ -2962,4 +2962,34 @@ test('quarantines colliding reply drafts from new alias owners and ties composer
   expect(api.post).toHaveBeenCalledTimes(1);
   resolveDup({ delivery_mode: 'queued' });
   await vi.waitFor(() => expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe(''));
+
+  // 12. Pre-overview #all draft scoped to an alias repository is stamped with its initial
+  // canonical owner at hydration so later alias reassignment cannot expose it under repo B.
+  page.unmount();
+  at({ overview: undefined, repo: 'legacy/all-alias', params: {} });
+  page.mount(t.frame);
+  await show(
+    answer([message('aa-1', { repo: 'legacy/all-alias', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]),
+    { overview: undefined, repo: 'legacy/all-alias', params: {} },
+  );
+  await setVal('msgBetaBody', 'Draft for owner A in #all');
+  const ovAllA = {
+    repos_list: [
+      { name: 'org/all-a', github_repo: 'org/all-a', aliases: ['legacy/all-alias'], lookup_keys: ['org/all-a', 'legacy/all-alias'] },
+    ],
+  };
+  await show(
+    answer([message('aa-1', { repo: 'legacy/all-alias', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]),
+    { overview: ovAllA, repo: 'legacy/all-alias', params: {} },
+  );
+  const ovAllB = {
+    repos_list: [
+      { name: 'org/all-b', github_repo: 'org/all-b', aliases: ['legacy/all-alias'], lookup_keys: ['org/all-b', 'legacy/all-alias'] },
+    ],
+  };
+  await show(
+    answer([message('aa-1', { repo: 'legacy/all-alias', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]),
+    { overview: ovAllB, repo: 'legacy/all-alias', params: {} },
+  );
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('');
 });

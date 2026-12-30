@@ -1110,46 +1110,69 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       let changed = false;
       const next: Record<string, DraftState> = { ...prev };
       for (const k of keys) {
+        const placeDraft = (targetKey: string, owner: string) => {
+          const cur = next[k];
+          if (!cur) return;
+          if (targetKey === k) {
+            if (owner && cur.confirmedOwner !== owner) {
+              next[k] = { ...cur, confirmedOwner: owner };
+              changed = true;
+            }
+            return;
+          }
+          const stamped: DraftState = { ...cur, confirmedOwner: owner };
+          if (!next[targetKey]) {
+            next[targetKey] = stamped;
+            delete next[k];
+            composerDraftKeyMapRef.current.set(k, targetKey);
+            changed = true;
+          } else {
+            // Quarantine colliding alias draft under its confirmed owner so a later
+            // alias reassignment cannot load or overwrite it, and redirect any
+            // in-flight pre-overview submission so completion clears it cleanly.
+            const collisionKey = `collision:${owner}#${stamped.draftId || 0}\0${k}`;
+            next[collisionKey] = stamped;
+            delete next[k];
+            composerDraftKeyMapRef.current.set(k, collisionKey);
+            changed = true;
+          }
+        };
+
         const parts = parseChannelDraftKey(k);
-        if (!parts) continue;
-        const { rawChan, rawScope } = parts;
-        const sel = parseChannelSelection(rawChan);
-        if (sel.kind !== 'repo') continue;
-        const canon = displayRepoForChannel(sel.repo, resolveRepo);
-        const owner = threadKeyOf(canon);
-        if (!canon || owner === threadKeyOf(sel.repo)) {
-          if (owner && next[k].confirmedOwner !== owner) {
-            next[k] = { ...next[k], confirmedOwner: owner };
-            changed = true;
+        if (parts) {
+          const { rawChan, rawScope } = parts;
+          const sel = parseChannelSelection(rawChan);
+          if (sel.kind === 'repo') {
+            const canon = displayRepoForChannel(sel.repo, resolveRepo);
+            const owner = threadKeyOf(canon);
+            const nextScope = rawScope
+              ? (threadKeyOf(rawScope) === threadKeyOf(sel.repo) ? canon : displayRepoForChannel(rawScope, resolveRepo))
+              : '';
+            const targetKey = canon && owner !== threadKeyOf(sel.repo)
+              ? draftKeyFor(repoChannelId(canon), '', nextScope)
+              : k;
+            placeDraft(targetKey, owner);
+          } else if (rawScope) {
+            // Repository-scoped #all / #broadcasts composer draft.
+            const nextScope = displayRepoForChannel(rawScope, resolveRepo);
+            const owner = threadKeyOf(nextScope);
+            const targetKey = draftKeyFor(rawChan, '', nextScope);
+            placeDraft(targetKey, owner);
           }
           continue;
         }
-        const nextScope = rawScope
-          ? (threadKeyOf(rawScope) === threadKeyOf(sel.repo) ? canon : displayRepoForChannel(rawScope, resolveRepo))
-          : '';
-        const targetKey = draftKeyFor(repoChannelId(canon), '', nextScope);
-        if (targetKey === k) {
-          if (owner && next[k].confirmedOwner !== owner) {
-            next[k] = { ...next[k], confirmedOwner: owner };
-            changed = true;
+        if (k.startsWith('dm:')) {
+          const sep = k.indexOf('\0');
+          if (sep > 'dm:'.length) {
+            const dmTarget = k.slice('dm:'.length, sep);
+            const rawScope = k.slice(sep + 1);
+            if (rawScope) {
+              const nextScope = displayRepoForChannel(rawScope, resolveRepo);
+              const owner = threadKeyOf(nextScope);
+              const targetKey = draftKeyFor('', dmTarget, nextScope);
+              placeDraft(targetKey, owner);
+            }
           }
-          continue;
-        }
-        const stamped: DraftState = { ...next[k], confirmedOwner: owner };
-        if (!next[targetKey]) {
-          next[targetKey] = stamped;
-          delete next[k];
-          composerDraftKeyMapRef.current.set(k, targetKey);
-          changed = true;
-        } else {
-          // Quarantine colliding alias draft under its confirmed owner so a later
-          // alias reassignment cannot load or overwrite it, and redirect any
-          // in-flight pre-overview submission so completion clears it cleanly.
-          const collisionKey = `collision:${owner}#${stamped.draftId || 0}\0${k}`;
-          next[collisionKey] = stamped;
-          delete next[k];
-          composerDraftKeyMapRef.current.set(k, collisionKey);
-          changed = true;
         }
       }
       return changed ? next : prev;
