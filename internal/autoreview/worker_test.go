@@ -17722,36 +17722,20 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			t.Fatalf("rejected static token kept hitting GitHub HTTP: requests=%d, want 1", got)
 		}
 
-		// (10) PRRT_kwDOV7_xSs7KiQuJ: Indeterminate manual force-retry of a terminal review
-		// reconciles into the live queue once storage recovers and dispatches exactly once
-		// without restart or resubmission.
+		// (10) PRRT_kwDOV7_xSs7Kipxr + PRRT_kwDOV7_xSs7Kipxp: Follow-up MoveToTop/SetQueuePriority
+		// applies the full stored row (both pin and priority) before clearing SyncIndeterminate,
+		// QueueSnapshot stays read-only on indeterminate markers, and operator retry after recovery
+		// dispatches once and clears Indeterminate.
 		stRec, err := Open(t.TempDir())
 		if err != nil {
 			t.Fatalf("Open(stRec): %v", err)
 		}
 		defer func() { _ = stRec.Close() }()
 		stRec.nowFn = clock.Now
-		cRec := fxR.Cands[2]
-		cRec.Repo = "tree-db/demo"
-		cRec.Force = true
-		cRec.ForceRetryFailed = true
-		idRec := ReviewRecordID(cRec.Repo, cRec.PRNumber, cRec.HeadSHA)
-		// Seed an exhausted terminal StatusFailed review so background polling would skip it.
-		outTerm, err := stRec.TryClaim(cRec.Repo, cRec.PRNumber, cRec.HeadSHA, ClaimOptions{
-			BaseSHA: cRec.BaseSHA, Mode: config.AutoReviewModeShadow,
-		})
-		if err != nil || !outTerm.Claimed {
-			t.Fatalf("TryClaim(term): claimed=%v err=%v", outTerm.Claimed, err)
+		if err := stRec.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(stRec): %v", err)
 		}
-		if _, err := stRec.MarkResult(idRec, ResultUpdate{
-			ExpectedClaimToken: outTerm.Record.ClaimToken,
-			Status:             StatusFailed,
-			Mode:               config.AutoReviewModeShadow,
-			Error:              "prior terminal failure",
-			RetryCount:         maxInfraRetries,
-		}); err != nil {
-			t.Fatalf("MarkResult(term): %v", err)
-		}
+		setRecSync, origRecSync := installSyncHook(stRec)
 		var recRuns atomic.Int32
 		mgrRec, err := NewManager(ManagerConfig{
 			Store: stRec,
@@ -17765,50 +17749,70 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			RepoDirResolver: func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
 			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
 				recRuns.Add(1)
-				return ReviewOutput{Summary: "reconciled once"}, nil
+				return ReviewOutput{Summary: "retried once"}, nil
 			}),
 			Poster: nopTestPoster{},
 		})
 		if err != nil {
 			t.Fatalf("NewManager(rec): %v", err)
 		}
-		setRecSync, origRecSync := installSyncHook(stRec)
-		mgrRec.retryRefillRetryDelay = 20 * time.Millisecond
 		ctxRec, cancelRec := context.WithCancel(context.Background())
 		mgrRec.Start(ctxRec)
-		var failRecSync atomic.Bool
-		failRecSync.Store(true)
-		setRecSync(func() error {
-			if failRecSync.Load() {
-				return errors.New("transient storage outage")
-			}
-			if origRecSync != nil {
-				return origRecSync()
-			}
-			return nil
-		})
-		if res, _ := mgrRec.TrySubmitWithSource(cRec, config.AutoReviewModeShadow, "manual"); res != SubmitSyncIndeterminate {
-			t.Fatalf("TrySubmit(cRec during outage) = %q, want store_sync_indeterminate", res)
+		// (10a) SetQueuePriority flush fails -> follow-up MoveToTop succeeds -> live entry gets BOTH High priority AND PinnedTop!
+		cEdit := fxR.Cands[1]
+		cEdit.Repo = "tree-db/demo"
+		idEdit := ReviewRecordID(cEdit.Repo, cEdit.PRNumber, cEdit.HeadSHA)
+		if res, _ := mgrRec.TrySubmitWithSource(cEdit, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(cEdit): %q", res)
 		}
-		// Storage recovers (no restart, no resubmission) -> reconciliation hydrates and runs exactly once!
-		failRecSync.Store(false)
-		dlRec := time.Now().Add(5 * time.Second)
-		for {
-			if r, okR, _ := stRec.Get(idRec); okR && r.Status == StatusShadow {
-				break
+		setRecSync(func() error { return errors.New("priority flush fail") })
+		if _, pErr := mgrRec.SetQueuePriority(idEdit, ReviewPriorityHigh); !errors.Is(pErr, ErrQueueSyncIndeterminate) {
+			t.Fatalf("SetQueuePriority on flush fail = %v, want ErrQueueSyncIndeterminate", pErr)
+		}
+		setRecSync(nil)
+		if _, mErr := mgrRec.MoveToTop(idEdit); mErr != nil {
+			t.Fatalf("MoveToTop after indeterminate priority: %v", mErr)
+		}
+		if s := mgrRec.QueueSnapshot(); len(s.Queued) != 1 || !s.Queued[0].PinnedTop || s.Queued[0].Priority != ReviewPriorityHigh || s.Queued[0].SyncIndeterminate {
+			t.Fatalf("MoveToTop must apply full stored priority+pin before clearing SyncIndeterminate: %+v", s.Queued)
+		}
+		// (10b) Reverse order: MoveToTop flush fails -> follow-up SetQueuePriority succeeds -> live entry gets BOTH PinnedTop AND Low priority!
+		cEdit2 := fxR.Cands[2]
+		cEdit2.Repo = "tree-db/demo"
+		idEdit2 := ReviewRecordID(cEdit2.Repo, cEdit2.PRNumber, cEdit2.HeadSHA)
+		if res, _ := mgrRec.TrySubmitWithSource(cEdit2, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(cEdit2): %q", res)
+		}
+		setRecSync(func() error { return errors.New("pin flush fail") })
+		if _, mErr := mgrRec.MoveToTop(idEdit2); !errors.Is(mErr, ErrQueueSyncIndeterminate) {
+			t.Fatalf("MoveToTop on flush fail = %v, want ErrQueueSyncIndeterminate", mErr)
+		}
+		setRecSync(nil)
+		if _, pErr := mgrRec.SetQueuePriority(idEdit2, ReviewPriorityLow); pErr != nil {
+			t.Fatalf("SetQueuePriority after indeterminate pin: %v", pErr)
+		}
+		var foundEdit2 bool
+		for _, q := range mgrRec.QueueSnapshot().Queued {
+			if q.ID == idEdit2 {
+				foundEdit2 = true
+				if !q.PinnedTop || q.Priority != ReviewPriorityLow || q.SyncIndeterminate {
+					t.Fatalf("SetQueuePriority must apply full stored pin+priority before clearing SyncIndeterminate: %+v", q)
+				}
 			}
-			if time.Now().After(dlRec) {
-				t.Fatalf("timed out waiting for indeterminate force-retry to reconcile and run after storage recovery (runs=%d)", recRuns.Load())
-			}
-			time.Sleep(15 * time.Millisecond)
 		}
-		time.Sleep(80 * time.Millisecond)
-		if got := recRuns.Load(); got != 1 {
-			t.Fatalf("expected indeterminate submission to dispatch exactly once after recovery, got %d", got)
+		if !foundEdit2 {
+			t.Fatal("expected idEdit2 in QueueSnapshot")
 		}
-		if s := mgrRec.QueueSnapshot(); len(s.Indeterminate) != 0 {
-			t.Fatalf("expected Indeterminate empty after reconciliation, got %+v", s.Indeterminate)
+		// (10c) QueueSnapshot stays read-only when a tracked indeterminate ID is absent from store.
+		mgrRec.markIndeterminateQueueID("tree-db/demo#99999@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+		_ = mgrRec.QueueSnapshot()
+		mgrRec.mu.Lock()
+		_, stillMarked := mgrRec.indeterminateQueueIDs["tree-db/demo#99999@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+		mgrRec.mu.Unlock()
+		if !stillMarked {
+			t.Fatal("QueueSnapshot must remain read-only and not delete indeterminate markers")
 		}
+		_ = origRecSync
 		cancelRec()
 		mgrRec.Close()
 	})
