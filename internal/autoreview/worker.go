@@ -106,6 +106,11 @@ const DraftPausedRetryError = "draft PR skipped (paused until ready)"
 // once the PR is reopened and non-draft.
 const ClosedPausedRetryError = "closed PR skipped (paused until reopened)"
 
+// SupersededPausedRetryError marks a failed review record whose retry was
+// paused (RetryAfter=0) because the PR head moved to a different commit SHA.
+// It remains eligible to resume if the PR is force-pushed back to this head.
+const SupersededPausedRetryError = "PR head superseded"
+
 // OperatorCanceledError marks a queued review explicitly canceled by an
 // operator via CancelQueued so polls and webhooks do not re-enqueue the same head.
 const OperatorCanceledError = "canceled by operator"
@@ -116,17 +121,21 @@ func IsDraftPausedFailedRecord(rec ReviewRecord) bool {
 	return rec.Status == StatusFailed &&
 		!rec.StaleReclaimed &&
 		rec.RetryAfter == 0 &&
+		rec.RetryCount <= maxInfraRetries &&
 		rec.Error == DraftPausedRetryError
 }
 
 // IsReopenablePausedFailedRecord reports whether rec is a failed record paused
-// because its PR became draft or closed and is eligible to resume once open
-// and non-draft.
+// because its PR became draft, closed, or superseded by another head and is
+// eligible to resume once open, non-draft, and matching the live head.
 func IsReopenablePausedFailedRecord(rec ReviewRecord) bool {
 	return rec.Status == StatusFailed &&
 		!rec.StaleReclaimed &&
 		rec.RetryAfter == 0 &&
-		(rec.Error == DraftPausedRetryError || rec.Error == ClosedPausedRetryError)
+		rec.RetryCount <= maxInfraRetries &&
+		(rec.Error == DraftPausedRetryError ||
+			rec.Error == ClosedPausedRetryError ||
+			rec.Error == SupersededPausedRetryError)
 }
 
 // ErrQueueFull indicates a queue priority change cannot cross into a
@@ -3968,12 +3977,15 @@ type prMetadataRefreshResult struct {
 	draftKnown   bool
 	stateKnown   bool
 	baseKnown    bool
+	headKnown    bool
 	isClosed     bool
 	headMismatch bool
 	baseMismatch bool
 	liveBaseSHA  string
 	liveBaseRef  string
 	quotaUntil   time.Time
+	transient    bool
+	err          error
 }
 
 func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo string, cand *PRCandidate, forceFetch bool) prMetadataRefreshResult {
@@ -3987,7 +3999,7 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 			if ctx.Err() == nil {
 				m.log("autoreview: warning: resolve GitHub token for PR body rehydration %s#%d: %v", normRepo, cand.PRNumber, err)
 			}
-			return prMetadataRefreshResult{}
+			return prMetadataRefreshResult{err: err, transient: IsRetryableInfraError(err)}
 		}
 		token = strings.TrimSpace(tok)
 	} else {
@@ -3996,7 +4008,7 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 	apiBase := m.githubAPIBase
 	if token == "" && apiBase == "" {
 		// Offline / unconfigured GitHub metadata client: do not block draft/state checks.
-		return prMetadataRefreshResult{draftKnown: true, stateKnown: true, baseKnown: true}
+		return prMetadataRefreshResult{draftKnown: true, stateKnown: true, baseKnown: true, headKnown: true}
 	}
 	if apiBase == "" {
 		apiBase = DefaultGitHubAPIBase
@@ -4062,7 +4074,8 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 		if ctx.Err() == nil {
 			m.log("autoreview: warning: refetch PR body for %s#%d failed: %v", normRepo, cand.PRNumber, err)
 		}
-		return prMetadataRefreshResult{}
+		transient := !strings.Contains(err.Error(), "autoreview: refusing")
+		return prMetadataRefreshResult{err: err, transient: transient}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
@@ -4070,7 +4083,7 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 		if ctx.Err() == nil {
 			m.log("autoreview: warning: read PR body response for %s#%d failed: %v", normRepo, cand.PRNumber, err)
 		}
-		return prMetadataRefreshResult{}
+		return prMetadataRefreshResult{err: err, transient: true}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var quotaUntil time.Time
@@ -4083,7 +4096,14 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 		if ctx.Err() == nil {
 			m.log("autoreview: warning: refetch PR body for %s#%d returned HTTP %d", normRepo, cand.PRNumber, resp.StatusCode)
 		}
-		return prMetadataRefreshResult{quotaUntil: quotaUntil}
+		transient := resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode == http.StatusRequestTimeout ||
+			resp.StatusCode >= 500
+		return prMetadataRefreshResult{
+			quotaUntil: quotaUntil,
+			transient:  transient,
+			err:        fmt.Errorf("HTTP %d", resp.StatusCode),
+		}
 	}
 	if m.quotaGovernor != nil {
 		m.quotaGovernor.Observe(resp.StatusCode, resp.Header, "")
@@ -4120,8 +4140,11 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 	if val, dt, _, gErr := jsonparser.Get(rawBody, "head", "sha"); gErr == nil && dt == jsonparser.String {
 		if parsed, pErr := jsonparser.ParseString(val); pErr == nil {
 			liveHead := strings.ToLower(strings.TrimSpace(parsed))
-			if IsValidCommitSHA(liveHead) && strings.TrimSpace(cand.HeadSHA) != "" && !strings.EqualFold(liveHead, strings.TrimSpace(cand.HeadSHA)) {
-				res.headMismatch = true
+			if IsValidCommitSHA(liveHead) {
+				res.headKnown = true
+				if strings.TrimSpace(cand.HeadSHA) != "" && !strings.EqualFold(liveHead, strings.TrimSpace(cand.HeadSHA)) {
+					res.headMismatch = true
+				}
 			}
 		}
 	}
@@ -5486,6 +5509,8 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		enforceLivePRState := !cand.Force || (resumeDraftPaused && !cand.ForceRetryFailed)
 		requireLiveNonDraft := resumeDraftPaused && !cand.ForceRetryFailed
 		checkLiveDraft := enforceLivePRState && (arCfg.EffectiveSkipDrafts() || requireLiveNonDraft)
+		requireLiveBase := needsLiveRefresh || requireLiveNonDraft
+		requireLiveHead := requireLiveNonDraft && dueExisting.Error == SupersededPausedRetryError
 		metaRes := m.rehydratePersistedPRMetadata(ctx, normRepo, &cand, true)
 		rehydratedMetadata = true
 		if cErr := ctx.Err(); cErr != nil {
@@ -5510,7 +5535,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		}
 		if metaRes.headMismatch {
 			if isDueRetryableExisting || resumeDraftPaused {
-				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, "PR head superseded"); aErr != nil {
+				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, SupersededPausedRetryError); aErr != nil {
 					return ReviewRecord{}, false, aErr
 				}
 			}
@@ -5525,21 +5550,37 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				Error:    "PR head SHA changed while queued",
 			}, false, nil
 		}
-		missingMetadata := enforceLivePRState && (!metaRes.stateKnown || !metaRes.baseKnown || (checkLiveDraft && !metaRes.draftKnown))
+		missingMetadata := (requireLiveBase && !metaRes.baseKnown) ||
+			(requireLiveHead && !metaRes.headKnown) ||
+			(enforceLivePRState && (!metaRes.stateKnown || (checkLiveDraft && !metaRes.draftKnown)))
 		if missingMetadata {
+			var refreshErr error
 			if !metaRes.quotaUntil.IsZero() {
-				refreshErr := fmt.Errorf("autoreview: GitHub quota backoff active until %s while verifying PR state for %s#%d",
+				refreshErr = fmt.Errorf("autoreview: GitHub quota backoff active until %s while verifying PR state for %s#%d",
 					metaRes.quotaUntil.UTC().Format(time.RFC3339), normRepo, cand.PRNumber)
+			} else if metaRes.err != nil {
+				refreshErr = fmt.Errorf("autoreview: unable to verify live PR metadata for %s#%d: %w", normRepo, cand.PRNumber, metaRes.err)
+			} else {
+				refreshErr = fmt.Errorf("autoreview: unable to verify live PR metadata for %s#%d", normRepo, cand.PRNumber)
+			}
+			if !metaRes.quotaUntil.IsZero() || metaRes.transient {
+				deferUntil := metaRes.quotaUntil
+				if deferUntil.IsZero() {
+					deferUntil, _ = m.computeNextRetryDeadline(1, refreshErr)
+				}
 				retryCand := cand
 				retryCand.Repo = normRepo
 				retryCand.BaseSHA = baseNorm
 				retryCand.HeadSHA = headNorm
+				deferredUntil := deferUntil.Unix()
+				if deferUntil.Nanosecond() > 0 {
+					deferredUntil++
+				}
+				if deferredUntil <= 0 {
+					deferredUntil = m.now().Unix() + 1
+				}
 				if isDueRetryableExisting {
 					retryCand.ForceRetryFailed = false
-					deferredUntil := metaRes.quotaUntil.Unix()
-					if metaRes.quotaUntil.Nanosecond() > 0 {
-						deferredUntil++
-					}
 					if deferredUntil < dueExisting.RetryAfter {
 						deferredUntil = dueExisting.RetryAfter
 					}
@@ -5564,28 +5605,21 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 							deleteQueueOnTerminal(recKey)
 						}
 					} else if !errors.Is(aErr, ErrStoreClosed) {
-						m.log("autoreview: warning: persist quota backoff for due retry %s failed: %v", recKey, aErr)
+						m.log("autoreview: warning: persist metadata defer for due retry %s failed: %v", recKey, aErr)
 					}
 					fireAt := time.Unix(deferredUntil, 0).Add(10 * time.Millisecond)
 					if _, _, armed := m.scheduleRetryAt(retryCand, recKey, headNorm, fireAt, 0, false, true, false); !armed {
 						m.markRetryOverflow()
 					}
 				} else {
-					if !(hasExistingRecord && cand.ForceRetryFailed) {
-						retryCand.ForceRetryFailed = false
-					}
-					deferredUntil := metaRes.quotaUntil.Unix()
-					if metaRes.quotaUntil.Nanosecond() > 0 {
-						deferredUntil++
-					}
 					persistedSeq, pErr := m.persistPreClaimRetryProgress(retryCand, recKey, deferredUntil, wctx.queueEnqueueSeq)
 					if !errors.Is(pErr, errStaleQueueOwner) {
 						if pErr == nil && persistedSeq > 0 {
 							retryCand.persistedRetrySeq = persistedSeq
 						}
-						if _, _, armed := m.scheduleRetryAt(retryCand, recKey, headNorm, metaRes.quotaUntil, 0, true, true, false); !armed {
+						if _, _, armed := m.scheduleRetryAt(retryCand, recKey, headNorm, deferUntil, 0, true, true, false); !armed {
 							if m.store != nil && pErr != nil {
-								m.recordPreClaimRetryFallback(recKey, retryCand, metaRes.quotaUntil, wctx.queueEnqueueSeq)
+								m.recordPreClaimRetryFallback(recKey, retryCand, deferUntil, wctx.queueEnqueueSeq)
 							} else {
 								m.markRetryOverflow()
 							}
@@ -5594,7 +5628,6 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				}
 				return ReviewRecord{}, false, refreshErr
 			}
-			refreshErr := fmt.Errorf("autoreview: unable to verify live PR metadata for %s#%d", normRepo, cand.PRNumber)
 			rearmed, retainedRow, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, refreshErr, wctx.queueEnqueueSeq)
 			if persistErr == nil && !retainedRow && (isDueRetryableExisting || !rearmed) {
 				deleteQueueOnTerminal(recKey)

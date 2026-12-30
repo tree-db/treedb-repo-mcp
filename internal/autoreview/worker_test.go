@@ -7885,7 +7885,7 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 			t.Fatalf("UpsertQueueItem: %v", err)
 		}
 
-		doneCh := make(chan ReviewRequest, 1)
+		var runnerRan atomic.Bool
 		skipDraftsFalse := false
 		mgr, err := NewManager(ManagerConfig{
 			Store: st,
@@ -7902,27 +7902,34 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 			RepoDirResolver: func(context.Context, string) (string, error) {
 				return fx.MirrorDir, nil
 			},
-			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
-				doneCh <- req
-				return ReviewOutput{Summary: "ok-no-http-token"}, nil
+			Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+				runnerRan.Store(true)
+				return ReviewOutput{Summary: "should-not-run-without-base-verification"}, nil
 			}),
 			Poster: nopTestPoster{},
 		})
 		if err != nil {
 			t.Fatalf("NewManager: %v", err)
 		}
+		mgr.retryBackoffFn = func(int, error) time.Duration { return 2 * time.Minute }
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		mgr.Start(ctx)
 		defer mgr.Close()
 
-		select {
-		case req := <-doneCh:
-			if req.PRBody != "" {
-				t.Fatalf("expected empty PRBody when plain HTTP token refused, got %q", req.PRBody)
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			item, found, gErr := st.GetQueueItem(id)
+			if gErr == nil && found && item.IsPersistedRetry && item.PreClaimRetries == 1 && item.DeferredUntil > time.Now().UTC().Unix() {
+				break
 			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("timed out waiting for review")
+			if time.Now().After(dl) {
+				t.Fatalf("expected plain-http token refusal to fail closed and defer: found=%v item=%+v err=%v", found, item, gErr)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if runnerRan.Load() {
+			t.Fatal("runner ran despite plain HTTP token refusal leaving base unverified")
 		}
 		if got := reqCount.Load(); got != 0 {
 			t.Fatalf("expected 0 HTTP requests over plain HTTP with token, got %d", got)
@@ -7993,7 +8000,7 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 		}
 	})
 
-	t.Run("http_500_degrades_gracefully", func(t *testing.T) {
+	t.Run("http_500_defers_delayed_manual_until_recovered", func(t *testing.T) {
 		t.Parallel()
 		fx := m8NewMultiPRGitFixture(t, 9973)
 		st, err := Open(t.TempDir())
@@ -8001,14 +8008,6 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 			t.Fatalf("Open: %v", err)
 		}
 		defer func() { _ = st.Close() }()
-
-		var reqCount atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			reqCount.Add(1)
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(`{"message":"upstream boom"}`))
-		}))
-		defer srv.Close()
 
 		c := fx.Cands[0]
 		c.Repo = "tree-db/demo"
@@ -8019,6 +8018,18 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("UpsertQueueItem: %v", err)
 		}
+
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if reqCount.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"message":"upstream boom"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":true,"body":"recovered after 500","head":{"sha":%q},"base":{"ref":"main","sha":%q}}`, c.HeadSHA, c.BaseSHA))
+		}))
+		defer srv.Close()
 
 		doneCh := make(chan ReviewRequest, 1)
 		skipDraftsFalse := false
@@ -8038,13 +8049,14 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 			},
 			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
 				doneCh <- req
-				return ReviewOutput{Summary: "ok-despite-500"}, nil
+				return ReviewOutput{Summary: "ok-after-500-recovery"}, nil
 			}),
 			Poster: nopTestPoster{},
 		})
 		if err != nil {
 			t.Fatalf("NewManager: %v", err)
 		}
+		mgr.retryBackoffFn = func(int, error) time.Duration { return 30 * time.Millisecond }
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		mgr.Start(ctx)
@@ -8052,14 +8064,14 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 
 		select {
 		case req := <-doneCh:
-			if req.PRBody != "" {
-				t.Fatalf("expected empty PRBody after HTTP 500, got %q", req.PRBody)
+			if req.PRBody != "recovered after 500" || req.BaseSHA != c.BaseSHA {
+				t.Fatalf("unexpected recovered review request: body=%q base=%q", req.PRBody, req.BaseSHA)
 			}
 		case <-time.After(10 * time.Second):
 			t.Fatal("timed out waiting for recovered PR review after HTTP 500")
 		}
-		if got := reqCount.Load(); got != 1 {
-			t.Fatalf("expected 1 PR metadata refetch attempt, got %d", got)
+		if got := reqCount.Load(); got < 2 {
+			t.Fatalf("expected >= 2 PR metadata refetch attempts (500 then 200), got %d", got)
 		}
 	})
 
@@ -8122,7 +8134,7 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 		dl := time.Now().Add(5 * time.Second)
 		for {
 			item, found, gErr := st.GetQueueItem(id)
-			if gErr == nil && found && item.IsPersistedRetry && item.PreClaimRetries == 1 && item.DeferredUntil > time.Now().UTC().Unix() {
+			if gErr == nil && found && item.IsPersistedRetry && item.PreClaimRetries == 0 && item.DeferredUntil > time.Now().UTC().Unix() {
 				break
 			}
 			if time.Now().After(dl) {
@@ -8199,7 +8211,7 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 		dl := time.Now().Add(5 * time.Second)
 		for {
 			item, found, gErr := st.GetQueueItem(id)
-			if gErr == nil && found && item.IsPersistedRetry && item.PreClaimRetries == 1 && item.DeferredUntil > time.Now().UTC().Unix() {
+			if gErr == nil && found && item.IsPersistedRetry && item.PreClaimRetries == 0 && item.DeferredUntil > time.Now().UTC().Unix() {
 				break
 			}
 			if time.Now().After(dl) {
@@ -15638,6 +15650,270 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}
 		if cur, ok, gErr := st.Get(id1); gErr != nil || !ok || !IsReopenablePausedFailedRecord(cur) {
 			t.Fatalf("paused record should remain paused when live draft field is missing: ok=%v rec=%+v err=%v", ok, cur, gErr)
+		}
+	})
+
+	t.Run("transient_metadata_5xx_preserves_retry_budget_and_superseded_resumes_and_manual_base_checked", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		// (a) PRRT_kwDOV7_xSs7KdxhT: Transient HTTP 503 during live metadata check on a due retry
+		// at RetryCount==maxInfraRetries MUST defer without exhausting the review retry budget;
+		// permanent HTTP 404 still bounds via rearmPreClaimRetry.
+		c1 := fx.Cands[0]
+		c1.Repo = "tree-db/demo"
+		id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+		cl1, err := st.TryClaim(c1.Repo, c1.PRNumber, c1.HeadSHA, ClaimOptions{
+			BaseSHA: c1.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !cl1.Claimed {
+			t.Fatalf("TryClaim(c1): claimed=%v err=%v", cl1.Claimed, err)
+		}
+		if _, err := st.MarkResult(id1, ResultUpdate{
+			ExpectedClaimToken: cl1.Record.ClaimToken,
+			Status:             StatusFailed, Mode: config.AutoReviewModeShadow,
+			RetryCount: maxInfraRetries, RetryAfter: clock.Now().Add(-time.Second).Unix(), Error: "transient runner error",
+		}); err != nil {
+			t.Fatalf("MarkResult(c1): %v", err)
+		}
+
+		var ghStatus atomic.Int32
+		ghStatus.Store(http.StatusServiceUnavailable)
+		gh1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(int(ghStatus.Load()))
+		}))
+		defer gh1.Close()
+
+		var ran1 atomic.Bool
+		mgr1, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			GitHubAPIBase:   gh1.URL,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				ran1.Store(true)
+				return ReviewOutput{Summary: "ok"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(1): %v", err)
+		}
+		mgr1.retryBackoffFn = func(int, error) time.Duration { return 30 * time.Second }
+		defer mgr1.Close()
+
+		c1Delayed := c1
+		c1Delayed.fromRetryTimer = true
+		if _, rErr := mgr1.RunOnce(context.Background(), c1Delayed); rErr == nil || ran1.Load() {
+			t.Fatalf("expected error on 503 metadata refresh: err=%v ran=%v", rErr, ran1.Load())
+		}
+		cur1, ok1, gErr1 := st.Get(id1)
+		if gErr1 != nil || !ok1 {
+			t.Fatalf("Get(c1): ok=%v err=%v", ok1, gErr1)
+		}
+		if cur1.RetryCount != maxInfraRetries || cur1.RetryAfter <= clock.Now().Unix() {
+			t.Fatalf("transient 503 exhausted/corrupted due retry budget: RetryCount=%d RetryAfter=%d now=%d", cur1.RetryCount, cur1.RetryAfter, clock.Now().Unix())
+		}
+		// Advance clock past backoff; permanent 404 still bounds and clears RetryAfter at maxInfraRetries.
+		clock.Advance(31 * time.Second)
+		ghStatus.Store(http.StatusNotFound)
+		if _, rErr := mgr1.RunOnce(context.Background(), c1Delayed); rErr == nil || ran1.Load() {
+			t.Fatalf("expected error on 404 metadata refresh: err=%v ran=%v", rErr, ran1.Load())
+		}
+		cur1After404, ok1, gErr1 := st.Get(id1)
+		if gErr1 != nil || !ok1 || cur1After404.RetryAfter != 0 {
+			t.Fatalf("permanent 404 at maxInfraRetries should stop retrying: ok=%v rec=%+v err=%v", ok1, cur1After404, gErr1)
+		}
+
+		// (b) PRRT_kwDOV7_xSs7KdxhX: Superseded retry is stored as reopenable paused, requires
+		// verified live head match before claiming, and resumes preserving RetryCount when head returns.
+		c2 := fx.Cands[1]
+		c2.Repo = "tree-db/demo"
+		id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+		cl2, err := st.TryClaim(c2.Repo, c2.PRNumber, c2.HeadSHA, ClaimOptions{
+			BaseSHA: c2.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !cl2.Claimed {
+			t.Fatalf("TryClaim(c2): claimed=%v err=%v", cl2.Claimed, err)
+		}
+		if _, err := st.MarkResult(id2, ResultUpdate{
+			ExpectedClaimToken: cl2.Record.ClaimToken,
+			Status:             StatusFailed, Mode: config.AutoReviewModeShadow,
+			RetryCount: 2, RetryAfter: clock.Now().Add(-time.Second).Unix(), Error: "transient timeout",
+		}); err != nil {
+			t.Fatalf("MarkResult(c2): %v", err)
+		}
+
+		var liveHeadMode atomic.Int32 // 0=other head, 1=missing head, 2=c2.HeadSHA returned
+		gh2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch liveHeadMode.Load() {
+			case 0:
+				_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"moved","head":{"sha":%q},"base":{"ref":"main","sha":%q}}`, fx.Cands[2].HeadSHA, c2.BaseSHA))
+			case 1:
+				_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"no head","base":{"ref":"main","sha":%q}}`, c2.BaseSHA))
+			default:
+				_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"returned","head":{"sha":%q},"base":{"ref":"main","sha":%q}}`, c2.HeadSHA, c2.BaseSHA))
+			}
+		}))
+		defer gh2.Close()
+
+		var ran2, claimedRetryCount2 atomic.Int32
+		mgr2, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			GitHubAPIBase:   gh2.URL,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				if runningRec, ok, gErr := st.Get(id2); gErr == nil && ok {
+					claimedRetryCount2.Store(int32(runningRec.RetryCount))
+				}
+				ran2.Add(1)
+				return ReviewOutput{Summary: "resumed ok"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(2): %v", err)
+		}
+		defer mgr2.Close()
+
+		c2Delayed := c2
+		c2Delayed.fromRetryTimer = true
+		recSup, errSup := mgr2.RunOnce(context.Background(), c2Delayed)
+		if errSup != nil || recSup.Status != StatusSkipped || ran2.Load() != 0 {
+			t.Fatalf("expected skip on superseded head: rec=%+v err=%v ran=%d", recSup, errSup, ran2.Load())
+		}
+		cur2, ok2, gErr2 := st.Get(id2)
+		if gErr2 != nil || !ok2 || !IsReopenablePausedFailedRecord(cur2) || cur2.Error != SupersededPausedRetryError || cur2.RetryCount != 2 {
+			t.Fatalf("superseded retry should be reopenable paused preserving RetryCount=2: ok=%v rec=%+v err=%v", ok2, cur2, gErr2)
+		}
+		// Missing live head field must fail closed without claiming.
+		liveHeadMode.Store(1)
+		if _, errMissing := mgr2.RunOnce(context.Background(), c2); errMissing == nil || ran2.Load() != 0 {
+			t.Fatalf("expected fail-closed when live head is missing on superseded resume: err=%v ran=%d", errMissing, ran2.Load())
+		}
+		// When PR returns to c2.HeadSHA, non-forced resume executes and preserves RetryCount=2 in the claimed record.
+		liveHeadMode.Store(2)
+		recResumed, errResumed := mgr2.RunOnce(context.Background(), c2)
+		if errResumed != nil || recResumed.Status != StatusShadow || ran2.Load() != 1 || claimedRetryCount2.Load() != 2 {
+			t.Fatalf("expected resumed review preserving RetryCount=2: rec=%+v err=%v ran=%d claimedRetryCount=%d", recResumed, errResumed, ran2.Load(), claimedRetryCount2.Load())
+		}
+
+		// (c) PRRT_kwDOV7_xSs7Kdxhc: Delayed manual review (Force=true, ForceRetryFailed=false, Mode=shadow)
+		// MUST require verified live base; transient 503 defers without running against stale base,
+		// then resumes with refreshed base while preserving requested mode and Force override (draft allowed).
+		c3 := fx.Cands[2]
+		c3.Repo = "tree-db/demo"
+		c3.Mode = config.AutoReviewModeShadow
+		c3.Force = true
+		c3.ForceRetryFailed = false
+		id3 := ReviewRecordID(c3.Repo, c3.PRNumber, c3.HeadSHA)
+		oldBase := c3.BaseSHA
+		newBase := fx.Cands[0].BaseSHA
+		if newBase == oldBase {
+			newBase = fx.Cands[0].HeadSHA
+		}
+		var gh3Fail atomic.Bool
+		gh3Fail.Store(true)
+		gh3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if gh3Fail.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":true,"body":"retargeted draft","head":{"sha":%q},"base":{"ref":"release/v2","sha":%q}}`, c3.HeadSHA, newBase))
+		}))
+		defer gh3.Close()
+
+		var gotBaseSHA atomic.Value
+		var ran3 atomic.Int32
+		mgr3, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			GitHubAPIBase:   gh3.URL,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+				gotBaseSHA.Store(req.BaseSHA)
+				ran3.Add(1)
+				return ReviewOutput{Summary: "reviewed new base"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(3): %v", err)
+		}
+		mgr3.retryBackoffFn = func(int, error) time.Duration { return 30 * time.Millisecond }
+		if err := mgr3.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(true): %v", err)
+		}
+		ctx3, cancel3 := context.WithCancel(context.Background())
+		defer cancel3()
+		mgr3.Start(ctx3)
+		defer mgr3.Close()
+
+		if res, _ := mgr3.TrySubmitWithSource(c3, config.AutoReviewModeShadow, "manual"); res != SubmitQueued {
+			t.Fatalf("submit delayed manual c3: %q", res)
+		}
+		if err := mgr3.SetQueuePaused(false); err != nil {
+			t.Fatalf("SetQueuePaused(false): %v", err)
+		}
+		// Wait for transient 503 deferral to persist retry row without invoking runner on stale base.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if row, ok, _ := st.GetQueueItem(id3); ok && row.IsPersistedRetry && row.DeferredUntil > 0 {
+				if row.Mode != config.AutoReviewModeShadow || !row.Force {
+					t.Fatalf("deferred manual retry lost mode/force: mode=%q force=%v", row.Mode, row.Force)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for delayed manual review to defer on 503; ran3=%d", ran3.Load())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if ran3.Load() != 0 {
+			t.Fatalf("delayed manual review ran against stale base during 503 outage")
+		}
+		// Recover GitHub with retargeted base + draft=true; advance clock and verify runner sees newBase in shadow mode.
+		gh3Fail.Store(false)
+		clock.Advance(2 * time.Second)
+		deadline = time.Now().Add(5 * time.Second)
+		for {
+			if rec3, ok, _ := st.Get(id3); ok && rec3.Status == StatusShadow {
+				if rec3.BaseSHA != newBase || rec3.BaseRef != "release/v2" {
+					t.Fatalf("delayed manual review used wrong base: rec.BaseSHA=%q req.BaseSHA=%v ref=%q want=%s/release/v2", rec3.BaseSHA, gotBaseSHA.Load(), rec3.BaseRef, newBase)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				rec3, ok, _ := st.Get(id3)
+				t.Fatalf("timed out waiting for delayed manual review to complete after GitHub recovery: ok=%v rec=%+v ran3=%d", ok, rec3, ran3.Load())
+			}
+			time.Sleep(15 * time.Millisecond)
 		}
 	})
 }
