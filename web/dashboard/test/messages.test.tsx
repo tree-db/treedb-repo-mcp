@@ -3303,4 +3303,86 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
     const reqs = api.batch.mock.calls.flatMap((c) => (c[0] as Array<{ id: string; path: string }>).filter((x) => x.id === 'messages').map((x) => x.path));
     expect(reqs.some((p) => p.includes('repo=org%2Fhyd-canon'))).toBe(true);
   });
+
+  // 9. Filtered strict HTTP 500 retries once with include_total=false so readable results stay available.
+  page.unmount();
+  at({ overview: undefined, repo: '', window: 'all', search: 'corrupt-ok' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue({
+    results: {
+      messages: { status: 500, body: { error: 'corrupt record in strict scan' } },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [message('fb-1', { subject: 'Recovered row', created_at: NOW - 10 })],
+    has_more: true,
+    next_before_created_at: NOW - 10,
+    next_before_id: 'fb-1',
+  });
+  await page.refresh(at({ overview: undefined, repo: '', window: 'all', search: 'corrupt-ok' }));
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Recovered row'));
+  const fbURL = new URL(String(api.get.mock.calls[0][0]), 'http://localhost');
+  expect(fbURL.searchParams.get('include_total')).toBe('false');
+  expect(fbURL.searchParams.get('q')).toBe('corrupt-ok');
+  expect($('#msgFeedCount').textContent).toBe('Showing 1+ messages');
+
+  // 10. Quiet unchanged same-path refresh keeps an in-flight Load older request alive.
+  page.unmount();
+  at({ overview: undefined, repo: '', window: '1h', search: '' });
+  page.mount(t.frame);
+  const qPage0 = {
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('q-0', { subject: 'Quiet head', created_at: NOW - 10 })],
+          has_more: true,
+          next_before_created_at: NOW - 10,
+          next_before_id: 'q-0',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  };
+  api.batch.mockResolvedValue(qPage0);
+  await page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
+  await tick();
+  let resolveQuietMore!: (v: unknown) => void;
+  api.get.mockReset();
+  api.get.mockImplementationOnce(() => new Promise((res) => { resolveQuietMore = res; }));
+  $('#msgLoadMoreBtn').click();
+  await tick();
+  await page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
+  await tick();
+  resolveQuietMore({
+    messages: [message('q-1', { subject: 'Quiet older page', created_at: NOW - 50 })],
+    has_more: false,
+  });
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Quiet older page'));
+
+  // 11. Failing same-path refresh keeps older messages loaded while the refresh was in flight.
+  page.unmount();
+  at({ overview: undefined, repo: '', window: '1h', search: '' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue(qPage0);
+  await page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
+  await tick();
+  let rejectRefresh!: (err: Error) => void;
+  api.batch.mockImplementationOnce(() => new Promise((_res, rej) => { rejectRefresh = rej; }));
+  const pendingRefresh = page.refresh(at({ overview: undefined, repo: '', window: '1h', search: '' }));
+  await tick();
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [message('keep-older', { subject: 'Newly loaded older', created_at: NOW - 80 })],
+    has_more: false,
+  });
+  $('#msgLoadMoreBtn').click();
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Newly loaded older'));
+  rejectRefresh(new Error('transient refresh failure'));
+  await pendingRefresh;
+  await tick();
+  expect($('#msgFeed').textContent).toContain('Newly loaded older');
+  expect($('#msgFeed').textContent).toContain('transient refresh failure');
 });

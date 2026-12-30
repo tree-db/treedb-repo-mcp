@@ -200,7 +200,8 @@ function still(loaded: Loaded<FeedData> | null, frame: Frame): FeedData {
   };
 }
 
-async function load(frame: Frame, { signal, shown }: Loading<FeedData>): Promise<FeedData> {
+async function load(frame: Frame, loading: Loading<FeedData>): Promise<FeedData> {
+  const { signal } = loading;
   const snapshotFilters: MessageFilters = { ...filters };
   const path = buildMessagesPath(frame, snapshotFilters, 0);
   const unfiltered = isUnfilteredMessageScope(frame.state.search, snapshotFilters);
@@ -212,7 +213,6 @@ async function load(frame: Frame, { signal, shown }: Loading<FeedData>): Promise
     loadMoreState.controller.abort();
     loadMoreState = null;
   }
-  const kept = still(shown, frame);
   try {
     const { results } = await frame.api.batch(
       [
@@ -222,25 +222,41 @@ async function load(frame: Frame, { signal, shown }: Loading<FeedData>): Promise
       { signal },
     );
     if (signal?.aborted) {
-      return { ...kept, error: '' };
+      return { ...still(loading.shown, frame), error: '' };
     }
     const [found, people] = [results.messages, results.agents];
     const read = isSubOK(found);
-    const nextAgents = isSubOK(people) ? people.body?.agents || [] : kept.agents;
+    const liveAtResult = still(loading.shown, frame);
+    const nextAgents = isSubOK(people) ? people.body?.agents || [] : liveAtResult.agents;
+    let pageBody = found?.body;
     if (!read) {
-      return {
-        ...kept,
-        agents: nextAgents,
-        error: found?.body?.error || `HTTP ${found?.status || 503}`,
-      };
-    }
-    // Abort any in-flight Load more from an older pagination boundary before replacing page 0.
-    if (loadMoreState) {
-      loadMoreState.controller.abort();
-      loadMoreState = null;
+      const canFallback = !unfiltered && Number(found?.status || 0) >= 500 && !signal?.aborted;
+      if (canFallback) {
+        try {
+          const fallbackPath = buildMessagesPath(frame, snapshotFilters, { includeTotal: false });
+          const fallbackBody = await frame.api.get(fallbackPath, { signal });
+          if (signal?.aborted) {
+            return { ...still(loading.shown, frame), error: '' };
+          }
+          pageBody = fallbackBody;
+        } catch (fallbackErr) {
+          const liveOnFail = still(loading.shown, frame);
+          return {
+            ...liveOnFail,
+            agents: nextAgents,
+            error: (fallbackErr as Error)?.message || found?.body?.error || `HTTP ${found?.status || 503}`,
+          };
+        }
+      } else {
+        return {
+          ...liveAtResult,
+          agents: nextAgents,
+          error: found?.body?.error || `HTTP ${found?.status || 503}`,
+        };
+      }
     }
     const nowMs = Date.now();
-    const page0 = parseMessagesPage(found.body, 0);
+    const page0 = parseMessagesPage(pageBody, 0);
     let messages = page0.messages;
     let total = page0.hasExplicitTotal ? Math.max(page0.total, messages.length) : messages.length;
     let hasExplicitTotal = page0.hasExplicitTotal;
@@ -278,6 +294,21 @@ async function load(frame: Frame, { signal, shown }: Loading<FeedData>): Promise
       olderPages = null;
     }
 
+    const liveBeforeCommit = still(loading.shown, frame);
+    const sameBoundary = liveBeforeCommit.path === path
+      && liveBeforeCommit.feedGen > 0
+      && liveBeforeCommit.nextOffset === nextOffset
+      && liveBeforeCommit.nextBeforeCreatedAt === nextBeforeCreatedAt
+      && liveBeforeCommit.nextBeforeId === nextBeforeId
+      && liveBeforeCommit.hasMore === hasMore;
+    // Preserve in-flight Load older and feedGen across quiet unchanged background polls;
+    // invalidate only when the refreshed page actually changes the continuation boundary.
+    if (!sameBoundary && loadMoreState) {
+      loadMoreState.controller.abort();
+      loadMoreState = null;
+    }
+    const feedGen = sameBoundary ? liveBeforeCommit.feedGen : nextFeedGen++;
+
     if (unfiltered) {
       recordKnownRepos(scopeRepo, messages, true);
     } else if (messages.length > 0) {
@@ -285,7 +316,7 @@ async function load(frame: Frame, { signal, shown }: Loading<FeedData>): Promise
     }
     return {
       path,
-      feedGen: nextFeedGen++,
+      feedGen,
       messages,
       total,
       hasExplicitTotal,
@@ -298,7 +329,7 @@ async function load(frame: Frame, { signal, shown }: Loading<FeedData>): Promise
       error: '',
     };
   } catch (err) {
-    return { ...kept, error: (err as Error)?.message || 'Unable to load messages' };
+    return { ...still(loading.shown, frame), error: (err as Error)?.message || 'Unable to load messages' };
   }
 }
 
