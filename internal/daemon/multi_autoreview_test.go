@@ -1125,3 +1125,68 @@ func TestDoGitHubGET_AppModeRefreshesRevokedTokenOnce(t *testing.T) {
 		t.Fatalf("static mode should fail immediately on 401 without retry: status=%d gets=%d err=%v", st, staticGets.Load(), err)
 	}
 }
+
+func TestDoGitHubGET_AppModeTokenExchangeRateLimitUpdatesGovernor(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	var tokenMints atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/app/installations/99/access_tokens" && r.Method == http.MethodPost {
+			n := tokenMints.Add(1)
+			if n == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				exp := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+				_, _ = fmt.Fprintf(w, `{"token":"app-tok-1","expires_at":%q}`, exp)
+				return
+			}
+			// Refresh after 401 hits rate limit 429 with Retry-After: 120!
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+			return
+		}
+		// Reject app-tok-1 with 401 to force invalidation + refresh exchange!
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	prov, err := githubauth.NewAppTokenProvider(githubauth.AppTokenConfig{
+		AppID:          123,
+		InstallationID: 99,
+		PrivateKey:     key,
+		APIBase:        srv.URL,
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewAppTokenProvider: %v", err)
+	}
+	cfg := config.AutoReviewConfig{Enabled: true}
+	md := &MultiDaemon{
+		regConfig: config.RegistryConfig{
+			AutoReview: &cfg,
+			GitHubAuth: &config.GitHubAuthConfig{
+				Mode:           config.GitHubAuthModeGitHubApp,
+				AppID:          123,
+				InstallationID: 99,
+			},
+		},
+		autoReviewAPIBase:    srv.URL,
+		autoReviewHTTPClient: srv.Client(),
+		githubAppProvider:    prov,
+	}
+
+	_, status, err := md.doGitHubGET(context.Background(), srv.URL+"/repos/tree-db/demo/pulls/1")
+	if err == nil || status != http.StatusTooManyRequests {
+		t.Fatalf("doGitHubGET after 401->429 refresh = (status=%d err=%v), want 429", status, err)
+	}
+	if _, limited := md.GitHubQuotaGovernor().BackoffUntil(); !limited {
+		t.Fatal("expected shared quota governor backoff active after 429 token exchange")
+	}
+	// Second GET MUST short-circuit on shared governor without attempting another token exchange!
+	_, status2, err2 := md.doGitHubGET(context.Background(), srv.URL+"/repos/tree-db/demo/pulls/1")
+	if err2 == nil || status2 != http.StatusTooManyRequests || tokenMints.Load() != 2 {
+		t.Fatalf("expected 2nd doGitHubGET to short-circuit on backoff (mints=2): status=%d mints=%d err=%v", status2, tokenMints.Load(), err2)
+	}
+}

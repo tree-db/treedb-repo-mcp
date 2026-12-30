@@ -16,6 +16,7 @@ import (
 	"github.com/buger/jsonparser"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/githubauth"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
@@ -824,6 +825,26 @@ func (p *GitHubPoster) recordRateLimit(until time.Time) {
 	p.mu.Unlock()
 }
 
+func (p *GitHubPoster) observeTokenExchangeBackoff(err error) {
+	if p == nil || err == nil {
+		return
+	}
+	var texErr *githubauth.TokenExchangeError
+	if !errors.As(err, &texErr) || texErr == nil {
+		return
+	}
+	if !texErr.RateLimited && texErr.StatusCode != http.StatusTooManyRequests {
+		return
+	}
+	until := parseGitHubRateLimitReset(p.now(), tokenExchangeRateLimitHeader(texErr))
+	if p.QuotaGovernor != nil {
+		if govUntil, limited := ObserveTokenExchangeRateLimit(p.QuotaGovernor, texErr); limited && govUntil.After(until) {
+			until = govUntil
+		}
+	}
+	p.recordRateLimit(until)
+}
+
 func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payload []byte) ([]byte, http.Header, int, error) {
 	var (
 		retriedAuthRefresh bool
@@ -842,6 +863,7 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 		}
 		tok, err := p.resolveToken(ctx)
 		if err != nil {
+			p.observeTokenExchangeBackoff(err)
 			return nil, nil, 0, fmt.Errorf("autoreview: resolve github token: %w", err)
 		}
 		if retriedAuthRefresh && (tok == "" || tok == prevRejectedToken) {
@@ -1032,8 +1054,19 @@ func (p *GitHubPoster) resolveTrustedAuthors(ctx context.Context, baseOrigin str
 		}
 	}
 	if p.TrustedAuthorsProvider != nil {
+		if until, limited := p.activeRateLimitUntil(); limited {
+			return nil, &GitHubAPIError{
+				Method:         http.MethodGet,
+				URL:            sanitizeURLForErr(baseOrigin + "/app"),
+				StatusCode:     http.StatusTooManyRequests,
+				IsRateLimited:  true,
+				RateLimitReset: until,
+				Message:        fmt.Sprintf("github REST rate limit backoff active until %s", until.UTC().Format(time.RFC3339)),
+			}
+		}
 		authors, err := p.TrustedAuthorsProvider(ctx)
 		if err != nil {
+			p.observeTokenExchangeBackoff(err)
 			return nil, fmt.Errorf("%w: %w", ErrUntrustedPosterIdentity, err)
 		}
 		set := make(map[string]struct{}, len(authors))

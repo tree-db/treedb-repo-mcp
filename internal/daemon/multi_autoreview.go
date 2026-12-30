@@ -980,6 +980,9 @@ func (m *MultiDaemon) doGitHubGET(ctx context.Context, rawURL string) ([]byte, i
 		if isAppMode {
 			appTok, err := appProv.Token(ctx)
 			if err != nil {
+				if _, limited := autoreview.ObserveTokenExchangeRateLimit(gov, err); limited {
+					return nil, http.StatusTooManyRequests, err
+				}
 				return nil, http.StatusUnauthorized, err
 			}
 			token = strings.TrimSpace(appTok)

@@ -499,6 +499,7 @@ type Manager struct {
 	quotaDeferredModes       map[string]string
 	quotaDeferredMeta        map[string]queuedMeta
 	indeterminateQueueIDs    map[string]struct{}
+	parkedCredQueueIDs       map[string]struct{}
 	pauseSyncIndeterminate   bool
 	rejectedStaticToken      string
 	wg                       sync.WaitGroup
@@ -1933,6 +1934,32 @@ func (m *Manager) indeterminateUnqueuedCountLocked(excludeID string) int {
 	return n
 }
 
+// parkedUnqueuedCountLocked counts distinct credential-blocked queue rows parked
+// outside the live queue so repeated credential outages cannot grow retained
+// backlog past queueCap while still allowing explicit retry/cancel of parked IDs.
+func (m *Manager) parkedUnqueuedCountLocked(excludeID string) int {
+	if m == nil || len(m.parkedCredQueueIDs) == 0 {
+		return 0
+	}
+	n := 0
+	for id := range m.parkedCredQueueIDs {
+		if id == excludeID {
+			continue
+		}
+		if _, inQ := m.inQueued[id]; inQ {
+			continue
+		}
+		if _, inDef := m.quotaDeferredModes[id]; inDef {
+			continue
+		}
+		if _, inIndet := m.indeterminateQueueIDs[id]; inIndet {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
 // markIndeterminateQueueID annotates recID as having an unconfirmed durability
 // sync so QueueSnapshot exposes the uncertainty until the caller retries,
 // cancels, or restarts. Consumer-side durability recovery/rollback loops are
@@ -2772,6 +2799,7 @@ func (m *Manager) CancelQueued(recID string) error {
 		delete(m.overflowFailedCache, recID)
 		delete(m.overflowFailedOmittedIDs, recID)
 		delete(m.indeterminateQueueIDs, recID)
+		delete(m.parkedCredQueueIDs, recID)
 	}
 	for _, tier := range []*[]queuedCandidate{&m.pendingPinned, &m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
 		if _, ok := removeQueuedByID(tier, recID); ok {
@@ -5184,6 +5212,7 @@ func (m *Manager) deletePersistedQueueItemOnDispatch(ctx context.Context, recID 
 	}
 	m.mu.Lock()
 	delete(m.indeterminateQueueIDs, recID)
+	delete(m.parkedCredQueueIDs, recID)
 	delete(m.overflowFailedOmittedIDs, recID)
 	m.mu.Unlock()
 }
@@ -6038,12 +6067,12 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	if !effPrioOverride {
 		effPrio = m.repoPriorityLocked(normRepo)
 	}
-	indetUnqueued := m.indeterminateUnqueuedCountLocked(recID)
+	extraUnqueued := m.indeterminateUnqueuedCountLocked(recID) + m.parkedUnqueuedCountLocked(recID)
 	var tierFull bool
 	if effPrio == ReviewPriorityLow {
-		tierFull = m.queuedLowCountLocked()+indetUnqueued >= m.queueCap
+		tierFull = m.queuedLowCountLocked()+extraUnqueued >= m.queueCap
 	} else {
-		tierFull = m.queuedNonLowCountLocked()+indetUnqueued >= m.queueCap
+		tierFull = m.queuedNonLowCountLocked()+extraUnqueued >= m.queueCap
 	}
 	m.mu.Unlock()
 	if tierFull {
@@ -6077,6 +6106,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 
 	m.mu.Lock()
 	delete(m.indeterminateQueueIDs, recID)
+	delete(m.parkedCredQueueIDs, recID)
 	delete(m.overflowFailedOmittedIDs, recID)
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 		m.mu.Unlock()
@@ -6613,7 +6643,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				retryCand.Repo = normRepo
 				retryCand.BaseSHA = baseNorm
 				retryCand.HeadSHA = headNorm
-				if isDueRetryableExisting {
+				if isDueRetryableExisting && !cand.ForceRetryFailed {
 					retryCand.ForceRetryFailed = false
 					nextStreak := dueExisting.MetadataFailureStreak
 					deferUntil := metaRes.quotaUntil
@@ -7968,15 +7998,37 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 		}
 	}
 	prio := m.repoPriorityLocked(normRepo)
+	extraUnqueued := m.indeterminateUnqueuedCountLocked(recKey) + m.parkedUnqueuedCountLocked(recKey)
+	var parkedAtCap bool
+	if prio == ReviewPriorityLow {
+		parkedAtCap = m.queuedLowCountLocked()+extraUnqueued >= m.queueCap
+	} else {
+		parkedAtCap = m.queuedNonLowCountLocked()+extraUnqueued >= m.queueCap
+	}
 	nowUnix := m.now().Unix()
 	m.mu.Unlock()
+
+	markParked := func() {
+		m.mu.Lock()
+		if !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil) {
+			if _, inQ := m.inQueued[recKey]; !inQ {
+				if _, inDef := m.quotaDeferredModes[recKey]; !inDef {
+					if m.parkedCredQueueIDs == nil {
+						m.parkedCredQueueIDs = make(map[string]struct{})
+					}
+					m.parkedCredQueueIDs[recKey] = struct{}{}
+				}
+			}
+		}
+		m.mu.Unlock()
+	}
 
 	item, found, gErr := m.store.GetQueueItem(recKey)
 	if gErr != nil {
 		return
 	}
 	if !found {
-		if !ensureIfMissing {
+		if !ensureIfMissing || parkedAtCap {
 			return
 		}
 		seq, sErr := m.store.NextEnqueueSeq()
@@ -7994,15 +8046,20 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 		parkCand.metadataFailureStreak = 0
 		parkCand.ForceRetryFailed = false
 		item = buildQueueItemFromCandidate(parkCand, recKey, prio, false, false, 0, seq, "retry", nowUnix, nowUnix)
-		if _, uErr := m.store.UpsertQueueItem(item); uErr != nil && !errors.Is(uErr, ErrStoreClosed) {
-			m.log("autoreview: warning: persist parked credential-blocked queue item %s failed: %v", recKey, uErr)
+		if _, uErr := m.store.UpsertQueueItem(item); uErr != nil {
+			if !errors.Is(uErr, ErrStoreClosed) {
+				m.log("autoreview: warning: persist parked credential-blocked queue item %s failed: %v", recKey, uErr)
+			}
+			return
 		}
+		markParked()
 		return
 	}
 	if expectedEnqueueSeq > 0 && item.EnqueueSeq != expectedEnqueueSeq {
 		return
 	}
 	if !item.IsPersistedRetry && item.DeferredUntil == 0 && item.PreClaimRetries == 0 && item.MetadataFailureStreak == 0 {
+		markParked()
 		return
 	}
 	item.IsPersistedRetry = false
@@ -8010,9 +8067,13 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 	item.PreClaimRetries = 0
 	item.MetadataFailureStreak = 0
 	item.UpdatedAt = nowUnix
-	if _, uErr := m.store.UpsertQueueItem(item); uErr != nil && !errors.Is(uErr, ErrStoreClosed) {
-		m.log("autoreview: warning: park credential-blocked queue item %s failed: %v", recKey, uErr)
+	if _, uErr := m.store.UpsertQueueItem(item); uErr != nil {
+		if !errors.Is(uErr, ErrStoreClosed) {
+			m.log("autoreview: warning: park credential-blocked queue item %s failed: %v", recKey, uErr)
+		}
+		return
 	}
+	markParked()
 }
 
 func (m *Manager) recordPreClaimRetryFallback(recKey string, retryCand PRCandidate, fireAt time.Time, expectedEnqueueSeq uint64) {
@@ -8078,14 +8139,14 @@ func (m *Manager) rearmPreClaimRetry(
 	retryCand.HeadSHA = headNorm
 	preserveStaleReconcile := hasExistingRecord && !isDueRetryableExisting &&
 		((dueExisting.Status == StatusFailed && dueExisting.StaleReclaimed) || dueExisting.Status == StatusRunning)
-	preserveForcedRetry := !preserveStaleReconcile && hasExistingRecord && !isDueRetryableExisting && cand.ForceRetryFailed
+	preserveForcedRetry := !preserveStaleReconcile && hasExistingRecord && cand.ForceRetryFailed
 	preserveDraftResume := !preserveStaleReconcile && hasExistingRecord && !isDueRetryableExisting && !cand.IsDraft && IsReopenablePausedFailedRecord(dueExisting)
 	preserveCredBlockedResume := !preserveStaleReconcile && hasExistingRecord && !isDueRetryableExisting && cand.fromPersistedQueue && IsCredentialBlockedFailedRecord(dueExisting)
 	if !preserveForcedRetry {
 		retryCand.ForceRetryFailed = false
 	}
 
-	if isDueRetryableExisting {
+	if isDueRetryableExisting && !preserveForcedRetry {
 		retryCand.preClaimRetries = 0
 		nextCount := dueExisting.RetryCount
 		var (

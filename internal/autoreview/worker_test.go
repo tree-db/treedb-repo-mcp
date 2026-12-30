@@ -19763,4 +19763,291 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 			time.Sleep(15 * time.Millisecond)
 		}
 	})
+
+	// (15) PRRT_kwDOV7_xSs7KlS83: Unconsumed manual ForceRetryFailed when an automatic retry is
+	// ALSO due (even at RetryCount==maxInfraRetries) MUST route through durable pre-claim retry
+	// for both transient metadata and marker failures, preserving ForceRetryFailed and EnqueueSeq.
+	t.Run("manual_force_retry_preserved_when_due_retry_also_exists", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		cl, err := st.TryClaim(c.Repo, c.PRNumber, c.HeadSHA, ClaimOptions{
+			BaseSHA: c.BaseSHA, Mode: config.AutoReviewModeComment, Timeout: time.Minute,
+		})
+		if err != nil || !cl.Claimed {
+			t.Fatalf("TryClaim: %v", err)
+		}
+		// Automatic retry is due AND already at maxInfraRetries (budget exhausted).
+		if _, err := st.MarkResult(id, ResultUpdate{
+			ExpectedClaimToken: cl.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeComment,
+			RetryCount:         maxInfraRetries,
+			RetryAfter:         clock.Now().Add(-time.Second).Unix(),
+			Error:              "prior transient error",
+		}); err != nil {
+			t.Fatalf("MarkResult: %v", err)
+		}
+		// Persist a manual force retry queue row (Force=true, ForceRetryFailed=true, EnqueueSeq=7).
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id, Repo: c.Repo, PRNumber: c.PRNumber, BaseSHA: c.BaseSHA, HeadSHA: c.HeadSHA,
+			Mode: config.AutoReviewModeComment, Force: true, ForceRetryFailed: true,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 7, EnqueuedAt: clock.Now().Unix(), Source: "manual",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem: %v", err)
+		}
+
+		var metaCalls atomic.Int32
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if metaCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"ok","head":{"sha":%q},"base":{"ref":"main","sha":%q}}`, c.HeadSHA, c.BaseSHA))
+		}))
+		defer gh.Close()
+
+		var markerCalls atomic.Int32
+		var ran atomic.Int32
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    gh.URL,
+			GitHubHTTPClient: gh.Client(),
+			GitHubToken:      "fresh-token",
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				ran.Add(1)
+				return ReviewOutput{Summary: "force retry completed"}, nil
+			}),
+			Poster: preflightErrPoster{
+				hasPostedFn: func(context.Context, string, int, string) (bool, error) {
+					if markerCalls.Add(1) == 1 {
+						return false, &GitHubAPIError{StatusCode: http.StatusBadGateway, Message: "bad gateway"}
+					}
+					return false, nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.retryBackoffFn = func(int, error) time.Duration { return 20 * time.Millisecond }
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			clock.Advance(30 * time.Millisecond)
+			rec, ok, _ := st.Get(id)
+			if ok && rec.Status == StatusCompleted && ran.Load() == 1 {
+				if rec.ConsumedForceEnqueueSeq != 7 {
+					t.Fatalf("expected ConsumedForceEnqueueSeq=7 preserved until claim, got %d", rec.ConsumedForceEnqueueSeq)
+				}
+				break
+			}
+			if time.Now().After(dl) {
+				q, okQ, _ := st.GetQueueItem(id)
+				t.Fatalf("expected manual force retry to survive metadata 503 + marker 502 while due retry at maxInfraRetries: ok=%v rec=%+v meta=%d marker=%d ran=%d okQ=%v q=%+v",
+					ok, rec, metaCalls.Load(), markerCalls.Load(), ran.Load(), okQ, q)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+
+	// (16) PRRT_kwDOV7_xSs7KlS88: Parked credential-blocked rows outside the live queue MUST count
+	// toward queueCap, while existing parked items remain eligible for explicit retry or cancel.
+	t.Run("parked_credential_blocked_rows_bounded_by_queue_cap", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		var reject401 atomic.Bool
+		reject401.Store(true)
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if reject401.Load() {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"state":"open","draft":false,"body":"ok"}`)
+		}))
+		defer gh.Close()
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    gh.URL,
+			GitHubHTTPClient: gh.Client(),
+			GitHubToken:      "bad-pat",
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:           fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:           nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.queueCap = 2
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		c0, c1, c2 := fx.Cands[0], fx.Cands[1], fx.Cands[2]
+		c0.Repo, c1.Repo, c2.Repo = "tree-db/demo", "tree-db/demo", "tree-db/demo"
+		id0 := ReviewRecordID(c0.Repo, c0.PRNumber, c0.HeadSHA)
+		id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+
+		// Admit 2 PRs (with Force=false, persisted via worker -> both drain into parked credential-blocked rows).
+		c0.fromPersistedQueue = true
+		c1.fromPersistedQueue = true
+		if res, _ := mgr.TrySubmit(c0); res != SubmitQueued {
+			t.Fatalf("c0: got %v, want SubmitQueued", res)
+		}
+		if res, _ := mgr.TrySubmit(c1); res != SubmitQueued {
+			t.Fatalf("c1: got %v, want SubmitQueued", res)
+		}
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			parkedN := mgr.parkedUnqueuedCountLocked("")
+			mgr.mu.Unlock()
+			if parkedN == 2 {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("timed out waiting for 2 parked credential-blocked rows, got %d", parkedN)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		// 3rd distinct PR head MUST be rejected with SubmitQueueFull!
+		if res, _ := mgr.TrySubmit(c2); res != SubmitQueueFull {
+			t.Fatalf("c2 while 2 parked rows fill queueCap=2: got %v, want SubmitQueueFull", res)
+		}
+		// Explicit retry on an ALREADY-parked ID (c0) MUST still be allowed at the limit!
+		c0Retry := c0
+		c0Retry.ForceRetryFailed = true
+		if res, _ := mgr.TrySubmit(c0Retry); res != SubmitQueued {
+			t.Fatalf("explicit retry of parked c0 at limit: got %v, want SubmitQueued", res)
+		}
+		// Wait for c0 to re-park so both parked slots are occupied before CancelQueued(id1) frees one!
+		dlRepark := time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			parkedN := mgr.parkedUnqueuedCountLocked("")
+			_, c0Parked := mgr.parkedCredQueueIDs[id0]
+			mgr.mu.Unlock()
+			if parkedN == 2 && c0Parked {
+				break
+			}
+			if time.Now().After(dlRepark) {
+				t.Fatalf("timed out waiting for c0 to re-park after retry, parkedN=%d", parkedN)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if err := mgr.CancelQueued(id1); err != nil {
+			t.Fatalf("CancelQueued(parked id1): %v", err)
+		}
+		if res, _ := mgr.TrySubmit(c2); res != SubmitQueued {
+			t.Fatalf("c2 after canceling parked id1: got %v, want SubmitQueued", res)
+		}
+	})
+
+	// (17) PRRT_kwDOV7_xSs7KlS9E + cross-file finding (poster.go:1034-1038):
+	// Rate-limited TokenExchangeError in GitHubPoster.doJSON AND in resolveTrustedAuthors (BotLogin /app)
+	// MUST update both local poster backoff and shared QuotaGovernor so a 2nd lookup makes 0 network calls.
+	t.Run("poster_token_exchange_and_bot_login_rate_limit_backoff", func(t *testing.T) {
+		gov1 := NewGitHubQuotaGovernor()
+		gov1.nowFn = clock.Now
+		var tokCalls atomic.Int32
+		p1 := &GitHubPoster{
+			APIBase:       "https://api.github.example",
+			QuotaGovernor: gov1,
+			nowFn:         clock.Now,
+			TokenProvider: func(context.Context) (string, error) {
+				tokCalls.Add(1)
+				return "", &githubauth.TokenExchangeError{
+					StatusCode:  http.StatusTooManyRequests,
+					RateLimited: true,
+					RetryAfter:  "120",
+					Body:        "rate limit exceeded",
+				}
+			},
+			TrustedAuthors: []string{"treedb-autoreview[bot]"},
+		}
+		c := fx.Cands[3]
+		c.Repo = "tree-db/demo"
+		if _, err := p1.HasPostedReview(context.Background(), c.Repo, c.PRNumber, c.HeadSHA); err == nil {
+			t.Fatal("expected 429 token exchange error on 1st call")
+		}
+		minUntil := clock.Now().Add(120 * time.Second)
+		if until, limited := gov1.BackoffUntil(); !limited || until.Before(minUntil) {
+			t.Fatalf("expected gov1 BackoffUntil >= %s, got limited=%v until=%s", minUntil, limited, until)
+		}
+		// 2nd call MUST short-circuit before calling TokenProvider!
+		if _, err := p1.HasPostedReview(context.Background(), c.Repo, c.PRNumber, c.HeadSHA); err == nil {
+			t.Fatal("expected rate-limit backoff error on 2nd call")
+		}
+		if tokCalls.Load() != 1 {
+			t.Fatalf("expected 2nd call to skip TokenProvider during backoff, got %d calls", tokCalls.Load())
+		}
+
+		// BotLogin /app path via TrustedAuthorsProvider:
+		gov2 := NewGitHubQuotaGovernor()
+		gov2.nowFn = clock.Now
+		var appCalls atomic.Int32
+		p2 := &GitHubPoster{
+			APIBase:       "https://api.github.example",
+			QuotaGovernor: gov2,
+			nowFn:         clock.Now,
+			TrustedAuthorsProvider: func(context.Context) ([]string, error) {
+				appCalls.Add(1)
+				return nil, &githubauth.TokenExchangeError{
+					Endpoint:    "GET /app",
+					StatusCode:  http.StatusTooManyRequests,
+					RateLimited: true,
+					RetryAfter:  "120",
+					Body:        "rate limit exceeded",
+				}
+			},
+		}
+		if _, err := p2.HasPostedReview(context.Background(), c.Repo, c.PRNumber, c.HeadSHA); err == nil {
+			t.Fatal("expected 429 /app error on 1st call")
+		}
+		if until, limited := gov2.BackoffUntil(); !limited || until.Before(minUntil) {
+			t.Fatalf("expected gov2 BackoffUntil >= %s after /app 429, got limited=%v until=%s", minUntil, limited, until)
+		}
+		// 2nd marker lookup MUST make 0 /app requests before the deadline!
+		if _, err := p2.HasPostedReview(context.Background(), c.Repo, c.PRNumber, c.HeadSHA); err == nil {
+			t.Fatal("expected rate-limit backoff error on 2nd /app lookup")
+		}
+		if appCalls.Load() != 1 {
+			t.Fatalf("expected 2nd marker lookup to make 0 /app calls during backoff, got %d total calls", appCalls.Load())
+		}
+	})
 }

@@ -1,12 +1,15 @@
 package autoreview
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/githubauth"
 )
 
 const (
@@ -43,12 +46,12 @@ type quotaBucket struct {
 // GitHubQuotaGovernor is a concurrency-safe, process-wide adaptive rate-limit
 // coordinator shared across autoreview posting and daemon discovery loops.
 type GitHubQuotaGovernor struct {
-	mu           sync.Mutex
-	core         quotaBucket
-	search       quotaBucket
+	mu                 sync.Mutex
+	core               quotaBucket
+	search             quotaBucket
 	backoffUntil       time.Time
 	searchBackoffUntil time.Time
-	nowFn        func() time.Time
+	nowFn              func() time.Time
 }
 
 // NewGitHubQuotaGovernor constructs a new adaptive GitHub REST quota governor.
@@ -239,4 +242,32 @@ func (g *GitHubQuotaGovernor) Snapshot() (GitHubQuotaSnapshot, bool) {
 		snap.ThrottleState = "rate_limited"
 	}
 	return snap, true
+}
+
+// ObserveTokenExchangeRateLimit inspects err for a rate-limited GitHub App
+// *githubauth.TokenExchangeError (HTTP 429 or rate-limited 403), propagates its
+// Retry-After / X-RateLimit-Reset metadata into gov (if non-nil), and returns
+// the resulting backoff deadline and true when rate-limited.
+func ObserveTokenExchangeRateLimit(gov *GitHubQuotaGovernor, err error) (time.Time, bool) {
+	var texErr *githubauth.TokenExchangeError
+	if !errors.As(err, &texErr) || texErr == nil {
+		return time.Time{}, false
+	}
+	if !texErr.RateLimited && texErr.StatusCode != http.StatusTooManyRequests {
+		return time.Time{}, false
+	}
+	hdr := tokenExchangeRateLimitHeader(texErr)
+	var until time.Time
+	now := time.Now()
+	if gov != nil {
+		now = gov.now()
+		gov.Observe(texErr.StatusCode, hdr, texErr.Body)
+		if govUntil, limited := gov.BackoffUntil(); limited {
+			until = govUntil
+		}
+	}
+	if parsed := parseGitHubRateLimitReset(now, hdr); parsed.After(until) {
+		until = parsed
+	}
+	return until, true
 }
