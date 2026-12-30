@@ -14064,4 +14064,211 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			time.Sleep(15 * time.Millisecond)
 		}
 	})
+
+	// 7. Review 6558972670: Invalid repo slug rejected at enqueue & store boundaries;
+	// retry handoff visible in snapshot; stale terminal callback cannot delete a newly
+	// deferred forced manual retry; execution retries preserve operator pins & priority overrides.
+	t.Run("SlugValidationHandoffVisibilityStaleDeleteGuardAndExecutionRetryPin", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		// (a) Invalid repo slug rejected by UpsertQueueItem and TrySubmitWithSource.
+		badCand := fx.Cands[0]
+		badCand.Repo = "owner/repo/extra"
+		if _, uErr := st.UpsertQueueItem(QueueItem{
+			ID: ReviewRecordID(badCand.Repo, badCand.PRNumber, badCand.HeadSHA), Repo: badCand.Repo,
+			PRNumber: badCand.PRNumber, BaseSHA: badCand.BaseSHA, HeadSHA: badCand.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(),
+		}); uErr == nil {
+			t.Fatal("expected UpsertQueueItem to reject malformed repo slug")
+		}
+
+		// (b) Handoff visibility during retryTimerAfterPopHook AND (c) stale terminal cleanup guard.
+		cHand := fx.Cands[1]
+		cHand.Repo = "tree-db/demo"
+		idHand := ReviewRecordID(cHand.Repo, cHand.PRNumber, cHand.HeadSHA)
+		clH, err := st.TryClaim(cHand.Repo, cHand.PRNumber, cHand.HeadSHA, ClaimOptions{
+			BaseSHA: cHand.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !clH.Claimed {
+			t.Fatalf("TryClaim(cHand): claimed=%v err=%v", clH.Claimed, err)
+		}
+		if _, err := st.MarkResult(idHand, ResultUpdate{
+			ExpectedClaimToken: clH.Record.ClaimToken,
+			Status:             StatusCompleted,
+			Mode:               config.AutoReviewModeShadow,
+			Summary:            "terminal completed",
+		}); err != nil {
+			t.Fatalf("MarkResult(cHand): %v", err)
+		}
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: idHand, Repo: cHand.Repo, PRNumber: cHand.PRNumber, BaseSHA: cHand.BaseSHA, HeadSHA: cHand.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 61, EnqueuedAt: clock.Now().Unix(),
+			IsPersistedRetry: true, DeferredUntil: clock.Now().Add(time.Hour).Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(cHand): %v", err)
+		}
+
+		var mgr *Manager
+		handoffVisibleCh := make(chan bool, 1)
+		terminalHookDone := make(chan struct{})
+		mgr, err = NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		if res, _ := mgr.TrySubmitWithSource(badCand, config.AutoReviewModeShadow, "poll"); res != SubmitInvalid {
+			t.Fatalf("TrySubmitWithSource(malformed repo) = %q, want invalid", res)
+		}
+		mgr.retryTimerAfterPopHook = func(id string) {
+			if id != idHand {
+				return
+			}
+			snap := mgr.QueueSnapshot()
+			found := false
+			for _, e := range snap.Queued {
+				if e.ID == idHand && e.WaitReason == "retry_backoff" {
+					found = true
+					break
+				}
+			}
+			handoffVisibleCh <- (found && snap.Counts.DeferredCount >= 1)
+		}
+		mgr.retryTimerAfterTerminalReadHook = func(id string) {
+			if id != idHand {
+				return
+			}
+			// While old callback pauses after terminal read, a forced manual submission cancels the old
+			// callback and writes a brand-new deferred persisted retry row.
+			forced := cHand
+			forced.Force = true
+			forced.ForceRetryFailed = true
+			_ = mgr.SetQueuePaused(true)
+			res, _ := mgr.TrySubmitWithSource(forced, config.AutoReviewModeShadow, "manual")
+			if res != SubmitQueued {
+				t.Errorf("forced manual submit during terminal cleanup = %q, want queued", res)
+			}
+			// Also verify direct canceledRetrySeq guard even if an item had same seq.
+			close(terminalHookDone)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+		waitStartupRefill(t, mgr)
+
+		retryCand := cHand
+		retryCand.persistedRetrySeq = 61
+		if _, _, armed := mgr.scheduleRetryAt(retryCand, idHand, cHand.HeadSHA, clock.Now().Add(20*time.Millisecond), 0, true, true, false); !armed {
+			t.Fatal("expected retry timer to arm")
+		}
+		select {
+		case vis := <-handoffVisibleCh:
+			if !vis {
+				t.Fatal("retry disappeared from QueueSnapshot/DeferredCount during timer handoff")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for retryTimerAfterPopHook")
+		}
+		select {
+		case <-terminalHookDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for retryTimerAfterTerminalReadHook")
+		}
+		// Wait for callback to drain; the newly forced queue row MUST still exist in TreeDB!
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			inFlight := mgr.inFlightRetryCallbacks[idHand]
+			mgr.mu.Unlock()
+			if inFlight == 0 {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatal("timed out waiting for terminal callback to drain")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		qAfter, foundAfter, gErrAfter := st.GetQueueItem(idHand)
+		if gErrAfter != nil || !foundAfter || !qAfter.ForceRetryFailed || qAfter.EnqueueSeq <= 61 {
+			t.Fatalf("stale terminal callback clobbered newer forced manual queue row: found=%v item=%+v err=%v", foundAfter, qAfter, gErrAfter)
+		}
+
+		// (d) Execution retry preserves operator pin + priority override across durable queue & resubmission!
+		cPin := fx.Cands[2]
+		cPin.Repo = "tree-db/demo"
+		idPin := ReviewRecordID(cPin.Repo, cPin.PRNumber, cPin.HeadSHA)
+		var pinAttempts atomic.Int32
+		mgrPin, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				if pinAttempts.Add(1) == 1 {
+					return ReviewOutput{}, errors.New("connection reset by peer")
+				}
+				return ReviewOutput{Summary: "retried pinned review"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(pin): %v", err)
+		}
+		mgrPin.retryBackoffFn = func(int, error) time.Duration { return time.Minute }
+		if err := mgrPin.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(true): %v", err)
+		}
+		ctxPin, cancelPin := context.WithCancel(context.Background())
+		defer cancelPin()
+		mgrPin.Start(ctxPin)
+		defer mgrPin.Close()
+		waitStartupRefill(t, mgrPin)
+
+		if res, _ := mgrPin.TrySubmitWithSource(cPin, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(cPin) = %q", res)
+		}
+		if _, err := mgrPin.SetQueuePriority(idPin, ReviewPriorityHigh); err != nil {
+			t.Fatalf("SetQueuePriority(cPin): %v", err)
+		}
+		if _, err := mgrPin.MoveToTop(idPin); err != nil {
+			t.Fatalf("MoveToTop(cPin): %v", err)
+		}
+		if err := mgrPin.SetQueuePaused(false); err != nil {
+			t.Fatalf("SetQueuePaused(false): %v", err)
+		}
+		// Wait for first attempt to fail with retryable infra error -> queue item MUST remain with Pin+PriorityOverride!
+		dlPin := time.Now().Add(5 * time.Second)
+		for {
+			recPin, okPin, _ := st.Get(idPin)
+			qPin, qOkPin, _ := st.GetQueueItem(idPin)
+			if okPin && recPin.Status == StatusFailed && recPin.RetryAfter > 0 && qOkPin && qPin.IsPersistedRetry && qPin.PinnedTop && qPin.PriorityOverride && qPin.Priority == ReviewPriorityHigh {
+				break
+			}
+			if time.Now().After(dlPin) {
+				t.Fatalf("execution retry did not persist operator pin/priority override: rec=(%v %+v) q=(%v %+v)", okPin, recPin, qOkPin, qPin)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
 }

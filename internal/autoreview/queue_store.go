@@ -9,6 +9,7 @@ import (
 
 	"github.com/buger/jsonparser"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
@@ -127,6 +128,9 @@ func validateAndNormalizeQueueItem(item QueueItem, nowUnix int64) (QueueItem, er
 	normRepo := NormalizeRepoPattern(item.Repo)
 	if normRepo == "" {
 		return QueueItem{}, errors.New("autoreview: repo is required")
+	}
+	if _, err := config.ValidateGitHubRepoSlug(normRepo); err != nil {
+		return QueueItem{}, fmt.Errorf("autoreview: invalid repo %q: %w", item.Repo, err)
 	}
 	item.Repo = normRepo
 	if item.PRNumber <= 0 {

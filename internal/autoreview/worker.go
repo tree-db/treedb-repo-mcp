@@ -281,9 +281,12 @@ type retryTimerEntry struct {
 }
 
 type inFlightRetryEntry struct {
-	seq        uint64
-	cand       PRCandidate
-	enqueuedAt int64
+	seq            uint64
+	fireAt         time.Time
+	allowUnclaimed bool
+	cand           PRCandidate
+	enqueuedAt     int64
+	enqueuedAtMs   int64
 }
 
 type orphanedDeferralEntry struct {
@@ -338,39 +341,40 @@ type recordLockEntry struct {
 // Manager orchestrates bounded concurrent PR auto-review workers backed by Store,
 // safe PR-ref fetching, sandboxed CLI MCP execution, and GitHub posting.
 type Manager struct {
-	store                        *Store
-	cfg                          config.AutoReviewConfig
-	mcpBaseURL                   string
-	skillPrompt                  string
-	repoDirResolver              RepoDirResolver
-	isManagedMirror              func(repo, repoDir string) bool
-	staticAnalyzers              *AnalyzerRegistry
-	runner                       Runner
-	ownsDefaultRunner            bool
-	invariantMatcher             InvariantMatcher
-	traceStore                   *traces.TraceStore
-	poster                       Poster
-	githubToken                  string
-	githubTokenProvider          func(context.Context) (string, error)
-	githubAPIBase                string
-	githubHTTPClient             *http.Client
-	quotaGovernor                *GitHubQuotaGovernor
-	remediationDispatcher        RemediationDispatcher
-	remediationRecipient         string
-	logf                         func(string, ...any)
-	maxConcurrency               int
-	timeout                      time.Duration
-	nowFn                        atomic.Pointer[func() time.Time]
-	quotaCooldown                time.Duration
-	retryBackoffFn               func(attempt int, err error) time.Duration // optional override for tests
-	retryQueueFullWait           time.Duration                              // optional override for tests
-	retryRefillRetryDelay        time.Duration                              // optional override for tests
-	maxRetryTimers               int                                        // optional override for tests
-	retryRefillAfterScheduleHook func(unscheduled int)                      // optional interleaving hook for tests
-	retryTimerBeforeFireHook     func(recID string)                         // optional interleaving hook for tests
-	retryTimerAfterPopHook       func(recID string)                         // optional interleaving hook for tests after removing retryTimers entry
-	onSubmitHook                 func(recID string)                         // optional submission observer hook for tests
-	retryListFailedFn            func(ListFilter) ([]ReviewRecord, error)   // optional store scan hook for tests
+	store                           *Store
+	cfg                             config.AutoReviewConfig
+	mcpBaseURL                      string
+	skillPrompt                     string
+	repoDirResolver                 RepoDirResolver
+	isManagedMirror                 func(repo, repoDir string) bool
+	staticAnalyzers                 *AnalyzerRegistry
+	runner                          Runner
+	ownsDefaultRunner               bool
+	invariantMatcher                InvariantMatcher
+	traceStore                      *traces.TraceStore
+	poster                          Poster
+	githubToken                     string
+	githubTokenProvider             func(context.Context) (string, error)
+	githubAPIBase                   string
+	githubHTTPClient                *http.Client
+	quotaGovernor                   *GitHubQuotaGovernor
+	remediationDispatcher           RemediationDispatcher
+	remediationRecipient            string
+	logf                            func(string, ...any)
+	maxConcurrency                  int
+	timeout                         time.Duration
+	nowFn                           atomic.Pointer[func() time.Time]
+	quotaCooldown                   time.Duration
+	retryBackoffFn                  func(attempt int, err error) time.Duration // optional override for tests
+	retryQueueFullWait              time.Duration                              // optional override for tests
+	retryRefillRetryDelay           time.Duration                              // optional override for tests
+	maxRetryTimers                  int                                        // optional override for tests
+	retryRefillAfterScheduleHook    func(unscheduled int)                      // optional interleaving hook for tests
+	retryTimerBeforeFireHook        func(recID string)                         // optional interleaving hook for tests
+	retryTimerAfterPopHook          func(recID string)                         // optional interleaving hook for tests after removing retryTimers entry
+	retryTimerAfterTerminalReadHook func(recID string)                         // optional interleaving hook for tests after reading terminal ReviewRecord
+	onSubmitHook                    func(recID string)                         // optional submission observer hook for tests
+	retryListFailedFn               func(ListFilter) ([]ReviewRecord, error)   // optional store scan hook for tests
 
 	queueCap int
 	stopCh   chan struct{}
@@ -914,7 +918,23 @@ func (m *Manager) queueCountsLocked() QueueCountsSnapshot {
 		meta := m.quotaDeferredMeta[recID]
 		add(m.quotaDeferredPriorityLocked(m.quotaDeferred[i], recID), meta.pinnedTop)
 	}
-	c.DeferredCount = len(m.retryTimers)
+	deferredCount := len(m.retryTimers)
+	for id := range m.inFlightRetryCands {
+		if _, armed := m.retryTimers[id]; armed {
+			continue
+		}
+		if _, queued := m.inQueued[id]; queued {
+			continue
+		}
+		if _, qDef := m.quotaDeferredModes[id]; qDef {
+			continue
+		}
+		if m.isRunningLocked(id) {
+			continue
+		}
+		deferredCount++
+	}
+	c.DeferredCount = deferredCount
 	return c
 }
 
@@ -1168,7 +1188,7 @@ func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems 
 			continue
 		}
 		normRepo := NormalizeRepoPattern(od.cand.Repo)
-		if normRepo == "" || od.cand.PRNumber <= 0 || !IsValidCommitSHA(od.cand.HeadSHA) || !IsValidCommitSHA(od.cand.BaseSHA) {
+		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || od.cand.PRNumber <= 0 || !IsValidCommitSHA(od.cand.HeadSHA) || !IsValidCommitSHA(od.cand.BaseSHA) {
 			continue
 		}
 		if (len(m.cfg.Allowlist) > 0 || len(m.cfg.Denylist) > 0) &&
@@ -1214,7 +1234,7 @@ func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems 
 			continue
 		}
 		normRepo := NormalizeRepoPattern(item.Repo)
-		if normRepo == "" || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
 			continue
 		}
 		if (len(m.cfg.Allowlist) > 0 || len(m.cfg.Denylist) > 0) &&
@@ -1269,7 +1289,10 @@ func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems 
 			continue
 		}
 		normRepo := NormalizeRepoPattern(rec.Repo)
-		if strings.TrimSpace(rec.ID) == "" || normRepo == "" || rec.PRNumber <= 0 || !IsValidCommitSHA(rec.HeadSHA) || !IsValidCommitSHA(rec.BaseSHA) {
+		if strings.TrimSpace(rec.ID) == "" || rec.PRNumber <= 0 || !IsValidCommitSHA(rec.HeadSHA) || !IsValidCommitSHA(rec.BaseSHA) {
+			continue
+		}
+		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil {
 			continue
 		}
 		if (len(m.cfg.Allowlist) > 0 || len(m.cfg.Denylist) > 0) &&
@@ -1486,65 +1509,110 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 		})
 	}
 
-	if len(m.retryTimers) > 0 {
+	if len(m.retryTimers) > 0 || len(m.inFlightRetryCands) > 0 {
 		type retrySnap struct {
-			id    string
-			entry *retryTimerEntry
+			id             string
+			seq            uint64
+			fireAt         time.Time
+			allowUnclaimed bool
+			cand           PRCandidate
+			enqueuedAt     int64
+			enqueuedAtMs   int64
 		}
-		retries := make([]retrySnap, 0, len(m.retryTimers))
+		retries := make([]retrySnap, 0, len(m.retryTimers)+len(m.inFlightRetryCands))
+		seenRetries := make(map[string]struct{}, len(m.retryTimers)+len(m.inFlightRetryCands))
 		for id, e := range m.retryTimers {
 			if e != nil {
-				retries = append(retries, retrySnap{id: id, entry: e})
+				seenRetries[id] = struct{}{}
+				retries = append(retries, retrySnap{
+					id:             id,
+					seq:            e.seq,
+					fireAt:         e.fireAt,
+					allowUnclaimed: e.allowUnclaimed,
+					cand:           e.cand,
+					enqueuedAt:     e.enqueuedAt,
+					enqueuedAtMs:   e.enqueuedAtMs,
+				})
 			}
 		}
-		sort.Slice(retries, func(i, j int) bool {
-			if !retries[i].entry.fireAt.Equal(retries[j].entry.fireAt) {
-				return retries[i].entry.fireAt.Before(retries[j].entry.fireAt)
+		for id, ir := range m.inFlightRetryCands {
+			if _, exists := seenRetries[id]; exists {
+				continue
 			}
-			if retries[i].entry.seq != retries[j].entry.seq {
-				return retries[i].entry.seq < retries[j].entry.seq
+			if _, queued := m.inQueued[id]; queued {
+				continue
+			}
+			if _, qDef := m.quotaDeferredModes[id]; qDef {
+				continue
+			}
+			if m.isRunningLocked(id) {
+				continue
+			}
+			seenRetries[id] = struct{}{}
+			retries = append(retries, retrySnap{
+				id:             id,
+				seq:            ir.seq,
+				fireAt:         ir.fireAt,
+				allowUnclaimed: ir.allowUnclaimed,
+				cand:           ir.cand,
+				enqueuedAt:     ir.enqueuedAt,
+				enqueuedAtMs:   ir.enqueuedAtMs,
+			})
+		}
+		sort.Slice(retries, func(i, j int) bool {
+			if !retries[i].fireAt.Equal(retries[j].fireAt) {
+				return retries[i].fireAt.Before(retries[j].fireAt)
+			}
+			if retries[i].seq != retries[j].seq {
+				return retries[i].seq < retries[j].seq
 			}
 			return retries[i].id < retries[j].id
 		})
 		for _, ri := range retries {
-			normRepo := NormalizeRepoPattern(ri.entry.cand.Repo)
+			normRepo := NormalizeRepoPattern(ri.cand.Repo)
 			if normRepo == "" {
-				normRepo = ri.entry.cand.Repo
+				normRepo = ri.cand.Repo
 			}
 			prio := m.repoPriorityLocked(normRepo)
-			if ri.entry.cand.retryMeta.priorityOverride && ri.entry.cand.retryMeta.priority != "" {
-				prio = ri.entry.cand.retryMeta.priority
+			if ri.cand.retryMeta.priorityOverride && ri.cand.retryMeta.priority != "" {
+				prio = ri.cand.retryMeta.priority
 			}
-			enqSeq := ri.entry.cand.retryMeta.enqueueSeq
+			enqSeq := ri.cand.retryMeta.enqueueSeq
 			if enqSeq == 0 {
-				enqSeq = ri.entry.cand.persistedRetrySeq
+				enqSeq = ri.cand.persistedRetrySeq
 			}
-			mode := strings.ToLower(strings.TrimSpace(ri.entry.cand.Mode))
+			mode := strings.ToLower(strings.TrimSpace(ri.cand.Mode))
 			if mode == "" {
 				mode = m.cfg.EffectiveMode()
-				if !ri.entry.allowUnclaimed && strings.TrimSpace(ri.entry.cand.storedRetryMode) != "" {
-					mode = MoreRestrictiveReviewMode(mode, ri.entry.cand.storedRetryMode)
+				if !ri.allowUnclaimed && strings.TrimSpace(ri.cand.storedRetryMode) != "" {
+					mode = MoreRestrictiveReviewMode(mode, ri.cand.storedRetryMode)
 				}
 			}
+			deferredUntil := int64(0)
+			etaMs := int64(0)
+			if !ri.fireAt.IsZero() {
+				deferredUntil = ri.fireAt.Unix()
+				etaMs = max(int64(0), ri.fireAt.Sub(now).Milliseconds())
+			}
 			queued = append(queued, QueueEntrySnapshot{
-				ID: ri.id, Repo: normRepo, PRNumber: ri.entry.cand.PRNumber,
-				HeadSHA: strings.ToLower(strings.TrimSpace(ri.entry.cand.HeadSHA)),
-				PRTitle: strings.TrimSpace(ri.entry.cand.PRTitle), PRAuthor: strings.TrimSpace(ri.entry.cand.PRAuthor),
-				PRURL: strings.TrimSpace(ri.entry.cand.PRURL), Position: len(queued) + 1,
-				WaitMs:           waitMsFrom(ri.entry.enqueuedAt, ri.entry.enqueuedAtMs, nowMs),
-				EtaMs:            max(int64(0), ri.entry.fireAt.Sub(now).Milliseconds()),
+				ID: ri.id, Repo: normRepo, PRNumber: ri.cand.PRNumber,
+				HeadSHA: strings.ToLower(strings.TrimSpace(ri.cand.HeadSHA)),
+				PRTitle: strings.TrimSpace(ri.cand.PRTitle), PRAuthor: strings.TrimSpace(ri.cand.PRAuthor),
+				PRURL: strings.TrimSpace(ri.cand.PRURL), Position: len(queued) + 1,
+				WaitMs:           waitMsFrom(ri.enqueuedAt, ri.enqueuedAtMs, nowMs),
+				EtaMs:            etaMs,
 				WaitReason:       "retry_backoff",
 				Source:           "retry",
 				Priority:         prio,
-				PriorityOverride: ri.entry.cand.retryMeta.priorityOverride,
-				PinnedTop:        ri.entry.cand.retryMeta.pinnedTop,
-				PinSeq:           ri.entry.cand.retryMeta.pinSeq,
+				PriorityOverride: ri.cand.retryMeta.priorityOverride,
+				PinnedTop:        ri.cand.retryMeta.pinnedTop,
+				PinSeq:           ri.cand.retryMeta.pinSeq,
 				EnqueueSeq:       enqSeq,
 				Mode:             mode,
-				Force:            ri.entry.cand.Force,
-				ForceRetry:       ri.entry.cand.ForceRetryFailed,
-				DeferredUntil:    ri.entry.fireAt.Unix(),
-				EnqueuedAt:       ri.entry.enqueuedAt,
+				Force:            ri.cand.Force,
+				ForceRetry:       ri.cand.ForceRetryFailed,
+				DeferredUntil:    deferredUntil,
+				EnqueuedAt:       ri.enqueuedAt,
 			})
 		}
 	}
@@ -1655,10 +1723,13 @@ func (m *Manager) SetQueuePaused(paused bool) error {
 		}
 	}
 
-	var deferredRetries []QueueItem
+	var (
+		deferredRetries []QueueItem
+		invalidIDs      []string
+	)
 	m.mu.Lock()
 	if needRetryHydrate {
-		deferredRetries = m.hydrateQueueItemsLocked(hydratedItems)
+		deferredRetries, invalidIDs = m.hydrateQueueItemsLocked(hydratedItems)
 		m.hydrationFailed = false
 	}
 	m.queuePaused = paused
@@ -1677,6 +1748,9 @@ func (m *Manager) SetQueuePaused(paused bool) error {
 		m.notifyQuotaWaitersLocked()
 	}
 	m.mu.Unlock()
+	if len(invalidIDs) > 0 {
+		m.discardMalformedPersistedQueueItems(invalidIDs)
+	}
 	if len(deferredRetries) > 0 {
 		m.armHydratedDeferredRetries(deferredRetries)
 	}
@@ -3335,9 +3409,24 @@ func detectDistinctCodeLanguages(files []string) []string {
 	return langs
 }
 
-func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) []QueueItem {
+func (m *Manager) discardMalformedPersistedQueueItems(ids []string) {
+	if m == nil || m.store == nil || len(ids) == 0 {
+		return
+	}
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, err := m.store.DeleteQueueItem(id); err != nil && !errors.Is(err, ErrStoreClosed) {
+			m.log("autoreview: failed to discard malformed persisted queue item %s: %v", id, err)
+		}
+	}
+}
+
+func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) ([]QueueItem, []string) {
 	if len(items) == 0 {
-		return nil
+		return nil, nil
 	}
 	nowUnix := m.now().Unix()
 	sorted := make([]QueueItem, len(items))
@@ -3357,7 +3446,10 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) []QueueItem {
 	}
 	SortQueueItems(sorted)
 
-	var deferredRetries []QueueItem
+	var (
+		deferredRetries []QueueItem
+		invalidIDs      []string
+	)
 	for _, item := range sorted {
 		if item.EnqueueSeq > m.enqueueSeq {
 			m.enqueueSeq = item.EnqueueSeq
@@ -3366,7 +3458,10 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) []QueueItem {
 			m.pinSeq = item.PinSeq
 		}
 		normRepo := NormalizeRepoPattern(item.Repo)
-		if normRepo == "" || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+			if strings.TrimSpace(item.ID) != "" {
+				invalidIDs = append(invalidIDs, item.ID)
+			}
 			continue
 		}
 		recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
@@ -3434,13 +3529,13 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) []QueueItem {
 	sortQueuedTierBySeq(m.pendingHigh)
 	sortQueuedTierBySeq(m.pendingNormal)
 	sortQueuedTierBySeq(m.pendingLow)
-	return deferredRetries
+	return deferredRetries, invalidIDs
 }
 
 func (m *Manager) armHydratedDeferredRetries(items []QueueItem) {
 	for _, item := range items {
 		normRepo := NormalizeRepoPattern(item.Repo)
-		if normRepo == "" || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
 			continue
 		}
 		recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
@@ -3961,7 +4056,10 @@ func (m *Manager) Start(ctx context.Context) {
 		}
 	}
 
-	var deferredRetries []QueueItem
+	var (
+		deferredRetries []QueueItem
+		invalidIDs      []string
+	)
 	m.mu.Lock()
 	if m.started || m.closed {
 		m.mu.Unlock()
@@ -3973,7 +4071,7 @@ func (m *Manager) Start(ctx context.Context) {
 	} else if hydrateOK {
 		m.queuePaused = loadedPaused
 		m.hydrationFailed = false
-		deferredRetries = m.hydrateQueueItemsLocked(loadedItems)
+		deferredRetries, invalidIDs = m.hydrateQueueItemsLocked(loadedItems)
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
 	m.workerCtx = workerCtx
@@ -3992,6 +4090,9 @@ func (m *Manager) Start(ctx context.Context) {
 		m.refillRetryTimersFromStore()
 	}()
 	m.mu.Unlock()
+	if len(invalidIDs) > 0 {
+		m.discardMalformedPersistedQueueItems(invalidIDs)
+	}
 	if len(deferredRetries) > 0 {
 		m.armHydratedDeferredRetries(deferredRetries)
 	}
@@ -4124,7 +4225,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		return SubmitClosed, "", false
 	}
 	normRepo := NormalizeRepoPattern(cand.Repo)
-	if normRepo == "" || cand.PRNumber <= 0 || !IsValidCommitSHA(cand.HeadSHA) || !IsValidCommitSHA(cand.BaseSHA) {
+	if _, err := config.ValidateGitHubRepoSlug(normRepo); err != nil || cand.PRNumber <= 0 || !IsValidCommitSHA(cand.HeadSHA) || !IsValidCommitSHA(cand.BaseSHA) {
 		return SubmitInvalid, "", false
 	}
 	recID := ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
@@ -4631,6 +4732,19 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			retryCand.preClaimRetries = existingItem.PreClaimRetries
 			retryCand.fromPersistedQueue = true
 			retryCand.persistedRetrySeq = existingItem.EnqueueSeq
+			itemPrio := ReviewPriorityNormal
+			if normPrio, pErr := normalizeReviewPriority(existingItem.Priority); pErr == nil {
+				itemPrio = normPrio
+			}
+			retryCand.retryMeta = queuedMeta{
+				priority:         itemPrio,
+				priorityOverride: existingItem.PriorityOverride,
+				pinnedTop:        existingItem.PinnedTop,
+				pinSeq:           existingItem.PinSeq,
+				enqueueSeq:       existingItem.EnqueueSeq,
+				source:           existingItem.Source,
+				enqueuedAt:       existingItem.EnqueuedAt,
+			}
 			fireAt := time.Unix(existingItem.DeferredUntil, 0).UTC()
 			if _, _, armed := m.scheduleRetryAt(retryCand, recID, retryCand.HeadSHA, fireAt, 0, true, false, false); !armed {
 				m.markRetryOverflow()
@@ -4698,6 +4812,19 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	if existedBefore && !cand.Force && !cand.ForceRetryFailed && existingItem.PreClaimRetries > cand.preClaimRetries {
 		cand.preClaimRetries = existingItem.PreClaimRetries
 	}
+	if !effPinnedTop && cand.retryMeta.pinnedTop {
+		effPinnedTop = true
+		effPinSeq = cand.retryMeta.pinSeq
+	}
+	if !effPrioOverride && cand.retryMeta.priorityOverride {
+		if normPrio, pErr := normalizeReviewPriority(cand.retryMeta.priority); pErr == nil {
+			effPrio = normPrio
+			effPrioOverride = true
+		}
+	}
+	if effEnqueuedAt <= 0 && cand.retryMeta.enqueuedAt > 0 {
+		effEnqueuedAt = cand.retryMeta.enqueuedAt
+	}
 
 	m.mu.Lock()
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
@@ -4719,7 +4846,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	}
 
 	var seq uint64
-	if existedBefore && (existingItem.IsPersistedRetry || !runningBefore) && existingItem.EnqueueSeq > 0 && !runningBefore {
+	if existedBefore && (!existingItem.IsPersistedRetry || normSource == "retry") && existingItem.EnqueueSeq > 0 && !runningBefore {
 		seq = existingItem.EnqueueSeq
 	} else {
 		var sErr error
@@ -4960,6 +5087,9 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	}
 
 	arCfg, runTimeout, curRunner := m.runtimeConfigSnapshot()
+	if wctx.inFlight != nil {
+		cand.retryMeta = wctx.inFlight.meta
+	}
 	recKey := ReviewRecordID(normRepo, cand.PRNumber, headNorm)
 	deleteQueueOnTerminal := func(id string) {
 		if wctx.deleteQueueOnClaim && id != "" {
@@ -5560,11 +5690,21 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			return outcome.Record, false, fmt.Errorf("%w (also failed to persist failure state: %v)", stepErr, mErr)
 		}
 		if rec.RetryAfter > 0 && rec.RetryCount <= maxInfraRetries {
+			persistedMeta := false
+			if retryCand.retryMeta.pinnedTop || retryCand.retryMeta.priorityOverride {
+				if pSeq, ok := m.persistExecutionRetryMeta(retryCand, rec, wctx.queueEnqueueSeq); ok {
+					retryCand.persistedRetrySeq = pSeq
+					persistedMeta = true
+				}
+			}
 			m.scheduleRetry(retryCand, rec, retryAt, maxInfraRetries)
+			if !persistedMeta {
+				deleteQueueOnTerminal(recID)
+			}
 		} else {
 			m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
+			deleteQueueOnTerminal(recID)
 		}
-		deleteQueueOnTerminal(recID)
 		return rec, false, stepErr
 	}
 
@@ -5623,9 +5763,20 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 					return outcome.Record, false, errors.Join(err, mErr)
 				}
 				if rec.RetryAfter > 0 && rec.RetryCount <= maxInfraRetries {
+					persistedMeta := false
+					if retryCand.retryMeta.pinnedTop || retryCand.retryMeta.priorityOverride {
+						if pSeq, ok := m.persistExecutionRetryMeta(retryCand, rec, wctx.queueEnqueueSeq); ok {
+							retryCand.persistedRetrySeq = pSeq
+							persistedMeta = true
+						}
+					}
 					m.scheduleRetry(retryCand, rec, retryAt, maxHeadSHAMismatchRetries)
+					if !persistedMeta {
+						deleteQueueOnTerminal(recID)
+					}
+				} else {
+					deleteQueueOnTerminal(recID)
 				}
-				deleteQueueOnTerminal(recID)
 				m.log("autoreview: PR ref lag for %s#%d@%s (retry %d/%d scheduled): %v", normRepo, cand.PRNumber, shortSHA(headNorm), retryCount, maxHeadSHAMismatchRetries, err)
 				return rec, false, err
 			}
@@ -6115,6 +6266,100 @@ func (m *Manager) ensureRetryTimerForRecord(cand PRCandidate, normRepo, baseNorm
 	}
 }
 
+func (m *Manager) persistExecutionRetryMeta(cand PRCandidate, rec ReviewRecord, expectedEnqueueSeq uint64) (uint64, bool) {
+	if m == nil || m.store == nil || rec.ID == "" || rec.RetryAfter <= 0 {
+		return 0, false
+	}
+	if !cand.retryMeta.pinnedTop && !cand.retryMeta.priorityOverride {
+		return 0, false
+	}
+	m.queueOpMu.Lock()
+	defer m.queueOpMu.Unlock()
+
+	m.mu.Lock()
+	if !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		m.mu.Unlock()
+		return 0, false
+	}
+	if _, inQ := m.inQueued[rec.ID]; inQ {
+		m.mu.Unlock()
+		return 0, false
+	}
+	if _, inDef := m.quotaDeferredModes[rec.ID]; inDef {
+		m.mu.Unlock()
+		return 0, false
+	}
+	if expectedEnqueueSeq > 0 {
+		for _, p := range m.inFlightPermits[rec.ID] {
+			if p != nil && (p.enqueueSeq > expectedEnqueueSeq || p.hasFallbackResubmit) {
+				m.mu.Unlock()
+				return 0, false
+			}
+		}
+	}
+	defaultPrio := m.repoPriorityLocked(cand.Repo)
+	nowUnix := m.now().Unix()
+	m.mu.Unlock()
+
+	item, found, gErr := m.store.GetQueueItem(rec.ID)
+	if gErr != nil {
+		if !errors.Is(gErr, ErrStoreClosed) {
+			m.log("autoreview: warning: load queue item for execution retry %s failed: %v", rec.ID, gErr)
+		}
+		return 0, false
+	}
+	if found && expectedEnqueueSeq > 0 && item.EnqueueSeq != expectedEnqueueSeq {
+		return 0, false
+	}
+	prio := defaultPrio
+	if cand.retryMeta.priorityOverride {
+		if normPrio, pErr := normalizeReviewPriority(cand.retryMeta.priority); pErr == nil {
+			prio = normPrio
+		}
+	}
+	if !found {
+		seq, sErr := m.store.NextEnqueueSeq()
+		if sErr != nil {
+			if !errors.Is(sErr, ErrStoreClosed) {
+				m.log("autoreview: warning: allocate sequence for execution retry %s failed: %v", rec.ID, sErr)
+			}
+			return 0, false
+		}
+		enqAt := cand.retryMeta.enqueuedAt
+		if enqAt <= 0 {
+			enqAt = nowUnix
+		}
+		src := cand.retryMeta.source
+		if strings.TrimSpace(src) == "" {
+			src = "retry"
+		}
+		item = buildQueueItemFromCandidate(cand, rec.ID, prio, cand.retryMeta.priorityOverride, cand.retryMeta.pinnedTop, cand.retryMeta.pinSeq, seq, src, enqAt, nowUnix)
+	}
+	if cand.retryMeta.priorityOverride {
+		item.Priority = prio
+		item.PriorityOverride = true
+	}
+	if cand.retryMeta.pinnedTop {
+		item.PinnedTop = true
+		if cand.retryMeta.pinSeq > item.PinSeq {
+			item.PinSeq = cand.retryMeta.pinSeq
+		}
+	}
+	item.PreClaimRetries = 0
+	item.ForceRetryFailed = false
+	item.IsPersistedRetry = true
+	item.DeferredUntil = rec.RetryAfter
+	item.UpdatedAt = nowUnix
+	persisted, uErr := m.store.UpsertQueueItem(item)
+	if uErr != nil {
+		if !errors.Is(uErr, ErrStoreClosed) {
+			m.log("autoreview: warning: persist execution retry metadata for %s failed: %v", rec.ID, uErr)
+		}
+		return 0, false
+	}
+	return persisted.EnqueueSeq, true
+}
+
 func (m *Manager) persistPreClaimRetryProgress(cand PRCandidate, recKey string, deferredUntil int64, expectedEnqueueSeq uint64) (uint64, error) {
 	return m.persistPreClaimRetryProgressWithGuard(cand, recKey, deferredUntil, expectedEnqueueSeq, false)
 }
@@ -6407,6 +6652,11 @@ func (m *Manager) rearmPreClaimRetry(
 				return false, nil
 			}
 			if updated.RetryAfter > 0 && updated.RetryCount <= maxInfraRetries {
+				if retryCand.retryMeta.pinnedTop || retryCand.retryMeta.priorityOverride {
+					if pSeq, ok := m.persistExecutionRetryMeta(retryCand, updated, expectedEnqueueSeq); ok {
+						retryCand.persistedRetrySeq = pSeq
+					}
+				}
 				m.scheduleRetry(retryCand, updated, retryAt, maxInfraRetries)
 				return true, nil
 			}
@@ -6907,7 +7157,10 @@ func (m *Manager) refillRetryTimersFromStore() {
 				continue
 			}
 			normRepo := NormalizeRepoPattern(rec.Repo)
-			if strings.TrimSpace(rec.ID) == "" || normRepo == "" || rec.PRNumber <= 0 || !IsValidCommitSHA(rec.HeadSHA) || !IsValidCommitSHA(rec.BaseSHA) {
+			if strings.TrimSpace(rec.ID) == "" || rec.PRNumber <= 0 || !IsValidCommitSHA(rec.HeadSHA) || !IsValidCommitSHA(rec.BaseSHA) {
+				continue
+			}
+			if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil {
 				continue
 			}
 			if (len(m.cfg.Allowlist) > 0 || len(m.cfg.Denylist) > 0) &&
@@ -7011,6 +7264,22 @@ func (m *Manager) refillRetryTimersFromStore() {
 				fromPersistedQueue: true,
 				storedRetryMode:    strings.TrimSpace(cur.Mode),
 			}
+			if qItem, qOK, qErr := m.store.GetQueueItem(cur.ID); qErr == nil && qOK && qItem.IsPersistedRetry {
+				itemPrio := ReviewPriorityNormal
+				if normPrio, pErr := normalizeReviewPriority(qItem.Priority); pErr == nil {
+					itemPrio = normPrio
+				}
+				cand.persistedRetrySeq = qItem.EnqueueSeq
+				cand.retryMeta = queuedMeta{
+					priority:         itemPrio,
+					priorityOverride: qItem.PriorityOverride,
+					pinnedTop:        qItem.PinnedTop,
+					pinSeq:           qItem.PinSeq,
+					enqueueSeq:       qItem.EnqueueSeq,
+					source:           qItem.Source,
+					enqueuedAt:       qItem.EnqueuedAt,
+				}
+			}
 			if _, inserted, armed := m.scheduleRetryAt(cand, cur.ID, cur.HeadSHA, fireAt, 0, false, false, true); !armed {
 				m.mu.Lock()
 				if !m.closed {
@@ -7058,7 +7327,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 					continue
 				}
 				normRepo := NormalizeRepoPattern(item.Repo)
-				if normRepo == "" || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+				if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
 					continue
 				}
 				if (len(m.cfg.Allowlist) > 0 || len(m.cfg.Denylist) > 0) &&
@@ -7105,6 +7374,10 @@ func (m *Manager) refillRetryTimersFromStore() {
 				}
 				normRepo := NormalizeRepoPattern(item.Repo)
 				recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
+				itemPrioInit := ReviewPriorityNormal
+				if normPrio, pErr := normalizeReviewPriority(item.Priority); pErr == nil {
+					itemPrioInit = normPrio
+				}
 				cand := PRCandidate{
 					Repo:               normRepo,
 					PRNumber:           item.PRNumber,
@@ -7122,6 +7395,15 @@ func (m *Manager) refillRetryTimersFromStore() {
 					preClaimRetries:    item.PreClaimRetries,
 					fromPersistedQueue: true,
 					persistedRetrySeq:  item.EnqueueSeq,
+					retryMeta: queuedMeta{
+						priority:         itemPrioInit,
+						priorityOverride: item.PriorityOverride,
+						pinnedTop:        item.PinnedTop,
+						pinSeq:           item.PinSeq,
+						enqueueSeq:       item.EnqueueSeq,
+						source:           item.Source,
+						enqueuedAt:       item.EnqueuedAt,
+					},
 				}
 				if item.PRCreatedAt > 0 {
 					cand.CreatedAt = time.Unix(item.PRCreatedAt, 0).UTC()
@@ -7373,7 +7655,7 @@ func (m *Manager) scheduleRefillBackoffTimerLocked() {
 	})
 }
 
-func (m *Manager) deleteStalePersistedRetryRow(recID string, expectedSeq uint64) {
+func (m *Manager) deleteStalePersistedRetryRow(recID string, expectedSeq, callbackSeq uint64) {
 	if m == nil || m.store == nil || recID == "" || expectedSeq == 0 {
 		return
 	}
@@ -7382,10 +7664,12 @@ func (m *Manager) deleteStalePersistedRetryRow(recID string, expectedSeq uint64)
 
 	m.mu.Lock()
 	closing := m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
+	canceled := callbackSeq > 0 && m.canceledRetrySeq[recID] >= callbackSeq
 	_, queued := m.inQueued[recID]
 	_, deferred := m.quotaDeferredModes[recID]
+	_, armed := m.retryTimers[recID]
 	m.mu.Unlock()
-	if closing || queued || deferred {
+	if closing || canceled || queued || deferred || armed {
 		return
 	}
 	if _, err := m.store.DeletePersistedRetryQueueItemIfMatch(recID, expectedSeq); err != nil && !errors.Is(err, ErrStoreClosed) {
@@ -7451,9 +7735,12 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 			m.inFlightRetryCands = make(map[string]inFlightRetryEntry)
 		}
 		m.inFlightRetryCands[recID] = inFlightRetryEntry{
-			seq:        seq,
-			cand:       cand,
-			enqueuedAt: curEntry.enqueuedAt,
+			seq:            seq,
+			fireAt:         curEntry.fireAt,
+			allowUnclaimed: curEntry.allowUnclaimed,
+			cand:           cand,
+			enqueuedAt:     curEntry.enqueuedAt,
+			enqueuedAtMs:   curEntry.enqueuedAtMs,
 		}
 	}
 	m.mu.Unlock()
@@ -7570,8 +7857,11 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 		!strings.EqualFold(strings.TrimSpace(cur.HeadSHA), strings.TrimSpace(expectedHeadSHA)) ||
 		cur.RetryAfter <= 0 ||
 		cur.RetryCount > maxInfraRetries {
-		if allowUnclaimed && cand.persistedRetrySeq > 0 {
-			m.deleteStalePersistedRetryRow(recID, cand.persistedRetrySeq)
+		if m.retryTimerAfterTerminalReadHook != nil {
+			m.retryTimerAfterTerminalReadHook(recID)
+		}
+		if cand.persistedRetrySeq > 0 {
+			m.deleteStalePersistedRetryRow(recID, cand.persistedRetrySeq, seq)
 		}
 		releaseInFlight()
 		m.refillRetryTimersFromStore()
