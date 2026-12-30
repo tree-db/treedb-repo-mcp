@@ -2786,6 +2786,45 @@ func (m *Manager) hasOtherInFlightPermit(recID string, self *inFlightWorkerPermi
 	return false
 }
 
+func (m *Manager) persistOrphanedRunningDeferral(recKey string, deferredUntil int64, self *inFlightWorkerPermit) {
+	if m == nil || m.store == nil || recKey == "" {
+		return
+	}
+	m.queueOpMu.Lock()
+	defer m.queueOpMu.Unlock()
+
+	m.mu.Lock()
+	if !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		m.mu.Unlock()
+		return
+	}
+	for _, p := range m.inFlightPermits[recKey] {
+		if p != nil && p != self {
+			m.mu.Unlock()
+			return
+		}
+	}
+	_, inQ := m.inQueued[recKey]
+	_, inDef := m.quotaDeferredModes[recKey]
+	if inQ || inDef {
+		m.mu.Unlock()
+		return
+	}
+	nowUnix := m.now().Unix()
+	m.mu.Unlock()
+
+	item, found, gErr := m.store.GetQueueItem(recKey)
+	if gErr != nil || !found {
+		return
+	}
+	item.IsPersistedRetry = true
+	item.DeferredUntil = deferredUntil
+	item.UpdatedAt = nowUnix
+	if _, uErr := m.store.UpsertQueueItem(item); uErr != nil && !errors.Is(uErr, ErrStoreClosed) {
+		m.log("autoreview: failed to persist orphaned running deferral for %s: %v", recKey, uErr)
+	}
+}
+
 func (m *Manager) deferOrphanedFreshRunning(
 	cand PRCandidate,
 	normRepo, baseNorm, headNorm, recKey string,
@@ -2808,6 +2847,11 @@ func (m *Manager) deferOrphanedFreshRunning(
 			fireAt = now.Add(pad)
 		}
 	}
+	deferredUntil := fireAt.Unix()
+	if fireAt.Nanosecond() > 0 {
+		deferredUntil++
+	}
+	m.persistOrphanedRunningDeferral(recKey, deferredUntil, self)
 	retryCand := cand
 	retryCand.Repo = normRepo
 	retryCand.BaseSHA = baseNorm
@@ -3365,6 +3409,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			enqueuedAt:   enqueuedAt,
 			enqueuedAtMs: enqueuedAtMs,
 		}, prio)
+		m.cancelRetryTimerOnEnqueueLocked(recID, retrySeqGuard == 0)
 		m.inQueued[recID] = effMode
 		if cand.ForceRetryFailed {
 			m.inQueuedForce[recID] = true
@@ -3395,8 +3440,23 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		if !alreadyArmed {
 			retryCand := cand
 			retryCand.Repo = normRepo
-			retryCand.BaseSHA = strings.ToLower(strings.TrimSpace(cand.BaseSHA))
+			if base := strings.ToLower(strings.TrimSpace(existingItem.BaseSHA)); IsValidCommitSHA(base) {
+				retryCand.BaseSHA = base
+			} else {
+				retryCand.BaseSHA = strings.ToLower(strings.TrimSpace(cand.BaseSHA))
+			}
 			retryCand.HeadSHA = strings.ToLower(strings.TrimSpace(cand.HeadSHA))
+			if existingModeRaw := strings.ToLower(strings.TrimSpace(existingItem.Mode)); existingModeRaw != "" {
+				retryCand.Mode = existingModeRaw
+			}
+			if title := strings.TrimSpace(existingItem.PRTitle); title != "" {
+				retryCand.PRTitle = title
+			}
+			if prURL := strings.TrimSpace(existingItem.PRURL); prURL != "" {
+				retryCand.PRURL = prURL
+			}
+			retryCand.Force = existingItem.Force
+			retryCand.ForceRetryFailed = existingItem.ForceRetryFailed
 			retryCand.preClaimRetries = existingItem.PreClaimRetries
 			retryCand.fromPersistedQueue = true
 			fireAt := time.Unix(existingItem.DeferredUntil, 0).UTC()
@@ -3405,6 +3465,21 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			}
 		}
 		return SubmitDuplicate, existingMode, false
+	}
+	if existedBefore && existingItem.IsPersistedRetry && existingItem.PriorityOverride && !existingItem.PinnedTop {
+		if normPrio, pErr := normalizeReviewPriority(existingItem.Priority); pErr == nil && normPrio != prio {
+			m.mu.Lock()
+			var tierFull bool
+			if normPrio == ReviewPriorityLow {
+				tierFull = m.queuedLowCountLocked() >= m.queueCap
+			} else {
+				tierFull = m.queuedNonLowCountLocked() >= m.queueCap
+			}
+			m.mu.Unlock()
+			if tierFull {
+				return SubmitQueueFull, "", false
+			}
+		}
 	}
 	var seq uint64
 	if existedBefore && existingItem.IsPersistedRetry && existingItem.EnqueueSeq > 0 {
@@ -3545,12 +3620,29 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			sortQueuedTierBySeq(m.pendingNormal)
 		}
 	}
+	m.cancelRetryTimerOnEnqueueLocked(recID, retrySeqGuard == 0)
 	m.inQueued[recID] = effMode
 	if cand.ForceRetryFailed {
 		m.inQueuedForce[recID] = true
 	}
 	m.notifyQuotaWaitersLocked()
 	return SubmitQueued, effMode, false
+}
+
+func (m *Manager) cancelRetryTimerOnEnqueueLocked(recID string, suppressInFlight bool) {
+	if entry, ok := m.retryTimers[recID]; ok {
+		if entry != nil && entry.timer != nil && entry.timer.Stop() {
+			m.wg.Done()
+		}
+		delete(m.retryTimers, recID)
+	}
+	if suppressInFlight {
+		m.retryTimerSeq++
+		if m.canceledRetrySeq == nil {
+			m.canceledRetrySeq = make(map[string]uint64)
+		}
+		m.canceledRetrySeq[recID] = m.retryTimerSeq
+	}
 }
 
 // Submit performs a non-blocking bounded enqueue of cand for background review.
@@ -4954,6 +5046,37 @@ func (m *Manager) refillRetryTimersFromStore() {
 		m.mu.Unlock()
 	}
 
+	scheduleRefillBackoff := func(logPrefix string, scanErr error) {
+		isClosedErr := errors.Is(scanErr, ErrStoreClosed)
+		if !isClosedErr {
+			m.log("%s: %v", logPrefix, scanErr)
+		}
+		m.mu.Lock()
+		m.retryRefilling = false
+		m.retryRefillRequested = false
+		if !isClosedErr && m.retryOverflowPending && m.started && !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil) && m.retryRefillTimer == nil {
+			wait := m.effectiveRefillRetryDelay(m.retryRefillFailures)
+			m.retryRefillFailures = min(m.retryRefillFailures+1, 32)
+			m.retryRefillTimerSeq++
+			seq := m.retryRefillTimerSeq
+			m.wg.Add(1)
+			m.retryRefillTimer = time.AfterFunc(wait, func() {
+				defer m.wg.Done()
+				m.mu.Lock()
+				if m.retryRefillTimerSeq == seq {
+					m.retryRefillTimer = nil
+				}
+				stopped := !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
+				m.mu.Unlock()
+				if stopped {
+					return
+				}
+				m.refillRetryTimersFromStore()
+			})
+		}
+		m.mu.Unlock()
+	}
+
 	for {
 		m.mu.Lock()
 		if !m.retryOverflowPending || !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) || len(m.retryTimers) >= limit {
@@ -4968,35 +5091,17 @@ func (m *Manager) refillRetryTimersFromStore() {
 
 		failedRecs, err := m.listFailedRecordsForRefill()
 		if err != nil {
-			isClosedErr := errors.Is(err, ErrStoreClosed)
-			if !isClosedErr {
-				m.log("autoreview: overflow retry timer scan failed: %v", err)
-			}
-			m.mu.Lock()
-			m.retryRefilling = false
-			m.retryRefillRequested = false
-			if !isClosedErr && m.retryOverflowPending && m.started && !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil) && m.retryRefillTimer == nil {
-				wait := m.effectiveRefillRetryDelay(m.retryRefillFailures)
-				m.retryRefillFailures = min(m.retryRefillFailures+1, 32)
-				m.retryRefillTimerSeq++
-				seq := m.retryRefillTimerSeq
-				m.wg.Add(1)
-				m.retryRefillTimer = time.AfterFunc(wait, func() {
-					defer m.wg.Done()
-					m.mu.Lock()
-					if m.retryRefillTimerSeq == seq {
-						m.retryRefillTimer = nil
-					}
-					stopped := !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
-					m.mu.Unlock()
-					if stopped {
-						return
-					}
-					m.refillRetryTimersFromStore()
-				})
-			}
-			m.mu.Unlock()
+			scheduleRefillBackoff("autoreview: overflow retry timer scan failed", err)
 			return
+		}
+		var queueItems []QueueItem
+		if m.store != nil {
+			var qErr error
+			queueItems, qErr = m.store.ListQueueItems()
+			if qErr != nil {
+				scheduleRefillBackoff("autoreview: overflow persisted pre-claim retry scan failed", qErr)
+				return
+			}
 		}
 
 		now := m.now()
@@ -5089,12 +5194,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 		}
 
 		// Also recover overflowed persisted pre-claim retries from auto_review_queue.
-		if queueItems, qErr := m.store.ListQueueItems(); qErr != nil {
-			if !errors.Is(qErr, ErrStoreClosed) {
-				m.log("autoreview: overflow persisted pre-claim retry scan failed: %v", qErr)
-				unscheduled++
-			}
-		} else if len(queueItems) > 0 {
+		if len(queueItems) > 0 {
 			m.mu.Lock()
 			var deferredQueueItems []QueueItem
 			for _, item := range queueItems {
@@ -5176,8 +5276,16 @@ func (m *Manager) refillRetryTimersFromStore() {
 					if displayMode == "" {
 						displayMode = effDefaultMode
 					}
-					if res, _ := m.TrySubmitWithSource(cand, displayMode, "retry"); res == SubmitQueueFull {
-						unscheduled++
+					subRes, _ := m.TrySubmitWithSource(cand, displayMode, "retry")
+					if subRes == SubmitClosed {
+						finishRefill()
+						return
+					}
+					if subRes == SubmitQueueFull {
+						wait := m.effectiveRetryQueueFullWait(0)
+						if _, _, armed := m.scheduleRetryAt(cand, recID, cand.HeadSHA, now.Add(wait), 1, true, false, true); !armed {
+							unscheduled++
+						}
 					}
 					continue
 				}
@@ -5257,12 +5365,10 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 	if err != nil {
 		if !errors.Is(err, ErrStoreClosed) {
 			m.log("autoreview: retry timer store lookup failed for %s: %v", recID, err)
-			if !allowUnclaimed {
-				m.mu.Lock()
-				m.retryOverflowPending = true
-				m.retryOverflowGen++
-				m.mu.Unlock()
-			}
+			m.mu.Lock()
+			m.retryOverflowPending = true
+			m.retryOverflowGen++
+			m.mu.Unlock()
 		}
 		releaseInFlight()
 		m.refillRetryTimersFromStore()

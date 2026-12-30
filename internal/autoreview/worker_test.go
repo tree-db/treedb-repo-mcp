@@ -10025,3 +10025,165 @@ func TestManager_QueueFailedUpgradeAndUnpauseRollbackPreventsGhostPublish(t *tes
 		t.Fatalf("failed SetQueuePaused(false) ghost-reopened persisted paused flag: paused=%v err=%v", paused, err)
 	}
 }
+
+func TestManager_QueueRefillBackoffTimerCancelAndDeferralHardening(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10020, 10021, 10022, 10023)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowUnix := time.Now().UTC().Unix()
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:          true,
+			Mode:             config.AutoReviewModeComment,
+			Allowlist:        []string{"tree-db/*"},
+			LowPriorityRepos: []string{"tree-db/low"},
+			MaxConcurrency:   1,
+		},
+		QueueSize:       1,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster:          nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.retryQueueFullWait = 30 * time.Second
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	// 1. Due persisted retry hitting SubmitQueueFull in refillRetryTimersFromStore arms a backoff timer instead of spinning.
+	cFill := fx.Cands[0]
+	cFill.Repo = "tree-db/demo"
+	if res, _ := mgr.TrySubmitWithSource(cFill, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(cFill) = %q", res)
+	}
+	cDue := fx.Cands[1]
+	cDue.Repo = "tree-db/demo"
+	idDue := ReviewRecordID(cDue.Repo, cDue.PRNumber, cDue.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: idDue, Repo: cDue.Repo, PRNumber: cDue.PRNumber, HeadSHA: cDue.HeadSHA, BaseSHA: cDue.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 2, EnqueuedAt: nowUnix - 10,
+		PreClaimRetries: 1, IsPersistedRetry: true, DeferredUntil: nowUnix - 1,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(cDue): %v", err)
+	}
+	mgr.markRetryOverflow()
+	doneRefill := make(chan struct{})
+	go func() {
+		defer close(doneRefill)
+		mgr.refillRetryTimersFromStore()
+	}()
+	select {
+	case <-doneRefill:
+	case <-time.After(3 * time.Second):
+		t.Fatal("refillRetryTimersFromStore spun on SubmitQueueFull for due persisted retry")
+	}
+	mgr.mu.Lock()
+	_, dueArmed := mgr.retryTimers[idDue]
+	stillRefilling := mgr.retryRefilling
+	mgr.mu.Unlock()
+	if !dueArmed || stillRefilling {
+		t.Fatalf("expected due retry armed with backoff and refill finished: dueArmed=%v stillRefilling=%v", dueArmed, stillRefilling)
+	}
+
+	// 2. Poll re-arm for future persisted retry preserves existingItem.Mode ("shadow" does not escalate to "comment").
+	cShadow := fx.Cands[2]
+	cShadow.Repo = "tree-db/demo"
+	idShadow := ReviewRecordID(cShadow.Repo, cShadow.PRNumber, cShadow.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: idShadow, Repo: cShadow.Repo, PRNumber: cShadow.PRNumber, HeadSHA: cShadow.HeadSHA, BaseSHA: cShadow.BaseSHA,
+		Mode: config.AutoReviewModeShadow, Priority: ReviewPriorityNormal, EnqueueSeq: 3, EnqueuedAt: nowUnix,
+		PreClaimRetries: 1, IsPersistedRetry: true, DeferredUntil: nowUnix + 120,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(cShadow): %v", err)
+	}
+	// Cancel cFill first so non-low queue has space (poll must still honor backoff and re-arm timer preserving shadow mode).
+	if err := mgr.CancelQueued(ReviewRecordID(cFill.Repo, cFill.PRNumber, cFill.HeadSHA)); err != nil {
+		t.Fatalf("CancelQueued(cFill): %v", err)
+	}
+	if res, mode := mgr.TrySubmitWithSource(cShadow, "", "poll"); res != SubmitDuplicate || mode != config.AutoReviewModeShadow {
+		t.Fatalf("poll on future shadow retry = (%q, %q), want (duplicate, shadow)", res, mode)
+	}
+	mgr.mu.Lock()
+	shadowTimer := mgr.retryTimers[idShadow]
+	mgr.mu.Unlock()
+	if shadowTimer == nil || shadowTimer.cand.Mode != config.AutoReviewModeShadow {
+		t.Fatalf("re-armed timer lost shadow mode: %+v", shadowTimer)
+	}
+
+	// 3. Promoting cShadow manually cancels its stale retryTimer (no duplicate in QueueSnapshot) and bumps canceledRetrySeq.
+	oldShadowSeq := shadowTimer.seq
+	cShadowManual := cShadow
+	cShadowManual.Force = true
+	if res, _ := mgr.TrySubmitWithSource(cShadowManual, "", "manual"); res != SubmitQueued {
+		t.Fatalf("manual promote cShadow = %q, want queued", res)
+	}
+	mgr.mu.Lock()
+	_, timerStillPresent := mgr.retryTimers[idShadow]
+	cancelGen := mgr.canceledRetrySeq[idShadow]
+	mgr.mu.Unlock()
+	if timerStillPresent || cancelGen < oldShadowSeq {
+		t.Fatalf("manual promote did not cancel/suppress retry timer: present=%v cancelGen=%d oldSeq=%d", timerStillPresent, cancelGen, oldShadowSeq)
+	}
+	snap := mgr.QueueSnapshot()
+	seenShadow := 0
+	for _, q := range snap.Queued {
+		if q.ID == idShadow {
+			seenShadow++
+		}
+	}
+	if seenShadow != 1 {
+		t.Fatalf("QueueSnapshot had %d entries for %s, want 1", seenShadow, idShadow)
+	}
+
+	// 4. Priority-override to low tier enforces low tier cap before upserting.
+	cLowFill := fx.Cands[0]
+	cLowFill.Repo = "tree-db/low"
+	if res, _ := mgr.TrySubmitWithSource(cLowFill, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(cLowFill) = %q", res)
+	}
+	// Cancel cShadow so non-low tier has room while low tier is full (QueueCap=1).
+	if err := mgr.CancelQueued(idShadow); err != nil {
+		t.Fatalf("CancelQueued(cShadow): %v", err)
+	}
+	cLowOverride := fx.Cands[3]
+	cLowOverride.Repo = "tree-db/demo" // default normal, overridden to low
+	idLowOverride := ReviewRecordID(cLowOverride.Repo, cLowOverride.PRNumber, cLowOverride.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: idLowOverride, Repo: cLowOverride.Repo, PRNumber: cLowOverride.PRNumber, HeadSHA: cLowOverride.HeadSHA, BaseSHA: cLowOverride.BaseSHA,
+		Priority: ReviewPriorityLow, PriorityOverride: true, EnqueueSeq: 4, EnqueuedAt: nowUnix,
+		PreClaimRetries: 1, IsPersistedRetry: true, DeferredUntil: nowUnix - 1,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(cLowOverride): %v", err)
+	}
+	if res, _ := mgr.TrySubmitWithSource(cLowOverride, "", "retry"); res != SubmitQueueFull {
+		t.Fatalf("TrySubmit(cLowOverride when low tier full) = %q, want queue_full", res)
+	}
+
+	// 5. deferOrphanedFreshRunning persists IsPersistedRetry=true + DeferredUntil>0 for timer overflow recovery.
+	idOrphan := ReviewRecordID(cShadow.Repo, cShadow.PRNumber, cShadow.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: idOrphan, Repo: cShadow.Repo, PRNumber: cShadow.PRNumber, HeadSHA: cShadow.HeadSHA, BaseSHA: cShadow.BaseSHA,
+		Priority: ReviewPriorityHigh, PriorityOverride: true, PinnedTop: true, PinSeq: 9,
+		EnqueueSeq: 5, EnqueuedAt: nowUnix,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(orphan): %v", err)
+	}
+	mgr.deferOrphanedFreshRunning(cShadow, cShadow.Repo, cShadow.BaseSHA, cShadow.HeadSHA, idOrphan, ReviewRecord{
+		Status: StatusRunning, UpdatedAt: nowUnix,
+	}, 2*time.Second, nil)
+	storedOrphan, found, err := st.GetQueueItem(idOrphan)
+	if err != nil || !found || !storedOrphan.IsPersistedRetry || storedOrphan.DeferredUntil <= nowUnix || !storedOrphan.PinnedTop || storedOrphan.PinSeq != 9 {
+		t.Fatalf("deferOrphanedFreshRunning did not persist deferral metadata: found=%v item=%+v err=%v", found, storedOrphan, err)
+	}
+}
