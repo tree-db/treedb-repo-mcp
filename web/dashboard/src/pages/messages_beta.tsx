@@ -39,6 +39,7 @@ import {
   type DensityMode,
   displayRepoForChannel,
   draftKeyFor,
+  parseChannelDraftKey,
   filterThreads,
   groupThreads,
   isBroadcastMessage,
@@ -85,6 +86,7 @@ interface DraftState {
   from: string;
   taskRef: string;
   confirmedOwner?: string;
+  draftId?: number;
 }
 
 const EMPTY_DRAFT: DraftState = {
@@ -915,6 +917,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const hydratedOverviewRef = useRef(false);
   const composerHydratedRef = useRef(false);
   const composerDraftKeyMapRef = useRef<Map<string, string>>(new Map());
+  const nextComposerDraftIdRef = useRef(1);
   const [draftConflictRev, setDraftConflictRev] = useState(0);
   const nextReplyDraftIdRef = useRef(1);
   const nextReplyDraftRevRef = useRef(1);
@@ -1082,11 +1085,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       let changed = false;
       const next: Record<string, DraftState> = { ...prev };
       for (const k of keys) {
-        if (!k.startsWith('chan:')) continue;
-        const rest = k.slice('chan:'.length);
-        const atIdx = rest.indexOf('@');
-        const rawChan = atIdx >= 0 ? rest.slice(0, atIdx) : rest;
-        const rawScope = atIdx >= 0 ? rest.slice(atIdx + 1) : '';
+        const parts = parseChannelDraftKey(k);
+        if (!parts) continue;
+        const { rawChan, rawScope } = parts;
         const sel = parseChannelSelection(rawChan);
         if (sel.kind !== 'repo') continue;
         const canon = displayRepoForChannel(sel.repo, resolveRepo);
@@ -2078,6 +2079,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         ...base,
         ...patch,
         confirmedOwner: activeComposerOwner || base.confirmedOwner,
+        draftId: base.draftId || nextComposerDraftIdRef.current++,
       };
       return next;
     });
@@ -2088,6 +2090,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     if (composerBusy.current) return;
     const submittedKey = draftKey;
     const submittedDraft = draft;
+    const submittedDraftId = submittedDraft.draftId || 0;
     const submittedBeforeOverview = !composerHydratedRef.current;
     const body = submittedDraft.body.trim();
     if (!body) {
@@ -2116,21 +2119,29 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         composerDraftKeyMapRef.current.delete(submittedKey);
       }
       setDraftsByKey((prev) => {
-        const cur = prev[clearKey] || EMPTY_DRAFT;
+        // Prefer matching by stable draftId so reassigning an alias to a new owner
+        // while a send is pending never clears the new owner's draft at the same key.
+        let targetKey = clearKey;
+        if (submittedDraftId > 0) {
+          const hitKey = Object.keys(prev).find((k) => prev[k]?.draftId === submittedDraftId);
+          if (!hitKey) return prev;
+          targetKey = hitKey;
+        }
+        const cur = prev[targetKey] || EMPTY_DRAFT;
         const updated: DraftState = {
           ...cur,
           subject: cur.subject === submittedDraft.subject ? '' : cur.subject,
           body: cur.body === submittedDraft.body ? '' : cur.body,
           taskRef: cur.taskRef === submittedDraft.taskRef ? '' : cur.taskRef,
         };
-        if (clearKey.startsWith('collision:') && !updated.subject && !updated.body && !updated.taskRef) {
+        if (targetKey.startsWith('collision:') && !updated.subject && !updated.body && !updated.taskRef) {
           const next = { ...prev };
-          delete next[clearKey];
+          delete next[targetKey];
           return next;
         }
         return {
           ...prev,
-          [clearKey]: updated,
+          [targetKey]: updated,
         };
       });
       setStatusFor(clearKey, { text: receipt, tone: 'ok' });
@@ -2527,17 +2538,9 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
               for (const [k, d] of Object.entries(draftsByKey)) {
                 if (k === draftKey) continue;
                 if (!d || !(d.body || d.subject || d.taskRef)) continue;
-                let innerKey = k;
-                if (k.startsWith('collision:')) {
-                  const colSep = k.indexOf('\0');
-                  if (colSep <= 'collision:'.length) continue;
-                  innerKey = k.slice(colSep + 1);
-                }
-                if (!innerKey.startsWith('chan:')) continue;
-                const rest = innerKey.slice('chan:'.length);
-                const atIdx = rest.indexOf('@');
-                const rawChan = atIdx >= 0 ? rest.slice(0, atIdx) : rest;
-                const sel = parseChannelSelection(rawChan);
+                const parts = parseChannelDraftKey(k);
+                if (!parts) continue;
+                const sel = parseChannelSelection(parts.rawChan);
                 if (sel.kind !== 'repo') continue;
                 // Strictly require the draft's recorded canonical owner to match so
                 // reassigning an alias from repo A to repo B never leaks A's draft.

@@ -699,7 +699,23 @@ export function sortPinnedThreads(
 export function draftKeyFor(channel: string, dmAgent: string, scopeRepo = ''): string {
   const scope = scopeRepo.trim();
   const base = dmAgent.trim() ? `dm:${dmAgent.trim()}` : `chan:${channel || '#all'}`;
-  return scope ? `${base}@${scope}` : base;
+  return scope ? `${base}\0${scope}` : base;
+}
+
+export function parseChannelDraftKey(key: string): { rawChan: string; rawScope: string } | null {
+  let inner = key;
+  if (inner.startsWith('collision:')) {
+    const colSep = inner.indexOf('\0');
+    if (colSep <= 'collision:'.length) return null;
+    inner = inner.slice(colSep + 1);
+  }
+  if (!inner.startsWith('chan:')) return null;
+  const rest = inner.slice('chan:'.length);
+  const scopeSep = rest.indexOf('\0');
+  if (scopeSep >= 0) {
+    return { rawChan: rest.slice(0, scopeSep), rawScope: rest.slice(scopeSep + 1) };
+  }
+  return { rawChan: rest, rawScope: '' };
 }
 
 export function composerTargetFor(

@@ -2804,4 +2804,67 @@ test('quarantines colliding reply drafts from new alias owners and ties composer
   resolveColPost({ delivery_mode: 'queued' });
   await vi.waitFor(() => expect($('[data-conflicting-composer-draft]')).toBeNull());
   expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Independent canonical draft');
+
+  // 6. Repository alias containing '@' preserves its composer draft across initial hydration.
+  page.unmount();
+  at({ overview: undefined, repo: '', params: {} });
+  page.mount(t.frame);
+  await show(
+    answer([message('at-1', { repo: 'legacy/team@work', from_agent_id: 'agent-a', body: 'hi', created_at: NOW - 10 })]),
+    { overview: undefined, repo: '', params: {} },
+  );
+  $$('[data-channel]').find((b) => (b.textContent || '').includes('legacy/team@work'))!.click();
+  await tick();
+  await setVal('msgBetaBody', 'Draft for @-bearing alias');
+  const ovAt = {
+    repos_list: [
+      { name: 'org/team', github_repo: 'org/team', aliases: ['legacy/team@work'], lookup_keys: ['org/team', 'legacy/team@work'] },
+    ],
+  };
+  await show(
+    answer([message('at-1', { repo: 'legacy/team@work', from_agent_id: 'agent-a', body: 'hi', created_at: NOW - 10 })]),
+    { overview: ovAt, repo: '', params: {} },
+  );
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Draft for @-bearing alias');
+
+  // 7. Reassigning a repository name while a composer POST is in flight and typing identical
+  // text under the new owner MUST NOT erase the new owner's draft when the old send finishes.
+  page.unmount();
+  at({ overview: undefined, repo: '', params: {} });
+  page.mount(t.frame);
+  const ovReA = {
+    repos_list: [
+      { name: 'org/old-owner', github_repo: 'org/old-owner', lookup_keys: ['org/old-owner'] },
+    ],
+  };
+  await show(
+    answer([message('ra-1', { repo: 'org/old-owner', from_agent_id: 'agent-a', body: 'hi', created_at: NOW - 10 })]),
+    { overview: ovReA, repo: '', params: {} },
+  );
+  $$('[data-channel]').find((b) => (b.textContent || '').includes('org/old-owner'))!.click();
+  await tick();
+  await setVal('msgBetaBody', 'Shared text across owners');
+  let resolveOldOwner!: (v: unknown) => void;
+  api.post.mockReset();
+  api.post.mockImplementationOnce(() => new Promise((res) => { resolveOldOwner = res; }));
+  $('#msgBetaComposer').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  // Reassign org/old-owner as an alias of org/new-owner while the send is still pending.
+  const ovReB = {
+    repos_list: [
+      { name: 'org/new-owner', github_repo: 'org/new-owner', aliases: ['org/old-owner'], lookup_keys: ['org/new-owner', 'org/old-owner'] },
+    ],
+  };
+  await show(
+    answer([message('ra-1', { repo: 'org/old-owner', from_agent_id: 'agent-a', body: 'hi', created_at: NOW - 10 })]),
+    { overview: ovReB, repo: '', params: {} },
+  );
+  // Active channel still carries org/old-owner (now resolving to org/new-owner):
+  // typing identical text creates a new draftId and quarantines org/old-owner's draft.
+  await setVal('msgBetaBody', 'Shared text across owners');
+  resolveOldOwner({ delivery_mode: 'queued' });
+  await tick();
+  await tick();
+  // New owner's draft MUST survive intact (old send cleared ONLY old owner's draftId).
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Shared text across owners');
 });
