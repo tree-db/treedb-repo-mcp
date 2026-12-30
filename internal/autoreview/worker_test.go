@@ -9409,8 +9409,8 @@ func TestManager_QueuePreservesExistingMetadataAndCleansStaleRows(t *testing.T) 
 	}
 	stored2, found, err := st.GetQueueItem(id2)
 	mgr.releaseWorkerPermit(p2, false, false)
-	if err != nil || !found || !stored2.Force || !stored2.ForceRetryFailed || !stored2.PinnedTop || stored2.PinSeq != 7 || !stored2.PriorityOverride || stored2.Priority != ReviewPriorityHigh {
-		t.Fatalf("weaker concurrent submit downgraded running worker row: found=%v item=%+v err=%v", found, stored2, err)
+	if err != nil || !found || !stored2.Force || stored2.ForceRetryFailed || !stored2.PinnedTop || stored2.PinSeq != 7 || !stored2.PriorityOverride || stored2.Priority != ReviewPriorityHigh {
+		t.Fatalf("weaker concurrent submit unexpected running worker row (KWC4F: ForceRetryFailed must not leak): found=%v item=%+v err=%v", found, stored2, err)
 	}
 
 	// 3. Due retryable StatusFailed hitting retryable 502 on HasPostedReview advances ReviewRecord.RetryAfter AND deletes stale QueueItem.
@@ -11316,5 +11316,134 @@ func TestManager_QueueRestoredCachedDraftReadyOfflineQuotaBackoffAndDueRetry(t *
 	recDue, ok, err := st.Get(idDue)
 	if err != nil || !ok || recDue.Status != StatusFailed || recDue.RetryAfter != dueRetryAfter || !IsRetryableFailedRecord(recDue, time.Now().UTC()) {
 		t.Fatalf("draft skip wiped due ReviewRecord retry eligibility: ok=%v rec=%+v err=%v", ok, recDue, err)
+	}
+}
+
+func TestManager_QueueReconcileSeqStaleRetryGuardAndBaseRefMatch(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10040, 10041, 10042)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowUnix := time.Now().UTC().Unix()
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster:          nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+	for dl := time.Now().Add(2 * time.Second); ; {
+		mgr.mu.Lock()
+		done := !mgr.retryOverflowPending && !mgr.retryRefilling
+		mgr.mu.Unlock()
+		if done || time.Now().After(dl) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 1. Cross-file: requirePersistedRetrySeq > 0 must NOT upgrade an already-live queued candidate when stale.
+	c1 := fx.Cands[0]
+	c1.Repo = "tree-db/demo"
+	id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+	if res, _ := mgr.TrySubmitWithSource(c1, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(c1) = %q", res)
+	}
+	staleForced := c1
+	staleForced.Force = true
+	staleForced.ForceRetryFailed = true
+	if res, _, _ := mgr.trySubmitWithSource(staleForced, "", "retry", 0, 999); res != SubmitDuplicate {
+		t.Fatalf("stale requirePersistedRetrySeq on live queued = %q, want duplicate", res)
+	}
+	if cur1, found, err := st.GetQueueItem(id1); err != nil || !found || cur1.Force || cur1.ForceRetryFailed {
+		t.Fatalf("stale requirePersistedRetrySeq upgraded live queued item: found=%v item=%+v err=%v", found, cur1, err)
+	}
+
+	// 2. KWC4M: persistPreClaimRetryProgress returns errStaleQueueOwner when recKey is in inQueued or quotaDeferredModes.
+	if _, pErr := mgr.persistPreClaimRetryProgress(c1, id1, nowUnix+60, 0); !errors.Is(pErr, errStaleQueueOwner) {
+		t.Fatalf("persistPreClaimRetryProgress while inQueued err = %v, want errStaleQueueOwner", pErr)
+	}
+	if err := mgr.CancelQueued(id1); err != nil {
+		t.Fatalf("CancelQueued(id1): %v", err)
+	}
+
+	// 3. KWC4R: BaseRef is inherited from existingItem ONLY when BaseSHA matches.
+	c2 := fx.Cands[1]
+	c2.Repo = "tree-db/demo"
+	id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: id2, Repo: c2.Repo, PRNumber: c2.PRNumber, HeadSHA: c2.HeadSHA, BaseSHA: c2.BaseSHA,
+		BaseRef: "old-base-branch", Priority: ReviewPriorityNormal, EnqueueSeq: 5, EnqueuedAt: nowUnix - 10,
+		PreClaimRetries: 1, IsPersistedRetry: true, DeferredUntil: nowUnix - 1,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(c2): %v", err)
+	}
+	c2MovedBase := c2
+	c2MovedBase.BaseSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	c2MovedBase.BaseRef = ""
+	if res, _ := mgr.TrySubmitWithSource(c2MovedBase, "", "retry"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(c2MovedBase) = %q", res)
+	}
+	if cur2, found, err := st.GetQueueItem(id2); err != nil || !found || cur2.BaseRef != "" {
+		t.Fatalf("mismatched BaseSHA inherited stale BaseRef: found=%v baseRef=%q err=%v", found, cur2.BaseRef, err)
+	}
+
+	// 4. KWC4A: Post-upsert quotaDeferred duplicate reconciles quotaDeferredMeta[recID].enqueueSeq with persisted row.
+	c3 := fx.Cands[2]
+	c3.Repo = "tree-db/demo"
+	id3 := ReviewRecordID(c3.Repo, c3.PRNumber, c3.HeadSHA)
+	origSync := st.syncDurable
+	var injected sync.Once
+	st.syncDurable = func() error {
+		if origSync != nil {
+			if err := origSync(); err != nil {
+				return err
+			}
+		}
+		// Simulate a worker moving id3 into quotaDeferred while UpsertQueueItem was in flight!
+		injected.Do(func() {
+			mgr.mu.Lock()
+			mgr.quotaDeferred = append(mgr.quotaDeferred, c3)
+			mgr.quotaDeferredModes[id3] = config.AutoReviewModeShadow
+			mgr.quotaDeferredMeta[id3] = queuedMeta{enqueueSeq: 1, priority: ReviewPriorityNormal}
+			mgr.mu.Unlock()
+		})
+		return nil
+	}
+	c3Force := c3
+	c3Force.Force = true
+	c3Force.ForceRetryFailed = true
+	res3, _ := mgr.TrySubmitWithSource(c3Force, "", "manual")
+	st.syncDurable = origSync
+	if res3 != SubmitDuplicate {
+		t.Fatalf("TrySubmit(c3Force racing quotaDeferred) = %q, want duplicate", res3)
+	}
+	stored3, found, err := st.GetQueueItem(id3)
+	if err != nil || !found {
+		t.Fatalf("GetQueueItem(id3): found=%v err=%v", found, err)
+	}
+	mgr.mu.Lock()
+	gotMeta := mgr.quotaDeferredMeta[id3]
+	mgr.mu.Unlock()
+	if gotMeta.enqueueSeq != stored3.EnqueueSeq {
+		t.Fatalf("quotaDeferredMeta.enqueueSeq = %d, want reconciled persisted EnqueueSeq %d", gotMeta.enqueueSeq, stored3.EnqueueSeq)
 	}
 }

@@ -3393,6 +3393,33 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		m.mu.Unlock()
 		return SubmitClosed, "", true
 	}
+	if requirePersistedRetrySeq > 0 {
+		store := m.store
+		m.mu.Unlock()
+		if store == nil {
+			return SubmitDuplicate, "", false
+		}
+		cur, ok, gErr := store.GetQueueItem(recID)
+		if gErr != nil {
+			if errors.Is(gErr, ErrStoreClosed) {
+				return SubmitClosed, "", false
+			}
+			m.log("autoreview: failed to verify persisted retry %s: %v", recID, gErr)
+			return SubmitQueueFull, "", false
+		}
+		if !ok || !cur.IsPersistedRetry || cur.EnqueueSeq != requirePersistedRetrySeq {
+			return SubmitDuplicate, "", false
+		}
+		m.mu.Lock()
+		if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+			m.mu.Unlock()
+			return SubmitClosed, "", false
+		}
+		if retrySeqGuard > 0 && retrySeqGuard <= m.canceledRetrySeq[recID] {
+			m.mu.Unlock()
+			return SubmitClosed, "", true
+		}
+	}
 	if existingMode, exists := m.inQueued[recID]; exists {
 		ptr := m.findPendingEntryPtrLocked(recID)
 		needUpgrade := ptr != nil &&
@@ -3610,7 +3637,8 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			if existingModeRaw := strings.ToLower(strings.TrimSpace(existingItem.Mode)); existingModeRaw != "" {
 				retryCand.Mode = existingModeRaw
 			}
-			if baseRef := strings.TrimSpace(existingItem.BaseRef); baseRef != "" {
+			if baseRef := strings.TrimSpace(existingItem.BaseRef); baseRef != "" &&
+				(strings.TrimSpace(cand.BaseSHA) == "" || strings.EqualFold(strings.TrimSpace(cand.BaseSHA), strings.TrimSpace(existingItem.BaseSHA))) {
 				retryCand.BaseRef = baseRef
 			}
 			if title := strings.TrimSpace(existingItem.PRTitle); title != "" {
@@ -3645,7 +3673,8 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				effMode = preservedMode
 			}
 		}
-		if strings.TrimSpace(cand.BaseRef) == "" {
+		if strings.TrimSpace(cand.BaseRef) == "" &&
+			(strings.TrimSpace(cand.BaseSHA) == "" || strings.EqualFold(strings.TrimSpace(cand.BaseSHA), strings.TrimSpace(existingItem.BaseSHA))) {
 			if preservedBaseRef := strings.TrimSpace(existingItem.BaseRef); preservedBaseRef != "" {
 				cand.BaseRef = preservedBaseRef
 			}
@@ -3664,11 +3693,12 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			effEnqueuedAt = existingItem.EnqueuedAt
 		}
 		cand.Force = cand.Force || existingItem.Force
-		cand.ForceRetryFailed = cand.ForceRetryFailed || existingItem.ForceRetryFailed
+		if !runningBefore {
+			cand.ForceRetryFailed = cand.ForceRetryFailed || existingItem.ForceRetryFailed
+		}
 	}
 	if existedBefore && runningBefore {
 		cand.Force = cand.Force || existingItem.Force
-		cand.ForceRetryFailed = cand.ForceRetryFailed || existingItem.ForceRetryFailed
 		if existingItem.PinnedTop {
 			effPinnedTop = true
 			if existingItem.PinSeq > effPinSeq {
@@ -3755,13 +3785,37 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		return SubmitDuplicate, existingMode, false
 	}
 	if existingMode, exists := m.quotaDeferredModes[recID]; exists {
+		if persisted.EnqueueSeq > m.enqueueSeq {
+			m.enqueueSeq = persisted.EnqueueSeq
+		}
+		if persisted.PinSeq > m.pinSeq {
+			m.pinSeq = persisted.PinSeq
+		}
+		meta := m.quotaDeferredMeta[recID]
+		if persisted.EnqueueSeq > meta.enqueueSeq {
+			meta.enqueueSeq = persisted.EnqueueSeq
+		}
+		if persisted.PinnedTop {
+			meta.pinnedTop = true
+			if persisted.PinSeq > meta.pinSeq {
+				meta.pinSeq = persisted.PinSeq
+			}
+		}
+		if persisted.PriorityOverride {
+			if normPrio, pErr := normalizeReviewPriority(persisted.Priority); pErr == nil {
+				meta.priority = normPrio
+				meta.priorityOverride = true
+			}
+		}
+		m.quotaDeferredMeta[recID] = meta
 		if cand.ForceRetryFailed {
 			m.inQueuedForce[recID] = true
 		}
-		if cand.Force {
+		if cand.Force || cand.ForceRetryFailed {
 			for i := range m.quotaDeferred {
 				if candidateRecordID(m.quotaDeferred[i]) == recID {
-					m.quotaDeferred[i].Force = true
+					m.quotaDeferred[i].Force = m.quotaDeferred[i].Force || cand.Force
+					m.quotaDeferred[i].ForceRetryFailed = m.quotaDeferred[i].ForceRetryFailed || cand.ForceRetryFailed
 					break
 				}
 			}
@@ -4970,9 +5024,13 @@ func (m *Manager) persistPreClaimRetryProgress(cand PRCandidate, recKey string, 
 	}
 	_, inQ := m.inQueued[recKey]
 	_, inDef := m.quotaDeferredModes[recKey]
-	if !m.started || inQ || inDef {
+	if !m.started {
 		m.mu.Unlock()
 		return 0, nil
+	}
+	if inQ || inDef {
+		m.mu.Unlock()
+		return 0, errStaleQueueOwner
 	}
 	prio := m.repoPriorityLocked(cand.Repo)
 	nowUnix := m.now().Unix()
