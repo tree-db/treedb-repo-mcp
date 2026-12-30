@@ -1342,6 +1342,19 @@ func TestSeedBoundedRefs_GitConfigUnsetFileProtocolAndRelativeCWD(t *testing.T) 
 	}
 	runGitTest(t, noFileDir, "fsck", "--connectivity-only")
 
+	// 2b. Existing shallow.lock causes importSeedObjectsIntoRepo to fail
+	//     with a retryable lock-contention error without clobbering shallow.
+	lockPath := resolveGitShallowFilePath(ctx, noFileDir) + ".lock"
+	if err := os.WriteFile(lockPath, []byte("busy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := importSeedObjectsIntoRepo(ctx, seedDir, noFileDir, []string{"refs/heads/seed-0"}); err == nil || !IsRetryableInfraError(err) {
+		t.Fatalf("expected retryable shallow.lock contention error, got: %v", err)
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+
 	// 3. Relative working-directory context is preserved for the real git
 	//    origin seed fetch subprocess (e.g. core.sshCommand reading ./key).
 	cwdDir := filepath.Join(tmp, "mirror-rel-cwd")

@@ -337,15 +337,159 @@ func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, see
 	if len(seedRefs) == 0 {
 		return nil
 	}
-	seedShallowSet, _, err := readShallowSetFile(resolveGitShallowFilePath(ctx, seedDir))
+	seedShallowPath, err := resolveGitShallowFilePathErr(ctx, seedDir)
+	if err != nil {
+		return fmt.Errorf("resolve seed shallow path: %w", err)
+	}
+	repoShallowPath, err := resolveGitShallowFilePathErr(ctx, repoDir)
+	if err != nil {
+		return fmt.Errorf("resolve destination shallow path: %w", err)
+	}
+	seedShallowSet, _, err := readShallowSetFile(seedShallowPath)
 	if err != nil {
 		return err
 	}
-	repoShallowPath := resolveGitShallowFilePath(ctx, repoDir)
+
+	// Precompute seed commit graph and shallow boundary parents BEFORE taking
+	// shallow.lock or publishing the pack so rev-list/cat-file failures never
+	// leave imported commits visible without their boundary metadata.
+	revArgs := append([]string{"rev-list", "--parents"}, seedRefs...)
+	revsOut, err := runGitCommand(ctx, seedDir, revArgs...)
+	if err != nil {
+		return err
+	}
+	seedCommitSet := make(map[string]struct{})
+	seedParents := make(map[string][]string)
+	for _, line := range strings.Split(strings.TrimSpace(string(revsOut)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		sha := fields[0]
+		seedCommitSet[sha] = struct{}{}
+		if _, isSeedShallow := seedShallowSet[sha]; isSeedShallow {
+			rawParents, pErr := readCommitParentsRaw(ctx, seedDir, sha)
+			if pErr != nil {
+				return pErr
+			}
+			seedParents[sha] = rawParents
+		} else {
+			seedParents[sha] = fields[1:]
+		}
+	}
+
+	// Acquire Git's shallow.lock before reading, reconciling, and publishing
+	// destination shallow metadata so concurrent fetches cannot clobber edits.
+	lockPath := repoShallowPath + ".lock"
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			return fmt.Errorf("fatal: Unable to create '%s': File exists.: %w", lockPath, err)
+		}
+		return err
+	}
+	lockHeld := true
+	defer func() {
+		if lockFile != nil {
+			_ = lockFile.Close()
+		}
+		if lockHeld {
+			_ = os.Remove(lockPath)
+		}
+	}()
+
 	repoShallowSet, repoShallowExisted, err := readShallowSetFile(repoShallowPath)
 	if err != nil {
 		return err
 	}
+	needReconcile := repoShallowExisted || len(seedShallowSet) > 0
+	var (
+		nextShallow    map[string]struct{}
+		shallowChanged bool
+	)
+	if needReconcile {
+		var externalParents []string
+		for sha := range seedParents {
+			_, isSeedShallow := seedShallowSet[sha]
+			_, wasRepoShallow := repoShallowSet[sha]
+			if !isSeedShallow && !wasRepoShallow {
+				continue
+			}
+			for _, p := range seedParents[sha] {
+				if _, inSeed := seedCommitSet[p]; !inSeed {
+					externalParents = append(externalParents, p)
+				}
+			}
+		}
+		parentExists, pErr := batchCheckCommitsExist(ctx, repoDir, externalParents)
+		if pErr != nil {
+			return pErr
+		}
+		nextShallow = make(map[string]struct{}, len(repoShallowSet)+len(seedShallowSet))
+		for sha := range repoShallowSet {
+			nextShallow[sha] = struct{}{}
+		}
+		for sha, parents := range seedParents {
+			hasParent := func(p string) bool {
+				if _, inSeed := seedCommitSet[p]; inSeed {
+					return true
+				}
+				return parentExists[p]
+			}
+			if _, isSeedShallow := seedShallowSet[sha]; isSeedShallow {
+				missingParent := false
+				for _, p := range parents {
+					if !hasParent(p) {
+						missingParent = true
+						break
+					}
+				}
+				if missingParent {
+					nextShallow[sha] = struct{}{}
+				}
+				continue
+			}
+			if _, wasRepoShallow := repoShallowSet[sha]; wasRepoShallow {
+				allPresent := true
+				for _, p := range parents {
+					if !hasParent(p) {
+						allPresent = false
+						break
+					}
+				}
+				if allPresent {
+					delete(nextShallow, sha)
+				}
+			}
+		}
+		shallowChanged = len(nextShallow) != len(repoShallowSet)
+		if !shallowChanged {
+			for sha := range nextShallow {
+				if _, ok := repoShallowSet[sha]; !ok {
+					shallowChanged = true
+					break
+				}
+			}
+		}
+		if shallowChanged && len(nextShallow) > 0 {
+			sorted := make([]string, 0, len(nextShallow))
+			for sha := range nextShallow {
+				sorted = append(sorted, sha)
+			}
+			sort.Strings(sorted)
+			if _, wErr := lockFile.WriteString(strings.Join(sorted, "\n") + "\n"); wErr != nil {
+				return wErr
+			}
+			if sErr := lockFile.Sync(); sErr != nil {
+				return sErr
+			}
+		}
+	}
+	if err := lockFile.Close(); err != nil {
+		lockFile = nil
+		return err
+	}
+	lockFile = nil
 
 	// Stream objects directly from seedDir into repoDir via pack-objects |
 	// index-pack so no Git file:// transport is required.
@@ -375,132 +519,55 @@ func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, see
 	idxCmd.Stderr = &idxStderr
 
 	if err := packCmd.Start(); err != nil {
+		_ = packStdout.Close()
 		return err
 	}
 	if err := idxCmd.Start(); err != nil {
+		_ = packStdout.Close()
 		_ = packCmd.Process.Kill()
 		_ = packCmd.Wait()
 		return err
 	}
+	// Close the parent's read end so pack-objects receives SIGPIPE instead of
+	// blocking on a full pipe if index-pack exits early.
+	_ = packStdout.Close()
+
 	idxErr := idxCmd.Wait()
-	packErr := packCmd.Wait()
-	if packErr != nil {
-		return fmt.Errorf("git pack-objects: %w: %s", packErr, strings.TrimSpace(packStderr.String()))
-	}
 	if idxErr != nil {
+		if packCmd.Process != nil {
+			_ = packCmd.Process.Kill()
+		}
+		_ = packCmd.Wait()
+		if runCtx.Err() != nil {
+			return fmt.Errorf("git index-pack: %w: %w: %s", runCtx.Err(), idxErr, strings.TrimSpace(idxStderr.String()))
+		}
 		return fmt.Errorf("git index-pack: %w: %s", idxErr, strings.TrimSpace(idxStderr.String()))
 	}
-
-	// Reconcile repoDir's shallow boundaries without shortening existing history.
-	if repoShallowPath == "" || (!repoShallowExisted && len(seedShallowSet) == 0) {
-		return nil
-	}
-	revArgs := append([]string{"rev-list", "--parents"}, seedRefs...)
-	revsOut, err := runGitCommand(ctx, seedDir, revArgs...)
-	if err != nil {
-		return err
-	}
-	seedParents := make(map[string][]string)
-	var parentCheckList []string
-	for _, line := range strings.Split(strings.TrimSpace(string(revsOut)), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
+	if packErr := packCmd.Wait(); packErr != nil {
+		if runCtx.Err() != nil {
+			return fmt.Errorf("git pack-objects: %w: %w: %s", runCtx.Err(), packErr, strings.TrimSpace(packStderr.String()))
 		}
-		sha := fields[0]
-		if _, isSeedShallow := seedShallowSet[sha]; isSeedShallow {
-			rawParents, pErr := readCommitParentsRaw(ctx, seedDir, sha)
-			if pErr != nil {
-				return pErr
-			}
-			seedParents[sha] = rawParents
-			parentCheckList = append(parentCheckList, rawParents...)
-		} else if _, wasRepoShallow := repoShallowSet[sha]; wasRepoShallow {
-			seedParents[sha] = fields[1:]
-			parentCheckList = append(parentCheckList, fields[1:]...)
-		}
-	}
-	parentExists, err := batchCheckCommitsExist(ctx, repoDir, parentCheckList)
-	if err != nil {
-		return err
-	}
-	nextShallow := make(map[string]struct{}, len(repoShallowSet)+len(seedShallowSet))
-	for sha := range repoShallowSet {
-		nextShallow[sha] = struct{}{}
-	}
-	for sha, parents := range seedParents {
-		if _, isSeedShallow := seedShallowSet[sha]; isSeedShallow {
-			missingParent := false
-			for _, p := range parents {
-				if !parentExists[p] {
-					missingParent = true
-					break
-				}
-			}
-			if missingParent {
-				nextShallow[sha] = struct{}{}
-			}
-			continue
-		}
-		if _, wasRepoShallow := repoShallowSet[sha]; wasRepoShallow {
-			allPresent := true
-			for _, p := range parents {
-				if !parentExists[p] {
-					allPresent = false
-					break
-				}
-			}
-			if allPresent {
-				delete(nextShallow, sha)
-			}
-		}
+		return fmt.Errorf("git pack-objects: %w: %s", packErr, strings.TrimSpace(packStderr.String()))
 	}
 
-	changed := len(nextShallow) != len(repoShallowSet)
-	if !changed {
-		for sha := range nextShallow {
-			if _, ok := repoShallowSet[sha]; !ok {
-				changed = true
-				break
+	// Commit prepared shallow metadata now that objects are indexed.
+	if shallowChanged {
+		if len(nextShallow) == 0 {
+			if err := os.Remove(repoShallowPath); err != nil && !os.IsNotExist(err) {
+				return err
 			}
+			_ = os.Remove(lockPath)
+			lockHeld = false
+			return nil
 		}
-	}
-	if !changed {
-		return nil
-	}
-	if len(nextShallow) == 0 {
-		if err := os.Remove(repoShallowPath); err != nil && !os.IsNotExist(err) {
+		if err := os.Rename(lockPath, repoShallowPath); err != nil {
 			return err
 		}
-		return nil
+		lockHeld = false
+	} else {
+		_ = os.Remove(lockPath)
+		lockHeld = false
 	}
-	sorted := make([]string, 0, len(nextShallow))
-	for sha := range nextShallow {
-		sorted = append(sorted, sha)
-	}
-	sort.Strings(sorted)
-	tmpFile, err := os.CreateTemp(filepath.Dir(repoShallowPath), "shallow-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmpFile.Name()
-	success := false
-	defer func() {
-		if !success {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmpFile.WriteString(strings.Join(sorted, "\n") + "\n"); err != nil {
-		_ = tmpFile.Close()
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, repoShallowPath); err != nil {
-		return err
-	}
-	success = true
 	return nil
 }
 
@@ -555,12 +622,15 @@ func ensureBaseCommitAvailableWithRef(ctx context.Context, repoDir, baseNorm, ba
 			// that branch into FETCH_HEAD and verify the original pinned baseNorm.
 			if fetchErr != nil && !IsRetryableInfraError(fetchErr) {
 				if targetRef, ok := normalizeGitBranchRef(baseRef); ok {
-					shallowPath := resolveGitShallowFilePath(ctx, repoDir)
+					shallowPath, sPathErr := resolveGitShallowFilePathErr(ctx, repoDir)
+					if sPathErr != nil {
+						return fmt.Errorf("autoreview: base commit %s not available locally: %w (shallow lookup failed: %w)", baseNorm, vErr, sPathErr)
+					}
 					isShallow := false
-					if shallowPath != "" {
-						if _, statErr := os.Stat(shallowPath); statErr == nil {
-							isShallow = true
-						}
+					if _, statErr := os.Stat(shallowPath); statErr == nil {
+						isShallow = true
+					} else if !os.IsNotExist(statErr) {
+						return fmt.Errorf("autoreview: base commit %s not available locally: %w (shallow stat failed: %w)", baseNorm, vErr, statErr)
 					}
 					if !isShallow {
 						_, refErr := runGitFetchFn(ctx, repoDir, "fetch", "--no-tags", "origin", targetRef)
@@ -941,17 +1011,25 @@ func fetchPRHeadWithRetryAndBaseRef(ctx context.Context, repoDir string, prNumbe
 	return lastErr
 }
 
-func resolveGitShallowFilePath(ctx context.Context, repoDir string) string {
+func resolveGitShallowFilePathErr(ctx context.Context, repoDir string) (string, error) {
 	out, err := runGitCommand(ctx, repoDir, "rev-parse", "--git-path", "shallow")
 	if err != nil {
-		return ""
+		return "", err
 	}
 	p := strings.TrimSpace(string(out))
 	if p == "" {
-		return ""
+		return "", errors.New("git rev-parse --git-path shallow returned empty path")
 	}
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(repoDir, p)
+	}
+	return p, nil
+}
+
+func resolveGitShallowFilePath(ctx context.Context, repoDir string) string {
+	p, err := resolveGitShallowFilePathErr(ctx, repoDir)
+	if err != nil {
+		return ""
 	}
 	return p
 }
@@ -1017,6 +1095,7 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 	}
 	shallowPath := resolveGitShallowFilePath(ctx, cleanDir)
 	var lastErr error
+	var deferredMissingPRErr error
 	cumulativeDepth := 0
 	for _, step := range managedMirrorDeepenSteps {
 		if cErr := ctx.Err(); cErr != nil {
@@ -1075,9 +1154,10 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 					if missingRef == targetBranchRef {
 						survivingRef = prRef
 					} else if IsRetryableInfraError(dErr) {
-						// Preserve a transient missing refs/pull/<N>/head error if
-						// fetching only the target branch still leaves PR history shallow.
-						retryableFetchErr = dErr
+						// Preserve a transient missing refs/pull/<N>/head error across
+						// remaining deepen steps so target-only deepening still gets
+						// the full depth budget before failing retryably.
+						deferredMissingPRErr = dErr
 					}
 					if sErr := seedBoundedRefsIntoShallowRepo(ctx, cleanDir, cumulativeDepth, survivingRef); sErr != nil {
 						if cErr := ctx.Err(); cErr != nil {
@@ -1157,6 +1237,9 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 		if retryableFetchErr != nil {
 			return "", fmt.Errorf("autoreview: deepen managed mirror %s: %w", cleanDir, retryableFetchErr)
 		}
+	}
+	if deferredMissingPRErr != nil {
+		return "", fmt.Errorf("autoreview: deepen managed mirror %s: %w", cleanDir, deferredMissingPRErr)
 	}
 	if lastErr != nil {
 		return "", lastErr
