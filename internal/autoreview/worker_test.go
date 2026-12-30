@@ -13891,4 +13891,177 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			time.Sleep(15 * time.Millisecond)
 		}
 	})
+
+	// 6. KaMA5 + KaMBB: Armed retries report restrictive stored mode + persisted priority/pin/force
+	// metadata, and canceling an in-flight timer callback triggers overflow refill for waiting retries.
+	t.Run("ArmedRetryMetadataAndInFlightCancelTriggersOverflowRefill", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		cFailed := fx.Cands[0]
+		cFailed.Repo = "tree-db/demo"
+		idFailed := ReviewRecordID(cFailed.Repo, cFailed.PRNumber, cFailed.HeadSHA)
+		clF, err := st.TryClaim(cFailed.Repo, cFailed.PRNumber, cFailed.HeadSHA, ClaimOptions{
+			BaseSHA: cFailed.BaseSHA, Mode: config.AutoReviewModeDryRun, Timeout: time.Minute,
+		})
+		if err != nil || !clF.Claimed {
+			t.Fatalf("TryClaim(cFailed): claimed=%v err=%v", clF.Claimed, err)
+		}
+		recF, err := st.MarkResult(idFailed, ResultUpdate{
+			ExpectedClaimToken: clF.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeDryRun,
+			Error:              "transient dry_run error",
+			RetryCount:         1,
+			RetryAfter:         clock.Now().Add(time.Hour).Unix(),
+		})
+		if err != nil {
+			t.Fatalf("MarkResult(cFailed): %v", err)
+		}
+
+		cPersisted := fx.Cands[1]
+		cPersisted.Repo = "tree-db/demo"
+		idPersisted := ReviewRecordID(cPersisted.Repo, cPersisted.PRNumber, cPersisted.HeadSHA)
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: idPersisted, Repo: cPersisted.Repo, PRNumber: cPersisted.PRNumber, BaseSHA: cPersisted.BaseSHA, HeadSHA: cPersisted.HeadSHA,
+			Priority: ReviewPriorityHigh, PriorityOverride: true, PinnedTop: true, PinSeq: 7, Force: true, ForceRetryFailed: true,
+			EnqueueSeq: 88, EnqueuedAt: clock.Now().Unix(), IsPersistedRetry: true, DeferredUntil: clock.Now().Add(2 * time.Hour).Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(cPersisted): %v", err)
+		}
+
+		// Verify KaMA5: armed dry_run failed retry under comment config reports dry_run,
+		// and armed persisted retry preserves PriorityOverride/PinnedTop/Force/ForceRetry!
+		mgrMeta, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(meta): %v", err)
+		}
+		ctxMeta, cancelMeta := context.WithCancel(context.Background())
+		defer cancelMeta()
+		mgrMeta.Start(ctxMeta)
+		defer mgrMeta.Close()
+		waitStartupRefill(t, mgrMeta)
+
+		snapMeta := mgrMeta.QueueSnapshot()
+		var gotFailed, gotPersisted bool
+		for _, entry := range snapMeta.Queued {
+			if entry.ID == idFailed {
+				gotFailed = true
+				if entry.WaitReason != "retry_backoff" || entry.Mode != config.AutoReviewModeDryRun {
+					t.Fatalf("armed failed retry did not report restrictive dry_run mode: %+v", entry)
+				}
+			}
+			if entry.ID == idPersisted {
+				gotPersisted = true
+				if entry.WaitReason != "retry_backoff" || entry.Priority != ReviewPriorityHigh || !entry.PriorityOverride || !entry.PinnedTop || entry.PinSeq != 7 || !entry.Force || !entry.ForceRetry {
+					t.Fatalf("armed persisted retry lost metadata: %+v", entry)
+				}
+			}
+		}
+		if !gotFailed || !gotPersisted {
+			t.Fatalf("expected both armed retries in snapshot: gotFailed=%v gotPersisted=%v queued=%+v", gotFailed, gotPersisted, snapMeta.Queued)
+		}
+		_ = recF
+		cancelMeta()
+		mgrMeta.Close()
+
+		// Verify KaMBB: 1 timer slot, cFailed fires and is canceled in flight between pop & submit ->
+		// overflow refill automatically promotes waiting cPersisted into the freed timer slot!
+		var mgrRefill *Manager
+		cancelDone := make(chan error, 1)
+		mgrRefill, err = NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(refill): %v", err)
+		}
+		mgrRefill.maxRetryTimers = 1
+		mgrRefill.retryTimerAfterPopHook = func(id string) {
+			if id == idFailed {
+				cancelDone <- mgrRefill.CancelQueued(idFailed)
+			}
+		}
+		ctxR, cancelR := context.WithCancel(context.Background())
+		defer cancelR()
+		mgrRefill.Start(ctxR)
+		defer mgrRefill.Close()
+		// With maxRetryTimers=1 and 2 retries on disk, startup refill leaves retryOverflowPending=true;
+		// wait until the initial refill pass finishes and fills the single timer slot.
+		dlInit := time.Now().Add(5 * time.Second)
+		for {
+			mgrRefill.mu.Lock()
+			ready := !mgrRefill.retryRefilling && len(mgrRefill.retryTimers) == 1
+			mgrRefill.mu.Unlock()
+			if ready {
+				break
+			}
+			if time.Now().After(dlInit) {
+				t.Fatal("timed out waiting for single timer slot to fill")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Ensure cFailed occupies the single slot with a 20ms timer while cPersisted waits in overflow.
+		mgrRefill.mu.Lock()
+		for id, entry := range mgrRefill.retryTimers {
+			if entry != nil && entry.timer != nil && entry.timer.Stop() {
+				mgrRefill.wg.Done()
+			}
+			delete(mgrRefill.retryTimers, id)
+		}
+		mgrRefill.mu.Unlock()
+		if _, _, armed := mgrRefill.scheduleRetryAt(cFailed, idFailed, cFailed.HeadSHA, clock.Now().Add(20*time.Millisecond), 0, false, true, false); !armed {
+			t.Fatal("expected cFailed timer to arm")
+		}
+		mgrRefill.markRetryOverflow()
+
+		select {
+		case cErr := <-cancelDone:
+			if cErr != nil {
+				t.Fatalf("CancelQueued during in-flight handoff failed: %v", cErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for in-flight handoff cancel")
+		}
+
+		// Freed timer slot MUST be refilled with cPersisted automatically!
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			mgrRefill.mu.Lock()
+			_, armedPersisted := mgrRefill.retryTimers[idPersisted]
+			mgrRefill.mu.Unlock()
+			if armedPersisted {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatal("timed out waiting for overflow refill to promote cPersisted after in-flight timer cancel")
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
 }
