@@ -1034,7 +1034,7 @@ func (p *GitHubPoster) resolveTrustedAuthors(ctx context.Context, baseOrigin str
 	if p.TrustedAuthorsProvider != nil {
 		authors, err := p.TrustedAuthorsProvider(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrUntrustedPosterIdentity, err)
+			return nil, fmt.Errorf("%w: %w", ErrUntrustedPosterIdentity, err)
 		}
 		set := make(map[string]struct{}, len(authors))
 		for _, author := range authors {

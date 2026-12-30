@@ -4286,7 +4286,7 @@ func (m *Manager) disarmPersistedForceRetryBeforeResult(recID string, expectedEn
 }
 
 func isTokenExchangeTransportError(err error) bool {
-	if err == nil {
+	if err == nil || strings.Contains(err.Error(), "autoreview: refusing") {
 		return false
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
@@ -4331,7 +4331,7 @@ func isTokenProviderCredentialError(err error) bool {
 }
 
 func isCredentialBlockedAPIError(err error) bool {
-	if err == nil || errors.Is(err, ErrUntrustedPosterIdentity) {
+	if err == nil {
 		return false
 	}
 	var ghErr *GitHubAPIError
@@ -4343,7 +4343,33 @@ func isCredentialBlockedAPIError(err error) bool {
 	if errors.As(err, &texErr) {
 		return !texErr.IsTransient()
 	}
+	if errors.Is(err, ErrUntrustedPosterIdentity) {
+		return false
+	}
 	return isTokenProviderCredentialError(err)
+}
+
+func isRetryableMarkerLookupError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var texErr *githubauth.TokenExchangeError
+	if errors.As(err, &texErr) {
+		return texErr.IsTransient()
+	}
+	var ghErr *GitHubAPIError
+	if errors.As(err, &ghErr) {
+		return ghErr.IsRateLimited ||
+			ghErr.StatusCode == http.StatusTooManyRequests ||
+			ghErr.StatusCode == http.StatusRequestTimeout ||
+			ghErr.StatusCode >= 500
+	}
+	return isTokenExchangeTransportError(err)
+}
+
+func isGitHubNotFoundAPIError(err error) bool {
+	var ghErr *GitHubAPIError
+	return errors.As(err, &ghErr) && ghErr.StatusCode == http.StatusNotFound
 }
 
 func tokenExchangeRateLimitHeader(texErr *githubauth.TokenExchangeError) http.Header {
@@ -4797,6 +4823,216 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 		}
 	}
 	return res
+}
+
+// probePRAccessForMarker404 runs a PR-scoped GET /repos/{owner}/{repo}/pulls?state=all&per_page=1
+// probe after a marker lookup returns HTTP 404 to distinguish confirmed missing PRs
+// from access-masked 404s or inconclusive transient errors.
+func (m *Manager) probePRAccessForMarker404(ctx context.Context, normRepo string) (prMetadataRefreshResult, bool) {
+	if m == nil || (m.githubTokenProvider == nil && m.githubToken == "" && m.githubAPIBase == "") {
+		return prMetadataRefreshResult{}, false
+	}
+	owner, repoName, ok := strings.Cut(normRepo, "/")
+	if !ok || owner == "" || repoName == "" {
+		return prMetadataRefreshResult{}, false
+	}
+	var (
+		retriedAuthRefresh bool
+		prevRejectedToken  string
+	)
+	for {
+		if m.quotaGovernor != nil {
+			if until, limited := m.quotaGovernor.BackoffUntil(); limited {
+				return prMetadataRefreshResult{
+					quotaUntil: until,
+					transient:  true,
+					err:        fmt.Errorf("HTTP 404 (PR access probe deferred by GitHub quota backoff)"),
+				}, true
+			}
+		}
+		var token string
+		if m.githubTokenProvider != nil {
+			tok, err := m.githubTokenProvider(ctx)
+			if err != nil {
+				var quotaUntil time.Time
+				if m.quotaGovernor != nil {
+					if until, limited := m.quotaGovernor.BackoffUntil(); limited {
+						quotaUntil = until
+					}
+				}
+				var texErr *githubauth.TokenExchangeError
+				if errors.As(err, &texErr) {
+					if texErr.IsTransient() {
+						hdr := tokenExchangeRateLimitHeader(texErr)
+						if m.quotaGovernor != nil && (texErr.RateLimited || texErr.StatusCode == http.StatusTooManyRequests || (hdr != nil && (hdr.Get("Retry-After") != "" || hdr.Get("X-RateLimit-Reset") != ""))) {
+							m.quotaGovernor.Observe(texErr.StatusCode, hdr, texErr.Body)
+							if until, limited := m.quotaGovernor.BackoffUntil(); limited && until.After(quotaUntil) {
+								quotaUntil = until
+							}
+						}
+						if hdr != nil && (hdr.Get("Retry-After") != "" || hdr.Get("X-RateLimit-Reset") != "") {
+							if parsed := parseGitHubRateLimitReset(m.now(), hdr); parsed.After(quotaUntil) {
+								quotaUntil = parsed
+							}
+						} else if texErr.RateLimited && quotaUntil.IsZero() {
+							quotaUntil = parseGitHubRateLimitReset(m.now(), hdr)
+						}
+						return prMetadataRefreshResult{quotaUntil: quotaUntil, transient: true, err: err}, true
+					}
+					return prMetadataRefreshResult{quotaUntil: quotaUntil, credentialBlocked: ctx.Err() == nil, err: err}, true
+				}
+				if ctx.Err() != nil {
+					return prMetadataRefreshResult{err: ctx.Err()}, true
+				}
+				if isTokenProviderCredentialError(err) {
+					return prMetadataRefreshResult{quotaUntil: quotaUntil, credentialBlocked: true, err: err}, true
+				}
+				return prMetadataRefreshResult{quotaUntil: quotaUntil, transient: true, err: err}, true
+			}
+			token = strings.TrimSpace(tok)
+			if retriedAuthRefresh && (token == "" || token == prevRejectedToken) {
+				return prMetadataRefreshResult{
+					credentialBlocked: true,
+					err:               errors.New("HTTP 401: refreshed GitHub token unavailable or unchanged"),
+				}, true
+			}
+		} else {
+			token = m.githubToken
+			if token != "" {
+				m.mu.Lock()
+				staticRejected := m.rejectedStaticToken != "" && m.rejectedStaticToken == token
+				m.mu.Unlock()
+				if staticRejected {
+					return prMetadataRefreshResult{
+						credentialBlocked: true,
+						err:               errors.New("HTTP 401: static GitHub token previously rejected"),
+					}, true
+				}
+			}
+		}
+		if token == "" {
+			return prMetadataRefreshResult{
+				transient: true,
+				err:       errors.New("HTTP 404 without GitHub REST credentials"),
+			}, true
+		}
+		apiBase := m.githubAPIBase
+		if apiBase == "" {
+			apiBase = DefaultGitHubAPIBase
+		}
+		prProbeURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=all&per_page=1", strings.TrimRight(apiBase, "/"), url.PathEscape(owner), url.PathEscape(repoName))
+		probeCtx, probeCancel := context.WithTimeout(ctx, 10*time.Second)
+		probeReq, pErr := http.NewRequestWithContext(probeCtx, http.MethodGet, prProbeURL, nil)
+		if pErr != nil {
+			probeCancel()
+			return prMetadataRefreshResult{transient: true, err: fmt.Errorf("HTTP 404 (build PR access probe: %w)", pErr)}, true
+		}
+		if probeReq.URL == nil || !strings.EqualFold(probeReq.URL.Scheme, "https") {
+			probeCancel()
+			return prMetadataRefreshResult{}, false
+		}
+		probeReq.Header.Set("Accept", "application/vnd.github+json")
+		probeReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		probeReq.Header.Set("User-Agent", "treedb-repo-mcp-autoreview")
+		probeReq.Header.Set("Authorization", "Bearer "+token)
+
+		baseClient := m.githubHTTPClient
+		if baseClient == nil {
+			baseClient = &http.Client{Timeout: 10 * time.Second}
+		}
+		originU, originErr := url.Parse(apiBase)
+		client := *baseClient
+		origCheck := baseClient.CheckRedirect
+		client.CheckRedirect = func(r *http.Request, via []*http.Request) error {
+			if r.URL == nil || !strings.EqualFold(r.URL.Scheme, "https") {
+				return errors.New("autoreview: refusing non-HTTPS redirect with GitHub token")
+			}
+			if originErr != nil || !strings.EqualFold(r.URL.Scheme, originU.Scheme) || !strings.EqualFold(r.URL.Host, originU.Host) {
+				return errors.New("autoreview: refusing cross-origin GitHub redirect")
+			}
+			if origCheck != nil {
+				return origCheck(r, via)
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		}
+		probeResp, pErr := client.Do(probeReq)
+		if pErr != nil {
+			probeCancel()
+			if ctx.Err() != nil {
+				return prMetadataRefreshResult{err: ctx.Err()}, true
+			}
+			return prMetadataRefreshResult{
+				transient: !strings.Contains(pErr.Error(), "autoreview: refusing"),
+				err:       fmt.Errorf("HTTP 404 (PR access probe failed: %w)", pErr),
+			}, true
+		}
+		probeBody, probeReadErr := io.ReadAll(io.LimitReader(probeResp.Body, 256<<10))
+		_ = probeResp.Body.Close()
+		probeCancel()
+		if probeReadErr != nil {
+			if ctx.Err() != nil {
+				return prMetadataRefreshResult{err: ctx.Err()}, true
+			}
+			return prMetadataRefreshResult{transient: true, err: fmt.Errorf("HTTP 404 (read PR access probe: %w)", probeReadErr)}, true
+		}
+		if probeResp.StatusCode == http.StatusUnauthorized && m.githubTokenProvider != nil && m.githubTokenInvalidator != nil && !retriedAuthRefresh {
+			m.githubTokenInvalidator(token)
+			prevRejectedToken = token
+			retriedAuthRefresh = true
+			continue
+		}
+		if probeResp.StatusCode >= 200 && probeResp.StatusCode < 300 {
+			if m.quotaGovernor != nil {
+				m.quotaGovernor.Observe(probeResp.StatusCode, probeResp.Header, "")
+			}
+			return prMetadataRefreshResult{transient: false, err: fmt.Errorf("HTTP 404")}, true
+		}
+		var quotaUntil time.Time
+		if m.quotaGovernor != nil {
+			m.quotaGovernor.Observe(probeResp.StatusCode, probeResp.Header, string(probeBody))
+			if until, limited := m.quotaGovernor.BackoffUntil(); limited {
+				quotaUntil = until
+			}
+		}
+		probeLower := strings.ToLower(string(probeBody))
+		probeRateLimited403 := probeResp.StatusCode == http.StatusForbidden && (!quotaUntil.IsZero() ||
+			strings.TrimSpace(probeResp.Header.Get("X-RateLimit-Remaining")) == "0" ||
+			strings.TrimSpace(probeResp.Header.Get("Retry-After")) != "" ||
+			strings.Contains(probeLower, "rate limit") ||
+			strings.Contains(probeLower, "abuse detection"))
+		if probeResp.StatusCode == http.StatusTooManyRequests || probeRateLimited403 {
+			if parsed := parseGitHubRateLimitReset(m.now(), probeResp.Header); parsed.After(quotaUntil) {
+				quotaUntil = parsed
+			}
+		}
+		if probeResp.StatusCode == http.StatusUnauthorized {
+			if m.githubTokenProvider == nil {
+				m.mu.Lock()
+				m.rejectedStaticToken = token
+				m.mu.Unlock()
+			}
+			return prMetadataRefreshResult{
+				quotaUntil:        quotaUntil,
+				credentialBlocked: true,
+				err:               fmt.Errorf("HTTP 401: GitHub token rejected while verifying PR access for 404 marker lookup"),
+			}, true
+		}
+		if probeResp.StatusCode == http.StatusNotFound || (probeResp.StatusCode == http.StatusForbidden && !probeRateLimited403) {
+			return prMetadataRefreshResult{
+				quotaUntil:        quotaUntil,
+				credentialBlocked: true,
+				err:               fmt.Errorf("HTTP %d: pull requests for %s inaccessible with current GitHub credentials (marker lookup returned 404)", probeResp.StatusCode, normRepo),
+			}, true
+		}
+		return prMetadataRefreshResult{
+			quotaUntil: quotaUntil,
+			transient:  true,
+			err:        fmt.Errorf("HTTP 404 (PR access probe returned HTTP %d)", probeResp.StatusCode),
+		}, true
+	}
 }
 
 // Start launches the bounded worker pool consuming submitted PR candidates.
@@ -6250,17 +6486,39 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 						deleteQueueOnTerminal(recKey)
 						return cur, false, nil
 					}
-					if ctx.Err() == nil && isCredentialBlockedAPIError(pErr) {
-						if wctx.deleteQueueOnClaim {
-							m.parkCredentialBlockedQueueRow(cand, normRepo, baseNorm, headNorm, recKey, mode, wctx.queueEnqueueSeq, false)
+					if ctx.Err() == nil {
+						credBlocked := isCredentialBlockedAPIError(pErr)
+						retryable := !credBlocked && isRetryableMarkerLookupError(pErr)
+						retryErr := pErr
+						if !credBlocked && !retryable && isGitHubNotFoundAPIError(pErr) {
+							if probeRes, probed := m.probePRAccessForMarker404(ctx, normRepo); probed {
+								if ctx.Err() != nil {
+									return existing, false, ctx.Err()
+								}
+								if probeRes.credentialBlocked {
+									credBlocked = true
+								} else if !probeRes.quotaUntil.IsZero() || probeRes.transient {
+									retryable = true
+									if !probeRes.quotaUntil.IsZero() {
+										retryErr = &GitHubAPIError{StatusCode: http.StatusTooManyRequests, IsRateLimited: true, RateLimitReset: probeRes.quotaUntil, Message: probeRes.err.Error()}
+									} else if probeRes.err != nil {
+										retryErr = probeRes.err
+									}
+								}
+							}
 						}
-					} else if ctx.Err() == nil && IsRetryableInfraError(pErr) {
-						rearmed, retainedRow, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, existing, false, true, pErr, wctx.queueEnqueueSeq)
-						if persistErr == nil && !retainedRow && !rearmed {
+						if credBlocked {
+							if wctx.deleteQueueOnClaim {
+								m.parkCredentialBlockedQueueRow(cand, normRepo, baseNorm, headNorm, recKey, mode, wctx.queueEnqueueSeq, false)
+							}
+						} else if retryable {
+							rearmed, retainedRow, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, existing, false, true, retryErr, wctx.queueEnqueueSeq)
+							if persistErr == nil && !retainedRow && !rearmed {
+								deleteQueueOnTerminal(recKey)
+							}
+						} else {
 							deleteQueueOnTerminal(recKey)
 						}
-					} else if ctx.Err() == nil {
-						deleteQueueOnTerminal(recKey)
 					}
 					return existing, false, pErr
 				}
@@ -6293,7 +6551,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 
 	resumingCredBlocked := resumeDraftPaused && IsCredentialBlockedFailedRecord(dueExisting)
 	if (needsLiveRefresh || resumeDraftPaused) && !isExistingStaleRunning {
-		enforceLivePRState := !cand.Force || (resumeDraftPaused && !cand.ForceRetryFailed && !resumingCredBlocked)
+		enforceLivePRState := !cand.Force || (resumeDraftPaused && !cand.ForceRetryFailed)
 		requireLiveNonDraft := resumeDraftPaused && !cand.ForceRetryFailed && !resumingCredBlocked
 		checkLiveDraft := enforceLivePRState && (arCfg.EffectiveSkipDrafts() || requireLiveNonDraft)
 		requireLiveBase := needsLiveRefresh || requireLiveNonDraft
@@ -6527,8 +6785,35 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		posted, pErr := m.poster.HasPostedReview(ctx, normRepo, cand.PRNumber, headNorm)
 		if pErr != nil {
 			if ctx.Err() == nil {
-				if isCredentialBlockedAPIError(pErr) {
-					credErrMsg := fmt.Sprintf("%s (%v)", CredentialBlockedPausedRetryError, pErr)
+				credBlocked := isCredentialBlockedAPIError(pErr)
+				credErr := pErr
+				retryable := !credBlocked && isRetryableMarkerLookupError(pErr)
+				retryErr := pErr
+				confirmedMissing404 := false
+				if !credBlocked && !retryable && isGitHubNotFoundAPIError(pErr) {
+					if probeRes, probed := m.probePRAccessForMarker404(ctx, normRepo); probed {
+						if ctx.Err() != nil {
+							return ReviewRecord{}, false, ctx.Err()
+						}
+						if probeRes.credentialBlocked {
+							credBlocked = true
+							if probeRes.err != nil {
+								credErr = probeRes.err
+							}
+						} else if !probeRes.quotaUntil.IsZero() || probeRes.transient {
+							retryable = true
+							if !probeRes.quotaUntil.IsZero() {
+								retryErr = &GitHubAPIError{StatusCode: http.StatusTooManyRequests, IsRateLimited: true, RateLimitReset: probeRes.quotaUntil, Message: probeRes.err.Error()}
+							} else if probeRes.err != nil {
+								retryErr = probeRes.err
+							}
+						} else {
+							confirmedMissing404 = true
+						}
+					}
+				}
+				if credBlocked {
+					credErrMsg := fmt.Sprintf("%s (%v)", CredentialBlockedPausedRetryError, credErr)
 					if isDueRetryableExisting || resumingCredBlocked {
 						if _, matched, uErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, credErrMsg); uErr == nil {
 							if !matched {
@@ -6547,14 +6832,14 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 					} else if wctx.deleteQueueOnClaim {
 						m.parkCredentialBlockedQueueRow(cand, normRepo, baseNorm, headNorm, recKey, mode, wctx.queueEnqueueSeq, false)
 					}
-				} else if IsRetryableInfraError(pErr) {
-					rearmed, retainedRow, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, pErr, wctx.queueEnqueueSeq)
+				} else if retryable {
+					rearmed, retainedRow, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, retryErr, wctx.queueEnqueueSeq)
 					if persistErr == nil && !retainedRow && (isDueRetryableExisting || (!rearmed && !resumingCredBlocked)) {
 						deleteQueueOnTerminal(recKey)
 					} else if persistErr == nil && !retainedRow && !rearmed && resumingCredBlocked {
 						m.parkCredentialBlockedQueueRow(cand, normRepo, baseNorm, headNorm, recKey, mode, wctx.queueEnqueueSeq, false)
 					}
-				} else if isDueRetryableExisting {
+				} else if isDueRetryableExisting || (resumingCredBlocked && confirmedMissing404) {
 					if _, matched, uErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, pErr.Error()); uErr == nil {
 						if matched {
 							m.cancelRetryTimerMaxSeq(recKey, preflightSeq)
@@ -6668,17 +6953,39 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 					deleteQueueOnTerminal(recKey)
 					return cur, false, nil
 				}
-				if ctx.Err() == nil && isCredentialBlockedAPIError(pErr) {
-					if wctx.deleteQueueOnClaim {
-						m.parkCredentialBlockedQueueRow(cand, normRepo, baseNorm, headNorm, recKey, mode, wctx.queueEnqueueSeq, false)
+				if ctx.Err() == nil {
+					credBlocked := isCredentialBlockedAPIError(pErr)
+					retryable := !credBlocked && isRetryableMarkerLookupError(pErr)
+					retryErr := pErr
+					if !credBlocked && !retryable && isGitHubNotFoundAPIError(pErr) {
+						if probeRes, probed := m.probePRAccessForMarker404(ctx, normRepo); probed {
+							if ctx.Err() != nil {
+								return outcome.Record, false, ctx.Err()
+							}
+							if probeRes.credentialBlocked {
+								credBlocked = true
+							} else if !probeRes.quotaUntil.IsZero() || probeRes.transient {
+								retryable = true
+								if !probeRes.quotaUntil.IsZero() {
+									retryErr = &GitHubAPIError{StatusCode: http.StatusTooManyRequests, IsRateLimited: true, RateLimitReset: probeRes.quotaUntil, Message: probeRes.err.Error()}
+								} else if probeRes.err != nil {
+									retryErr = probeRes.err
+								}
+							}
+						}
 					}
-				} else if ctx.Err() == nil && IsRetryableInfraError(pErr) {
-					rearmed, retainedRow, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, outcome.Record, false, true, pErr, wctx.queueEnqueueSeq)
-					if persistErr == nil && !retainedRow && !rearmed {
+					if credBlocked {
+						if wctx.deleteQueueOnClaim {
+							m.parkCredentialBlockedQueueRow(cand, normRepo, baseNorm, headNorm, recKey, mode, wctx.queueEnqueueSeq, false)
+						}
+					} else if retryable {
+						rearmed, retainedRow, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, outcome.Record, false, true, retryErr, wctx.queueEnqueueSeq)
+						if persistErr == nil && !retainedRow && !rearmed {
+							deleteQueueOnTerminal(recKey)
+						}
+					} else {
 						deleteQueueOnTerminal(recKey)
 					}
-				} else if ctx.Err() == nil {
-					deleteQueueOnTerminal(recKey)
 				}
 				return outcome.Record, false, pErr
 			}

@@ -94,9 +94,11 @@ type AppTokenConfig struct {
 	HTTPClient     *http.Client
 }
 
-// TokenExchangeError reports a non-2xx HTTP response from GitHub's installation
-// access token exchange endpoint while preserving status and rate-limit metadata.
+// TokenExchangeError reports a non-2xx HTTP response from GitHub App auth
+// endpoints (installation token exchange or GET /app) while preserving status
+// and rate-limit metadata.
 type TokenExchangeError struct {
+	Endpoint       string
 	StatusCode     int
 	RateLimited    bool
 	RetryAfter     string
@@ -108,7 +110,11 @@ func (e *TokenExchangeError) Error() string {
 	if e == nil {
 		return ""
 	}
-	return fmt.Sprintf("githubauth: installation token exchange returned HTTP %d: %s", e.StatusCode, e.Body)
+	op := strings.TrimSpace(e.Endpoint)
+	if op == "" {
+		op = "installation token exchange"
+	}
+	return fmt.Sprintf("githubauth: %s returned HTTP %d: %s", op, e.StatusCode, e.Body)
 }
 
 // IsTransient reports whether the token exchange error is temporary (5xx, 429,
@@ -344,7 +350,26 @@ func (p *AppTokenProvider) BotLogin(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("githubauth: read /app response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("githubauth: GET /app returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		trimmedBody := strings.TrimSpace(string(body))
+		lowerBody := strings.ToLower(trimmedBody)
+		retryAfter := strings.TrimSpace(resp.Header.Get("Retry-After"))
+		rateLimited := resp.StatusCode == http.StatusTooManyRequests ||
+			(resp.StatusCode == http.StatusForbidden && (strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0" ||
+				retryAfter != "" ||
+				strings.Contains(lowerBody, "rate limit") ||
+				strings.Contains(lowerBody, "abuse detection")))
+		var rateLimitReset string
+		if rateLimited {
+			rateLimitReset = strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset"))
+		}
+		return "", &TokenExchangeError{
+			Endpoint:       "GET /app",
+			StatusCode:     resp.StatusCode,
+			RateLimited:    rateLimited,
+			RetryAfter:     retryAfter,
+			RateLimitReset: rateLimitReset,
+			Body:           trimmedBody,
+		}
 	}
 	var slug string
 	var scratch []byte
