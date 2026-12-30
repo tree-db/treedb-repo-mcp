@@ -2726,7 +2726,8 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 		return QueueEntrySnapshot{}, err
 	}
 	defer m.releaseMutatingQueueID(recID)
-	if (qItem.Priority == ReviewPriorityLow) != (normPrio == ReviewPriorityLow) {
+	crossesTier := (qItem.Priority == ReviewPriorityLow) != (normPrio == ReviewPriorityLow)
+	if crossesTier {
 		m.mu.Lock()
 		isLow := normPrio == ReviewPriorityLow
 		destFull := m.tierOccupiedCountLocked(isLow, recID) >= m.queueCap
@@ -2747,7 +2748,7 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 		}
 		if err != nil {
 			if errors.Is(err, ErrQueueSyncIndeterminate) {
-				if (qItem.Priority == ReviewPriorityLow) != (normPrio == ReviewPriorityLow) {
+				if crossesTier {
 					m.markIndeterminateQueueTier(recID, normPrio)
 				} else {
 					m.markIndeterminateQueueID(recID)
@@ -6275,6 +6276,11 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		if m.cancelRetryTimerOnEnqueueLocked(recID, retrySeqGuard == 0) {
 			triggerRefill = true
 		}
+		if retrySeqGuard > 0 {
+			if cur, ok := m.inFlightRetryCands[recID]; ok && cur.seq == retrySeqGuard {
+				delete(m.inFlightRetryCands, recID)
+			}
+		}
 		m.inQueued[recID] = effMode
 		if cand.ForceRetryFailed {
 			m.inQueuedForce[recID] = true
@@ -6653,6 +6659,11 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	}
 	if m.cancelRetryTimerOnEnqueueLocked(recID, retrySeqGuard == 0) {
 		triggerRefill = true
+	}
+	if retrySeqGuard > 0 {
+		if cur, ok := m.inFlightRetryCands[recID]; ok && cur.seq == retrySeqGuard {
+			delete(m.inFlightRetryCands, recID)
+		}
 	}
 	m.inQueued[recID] = effMode
 	if cand.ForceRetryFailed {
@@ -7207,6 +7218,38 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 							deferUntil, _ := m.computeNextRetryDeadline(1, aErr)
 							if _, _, armed := m.scheduleRetryAt(retryCand, recKey, headNorm, deferUntil, 0, false, true, false); !armed {
 								m.markRetryOverflow()
+							}
+						} else if wctx.deleteQueueOnClaim {
+							if cand.preClaimRetries >= maxInfraRetries {
+								deleteQueueOnTerminal(recKey)
+							} else {
+								retryCand := cand
+								retryCand.Repo = normRepo
+								retryCand.BaseSHA = baseNorm
+								retryCand.HeadSHA = headNorm
+								retryCand.ForceRetryFailed = false
+								retryCand.preClaimRetries = cand.preClaimRetries + 1
+								if wctx.queueEnqueueSeq > 0 {
+									retryCand.retryMeta.enqueueSeq = wctx.queueEnqueueSeq
+								}
+								deferUntil, deferredUntil := m.computeNextRetryDeadline(retryCand.preClaimRetries, aErr)
+								persistedSeq, pErr := m.persistPreClaimRetryProgress(retryCand, recKey, deferredUntil, wctx.queueEnqueueSeq)
+								if !errors.Is(pErr, errStaleQueueOwner) {
+									if pErr == nil && persistedSeq > 0 {
+										retryCand.persistedRetrySeq = persistedSeq
+									} else if errors.Is(pErr, ErrQueueSyncIndeterminate) && wctx.queueEnqueueSeq > 0 {
+										retryCand.persistedRetrySeq = wctx.queueEnqueueSeq
+									} else {
+										retryCand.persistedRetrySeq = 0
+									}
+									if _, _, armed := m.scheduleRetryAt(retryCand, recKey, headNorm, deferUntil, 0, true, true, false); !armed {
+										if m.store != nil && pErr != nil {
+											m.recordPreClaimRetryFallback(recKey, retryCand, deferUntil, wctx.queueEnqueueSeq)
+										} else {
+											m.markRetryOverflow()
+										}
+									}
+								}
 							}
 						}
 					}
@@ -9858,6 +9901,40 @@ func (m *Manager) deleteStalePersistedRetryRow(recID string, expectedSeq, callba
 	}
 }
 
+func (m *Manager) deleteStaleQueueRowBySeq(recID string, expectedSeq, callbackSeq uint64) {
+	if m == nil || m.store == nil || recID == "" || expectedSeq == 0 {
+		return
+	}
+	m.queueOpMu.Lock()
+	defer m.queueOpMu.Unlock()
+
+	m.mu.Lock()
+	closing := m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
+	canceled := callbackSeq > 0 && m.canceledRetrySeq[recID] >= callbackSeq
+	_, queued := m.inQueued[recID]
+	_, deferred := m.quotaDeferredModes[recID]
+	_, armed := m.retryTimers[recID]
+	inFlight := len(m.inFlightPermits[recID]) > 0
+	m.mu.Unlock()
+	if closing || canceled || queued || deferred || armed || inFlight {
+		return
+	}
+	cur, ok, err := m.store.GetQueueItem(recID)
+	if err != nil || !ok || cur.EnqueueSeq != expectedSeq {
+		return
+	}
+	if _, dErr := m.store.DeleteQueueItem(recID); dErr != nil {
+		if !errors.Is(dErr, ErrStoreClosed) {
+			m.log("autoreview: failed to delete terminal queue row %s: %v", recID, dErr)
+		}
+		return
+	}
+	m.mu.Lock()
+	m.clearIndeterminateQueueIDLocked(recID)
+	delete(m.parkedCredQueueIDs, recID)
+	m.mu.Unlock()
+}
+
 func (m *Manager) scheduleRetryFromCallback(seq uint64, cand PRCandidate, recID, expectedHeadSHA string, fireAt time.Time, queueFullAttempt int, allowUnclaimed bool) (bool, bool) {
 	if m == nil || recID == "" || expectedHeadSHA == "" {
 		return false, false
@@ -10071,6 +10148,8 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 		}
 		if cand.persistedRetrySeq > 0 {
 			m.deleteStalePersistedRetryRow(recID, cand.persistedRetrySeq, seq)
+		} else if allowUnclaimed && cand.retryMeta.enqueueSeq > 0 {
+			m.deleteStaleQueueRowBySeq(recID, cand.retryMeta.enqueueSeq, seq)
 		}
 		releaseInFlight()
 		m.refillRetryTimersFromStore()

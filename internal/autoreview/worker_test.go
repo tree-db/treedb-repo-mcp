@@ -21908,4 +21908,299 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 			t.Fatalf("expected 0 parked/queued after confirmed-missing PR 404, got counts=%+v", snap.Counts)
 		}
 	})
+
+	// (39) Codex P2 PRRT_kwDOV7_xSs7KoMmt: trySubmitWithSource clears inFlightRetryCands[recID]
+	// atomically on callback enqueue BEFORE waking workers, so a worker dispatched from onRetryTimer
+	// that hits a credential failure before onRetryTimer exits still parks its durable queue row.
+	t.Run("dispatched_retry_callback_handoff_allows_parking_before_callback_exits", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"message":"Bad credentials"}`)
+		}))
+		defer gh.Close()
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		cl, err := st.TryClaim(c.Repo, c.PRNumber, c.HeadSHA, ClaimOptions{
+			BaseSHA: c.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !cl.Claimed {
+			t.Fatalf("TryClaim: claimed=%v err=%v", cl.Claimed, err)
+		}
+		if _, err := st.MarkResult(id, ResultUpdate{
+			ExpectedClaimToken: cl.Record.ClaimToken, Status: StatusFailed,
+			Mode: config.AutoReviewModeShadow, RetryCount: 1,
+			RetryAfter: clock.Now().Add(-time.Second).Unix(), Error: "transient",
+		}); err != nil {
+			t.Fatalf("MarkResult: %v", err)
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    gh.URL,
+			GitHubHTTPClient: gh.Client(),
+			GitHubToken:      "tok-retry-park",
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:           fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{Summary: "ok"}, nil }),
+			Poster:           nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		// Simulate onRetryTimer holding inFlightRetryCands[id] with seq=42 during trySubmitWithSource.
+		mgr.mu.Lock()
+		if mgr.inFlightRetryCands == nil {
+			mgr.inFlightRetryCands = make(map[string]inFlightRetryEntry)
+		}
+		mgr.inFlightRetryCands[id] = inFlightRetryEntry{seq: 42, cand: c}
+		mgr.mu.Unlock()
+
+		cRetry := c
+		cRetry.fromRetryTimer = true
+		res, _, _ := mgr.trySubmitWithSource(cRetry, config.AutoReviewModeShadow, "retry", 42, 0)
+		if res != SubmitQueued {
+			t.Fatalf("trySubmitWithSource(retry): got %s, want queued", res)
+		}
+		// Immediately after enqueue (before caller's releaseInFlight runs), inFlightRetryCands[id] must be gone!
+		mgr.mu.Lock()
+		_, stillInRetryCands := mgr.inFlightRetryCands[id]
+		mgr.mu.Unlock()
+		if stillInRetryCands {
+			t.Fatalf("inFlightRetryCands[%s] still set after enqueue handoff", id)
+		}
+
+		// Worker hits 401 and MUST park the durable queue row and register parkedCredQueueIDs!
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			_, parked := mgr.parkedCredQueueIDs[id]
+			mgr.mu.Unlock()
+			if parked {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("dispatched retry failed to park credential-blocked row: snap=%+v", mgr.QueueSnapshot())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if _, okQ, _ := st.GetQueueItem(id); !okQ {
+			t.Fatalf("expected persisted parked queue row after retry callback dispatch")
+		}
+	})
+
+	// (40) PRRT_kwDOV7_xSs7KoPAj: Quota-deferred fallback UpsertQueueItem sync failure in
+	// SetQueuePriority still reserves the destination tier slot (crossesTier captured before mutating qItem).
+	t.Run("quota_deferred_fallback_priority_sync_failure_reserves_destination_tier", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		origSync := st.syncDurable
+		var curSync atomic.Pointer[func() error]
+		st.syncDurable = func() error {
+			if fn := curSync.Load(); fn != nil && *fn != nil {
+				return (*fn)()
+			}
+			if origSync != nil {
+				return origSync()
+			}
+			return nil
+		}
+		setSync := func(fn func() error) {
+			if fn == nil {
+				curSync.Store(nil)
+				return
+			}
+			curSync.Store(&fn)
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:          true,
+				Mode:             config.AutoReviewModeShadow,
+				Allowlist:        []string{"tree-db/*"},
+				MaxConcurrency:   1,
+				LowPriorityRepos: []string{"tree-db/low-repo"},
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{Summary: "ok"}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.queueCap = 1
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		cLow := fx.Cands[0]
+		cLow.Repo = "tree-db/low-repo"
+		idLow := ReviewRecordID(cLow.Repo, cLow.PRNumber, cLow.HeadSHA)
+		cNorm := fx.Cands[1]
+		cNorm.Repo = "tree-db/norm-repo"
+
+		// Place cLow in quotaDeferred with NO stored row in TreeDB so SetQueuePriority takes the
+		// ErrQueueItemNotFound && inQuotaDeferred fallback UpsertQueueItem path!
+		mgr.mu.Lock()
+		mgr.quotaTripped = true
+		mgr.quotaCooldownUntil = clock.Now().Add(time.Hour)
+		mgr.quotaDeferred = append(mgr.quotaDeferred, cLow)
+		mgr.quotaDeferredModes = map[string]string{idLow: config.AutoReviewModeShadow}
+		mgr.quotaDeferredMeta = map[string]queuedMeta{idLow: {priority: ReviewPriorityLow, enqueueSeq: 1, enqueuedAt: clock.Now().Unix()}}
+		mgr.mu.Unlock()
+
+		setSync(func() error { return errors.New("injected fallback upsert flush failure") })
+		if _, err := mgr.SetQueuePriority(idLow, ReviewPriorityNormal); !errors.Is(err, ErrQueueSyncIndeterminate) {
+			t.Fatalf("SetQueuePriority(quotaDeferred low->normal) flush fail: got %v, want ErrQueueSyncIndeterminate", err)
+		}
+		setSync(origSync)
+
+		// Competing normal-tier submission MUST be blocked by the destination-tier reservation!
+		if res, _ := mgr.TrySubmitWithSource(cNorm, config.AutoReviewModeShadow, "poll"); res != SubmitQueueFull {
+			t.Fatalf("competing normal submission while quota-deferred fallback reservation occupies cap=1: got %s, want queue_full", res)
+		}
+	})
+
+	// (41) PRRT_kwDOV7_xSs7KoPAn: Confirmed-missing PR 404 on a reopened DraftPausedRetryError
+	// schedules a bounded sequence-guarded cleanup retry when advanceDuePreClaimRetry fails
+	// (both on a failed write AND on a failed durability sync after the write).
+	t.Run("reopened_draft_paused_confirmed_404_retries_cleanup_on_write_and_sync_errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			failSyncOnly bool
+			candIdx      int
+		}{
+			{name: "failed_sync_after_write", failSyncOnly: true, candIdx: 0},
+			{name: "failed_write", failSyncOnly: false, candIdx: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				st, err := Open(t.TempDir())
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				defer func() { _ = st.Close() }()
+				st.nowFn = clock.Now
+
+				c := fx.Cands[tc.candIdx]
+				c.Repo = "tree-db/demo"
+				id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+				cl, err := st.TryClaim(c.Repo, c.PRNumber, c.HeadSHA, ClaimOptions{
+					BaseSHA: c.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+				})
+				if err != nil || !cl.Claimed {
+					t.Fatalf("TryClaim: claimed=%v err=%v", cl.Claimed, err)
+				}
+				if _, err := st.MarkResult(id, ResultUpdate{
+					ExpectedClaimToken: cl.Record.ClaimToken, Status: StatusFailed,
+					Mode: config.AutoReviewModeShadow, Error: DraftPausedRetryError,
+				}); err != nil {
+					t.Fatalf("MarkResult(draft_paused): %v", err)
+				}
+
+				var injectedOnce atomic.Bool
+				var failSyncRemaining atomic.Int32
+				gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/repos/tree-db/demo/pulls" {
+						if injectedOnce.CompareAndSwap(false, true) {
+							if tc.failSyncOnly {
+								failSyncRemaining.Store(1)
+							} else {
+								failSyncRemaining.Store(2)
+							}
+						}
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, `[]`)
+						return
+					}
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"message":"Not Found"}`)
+				}))
+				defer gh.Close()
+
+				origSync := st.syncDurable
+				st.syncDurable = func() error {
+					if failSyncRemaining.Add(-1) >= 0 {
+						return errors.New("injected transient sync failure")
+					}
+					if origSync != nil {
+						return origSync()
+					}
+					return nil
+				}
+
+				mgr, err := NewManager(ManagerConfig{
+					Store: st,
+					Config: config.AutoReviewConfig{
+						Enabled:        true,
+						Mode:           config.AutoReviewModeShadow,
+						Allowlist:      []string{"tree-db/*"},
+						MaxConcurrency: 1,
+					},
+					NowFn:            clock.Now,
+					GitHubAPIBase:    gh.URL,
+					GitHubHTTPClient: gh.Client(),
+					GitHubToken:      "valid-tok",
+					RepoDirResolver:  func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+					Runner:           fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{Summary: "ok"}, nil }),
+					Poster:           nopTestPoster{},
+				})
+				if err != nil {
+					t.Fatalf("NewManager: %v", err)
+				}
+				mgr.retryBackoffFn = func(int, error) time.Duration { return 30 * time.Millisecond }
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				mgr.Start(ctx)
+				defer mgr.Close()
+
+				// Enqueue reopened non-draft review; /pulls 200 probe injects the exact sync failure(s)
+				// right before advanceDuePreClaimRetry runs!
+				if res, _ := mgr.TrySubmitWithSource(c, config.AutoReviewModeShadow, "webhook"); res != SubmitQueued {
+					t.Fatalf("TrySubmitWithSource: %s", res)
+				}
+
+				// Wait for the bounded cleanup retry to terminate the record and delete the queue row!
+				dl := time.Now().Add(5 * time.Second)
+				for {
+					rec, okRec, _ := st.Get(id)
+					_, okQ, _ := st.GetQueueItem(id)
+					if okRec && !IsReopenablePausedFailedRecord(rec) && rec.RetryAfter == 0 && !okQ {
+						break
+					}
+					if time.Now().After(dl) {
+						t.Fatalf("cleanup retry did not finish for %s: okRec=%v rec=%+v okQ=%v snap=%+v",
+							tc.name, okRec, rec, okQ, mgr.QueueSnapshot())
+					}
+					time.Sleep(15 * time.Millisecond)
+				}
+			})
+		}
+	})
 }
