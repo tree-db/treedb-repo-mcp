@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/githubauth"
 )
 
@@ -17115,6 +17116,12 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			t.Fatalf("expected live order [B, A] after seq bump, got %+v", snapLiveOrd.Queued)
 		}
 		// Also verify quotaDeferred force-upgrade reorders identically!
+		if _, err := stOrd.UpsertQueueItem(QueueItem{
+			ID: idOrdA, Repo: cOrdA.Repo, PRNumber: cOrdA.PRNumber, BaseSHA: cOrdA.BaseSHA, HeadSHA: cOrdA.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 5, EnqueuedAt: clock.Now().Unix(), Source: "manual",
+		}); err != nil {
+			t.Fatalf("reset stOrd(ordA) for quotaDeferred check: %v", err)
+		}
 		mgrOrd1.mu.Lock()
 		mgrOrd1.pendingNormal = nil
 		delete(mgrOrd1.inQueued, idOrdA)
@@ -22529,6 +22536,101 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 		}
 		if _, okDel, err := st2.GetQueueItem(id2); err != nil || okDel {
 			t.Fatalf("persistPreClaimRetryProgress resurrected deleted row: ok=%v err=%v", okDel, err)
+		}
+
+		// (e) PRRT_kwDOV7_xSs7KpIyI + PRRT_kwDOV7_xSs7KpIyP: MoveToTop, SetQueuePriority, and pending
+		// duplicate force upgrade MUST reject a cross-handle replacement without modifying it or
+		// reconciling the replacement into local state.
+		if _, err := mgr.MoveToTop(id0); !errors.Is(err, ErrQueueOwnershipMismatch) {
+			t.Fatalf("MoveToTop after handle 2 replacement err = %v, want ErrQueueOwnershipMismatch", err)
+		}
+		if _, err := mgr.SetQueuePriority(id0, ReviewPriorityLow); !errors.Is(err, ErrQueueOwnershipMismatch) {
+			t.Fatalf("SetQueuePriority after handle 2 replacement err = %v, want ErrQueueOwnershipMismatch", err)
+		}
+		// Replace id0 with a persisted retry row on handle 2 and verify duplicate force upgrade rejects it.
+		retryRepl := after0
+		retryRepl.IsPersistedRetry = true
+		retryRepl.DeferredUntil = clock.Now().Unix() + 600
+		retryRepl.Force = false
+		pRetryRepl, _, err := st2.UpsertQueueItemWithOptions(retryRepl, QueueUpsertOptions{AllocateEnqueueSeq: true})
+		if err != nil {
+			t.Fatalf("handle 2 replace id0 with persisted retry: %v", err)
+		}
+		c0Force := c0
+		c0Force.Force = true
+		c0Force.ForceRetryFailed = true
+		if res, _ := mgr.TrySubmitWithSource(c0Force, config.AutoReviewModeShadow, "manual"); res != SubmitStoreError {
+			t.Fatalf("duplicate force upgrade on replaced row = %q, want SubmitStoreError", res)
+		}
+		gotRetryRepl, ok, err := st2.GetQueueItem(id0)
+		if err != nil || !ok || gotRetryRepl.EnqueueSeq != pRetryRepl.EnqueueSeq || !gotRetryRepl.IsPersistedRetry || gotRetryRepl.DeferredUntil != retryRepl.DeferredUntil {
+			t.Fatalf("duplicate force upgrade clobbered handle 2 retry row: ok=%v err=%v item=%+v", ok, err, gotRetryRepl)
+		}
+	})
+
+	// (45) PRRT_kwDOV7_xSs7KpIyL: Startup hydration and retry refill isolate undecodable queue rows,
+	// still hydrate healthy items, and clean up the corrupt row atomically.
+	t.Run("corrupt_queue_row_isolated_during_hydration_and_refill", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+		if err := st.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused: %v", err)
+		}
+
+		cGood := fx.Cands[0]
+		cGood.Repo = "tree-db/demo"
+		idGood := ReviewRecordID(cGood.Repo, cGood.PRNumber, cGood.HeadSHA)
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: idGood, Repo: cGood.Repo, PRNumber: cGood.PRNumber, BaseSHA: cGood.BaseSHA, HeadSHA: cGood.HeadSHA,
+			Priority: ReviewPriorityHigh, PriorityOverride: true, EnqueueSeq: 2, EnqueuedAt: clock.Now().Unix(), Source: "manual",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(good): %v", err)
+		}
+		corruptID := ReviewRecordID("tree-db/demo", 9999, strings.Repeat("e", 40))
+		if _, err := doccodec.UpsertJSON(st.queueCol, []byte(corruptID), []byte(`{"id":"corrupt","pr_number":"not-an-int"}`)); err != nil {
+			t.Fatalf("UpsertJSON(corrupt): %v", err)
+		}
+		if err := st.SyncDurable(); err != nil {
+			t.Fatalf("SyncDurable: %v", err)
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer func() {
+			cancel()
+			mgr.Close()
+		}()
+		mgr.Start(ctx)
+
+		snap := mgr.QueueSnapshot()
+		if len(snap.Queued) != 1 || snap.Queued[0].ID != idGood {
+			t.Fatalf("healthy item not hydrated alongside corrupt row: snap=%+v", snap)
+		}
+		if _, okCorrupt, gErr := st.GetQueueItem(corruptID); gErr == nil && okCorrupt {
+			t.Fatalf("corrupt row was not cleaned up during startup hydration")
+		}
+		rawCorrupt, rErr := doccodec.GetJSON(st.queueCol, []byte(corruptID))
+		if rErr != nil || len(rawCorrupt) != 0 {
+			t.Fatalf("corrupt raw doc still present: len=%d err=%v", len(rawCorrupt), rErr)
 		}
 	})
 }

@@ -1203,4 +1203,71 @@ func TestQueueStore_AtomicOwnershipAndInvalidCleanupAcrossHandles(t *testing.T) 
 	if _, okBad, err := st2.GetQueueItem(badID); err != nil || okBad {
 		t.Fatalf("malformed row survived DeleteQueueItemIfInvalid: ok=%v err=%v", okBad, err)
 	}
+
+	// 5. RequireUnchanged catches concurrent pin/priority mutations that keep EnqueueSeq identical.
+	snapP2, ok, err := st1.GetQueueItem(id)
+	if err != nil || !ok {
+		t.Fatalf("GetQueueItem(id): ok=%v err=%v", ok, err)
+	}
+	promotedP2, err := st2.PromoteQueueItemTopIfSeq(id, snapP2.EnqueueSeq)
+	if err != nil || !promotedP2.PinnedTop || promotedP2.PinSeq == 0 {
+		t.Fatalf("PromoteQueueItemTopIfSeq: item=%+v err=%v", promotedP2, err)
+	}
+	staleOverwrite := snapP2
+	staleOverwrite.Force = true
+	if _, _, err := st1.UpsertQueueItemWithOptions(staleOverwrite, autoreview.QueueUpsertOptions{
+		RequireExpectedSeq: true,
+		ExpectedSeq:        snapP2.EnqueueSeq,
+		RequireUnchanged:   &snapP2,
+	}); !errors.Is(err, autoreview.ErrQueueOwnershipMismatch) {
+		t.Fatalf("UpsertQueueItemWithOptions(RequireUnchanged after pin) err = %v, want ErrQueueOwnershipMismatch", err)
+	}
+
+	// 6. PromoteQueueItemTopIfSeq / UpdateQueueItemPriorityIfSeq reject stale seq.
+	if _, err := st1.PromoteQueueItemTopIfSeq(id, p1.EnqueueSeq); !errors.Is(err, autoreview.ErrQueueOwnershipMismatch) {
+		t.Fatalf("PromoteQueueItemTopIfSeq(stale) err = %v, want ErrQueueOwnershipMismatch", err)
+	}
+	if _, err := st1.UpdateQueueItemPriorityIfSeq(id, autoreview.ReviewPriorityLow, true, p1.EnqueueSeq); !errors.Is(err, autoreview.ErrQueueOwnershipMismatch) {
+		t.Fatalf("UpdateQueueItemPriorityIfSeq(stale) err = %v, want ErrQueueOwnershipMismatch", err)
+	}
+
+	// 7. RequireQueueItemAbsent fences MarkResult/RecordCanceledIfAbsent against concurrent queue row.
+	if _, _, err := st1.RecordCanceledIfAbsent("tree-db/treedb", 42, testSHA('a'), autoreview.ClaimOptions{
+		Mode:                   "shadow",
+		RequireQueueItemAbsent: true,
+	}); !errors.Is(err, autoreview.ErrQueueOwnershipMismatch) {
+		t.Fatalf("RecordCanceledIfAbsent(RequireQueueItemAbsent with existing row) err = %v, want ErrQueueOwnershipMismatch", err)
+	}
+
+	// 8. ListQueueItemsTolerant isolates undecodable JSON rows and sequence reconciliation still succeeds.
+	corruptID := autoreview.ReviewRecordID("tree-db/treedb", 777, testSHA('d'))
+	if _, err := doccodec.UpsertJSON(qCol, []byte(corruptID), []byte(`{"id":"bad","enqueue_seq":999,"pr_number":"not-an-int"}`)); err != nil {
+		t.Fatalf("UpsertJSON corrupt row: %v", err)
+	}
+	if err := cs.SyncDurable(); err != nil {
+		t.Fatalf("SyncDurable corrupt row: %v", err)
+	}
+	healthy, corruptIDs, err := st1.ListQueueItemsTolerant()
+	if err != nil {
+		t.Fatalf("ListQueueItemsTolerant: %v", err)
+	}
+	if len(healthy) != 1 || healthy[0].ID != id {
+		t.Fatalf("ListQueueItemsTolerant healthy = %+v, want only %s", healthy, id)
+	}
+	if len(corruptIDs) != 1 || corruptIDs[0] != corruptID {
+		t.Fatalf("ListQueueItemsTolerant corruptIDs = %+v, want [%s]", corruptIDs, corruptID)
+	}
+	// Sequence reconciliation MUST survive the corrupt row and still honor its numeric enqueue_seq high-water mark.
+	st3, err := autoreview.OpenOnManager(cs.CollectionManager(), cs.SyncDurable, cs.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager 3: %v", err)
+	}
+	defer st3.Close()
+	nextSeq, err := st3.NextEnqueueSeq()
+	if err != nil || nextSeq < 1000 {
+		t.Fatalf("NextEnqueueSeq with corrupt row = (%d, %v), want >= 1000", nextSeq, err)
+	}
+	if deleted, err := st1.DeleteQueueItemIfInvalid(corruptID, func(autoreview.QueueItem) bool { return false }); err != nil || !deleted {
+		t.Fatalf("DeleteQueueItemIfInvalid(undecodable) = (%v, %v), want (true, nil)", deleted, err)
+	}
 }

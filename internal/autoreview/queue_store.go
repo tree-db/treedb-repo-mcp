@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/buger/jsonparser"
@@ -256,6 +257,21 @@ func (s *Store) bumpQueueMetaSeqsLocked(enqSeq, pinSeq uint64, nowUnix int64) er
 	return nil
 }
 
+func extractRawQueueSeqs(raw []byte) (uint64, uint64) {
+	var enq, pin uint64
+	if val, dt, _, err := jsonparser.Get(raw, "enqueue_seq"); err == nil && dt == jsonparser.Number {
+		if u, pErr := strconv.ParseUint(strings.TrimSpace(string(val)), 10, 64); pErr == nil {
+			enq = u
+		}
+	}
+	if val, dt, _, err := jsonparser.Get(raw, "pin_seq"); err == nil && dt == jsonparser.Number {
+		if u, pErr := strconv.ParseUint(strings.TrimSpace(string(val)), 10, 64); pErr == nil {
+			pin = u
+		}
+	}
+	return enq, pin
+}
+
 // reconcileQueueMetaLocked ensures meta.EnqueueSeq and meta.PinSeq are at least
 // as large as any existing item persisted in auto_review_queue. Callers must
 // hold lockWriteHoldingClose().
@@ -271,7 +287,17 @@ func (s *Store) reconcileQueueMetaLocked() (QueueMeta, bool, error) {
 	scanErr := doccodec.ForEachJSON(s.queueCol, 4096, func(_, raw []byte) error {
 		var it QueueItem
 		if dErr := decodeQueueItemJSON(raw, &it); dErr != nil {
-			return fmt.Errorf("autoreview: decode queue item during seq reconcile: %w", dErr)
+			// Isolate undecodable queue rows so one corrupt document never blocks
+			// sequence allocation for healthy items; still extract uint64 seq
+			// high-water marks best-effort when present.
+			enq, pin := extractRawQueueSeqs(raw)
+			if enq > maxEnq {
+				maxEnq = enq
+			}
+			if pin > maxPin {
+				maxPin = pin
+			}
+			return nil
 		}
 		if it.EnqueueSeq > maxEnq {
 			maxEnq = it.EnqueueSeq
@@ -311,6 +337,9 @@ type QueueUpsertOptions struct {
 	// AllocateEnqueueSeq allocates a fresh monotonic EnqueueSeq under the
 	// store write lock and persists queue metadata + queue item in one flush.
 	AllocateEnqueueSeq bool
+	// AllocatePinSeq allocates a fresh monotonic PinSeq under the store write
+	// lock, sets PinnedTop=true, and persists queue metadata + queue item in one flush.
+	AllocatePinSeq bool
 	// OnlyIfSeqNotNewer skips overwriting (returning written=false, err=nil)
 	// when an existing row has EnqueueSeq > item.EnqueueSeq (for item.EnqueueSeq > 0).
 	OnlyIfSeqNotNewer bool
@@ -322,6 +351,11 @@ type QueueUpsertOptions struct {
 	// returns ErrQueueOwnershipMismatch.
 	RequireExpectedSeq bool
 	ExpectedSeq        uint64
+	// RequireUnchanged, when non-nil, requires that a row currently exists for
+	// item.ID and matches *RequireUnchanged field-for-field under the shared
+	// store write lock (catching concurrent pin/priority/flag updates that do
+	// not advance EnqueueSeq); otherwise returns ErrQueueOwnershipMismatch.
+	RequireUnchanged *QueueItem
 }
 
 // UpsertQueueItem validates, normalizes, and durably persists item inside
@@ -340,8 +374,8 @@ func (s *Store) UpsertQueueItemWithOptions(item QueueItem, opts QueueUpsertOptio
 	if s == nil {
 		return QueueItem{}, false, ErrStoreClosed
 	}
-	if opts.RequireAbsent && opts.RequireExpectedSeq {
-		return QueueItem{}, false, errors.New("autoreview: RequireAbsent and RequireExpectedSeq are mutually exclusive")
+	if opts.RequireAbsent && (opts.RequireExpectedSeq || opts.RequireUnchanged != nil) {
+		return QueueItem{}, false, errors.New("autoreview: RequireAbsent is mutually exclusive with RequireExpectedSeq/RequireUnchanged")
 	}
 	nowUnix := s.now().Unix()
 	norm, err := validateAndNormalizeQueueItem(item, nowUnix)
@@ -349,7 +383,7 @@ func (s *Store) UpsertQueueItemWithOptions(item QueueItem, opts QueueUpsertOptio
 		return QueueItem{}, false, err
 	}
 	var payload []byte
-	if !opts.AllocateEnqueueSeq {
+	if !opts.AllocateEnqueueSeq && !opts.AllocatePinSeq {
 		payload, err = jsoncodec.Marshal(norm)
 		if err != nil {
 			return QueueItem{}, false, fmt.Errorf("autoreview: encode queue item %q: %w", norm.ID, err)
@@ -391,6 +425,10 @@ func (s *Store) UpsertQueueItemWithOptions(item QueueItem, opts QueueUpsertOptio
 				err = fmt.Errorf("%w: id=%s got_seq=%d want_seq=%d", ErrQueueOwnershipMismatch, norm.ID, prev.EnqueueSeq, opts.ExpectedSeq)
 				return
 			}
+			if opts.RequireUnchanged != nil && prev != *opts.RequireUnchanged {
+				err = fmt.Errorf("%w: id=%s row modified concurrently", ErrQueueOwnershipMismatch, norm.ID)
+				return
+			}
 			if opts.OnlyIfSeqNotNewer && norm.EnqueueSeq > 0 && prev.EnqueueSeq > norm.EnqueueSeq {
 				result = prev
 				return
@@ -401,11 +439,11 @@ func (s *Store) UpsertQueueItemWithOptions(item QueueItem, opts QueueUpsertOptio
 			if prev.PinSeq > maxPin {
 				maxPin = prev.PinSeq
 			}
-		} else if opts.RequireExpectedSeq {
+		} else if opts.RequireExpectedSeq || opts.RequireUnchanged != nil {
 			err = fmt.Errorf("%w: id=%s missing row want_seq=%d", ErrQueueOwnershipMismatch, norm.ID, opts.ExpectedSeq)
 			return
 		}
-		if opts.AllocateEnqueueSeq {
+		if opts.AllocateEnqueueSeq || opts.AllocatePinSeq {
 			meta, _, rErr := s.reconcileQueueMetaLocked()
 			if rErr != nil {
 				err = rErr
@@ -414,15 +452,27 @@ func (s *Store) UpsertQueueItemWithOptions(item QueueItem, opts QueueUpsertOptio
 			if maxEnq > meta.EnqueueSeq {
 				meta.EnqueueSeq = maxEnq
 			}
-			nextSeq, seqErr := checkedNextSeq(meta.EnqueueSeq, "enqueue_seq")
-			if seqErr != nil {
-				err = seqErr
-				return
-			}
-			norm.EnqueueSeq = nextSeq
-			meta.EnqueueSeq = nextSeq
 			if maxPin > meta.PinSeq {
 				meta.PinSeq = maxPin
+			}
+			if opts.AllocateEnqueueSeq {
+				nextSeq, seqErr := checkedNextSeq(meta.EnqueueSeq, "enqueue_seq")
+				if seqErr != nil {
+					err = seqErr
+					return
+				}
+				norm.EnqueueSeq = nextSeq
+				meta.EnqueueSeq = nextSeq
+			}
+			if opts.AllocatePinSeq {
+				nextPin, pinErr := checkedNextSeq(meta.PinSeq, "pin_seq")
+				if pinErr != nil {
+					err = pinErr
+					return
+				}
+				norm.PinnedTop = true
+				norm.PinSeq = nextPin
+				meta.PinSeq = nextPin
 			}
 			meta.UpdatedAt = nowUnix
 			p, mErr := jsoncodec.Marshal(norm)
@@ -800,6 +850,12 @@ func (s *Store) DeleteQueueItemIfInvalid(id string, isInvalid func(QueueItem) bo
 				err = bErr
 				return
 			}
+		} else {
+			enq, pin := extractRawQueueSeqs(existing)
+			if bErr := s.bumpQueueMetaSeqsLocked(enq, pin, nowUnix); bErr != nil {
+				err = bErr
+				return
+			}
 		}
 		if dErr := deleteDocumentWithRetry(s.queueCol, []byte(id)); dErr != nil {
 			err = fmt.Errorf("autoreview: delete invalid queue item %q: %w", id, dErr)
@@ -839,6 +895,43 @@ func (s *Store) verifyQueueItemSeqLocked(id string, expectedSeq uint64) error {
 		return fmt.Errorf("%w: id=%s got_seq=%d want_seq=%d", ErrQueueOwnershipMismatch, id, cur.EnqueueSeq, expectedSeq)
 	}
 	return nil
+}
+
+// verifyQueueItemAbsentLocked requires no row to currently exist for id in
+// auto_review_queue. Callers must hold lockWriteHoldingClose() (or mgrMu/mu read locks).
+func (s *Store) verifyQueueItemAbsentLocked(id string) error {
+	raw, err := doccodec.GetJSON(s.queueCol, []byte(id))
+	if err != nil {
+		return fmt.Errorf("autoreview: read queue item %q for absence check: %w", id, err)
+	}
+	if len(raw) > 0 {
+		return fmt.Errorf("%w: id=%s unexpected existing queue row", ErrQueueOwnershipMismatch, id)
+	}
+	return nil
+}
+
+// VerifyQueueItemAbsent checks under the shared store read lock that no row
+// currently exists for id in auto_review_queue.
+func (s *Store) VerifyQueueItemAbsent(id string) error {
+	if s == nil {
+		return ErrStoreClosed
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.mgrMu != nil {
+		s.mgrMu.RLock()
+		defer s.mgrMu.RUnlock()
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return ErrStoreClosed
+	}
+	return s.verifyQueueItemAbsentLocked(id)
 }
 
 // VerifyQueueItemSeq checks under the shared store read lock that id currently
@@ -1038,10 +1131,62 @@ func (s *Store) ListQueueItems() ([]QueueItem, error) {
 	return items, nil
 }
 
+// ListQueueItemsTolerant returns all decodable persisted queue items sorted via
+// SortQueueItems alongside the sorted storage keys of any undecodable rows so
+// callers can hydrate/refill healthy items and isolate/clean corrupt rows
+// without failing the entire scan. Underlying storage scan errors are still
+// returned as errors.
+func (s *Store) ListQueueItemsTolerant() ([]QueueItem, []string, error) {
+	if s == nil {
+		return nil, nil, ErrStoreClosed
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.mgrMu != nil {
+		s.mgrMu.RLock()
+		defer s.mgrMu.RUnlock()
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, nil, ErrStoreClosed
+	}
+	var (
+		items      []QueueItem
+		corruptIDs []string
+	)
+	err := doccodec.ForEachJSON(s.queueCol, 4096, func(id, raw []byte) error {
+		var item QueueItem
+		if dErr := decodeQueueItemJSON(raw, &item); dErr != nil {
+			corruptIDs = append(corruptIDs, string(id))
+			return nil
+		}
+		items = append(items, item)
+		return nil
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("autoreview: list queue items: %w", err)
+	}
+	SortQueueItems(items)
+	sort.Strings(corruptIDs)
+	return items, corruptIDs, nil
+}
+
 // PromoteQueueItemTop pins id to the top of the queue with the next monotonic
 // PinSeq from auto_review_queue_meta, updating both meta and item atomically
 // under the write lock before flushing durably.
 func (s *Store) PromoteQueueItemTop(id string) (QueueItem, error) {
+	return s.promoteQueueItemTop(id, 0, false)
+}
+
+// PromoteQueueItemTopIfSeq pins id to the top of the queue with the next
+// monotonic PinSeq only when the current row's EnqueueSeq equals expectedSeq
+// (including expectedSeq == 0) under the shared store write lock.
+func (s *Store) PromoteQueueItemTopIfSeq(id string, expectedSeq uint64) (QueueItem, error) {
+	return s.promoteQueueItemTop(id, expectedSeq, true)
+}
+
+func (s *Store) promoteQueueItemTop(id string, expectedSeq uint64, requireSeq bool) (QueueItem, error) {
 	if s == nil {
 		return QueueItem{}, ErrStoreClosed
 	}
@@ -1077,6 +1222,10 @@ func (s *Store) PromoteQueueItemTop(id string) (QueueItem, error) {
 		var item QueueItem
 		if dErr := decodeQueueItemJSON(raw, &item); dErr != nil {
 			err = fmt.Errorf("autoreview: decode queue item %q: %w", id, dErr)
+			return
+		}
+		if requireSeq && item.EnqueueSeq != expectedSeq {
+			err = fmt.Errorf("%w: id=%s got_seq=%d want_seq=%d", ErrQueueOwnershipMismatch, id, item.EnqueueSeq, expectedSeq)
 			return
 		}
 		meta, _, mErr := s.reconcileQueueMetaLocked()
@@ -1124,6 +1273,17 @@ func (s *Store) PromoteQueueItemTop(id string) (QueueItem, error) {
 // UpdateQueueItemPriority updates an existing queue item's Priority and
 // PriorityOverride fields durably. Returns ErrQueueItemNotFound if missing.
 func (s *Store) UpdateQueueItemPriority(id string, p ReviewPriority, override bool) (QueueItem, error) {
+	return s.updateQueueItemPriority(id, p, override, 0, false)
+}
+
+// UpdateQueueItemPriorityIfSeq updates an existing queue item's Priority and
+// PriorityOverride fields durably only when the current row's EnqueueSeq equals
+// expectedSeq (including expectedSeq == 0) under the shared store write lock.
+func (s *Store) UpdateQueueItemPriorityIfSeq(id string, p ReviewPriority, override bool, expectedSeq uint64) (QueueItem, error) {
+	return s.updateQueueItemPriority(id, p, override, expectedSeq, true)
+}
+
+func (s *Store) updateQueueItemPriority(id string, p ReviewPriority, override bool, expectedSeq uint64, requireSeq bool) (QueueItem, error) {
 	if s == nil {
 		return QueueItem{}, ErrStoreClosed
 	}
@@ -1160,6 +1320,10 @@ func (s *Store) UpdateQueueItemPriority(id string, p ReviewPriority, override bo
 		var item QueueItem
 		if dErr := decodeQueueItemJSON(raw, &item); dErr != nil {
 			err = fmt.Errorf("autoreview: decode queue item %q: %w", id, dErr)
+			return
+		}
+		if requireSeq && item.EnqueueSeq != expectedSeq {
+			err = fmt.Errorf("%w: id=%s got_seq=%d want_seq=%d", ErrQueueOwnershipMismatch, id, item.EnqueueSeq, expectedSeq)
 			return
 		}
 		item.Priority = normPrio

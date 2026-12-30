@@ -155,6 +155,7 @@ type ClaimOptions struct {
 	ConsumedForceEnqueueSeq uint64
 	RequireQueueItemSeq     bool
 	ExpectedQueueItemSeq    uint64
+	RequireQueueItemAbsent  bool
 }
 
 // ClaimOutcome reports the result of an atomic TryClaim call.
@@ -200,6 +201,7 @@ type ResultUpdate struct {
 	ConsumedForceEnqueueSeq uint64
 	RequireQueueItemSeq     bool
 	ExpectedQueueItemSeq    uint64
+	RequireQueueItemAbsent  bool
 	Now                     time.Time
 }
 
@@ -839,6 +841,11 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 				err = vErr
 				return
 			}
+		} else if opts.RequireQueueItemAbsent {
+			if vErr := s.verifyQueueItemAbsentLocked(id); vErr != nil {
+				err = vErr
+				return
+			}
 		}
 
 		for attempt := 0; attempt < 4; attempt++ {
@@ -1017,6 +1024,11 @@ func (s *Store) RecordCanceledIfAbsent(repo string, prNumber int, headSHA string
 				err = vErr
 				return
 			}
+		} else if opts.RequireQueueItemAbsent {
+			if vErr := s.verifyQueueItemAbsentLocked(id); vErr != nil {
+				err = vErr
+				return
+			}
 		}
 		for attempt := 0; attempt < 4; attempt++ {
 			raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(id))
@@ -1128,6 +1140,11 @@ func (s *Store) RecordFailedIfAbsent(repo string, prNumber int, headSHA string, 
 		}
 		if opts.RequireQueueItemSeq {
 			if vErr := s.verifyQueueItemSeqLocked(id, opts.ExpectedQueueItemSeq); vErr != nil {
+				err = vErr
+				return
+			}
+		} else if opts.RequireQueueItemAbsent {
+			if vErr := s.verifyQueueItemAbsentLocked(id); vErr != nil {
 				err = vErr
 				return
 			}
@@ -1271,6 +1288,11 @@ func (s *Store) MarkResult(id string, update ResultUpdate) (ReviewRecord, error)
 		}
 		if update.RequireQueueItemSeq {
 			if vErr := s.verifyQueueItemSeqLocked(id, update.ExpectedQueueItemSeq); vErr != nil {
+				err = vErr
+				return
+			}
+		} else if update.RequireQueueItemAbsent {
+			if vErr := s.verifyQueueItemAbsentLocked(id); vErr != nil {
 				err = vErr
 				return
 			}
