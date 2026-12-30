@@ -174,35 +174,37 @@ type RunningEntrySnapshot struct {
 	Mode        string         `json:"mode,omitempty"`
 	Priority    ReviewPriority `json:"priority"`
 	PinnedTop   bool           `json:"pinned_top,omitempty"`
-	RunnerModel string         `json:"runner_model,omitempty"`
-	StartedAt   int64          `json:"started_at"`
-	ElapsedMs   int64          `json:"elapsed_ms"`
+	RunnerModel       string         `json:"runner_model,omitempty"`
+	StartedAt         int64          `json:"started_at"`
+	ElapsedMs         int64          `json:"elapsed_ms"`
+	SyncIndeterminate bool           `json:"sync_indeterminate,omitempty"`
 }
 
 // QueueEntrySnapshot describes one queued or retry-deferred auto-review item.
 type QueueEntrySnapshot struct {
-	ID               string         `json:"id"`
-	Repo             string         `json:"repo"`
-	PRNumber         int            `json:"pr_number"`
-	HeadSHA          string         `json:"head_sha"`
-	PRTitle          string         `json:"pr_title,omitempty"`
-	PRAuthor         string         `json:"pr_author,omitempty"`
-	PRURL            string         `json:"pr_url,omitempty"`
-	Position         int            `json:"position"`
-	WaitMs           int64          `json:"wait_ms"`
-	EtaMs            int64          `json:"eta_ms"`
-	WaitReason       string         `json:"wait_reason"`
-	Source           string         `json:"source,omitempty"`
-	Priority         ReviewPriority `json:"priority"`
-	PriorityOverride bool           `json:"priority_override,omitempty"`
-	PinnedTop        bool           `json:"pinned_top,omitempty"`
-	PinSeq           uint64         `json:"pin_seq,omitempty"`
-	EnqueueSeq       uint64         `json:"enqueue_seq"`
-	Mode             string         `json:"mode,omitempty"`
-	Force            bool           `json:"force,omitempty"`
-	ForceRetry       bool           `json:"force_retry,omitempty"`
-	DeferredUntil    int64          `json:"deferred_until,omitempty"`
-	EnqueuedAt       int64          `json:"enqueued_at"`
+	ID                string         `json:"id"`
+	Repo              string         `json:"repo"`
+	PRNumber          int            `json:"pr_number"`
+	HeadSHA           string         `json:"head_sha"`
+	PRTitle           string         `json:"pr_title,omitempty"`
+	PRAuthor          string         `json:"pr_author,omitempty"`
+	PRURL             string         `json:"pr_url,omitempty"`
+	Position          int            `json:"position"`
+	WaitMs            int64          `json:"wait_ms"`
+	EtaMs             int64          `json:"eta_ms"`
+	WaitReason        string         `json:"wait_reason"`
+	Source            string         `json:"source,omitempty"`
+	Priority          ReviewPriority `json:"priority"`
+	PriorityOverride  bool           `json:"priority_override,omitempty"`
+	PinnedTop         bool           `json:"pinned_top,omitempty"`
+	PinSeq            uint64         `json:"pin_seq,omitempty"`
+	EnqueueSeq        uint64         `json:"enqueue_seq"`
+	Mode              string         `json:"mode,omitempty"`
+	Force             bool           `json:"force,omitempty"`
+	ForceRetry        bool           `json:"force_retry,omitempty"`
+	DeferredUntil     int64          `json:"deferred_until,omitempty"`
+	EnqueuedAt        int64          `json:"enqueued_at"`
+	SyncIndeterminate bool           `json:"sync_indeterminate,omitempty"`
 }
 
 // QueueCountsSnapshot summarizes live queue and retry-backoff depths.
@@ -220,8 +222,9 @@ type QueueCountsSnapshot struct {
 // QueueSnapshotResult reports the full live auto-review queue state for
 // operator dashboards and control endpoints.
 type QueueSnapshotResult struct {
-	Paused             bool                   `json:"paused"`
-	QuotaPaused        bool                   `json:"quota_paused"`
+	Paused                 bool                   `json:"paused"`
+	PauseSyncIndeterminate bool                   `json:"pause_sync_indeterminate,omitempty"`
+	QuotaPaused            bool                   `json:"quota_paused"`
 	QuotaCooldownUntil string                 `json:"quota_cooldown_until"`
 	LastQuotaError     string                 `json:"last_quota_error,omitempty"`
 	MaxConcurrency     int                    `json:"max_concurrency"`
@@ -471,6 +474,7 @@ type Manager struct {
 	quotaDeferredModes      map[string]string
 	quotaDeferredMeta       map[string]queuedMeta
 	indeterminateQueueIDs   map[string]struct{}
+	pauseSyncIndeterminate  bool
 	wg                      sync.WaitGroup
 
 	// claimPostMu / recordLocks serialize per-record Store.TryClaim against
@@ -1572,6 +1576,7 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 			PRTitle: e.prTitle, PRURL: e.prURL, Mode: e.mode,
 			Priority: e.priority, PinnedTop: e.pinnedTop, RunnerModel: e.runnerModel,
 			StartedAt: e.startedAt.Unix(), ElapsedMs: max(int64(0), now.Sub(e.startedAt).Milliseconds()),
+			SyncIndeterminate: m.isIndeterminateQueueIDLocked(e.id),
 		})
 	}
 	sort.Slice(running, func(i, j int) bool {
@@ -1671,6 +1676,7 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 			PriorityOverride: qc.priorityOverride, PinnedTop: qc.pinnedTop, PinSeq: qc.pinSeq,
 			EnqueueSeq: qc.seq, Mode: mode, Force: qc.cand.Force,
 			ForceRetry: qc.cand.ForceRetryFailed || m.inQueuedForce[recID], EnqueuedAt: qc.enqueuedAt,
+			SyncIndeterminate: m.isIndeterminateQueueIDLocked(recID),
 		})
 	}
 	for _, qc := range blockedOrdered {
@@ -1698,6 +1704,7 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 			PriorityOverride: qc.priorityOverride, PinnedTop: qc.pinnedTop, PinSeq: qc.pinSeq,
 			EnqueueSeq: qc.seq, Mode: mode, Force: qc.cand.Force,
 			ForceRetry: qc.cand.ForceRetryFailed || m.inQueuedForce[recID], EnqueuedAt: qc.enqueuedAt,
+			SyncIndeterminate: m.isIndeterminateQueueIDLocked(recID),
 		})
 	}
 
@@ -1795,10 +1802,11 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 				PinSeq:           ri.cand.retryMeta.pinSeq,
 				EnqueueSeq:       enqSeq,
 				Mode:             mode,
-				Force:            ri.cand.Force,
-				ForceRetry:       ri.cand.ForceRetryFailed,
-				DeferredUntil:    deferredUntil,
-				EnqueuedAt:       ri.enqueuedAt,
+				Force:             ri.cand.Force,
+				ForceRetry:        ri.cand.ForceRetryFailed,
+				DeferredUntil:     deferredUntil,
+				EnqueuedAt:        ri.enqueuedAt,
+				SyncIndeterminate: m.isIndeterminateQueueIDLocked(ri.id),
 			})
 		}
 	}
@@ -1863,26 +1871,27 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 				}
 			}
 			indeterminate = append(indeterminate, QueueEntrySnapshot{
-				ID:               recID,
-				Repo:             normRepo,
-				PRNumber:         item.PRNumber,
-				HeadSHA:          strings.ToLower(strings.TrimSpace(item.HeadSHA)),
-				PRTitle:          strings.TrimSpace(item.PRTitle),
-				PRAuthor:         strings.TrimSpace(item.PRAuthor),
-				PRURL:            strings.TrimSpace(item.PRURL),
-				WaitMs:           waitMsFrom(item.EnqueuedAt, 0, nowMs),
-				WaitReason:       "store_sync_indeterminate",
-				Source:           strings.ToLower(strings.TrimSpace(item.Source)),
-				Priority:         prio,
-				PriorityOverride: item.PriorityOverride,
-				PinnedTop:        item.PinnedTop,
-				PinSeq:           item.PinSeq,
-				EnqueueSeq:       item.EnqueueSeq,
-				Mode:             mode,
-				Force:            item.Force,
-				ForceRetry:       effectiveForceRetry,
-				DeferredUntil:    item.DeferredUntil,
-				EnqueuedAt:       item.EnqueuedAt,
+				ID:                recID,
+				Repo:              normRepo,
+				PRNumber:          item.PRNumber,
+				HeadSHA:           strings.ToLower(strings.TrimSpace(item.HeadSHA)),
+				PRTitle:           strings.TrimSpace(item.PRTitle),
+				PRAuthor:          strings.TrimSpace(item.PRAuthor),
+				PRURL:             strings.TrimSpace(item.PRURL),
+				WaitMs:            waitMsFrom(item.EnqueuedAt, 0, nowMs),
+				WaitReason:        "store_sync_indeterminate",
+				Source:            strings.ToLower(strings.TrimSpace(item.Source)),
+				Priority:          prio,
+				PriorityOverride:  item.PriorityOverride,
+				PinnedTop:         item.PinnedTop,
+				PinSeq:            item.PinSeq,
+				EnqueueSeq:        item.EnqueueSeq,
+				Mode:              mode,
+				Force:             item.Force,
+				ForceRetry:        effectiveForceRetry,
+				DeferredUntil:     item.DeferredUntil,
+				EnqueuedAt:        item.EnqueuedAt,
+				SyncIndeterminate: true,
 			})
 		}
 		if len(indeterminate) > 1 {
@@ -1896,13 +1905,34 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 	}
 
 	return QueueSnapshotResult{
-		Paused: m.queuePaused, QuotaPaused: quotaPaused, QuotaCooldownUntil: quotaUntilISO,
+		Paused: m.queuePaused, PauseSyncIndeterminate: m.pauseSyncIndeterminate,
+		QuotaPaused: quotaPaused, QuotaCooldownUntil: quotaUntilISO,
 		LastQuotaError: m.lastQuotaError, MaxConcurrency: m.maxConcurrency,
 		LowMaxConcurrency: m.lowMaxConcurrency, QueueCap: m.queueCap, LowPendingCap: m.queueCap,
 		RunningCount: len(running), RunningLow: m.lowInFlight,
 		WaitP50Ms: p50, WaitP95Ms: p95, WaitSampleCount: sampleCount,
 		Running: running, Queued: queued, Indeterminate: indeterminate, Counts: counts,
 	}
+}
+
+func (m *Manager) isIndeterminateQueueIDLocked(recID string) bool {
+	if m == nil || recID == "" || len(m.indeterminateQueueIDs) == 0 {
+		return false
+	}
+	_, ok := m.indeterminateQueueIDs[recID]
+	return ok
+}
+
+func (m *Manager) markIndeterminateQueueID(recID string) {
+	if m == nil || recID == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.indeterminateQueueIDs == nil {
+		m.indeterminateQueueIDs = make(map[string]struct{})
+	}
+	m.indeterminateQueueIDs[recID] = struct{}{}
+	m.mu.Unlock()
 }
 
 func (m *Manager) queueEntrySnapshotLocked(recID string, now time.Time, existingRecs map[string]ReviewRecord) (QueueEntrySnapshot, bool) {
@@ -1989,6 +2019,11 @@ func (m *Manager) SetQueuePaused(paused bool) error {
 
 	if m.store != nil {
 		if err := m.store.SetQueuePaused(paused); err != nil {
+			if errors.Is(err, ErrQueueSyncIndeterminate) {
+				m.mu.Lock()
+				m.pauseSyncIndeterminate = true
+				m.mu.Unlock()
+			}
 			return err
 		}
 	}
@@ -2003,6 +2038,7 @@ func (m *Manager) SetQueuePaused(paused bool) error {
 		m.hydrationFailed = false
 	}
 	m.queuePaused = paused
+	m.pauseSyncIndeterminate = false
 	if paused {
 		for _, tier := range []*[]queuedCandidate{&m.pendingPinned, &m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
 			s := *tier
@@ -2211,6 +2247,7 @@ func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
 		return QueueEntrySnapshot{}, ErrQueueItemNotFound
 	}
 	delete(m.mutatingQueueIDs, recID)
+	delete(m.indeterminateQueueIDs, recID)
 	m.notifyQuotaWaitersLocked()
 	entry, ok := m.queueEntrySnapshotLocked(recID, m.now(), existingRecs)
 	if !ok {
@@ -2312,6 +2349,7 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 		return QueueEntrySnapshot{}, ErrQueueItemNotFound
 	}
 	delete(m.mutatingQueueIDs, recID)
+	delete(m.indeterminateQueueIDs, recID)
 	m.notifyQuotaWaitersLocked()
 	entry, ok := m.queueEntrySnapshotLocked(recID, m.now(), existingRecs)
 	if !ok {
@@ -2608,6 +2646,13 @@ func (m *Manager) CancelQueued(recID string) error {
 						return mErr
 					}
 				}
+			}
+		} else if !isOrphanedStaleRunning && ok {
+			// A prior CancelQueued attempt may have written the tombstone in memory
+			// and failed its durability flush. Confirm durability before deleting the
+			// queue row or evicting the live entry on a subsequent delete failure.
+			if sErr := m.store.SyncDurable(); sErr != nil {
+				return sErr
 			}
 		}
 		if hadPersistedRow {
@@ -4203,7 +4248,7 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 			if ctx.Err() == nil {
 				m.log("autoreview: warning: resolve GitHub token for PR body rehydration %s#%d: %v", normRepo, cand.PRNumber, err)
 			}
-			return prMetadataRefreshResult{quotaUntil: quotaUntil, err: err, transient: IsRetryableInfraError(err)}
+			return prMetadataRefreshResult{quotaUntil: quotaUntil, err: err, transient: ctx.Err() == nil}
 		}
 		token = strings.TrimSpace(tok)
 	} else {
@@ -4303,7 +4348,10 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 		anonymousAuthError := token == "" && (resp.StatusCode == http.StatusNotFound ||
 			resp.StatusCode == http.StatusUnauthorized ||
 			resp.StatusCode == http.StatusForbidden)
-		transient := anonymousAuthError ||
+		authOrAccessError := anonymousAuthError ||
+			resp.StatusCode == http.StatusUnauthorized ||
+			resp.StatusCode == http.StatusForbidden
+		transient := authOrAccessError ||
 			resp.StatusCode == http.StatusTooManyRequests ||
 			resp.StatusCode == http.StatusRequestTimeout ||
 			resp.StatusCode >= 500
@@ -4541,9 +4589,15 @@ func (m *Manager) deletePersistedQueueItemOnDispatch(ctx context.Context, recID 
 			return
 		}
 	}
-	if _, err := m.store.DeleteQueueItem(recID); err != nil && !errors.Is(err, ErrStoreClosed) {
-		m.log("autoreview: failed to delete dispatched queue item %s: %v", recID, err)
+	if _, err := m.store.DeleteQueueItem(recID); err != nil {
+		if !errors.Is(err, ErrStoreClosed) {
+			m.log("autoreview: failed to delete dispatched queue item %s: %v", recID, err)
+		}
+		return
 	}
+	m.mu.Lock()
+	delete(m.indeterminateQueueIDs, recID)
+	m.mu.Unlock()
 }
 
 func (m *Manager) runWorkerPermit(ctx context.Context, permit workerPermit) bool {
@@ -4780,6 +4834,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				}
 				m.log("autoreview: failed to persist duplicate upgrade for %s: %v", recID, err)
 				if errors.Is(err, ErrQueueSyncIndeterminate) {
+					m.markIndeterminateQueueID(recID)
 					return SubmitSyncIndeterminate, "", false
 				}
 				return SubmitStoreError, "", false
@@ -4788,6 +4843,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		}
 
 		m.mu.Lock()
+		delete(m.indeterminateQueueIDs, recID)
 		if persistedUpgradeSeq > m.enqueueSeq {
 			m.enqueueSeq = persistedUpgradeSeq
 		}
@@ -4879,6 +4935,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				}
 				m.log("autoreview: failed to persist quota-deferred upgrade for %s: %v", recID, err)
 				if errors.Is(err, ErrQueueSyncIndeterminate) {
+					m.markIndeterminateQueueID(recID)
 					return SubmitSyncIndeterminate, "", false
 				}
 				return SubmitStoreError, "", false
@@ -4887,6 +4944,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		}
 
 		m.mu.Lock()
+		delete(m.indeterminateQueueIDs, recID)
 		if persistedDefSeq > m.enqueueSeq {
 			m.enqueueSeq = persistedDefSeq
 		}
@@ -5009,12 +5067,14 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				}
 				m.log("autoreview: failed to persist quota-winding upgrade for %s: %v", recID, uErr)
 				if errors.Is(uErr, ErrQueueSyncIndeterminate) {
+					m.markIndeterminateQueueID(recID)
 					return SubmitSyncIndeterminate, "", false
 				}
 				return SubmitStoreError, "", false
 			}
 
 			m.mu.Lock()
+			delete(m.indeterminateQueueIDs, recID)
 			if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 				m.mu.Unlock()
 				return SubmitClosed, "", false
@@ -5399,12 +5459,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		}
 		m.log("autoreview: failed to persist queue item %s: %v", recID, uErr)
 		if errors.Is(uErr, ErrQueueSyncIndeterminate) {
-			m.mu.Lock()
-			if m.indeterminateQueueIDs == nil {
-				m.indeterminateQueueIDs = make(map[string]struct{})
-			}
-			m.indeterminateQueueIDs[recID] = struct{}{}
-			m.mu.Unlock()
+			m.markIndeterminateQueueID(recID)
 			return SubmitSyncIndeterminate, "", false
 		}
 		return SubmitStoreError, "", false

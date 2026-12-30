@@ -1057,12 +1057,30 @@ func (s *Store) RecordCanceledIfAbsent(repo string, prNumber int, headSHA string
 	if err != nil {
 		return ReviewRecord{}, false, err
 	}
-	if insertedNew {
+	if insertedNew || (outRec.Status == StatusSkipped && outRec.Error == OperatorCanceledError) {
 		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
 			return ReviewRecord{}, false, fmt.Errorf("autoreview: flush canceled record %q: %w", id, fErr)
 		}
 	}
 	return outRec, insertedNew, nil
+}
+
+// SyncDurable runs the store's durability boundary so callers retrying after an
+// indeterminate write/flush failure can confirm prior mutations are on disk
+// before proceeding with subsequent cleanup or eviction.
+func (s *Store) SyncDurable() error {
+	if s == nil {
+		return ErrStoreClosed
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		return ErrStoreClosed
+	}
+	return s.flushHoldingCloseRLock()
 }
 
 func isValidReviewStatus(status string) bool {

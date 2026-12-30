@@ -954,9 +954,11 @@ func (s *Store) SetQueuePaused(paused bool) error {
 	}
 	// Always establish durability even when paused already matches in memory so
 	// retries across concurrent or reattached Store handles cannot skip a failed
-	// prior flush.
+	// prior flush. Atomic CollectionManager flush-abort belongs upstream in
+	// tree-db/treedb (#1093); wrap with ErrQueueSyncIndeterminate so callers know
+	// the buffered pause mutation may persist on a later shared ControlStore sync.
 	if fErr := s.flushHoldingCloseRLock(); fErr != nil {
-		return fmt.Errorf("autoreview: flush queue paused: %w", fErr)
+		return fmt.Errorf("autoreview: flush queue paused: %w: %w", ErrQueueSyncIndeterminate, fErr)
 	}
 	return nil
 }

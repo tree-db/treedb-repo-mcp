@@ -17144,4 +17144,262 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		cancelOrd2()
 		mgrOrd2.Close()
 	})
+
+	t.Run("review_6562730685_pause_indet_auth_recovery_upgrade_sync_indet_and_cancel_retry", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		fxR := m8NewMultiPRGitFixture(t, 10230, 10231, 10232)
+
+		// (1) PRRT_kwDOV7_xSs7KhRCE: Failed SetQueuePaused(false) flush returns ErrQueueSyncIndeterminate
+		// and exposes PauseSyncIndeterminate in QueueSnapshot() until resolved by SetQueuePaused(true).
+		stPause, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stPause): %v", err)
+		}
+		defer func() { _ = stPause.Close() }()
+		stPause.nowFn = clock.Now
+		if err := stPause.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(true): %v", err)
+		}
+		mgrPause, err := NewManager(ManagerConfig{
+			Store: stPause,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(pause): %v", err)
+		}
+		ctxP, cancelP := context.WithCancel(context.Background())
+		mgrPause.Start(ctxP)
+		origPSync := stPause.syncDurable
+		stPause.syncDurable = func() error { return errors.New("injected pause flush failure") }
+		pErr := mgrPause.SetQueuePaused(false)
+		stPause.syncDurable = origPSync
+		if !errors.Is(pErr, ErrQueueSyncIndeterminate) {
+			t.Fatalf("SetQueuePaused(false) on flush failure = %v, want ErrQueueSyncIndeterminate", pErr)
+		}
+		if snapP := mgrPause.QueueSnapshot(); !snapP.Paused || !snapP.PauseSyncIndeterminate {
+			t.Fatalf("expected Paused=true & PauseSyncIndeterminate=true, got %+v", snapP)
+		}
+		if err := mgrPause.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(true) recovery: %v", err)
+		}
+		if snapP2 := mgrPause.QueueSnapshot(); !snapP2.Paused || snapP2.PauseSyncIndeterminate {
+			t.Fatalf("expected Paused=true & PauseSyncIndeterminate=false after re-pause, got %+v", snapP2)
+		}
+		cancelP()
+		mgrPause.Close()
+
+		// (2) PRRT_kwDOV7_xSs7KhRCK: Authenticated HTTP 401/403 metadata failures defer without
+		// exhausting RetryCount or writing terminal StatusFailed, and run once credentials recover.
+		var authCode atomic.Int32
+		authCode.Store(http.StatusUnauthorized)
+		cAuth := fxR.Cands[0]
+		cAuth.Repo = "tree-db/demo"
+		idAuth := ReviewRecordID(cAuth.Repo, cAuth.PRNumber, cAuth.HeadSHA)
+		ghAuth := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			code := int(authCode.Load())
+			if code != http.StatusOK {
+				w.WriteHeader(code)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"body":"ok","state":"open","draft":false,"base":{"ref":"main","sha":%q},"head":{"sha":%q}}`, cAuth.BaseSHA, cAuth.HeadSHA)
+		}))
+		defer ghAuth.Close()
+
+		stAuth, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stAuth): %v", err)
+		}
+		defer func() { _ = stAuth.Close() }()
+		stAuth.nowFn = clock.Now
+		var authRuns atomic.Int32
+		mgrAuth, err := NewManager(ManagerConfig{
+			Store: stAuth,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    ghAuth.URL,
+			GitHubToken:      "expired-then-valid-token",
+			GitHubHTTPClient: ghAuth.Client(),
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				authRuns.Add(1)
+				return ReviewOutput{Summary: "recovered after auth"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(auth): %v", err)
+		}
+		ctxA, cancelA := context.WithCancel(context.Background())
+		mgrAuth.Start(ctxA)
+		// Run enough 401/403 attempts to exceed maxInfraRetries if they were misclassified as permanent.
+		cAuthPersisted := cAuth
+		cAuthPersisted.fromPersistedQueue = true
+		for i := 0; i < maxInfraRetries+2; i++ {
+			if i%2 == 1 {
+				authCode.Store(http.StatusForbidden)
+			} else {
+				authCode.Store(http.StatusUnauthorized)
+			}
+			if _, _, rErr := mgrAuth.runOnceInternal(ctxA, cAuthPersisted, workerRunContext{fromWorker: true, deleteQueueOnClaim: true}); rErr == nil {
+				t.Fatalf("attempt %d: expected auth error, got nil", i)
+			}
+		}
+		if recA, okA, _ := stAuth.Get(idAuth); okA {
+			t.Fatalf("recoverable 401/403 must not write terminal failed record: %+v", recA)
+		}
+		authCode.Store(http.StatusOK)
+		if recOK, _, rErr := mgrAuth.runOnceInternal(ctxA, cAuthPersisted, workerRunContext{fromWorker: true, deleteQueueOnClaim: true}); rErr != nil || recOK.Status != StatusShadow {
+			t.Fatalf("expected review to succeed after credential recovery: status=%q err=%v", recOK.Status, rErr)
+		}
+		if authRuns.Load() != 1 {
+			t.Fatalf("expected runner called once after auth recovery, got %d", authRuns.Load())
+		}
+		cancelA()
+		mgrAuth.Close()
+
+		// (3) PRRT_kwDOV7_xSs7KhRCW: Indeterminate force upgrades annotate live queued/running
+		// entries with SyncIndeterminate without mutating their live flags, and clear on recovery.
+		stUp, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stUp): %v", err)
+		}
+		defer func() { _ = stUp.Close() }()
+		stUp.nowFn = clock.Now
+		if err := stUp.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(stUp): %v", err)
+		}
+		mgrUp, err := NewManager(ManagerConfig{
+			Store: stUp,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(up): %v", err)
+		}
+		ctxUp, cancelUp := context.WithCancel(context.Background())
+		mgrUp.Start(ctxUp)
+		cUp := fxR.Cands[1]
+		cUp.Repo = "tree-db/demo"
+		idUp := ReviewRecordID(cUp.Repo, cUp.PRNumber, cUp.HeadSHA)
+		if res, _ := mgrUp.TrySubmitWithSource(cUp, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(cUp): %q", res)
+		}
+		cUpForce := cUp
+		cUpForce.Force = true
+		cUpForce.ForceRetryFailed = true
+		origUpSync := stUp.syncDurable
+		stUp.syncDurable = func() error { return errors.New("injected upgrade flush failure") }
+		if res, _ := mgrUp.TrySubmitWithSource(cUpForce, config.AutoReviewModeShadow, "manual"); res != SubmitSyncIndeterminate {
+			t.Fatalf("upgrade on flush fail = %q, want store_sync_indeterminate", res)
+		}
+		stUp.syncDurable = origUpSync
+		snapUp1 := mgrUp.QueueSnapshot()
+		if len(snapUp1.Queued) != 1 || snapUp1.Queued[0].ID != idUp || !snapUp1.Queued[0].SyncIndeterminate || snapUp1.Queued[0].Force || snapUp1.Queued[0].ForceRetry {
+			t.Fatalf("expected live entry annotated with SyncIndeterminate=true and unchanged flags, got %+v", snapUp1.Queued)
+		}
+		if res, _ := mgrUp.TrySubmitWithSource(cUpForce, config.AutoReviewModeShadow, "manual"); res != SubmitDuplicate {
+			t.Fatalf("retry upgrade after recovery = %q, want duplicate", res)
+		}
+		snapUp2 := mgrUp.QueueSnapshot()
+		if len(snapUp2.Queued) != 1 || snapUp2.Queued[0].SyncIndeterminate || !snapUp2.Queued[0].Force || !snapUp2.Queued[0].ForceRetry {
+			t.Fatalf("expected SyncIndeterminate cleared and flags upgraded on recovery, got %+v", snapUp2.Queued)
+		}
+		cancelUp()
+		mgrUp.Close()
+
+		// (4) PRRT_kwDOV7_xSs7KhRCb: CancelQueued retry after failed tombstone flush MUST establish
+		// tombstone durability before evicting the live entry when DeleteQueueItem also fails.
+		stCR, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stCR): %v", err)
+		}
+		defer func() { _ = stCR.Close() }()
+		stCR.nowFn = clock.Now
+		if err := stCR.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(stCR): %v", err)
+		}
+		mgrCR, err := NewManager(ManagerConfig{
+			Store: stCR,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(cr): %v", err)
+		}
+		ctxCR, cancelCR := context.WithCancel(context.Background())
+		mgrCR.Start(ctxCR)
+		cCR := fxR.Cands[2]
+		cCR.Repo = "tree-db/demo"
+		idCR := ReviewRecordID(cCR.Repo, cCR.PRNumber, cCR.HeadSHA)
+		if res, _ := mgrCR.TrySubmitWithSource(cCR, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(cCR): %q", res)
+		}
+		origCRSync := stCR.syncDurable
+		// Attempt 1: RecordCanceledIfAbsent writes tombstone in memory, flush fails -> live entry MUST remain.
+		stCR.syncDurable = func() error { return errors.New("tombstone flush 1 failed") }
+		if err := mgrCR.CancelQueued(idCR); err == nil {
+			t.Fatal("attempt 1: expected error on tombstone flush failure")
+		}
+		if snap := mgrCR.QueueSnapshot(); len(snap.Queued) != 1 {
+			t.Fatalf("attempt 1: live entry evicted without durable tombstone: %+v", snap.Queued)
+		}
+		// Attempt 2: SyncDurable ALSO fails -> live entry MUST STILL remain!
+		if err := mgrCR.CancelQueued(idCR); err == nil {
+			t.Fatal("attempt 2: expected error on tombstone SyncDurable retry failure")
+		}
+		if snap := mgrCR.QueueSnapshot(); len(snap.Queued) != 1 {
+			t.Fatalf("attempt 2: live entry evicted before tombstone durability confirmed: %+v", snap.Queued)
+		}
+		// Attempt 3: SyncDurable (step 1) succeeds, DeleteQueueItem (step 2) fails -> NOW tombstone is durable, so live entry IS evicted!
+		var crStep atomic.Int32
+		stCR.syncDurable = func() error {
+			if crStep.Add(1) == 2 {
+				return errors.New("delete flush failed after durable tombstone")
+			}
+			if origCRSync != nil {
+				return origCRSync()
+			}
+			return nil
+		}
+		if err := mgrCR.CancelQueued(idCR); err == nil {
+			t.Fatal("attempt 3: expected DeleteQueueItem error")
+		}
+		stCR.syncDurable = origCRSync
+		if snap := mgrCR.QueueSnapshot(); len(snap.Queued) != 0 {
+			t.Fatalf("attempt 3: expected live entry evicted once tombstone was durable, got %+v", snap.Queued)
+		}
+		cancelCR()
+		mgrCR.Close()
+	})
 }
