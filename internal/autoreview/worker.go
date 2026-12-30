@@ -2332,14 +2332,19 @@ func (m *Manager) repersistQuotaDeferredItem(item QueueItem) {
 	defer m.queueOpMu.Unlock()
 
 	m.mu.Lock()
-	_, stillDeferred := m.quotaDeferredModes[item.ID]
-	if stillDeferred && m.inQueuedForce[item.ID] {
-		item.ForceRetryFailed = true
-	}
-	m.mu.Unlock()
-	if !stillDeferred {
+	liveItem, found, inQuotaDef := m.findLiveQueuedItemLocked(item.ID)
+	if !found || !inQuotaDef {
+		m.mu.Unlock()
 		return
 	}
+	item = liveItem
+	if m.mutatingQueueIDs == nil {
+		m.mutatingQueueIDs = make(map[string]struct{})
+	}
+	m.mutatingQueueIDs[item.ID] = struct{}{}
+	m.mu.Unlock()
+	defer m.releaseMutatingQueueID(item.ID)
+
 	if item.EnqueueSeq == 0 {
 		if seq, err := m.store.NextEnqueueSeq(); err == nil {
 			item.EnqueueSeq = seq
