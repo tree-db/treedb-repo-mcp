@@ -235,6 +235,7 @@ type QueueSnapshotResult struct {
 	WaitSampleCount    int                    `json:"wait_sample_count"`
 	Running            []RunningEntrySnapshot `json:"running"`
 	Queued             []QueueEntrySnapshot   `json:"queued"`
+	Indeterminate      []QueueEntrySnapshot   `json:"indeterminate,omitempty"`
 	Counts             QueueCountsSnapshot    `json:"counts"`
 }
 
@@ -469,6 +470,7 @@ type Manager struct {
 	quotaDeferred           []PRCandidate
 	quotaDeferredModes      map[string]string
 	quotaDeferredMeta       map[string]queuedMeta
+	indeterminateQueueIDs   map[string]struct{}
 	wg                      sync.WaitGroup
 
 	// claimPostMu / recordLocks serialize per-record Store.TryClaim against
@@ -1186,15 +1188,22 @@ func (m *Manager) effectiveDisplayModeLocked(recID string, cand PRCandidate, for
 	return mode
 }
 
-func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, map[string]ReviewRecord, []ReviewRecord) {
+func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, []QueueItem, map[string]ReviewRecord, []ReviewRecord) {
 	if m == nil || m.store == nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	limit := m.effectiveMaxRetryTimers()
 	m.mu.Lock()
 	canScan := m.started && !m.closed && (m.retryOverflowPending || len(m.retryTimers) >= limit)
 	needFailedOmittedScan := m.started && !m.closed && (m.overflowFailedTruncated || m.overflowFailedOmitted > 0)
-	needRecIDs := make(map[string]struct{}, m.pendingLenLocked()+len(m.quotaDeferred)+len(m.retryTimers)+len(m.inFlightRetryCands)+len(m.orphanedDeferrals))
+	var indetIDs []string
+	if len(m.indeterminateQueueIDs) > 0 {
+		indetIDs = make([]string, 0, len(m.indeterminateQueueIDs))
+		for id := range m.indeterminateQueueIDs {
+			indetIDs = append(indetIDs, id)
+		}
+	}
+	needRecIDs := make(map[string]struct{}, m.pendingLenLocked()+len(m.quotaDeferred)+len(m.retryTimers)+len(m.inFlightRetryCands)+len(m.orphanedDeferrals)+len(indetIDs))
 	addCand := func(recID string, cand PRCandidate) {
 		if strings.TrimSpace(cand.Mode) != "" {
 			return
@@ -1246,6 +1255,36 @@ func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, map[string]ReviewRecor
 			}
 		}
 	}
+	var indeterminateItems []QueueItem
+	if len(indetIDs) > 0 {
+		var staleIndet []string
+		for _, id := range indetIDs {
+			item, ok, gErr := m.store.GetQueueItem(id)
+			if gErr != nil {
+				continue
+			}
+			if !ok {
+				staleIndet = append(staleIndet, id)
+				continue
+			}
+			indeterminateItems = append(indeterminateItems, item)
+			if strings.TrimSpace(item.Mode) == "" || (item.ForceRetryFailed && item.EnqueueSeq > 0) {
+				normRepo := NormalizeRepoPattern(item.Repo)
+				if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr == nil && item.PRNumber > 0 && IsValidCommitSHA(item.HeadSHA) && IsValidCommitSHA(item.BaseSHA) {
+					if recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA); recID != "" {
+						needRecIDs[recID] = struct{}{}
+					}
+				}
+			}
+		}
+		if len(staleIndet) > 0 {
+			m.mu.Lock()
+			for _, id := range staleIndet {
+				delete(m.indeterminateQueueIDs, id)
+			}
+			m.mu.Unlock()
+		}
+	}
 	var failedRecs []ReviewRecord
 	if needFailedOmittedScan {
 		if listed, err := m.store.List(ListFilter{Status: StatusFailed}); err == nil {
@@ -1253,7 +1292,7 @@ func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, map[string]ReviewRecor
 		}
 	}
 	if len(needRecIDs) == 0 {
-		return items, nil, failedRecs
+		return items, indeterminateItems, nil, failedRecs
 	}
 	existingRecs := make(map[string]ReviewRecord, len(needRecIDs))
 	for recID := range needRecIDs {
@@ -1261,7 +1300,7 @@ func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, map[string]ReviewRecor
 			existingRecs[recID] = rec
 		}
 	}
-	return items, existingRecs, failedRecs
+	return items, indeterminateItems, existingRecs, failedRecs
 }
 
 func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems []QueueItem, existingRecs map[string]ReviewRecord, failedRecs []ReviewRecord) ([]QueueEntrySnapshot, int, bool) {
@@ -1504,7 +1543,7 @@ func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems 
 	return overflow, omitted, truncated
 }
 
-func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []QueueItem, existingRecs map[string]ReviewRecord, failedRecs []ReviewRecord) QueueSnapshotResult {
+func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []QueueItem, indeterminateQueueItems []QueueItem, existingRecs map[string]ReviewRecord, failedRecs []ReviewRecord) QueueSnapshotResult {
 	counts := m.queueCountsLocked()
 	p50, p95, sampleCount := m.waitPercentilesLocked()
 
@@ -1780,18 +1819,94 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 		counts.DeferredTruncated = true
 	}
 
+	var indeterminate []QueueEntrySnapshot
+	if len(indeterminateQueueItems) > 0 {
+		liveSeen := make(map[string]struct{}, len(running)+len(queued)+len(m.inFlightPermits))
+		for _, e := range running {
+			liveSeen[e.ID] = struct{}{}
+		}
+		for _, e := range queued {
+			liveSeen[e.ID] = struct{}{}
+		}
+		for id, permits := range m.inFlightPermits {
+			if len(permits) > 0 {
+				liveSeen[id] = struct{}{}
+			}
+		}
+		indetSeen := make(map[string]struct{}, len(indeterminateQueueItems))
+		for _, item := range indeterminateQueueItems {
+			normRepo := NormalizeRepoPattern(item.Repo)
+			if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+				continue
+			}
+			recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
+			if _, exists := liveSeen[recID]; exists {
+				continue
+			}
+			if _, exists := indetSeen[recID]; exists {
+				continue
+			}
+			indetSeen[recID] = struct{}{}
+			prio := m.repoPriorityLocked(normRepo)
+			if item.PriorityOverride {
+				if normPrio, pErr := normalizeReviewPriority(item.Priority); pErr == nil {
+					prio = normPrio
+				}
+			}
+			rec, hasRec := existingRecs[recID]
+			effectiveForceRetry := item.ForceRetryFailed && !(item.EnqueueSeq > 0 && hasRec && rec.ConsumedForceEnqueueSeq >= item.EnqueueSeq)
+			mode := strings.ToLower(strings.TrimSpace(item.Mode))
+			if mode == "" {
+				mode = m.cfg.EffectiveMode()
+				if hasRec && recordAppliesRestrictiveMode(rec, item.IsDraft, effectiveForceRetry, now) {
+					mode = MoreRestrictiveReviewMode(mode, rec.Mode)
+				}
+			}
+			indeterminate = append(indeterminate, QueueEntrySnapshot{
+				ID:               recID,
+				Repo:             normRepo,
+				PRNumber:         item.PRNumber,
+				HeadSHA:          strings.ToLower(strings.TrimSpace(item.HeadSHA)),
+				PRTitle:          strings.TrimSpace(item.PRTitle),
+				PRAuthor:         strings.TrimSpace(item.PRAuthor),
+				PRURL:            strings.TrimSpace(item.PRURL),
+				WaitMs:           waitMsFrom(item.EnqueuedAt, 0, nowMs),
+				WaitReason:       "store_sync_indeterminate",
+				Source:           strings.ToLower(strings.TrimSpace(item.Source)),
+				Priority:         prio,
+				PriorityOverride: item.PriorityOverride,
+				PinnedTop:        item.PinnedTop,
+				PinSeq:           item.PinSeq,
+				EnqueueSeq:       item.EnqueueSeq,
+				Mode:             mode,
+				Force:            item.Force,
+				ForceRetry:       effectiveForceRetry,
+				DeferredUntil:    item.DeferredUntil,
+				EnqueuedAt:       item.EnqueuedAt,
+			})
+		}
+		if len(indeterminate) > 1 {
+			sort.Slice(indeterminate, func(i, j int) bool {
+				if indeterminate[i].EnqueueSeq != indeterminate[j].EnqueueSeq {
+					return indeterminate[i].EnqueueSeq < indeterminate[j].EnqueueSeq
+				}
+				return indeterminate[i].ID < indeterminate[j].ID
+			})
+		}
+	}
+
 	return QueueSnapshotResult{
 		Paused: m.queuePaused, QuotaPaused: quotaPaused, QuotaCooldownUntil: quotaUntilISO,
 		LastQuotaError: m.lastQuotaError, MaxConcurrency: m.maxConcurrency,
 		LowMaxConcurrency: m.lowMaxConcurrency, QueueCap: m.queueCap, LowPendingCap: m.queueCap,
 		RunningCount: len(running), RunningLow: m.lowInFlight,
 		WaitP50Ms: p50, WaitP95Ms: p95, WaitSampleCount: sampleCount,
-		Running: running, Queued: queued, Counts: counts,
+		Running: running, Queued: queued, Indeterminate: indeterminate, Counts: counts,
 	}
 }
 
 func (m *Manager) queueEntrySnapshotLocked(recID string, now time.Time, existingRecs map[string]ReviewRecord) (QueueEntrySnapshot, bool) {
-	for _, e := range m.buildQueueSnapshotLocked(now, nil, existingRecs, nil).Queued {
+	for _, e := range m.buildQueueSnapshotLocked(now, nil, nil, existingRecs, nil).Queued {
 		if e.ID == recID {
 			return e, true
 		}
@@ -1806,10 +1921,10 @@ func (m *Manager) QueueSnapshot() QueueSnapshotResult {
 	if m == nil {
 		return QueueSnapshotResult{Running: []RunningEntrySnapshot{}, Queued: []QueueEntrySnapshot{}}
 	}
-	persistedItems, existingRecs, failedRecs := m.loadSnapshotStoreInputs()
+	persistedItems, indeterminateItems, existingRecs, failedRecs := m.loadSnapshotStoreInputs()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.buildQueueSnapshotLocked(m.now(), persistedItems, existingRecs, failedRecs)
+	return m.buildQueueSnapshotLocked(m.now(), persistedItems, indeterminateItems, existingRecs, failedRecs)
 }
 
 // QueueMatchesForPR returns all queued entries matching prNumber (and normalized
@@ -2531,6 +2646,7 @@ func (m *Manager) CancelQueued(recID string) error {
 		delete(m.inFlightRetryCands, recID)
 		delete(m.orphanedDeferrals, recID)
 		delete(m.overflowFailedCache, recID)
+		delete(m.indeterminateQueueIDs, recID)
 	}
 	for _, tier := range []*[]queuedCandidate{&m.pendingPinned, &m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
 		if _, ok := removeQueuedByID(tier, recID); ok {
@@ -4681,10 +4797,24 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		if cur := m.findPendingEntryPtrLocked(recID); cur != nil {
 			cur.cand.Force = cur.cand.Force || cand.Force
 			cur.cand.ForceRetryFailed = cur.cand.ForceRetryFailed || cand.ForceRetryFailed
-			if persistedUpgradeSeq > 0 && persistedUpgradeSeq != cur.seq {
-				cur.seq = persistedUpgradeSeq
-			}
 			retainedCand = cur.cand
+			if persistedUpgradeSeq > 0 && persistedUpgradeSeq != cur.seq {
+				pinnedTop := cur.pinnedTop
+				prio := cur.priority
+				cur.seq = persistedUpgradeSeq
+				if pinnedTop {
+					sortPinnedCandidates(m.pendingPinned)
+				} else {
+					switch prio {
+					case ReviewPriorityHigh:
+						sortQueuedTierBySeq(m.pendingHigh)
+					case ReviewPriorityLow:
+						sortQueuedTierBySeq(m.pendingLow)
+					default:
+						sortQueuedTierBySeq(m.pendingNormal)
+					}
+				}
+			}
 		}
 		if cand.ForceRetryFailed {
 			if _, stillInQ := m.inQueued[recID]; stillInQ {
@@ -4760,10 +4890,14 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		if persistedDefSeq > m.enqueueSeq {
 			m.enqueueSeq = persistedDefSeq
 		}
+		var defSeqChanged bool
 		if persistedDefSeq > 0 {
 			if meta, ok := m.quotaDeferredMeta[recID]; ok {
-				meta.enqueueSeq = persistedDefSeq
-				m.quotaDeferredMeta[recID] = meta
+				if meta.enqueueSeq != persistedDefSeq {
+					meta.enqueueSeq = persistedDefSeq
+					m.quotaDeferredMeta[recID] = meta
+					defSeqChanged = true
+				}
 			}
 		}
 		retainedCand := cand
@@ -4774,6 +4908,18 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				retainedCand = m.quotaDeferred[i]
 				break
 			}
+		}
+		if defSeqChanged && len(m.quotaDeferred) > 1 {
+			sort.SliceStable(m.quotaDeferred, func(i, j int) bool {
+				idI := candidateRecordID(m.quotaDeferred[i])
+				idJ := candidateRecordID(m.quotaDeferred[j])
+				seqI := m.quotaDeferredMeta[idI].enqueueSeq
+				seqJ := m.quotaDeferredMeta[idJ].enqueueSeq
+				if seqI != seqJ {
+					return seqI < seqJ
+				}
+				return idI < idJ
+			})
 		}
 		if cand.ForceRetryFailed {
 			if _, stillDef := m.quotaDeferredModes[recID]; stillDef {
@@ -5253,12 +5399,19 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		}
 		m.log("autoreview: failed to persist queue item %s: %v", recID, uErr)
 		if errors.Is(uErr, ErrQueueSyncIndeterminate) {
+			m.mu.Lock()
+			if m.indeterminateQueueIDs == nil {
+				m.indeterminateQueueIDs = make(map[string]struct{})
+			}
+			m.indeterminateQueueIDs[recID] = struct{}{}
+			m.mu.Unlock()
 			return SubmitSyncIndeterminate, "", false
 		}
 		return SubmitStoreError, "", false
 	}
 
 	m.mu.Lock()
+	delete(m.indeterminateQueueIDs, recID)
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 		m.mu.Unlock()
 		return SubmitClosed, "", false

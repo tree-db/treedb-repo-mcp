@@ -16774,9 +16774,22 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		if res, _ := mgrIndet1.TrySubmitWithSource(cIndet, config.AutoReviewModeShadow, "manual"); res != SubmitSyncIndeterminate {
 			t.Fatalf("post-mutation sync failure = %q, want store_sync_indeterminate", res)
 		}
+		// PRRT_kwDOV7_xSs7Kg4pZ: Indeterminate store-only row MUST NOT appear as successfully
+		// queued in QueueSnapshot().Queued, and MUST be visible in QueueSnapshot().Indeterminate
+		// so operators can inspect and cancel it by ID before restart.
+		snapIndet := mgrIndet1.QueueSnapshot()
+		if len(snapIndet.Queued) != 0 || snapIndet.Counts.QueuedTotal != 0 {
+			t.Fatalf("indeterminate submission must not appear as queued: queued=%+v counts=%+v", snapIndet.Queued, snapIndet.Counts)
+		}
+		if len(snapIndet.Indeterminate) != 1 || snapIndet.Indeterminate[0].ID != idIndet || snapIndet.Indeterminate[0].WaitReason != "store_sync_indeterminate" {
+			t.Fatalf("expected indeterminate entry in QueueSnapshot().Indeterminate, got %+v", snapIndet.Indeterminate)
+		}
 		// Operator can cancel the store-only indeterminate row BEFORE restart.
 		if err := mgrIndet1.CancelQueued(idIndet); err != nil {
 			t.Fatalf("CancelQueued(indeterminate store-only row) failed: %v", err)
+		}
+		if snapAfterCancel := mgrIndet1.QueueSnapshot(); len(snapAfterCancel.Indeterminate) != 0 {
+			t.Fatalf("expected canceled indeterminate entry removed from snapshot, got %+v", snapAfterCancel.Indeterminate)
 		}
 		// Perform a later unrelated durable sync and reopen -> canceled submission MUST NOT run!
 		if err := mgrIndet1.SetQueuePaused(false); err != nil {
@@ -17000,5 +17013,135 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}
 		cancelF1()
 		mgrF1.Close()
+
+		// (c) PRRT_kwDOV7_xSs7Kg4pV: Live same-tier order MUST match persisted hydration order
+		// after a force-retry upgrade allocates a newer EnqueueSeq (both pendingNormal and quotaDeferred).
+		stOrd, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stOrd): %v", err)
+		}
+		defer func() { _ = stOrd.Close() }()
+		stOrd.nowFn = clock.Now
+		if err := stOrd.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(stOrd): %v", err)
+		}
+		cOrdA := fxSeq.Cands[0]
+		cOrdA.Repo = "tree-db/demo"
+		idOrdA := ReviewRecordID(cOrdA.Repo, cOrdA.PRNumber, cOrdA.HeadSHA)
+		cOrdB := fxSeq.Cands[1]
+		cOrdB.Repo = "tree-db/demo"
+		idOrdB := ReviewRecordID(cOrdB.Repo, cOrdB.PRNumber, cOrdB.HeadSHA)
+		// Seed A with ConsumedForceEnqueueSeq=5 so upgrading A allocates seq > B's seq (6).
+		outA, err := stOrd.TryClaim(cOrdA.Repo, cOrdA.PRNumber, cOrdA.HeadSHA, ClaimOptions{
+			BaseSHA:                 cOrdA.BaseSHA,
+			Mode:                    config.AutoReviewModeShadow,
+			ForceRetryFailed:        true,
+			ConsumedForceEnqueueSeq: 5,
+		})
+		if err != nil || !outA.Claimed {
+			t.Fatalf("TryClaim(ordA): claimed=%v err=%v", outA.Claimed, err)
+		}
+		if _, err := stOrd.MarkResult(idOrdA, ResultUpdate{
+			ExpectedClaimToken: outA.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeShadow,
+			Error:              "exhausted",
+			RetryCount:         maxInfraRetries,
+		}); err != nil {
+			t.Fatalf("MarkResult(ordA): %v", err)
+		}
+		if _, err := stOrd.UpsertQueueItem(QueueItem{
+			ID: idOrdA, Repo: cOrdA.Repo, PRNumber: cOrdA.PRNumber, BaseSHA: cOrdA.BaseSHA, HeadSHA: cOrdA.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 5, EnqueuedAt: clock.Now().Unix(), Source: "manual",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(ordA): %v", err)
+		}
+		if _, err := stOrd.UpsertQueueItem(QueueItem{
+			ID: idOrdB, Repo: cOrdB.Repo, PRNumber: cOrdB.PRNumber, BaseSHA: cOrdB.BaseSHA, HeadSHA: cOrdB.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 6, EnqueuedAt: clock.Now().Unix(), Source: "poll",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(ordB): %v", err)
+		}
+		mgrOrd1, err := NewManager(ManagerConfig{
+			Store: stOrd,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxSeq.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(mgrOrd1): %v", err)
+		}
+		ctxOrd1, cancelOrd1 := context.WithCancel(context.Background())
+		mgrOrd1.Start(ctxOrd1)
+		// Before upgrade: A (seq=5) is ahead of B (seq=6).
+		if snap := mgrOrd1.QueueSnapshot(); len(snap.Queued) != 2 || snap.Queued[0].ID != idOrdA || snap.Queued[1].ID != idOrdB {
+			t.Fatalf("expected initial order [A, B], got %+v", snap.Queued)
+		}
+		// Force-upgrade A: consumes new seq > 6 -> live order MUST reorder to [B, A], matching hydrated order!
+		cOrdAUp := cOrdA
+		cOrdAUp.Force = true
+		cOrdAUp.ForceRetryFailed = true
+		if res, _ := mgrOrd1.TrySubmitWithSource(cOrdAUp, config.AutoReviewModeShadow, "manual"); res != SubmitDuplicate {
+			t.Fatalf("TrySubmit(force upgrade A): %q, want duplicate", res)
+		}
+		snapLiveOrd := mgrOrd1.QueueSnapshot()
+		if len(snapLiveOrd.Queued) != 2 || snapLiveOrd.Queued[0].ID != idOrdB || snapLiveOrd.Queued[1].ID != idOrdA {
+			t.Fatalf("expected live order [B, A] after seq bump, got %+v", snapLiveOrd.Queued)
+		}
+		// Also verify quotaDeferred force-upgrade reorders identically!
+		mgrOrd1.mu.Lock()
+		mgrOrd1.pendingNormal = nil
+		delete(mgrOrd1.inQueued, idOrdA)
+		delete(mgrOrd1.inQueued, idOrdB)
+		delete(mgrOrd1.inQueuedForce, idOrdA)
+		mgrOrd1.quotaDeferred = []PRCandidate{cOrdA, cOrdB}
+		mgrOrd1.quotaDeferredModes = map[string]string{idOrdA: config.AutoReviewModeShadow, idOrdB: config.AutoReviewModeShadow}
+		mgrOrd1.quotaDeferredMeta = map[string]queuedMeta{
+			idOrdA: {priority: ReviewPriorityNormal, enqueueSeq: 5, source: "manual"},
+			idOrdB: {priority: ReviewPriorityNormal, enqueueSeq: 6, source: "poll"},
+		}
+		mgrOrd1.mu.Unlock()
+		if res, _ := mgrOrd1.TrySubmitWithSource(cOrdAUp, config.AutoReviewModeShadow, "manual"); res != SubmitDuplicate {
+			t.Fatalf("TrySubmit(quotaDeferred force upgrade A): %q, want duplicate", res)
+		}
+		snapQuotaOrd := mgrOrd1.QueueSnapshot()
+		if len(snapQuotaOrd.Queued) != 2 || snapQuotaOrd.Queued[0].ID != idOrdB || snapQuotaOrd.Queued[1].ID != idOrdA {
+			t.Fatalf("expected quotaDeferred order [B, A] after seq bump, got %+v", snapQuotaOrd.Queued)
+		}
+		cancelOrd1()
+		mgrOrd1.Close()
+
+		// Hydrate fresh manager from store and confirm exact [B, A] order parity!
+		mgrOrd2, err := NewManager(ManagerConfig{
+			Store: stOrd,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxSeq.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(mgrOrd2): %v", err)
+		}
+		ctxOrd2, cancelOrd2 := context.WithCancel(context.Background())
+		mgrOrd2.Start(ctxOrd2)
+		snapHydOrd := mgrOrd2.QueueSnapshot()
+		if len(snapHydOrd.Queued) != 2 || snapHydOrd.Queued[0].ID != idOrdB || snapHydOrd.Queued[1].ID != idOrdA {
+			t.Fatalf("expected hydrated order [B, A] to match live order, got %+v", snapHydOrd.Queued)
+		}
+		cancelOrd2()
+		mgrOrd2.Close()
 	})
 }

@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	treedb "treedb.dev"
+	"treedb.dev/collections"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
@@ -940,5 +944,98 @@ func TestMultiDaemon_TriggerAutoReview_OmittedOverrideDoesNotInheritInFlightExpl
 	recID := autoreview.ReviewRecordID("tree-db/demo", 43, headSHA)
 	if qItem, found, gErr := st.GetQueueItem(recID); gErr != nil || !found || qItem.Mode != "" {
 		t.Fatalf("new queued request inherited in-flight explicit comment mode: found=%v mode=%q err=%v", found, qItem.Mode, gErr)
+	}
+}
+
+func TestMultiDaemon_TriggerAutoReview_SyncIndeterminateReturnsRecordIDAndSnapshotExposure(t *testing.T) {
+	baseSHA := "1111111111111111111111111111111111111111"
+	headSHA := "2222222222222222222222222222222222222222"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/tree-db/demo/pulls/44" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"number":44,"title":"indeterminate test","state":"open","draft":false,"html_url":"https://github.com/tree-db/demo/pull/44","user":{"login":"alice"},"base":{"ref":"main","sha":%q},"head":{"sha":%q}}`, baseSHA, headSHA)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	var failSync atomic.Bool
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, filepath.Join(t.TempDir(), "db"))
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = closeDB() }()
+	cm := collections.NewCollectionManager(backend)
+	defer func() { _ = cm.Close() }()
+	st, err := autoreview.OpenOnManager(cm, func() error {
+		if failSync.Load() {
+			return errors.New("injected durability sync failure")
+		}
+		if err := cm.FlushAll(); err != nil {
+			return err
+		}
+		return backend.Checkpoint()
+	}, nil)
+	if err != nil {
+		t.Fatalf("OpenOnManager: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := config.AutoReviewConfig{
+		Enabled:        true,
+		Mode:           config.AutoReviewModeShadow,
+		Allowlist:      []string{"tree-db/*"},
+		MaxConcurrency: 1,
+	}
+	mgr, err := autoreview.NewManager(autoreview.ManagerConfig{
+		Store:           st,
+		Config:          cfg,
+		RepoDirResolver: func(context.Context, string) (string, error) { return "", fmt.Errorf("unused") },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	mgr.Start(ctx)
+	defer func() {
+		cancel()
+		mgr.Close()
+	}()
+
+	md := &MultiDaemon{
+		regConfig:            config.RegistryConfig{AutoReview: &cfg},
+		autoReviewStore:      st,
+		autoReviewMgr:        mgr,
+		autoReviewAPIBase:    srv.URL,
+		autoReviewHTTPClient: srv.Client(),
+	}
+
+	failSync.Store(true)
+	rec, status, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 44, config.AutoReviewModeShadow, false)
+	failSync.Store(false)
+	wantID := autoreview.ReviewRecordID("tree-db/demo", 44, headSHA)
+	if status != http.StatusServiceUnavailable || !errors.Is(err, autoreview.ErrQueueSyncIndeterminate) {
+		t.Fatalf("TriggerAutoReview(sync fail) = (status=%d err=%v), want 503 ErrQueueSyncIndeterminate", status, err)
+	}
+	if rec.ID != wantID || rec.Status != string(autoreview.SubmitSyncIndeterminate) {
+		t.Fatalf("expected structured indeterminate record with ID=%q status=%q, got %+v", wantID, autoreview.SubmitSyncIndeterminate, rec)
+	}
+	snap := mgr.QueueSnapshot()
+	if len(snap.Queued) != 0 {
+		t.Fatalf("indeterminate submission must not appear in Queued: %+v", snap.Queued)
+	}
+	if len(snap.Indeterminate) != 1 || snap.Indeterminate[0].ID != wantID {
+		t.Fatalf("expected %q in QueueSnapshot().Indeterminate, got %+v", wantID, snap.Indeterminate)
+	}
+	if err := mgr.CancelQueued(rec.ID); err != nil {
+		t.Fatalf("CancelQueued(%s): %v", rec.ID, err)
+	}
+	if snapAfter := mgr.QueueSnapshot(); len(snapAfter.Indeterminate) != 0 {
+		t.Fatalf("expected empty Indeterminate after cancel, got %+v", snapAfter.Indeterminate)
 	}
 }

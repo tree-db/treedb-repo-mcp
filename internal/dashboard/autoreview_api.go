@@ -500,6 +500,22 @@ func (h *Handler) handleAutoReviewsRun(w http.ResponseWriter, r *http.Request) {
 
 	rec, status, err := h.md.TriggerAutoReview(r.Context(), normRepo, prNum, mode, force)
 	if err != nil {
+		if errors.Is(err, autoreview.ErrQueueSyncIndeterminate) {
+			if status <= 0 {
+				status = http.StatusServiceUnavailable
+			}
+			writeJSON(w, status, map[string]any{
+				"error":         err.Error(),
+				"indeterminate": true,
+				"id":            rec.ID,
+				"status":        rec.Status,
+				"repo":          rec.Repo,
+				"pr":            rec.PRNumber,
+				"head_sha":      rec.HeadSHA,
+				"mode":          rec.Mode,
+			})
+			return
+		}
 		if errors.Is(err, daemon.ErrAutoReviewUnavailable) {
 			writeAutoReviewError(w, http.StatusServiceUnavailable, err.Error())
 			return

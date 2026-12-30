@@ -799,7 +799,18 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	case autoreview.SubmitStoreError:
 		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, errors.New("queue storage error")
 	case autoreview.SubmitSyncIndeterminate:
-		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, errors.New("queue durability sync failed; submission status is indeterminate — inspect queue or cancel before retrying")
+		return autoreview.ReviewRecord{
+			ID:       recID,
+			Repo:     normRepo,
+			PRNumber: prNumber,
+			HeadSHA:  cand.HeadSHA,
+			BaseSHA:  cand.BaseSHA,
+			PRTitle:  cand.PRTitle,
+			PRAuthor: cand.PRAuthor,
+			PRURL:    cand.PRURL,
+			Mode:     mode,
+			Status:   string(autoreview.SubmitSyncIndeterminate),
+		}, http.StatusServiceUnavailable, fmt.Errorf("queue durability sync failed for %s; submission status is indeterminate — inspect queue indeterminate entries or cancel by record id before retrying: %w", recID, autoreview.ErrQueueSyncIndeterminate)
 	case autoreview.SubmitClosed:
 		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, ErrAutoReviewUnavailable
 	default:
