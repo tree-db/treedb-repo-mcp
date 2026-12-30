@@ -1260,5 +1260,24 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 			t.Fatalf("%s: expected surviving ref %s to be fetched via bounded seed, got calls=%d", tc.name, tc.wantSurviving, survivingCalls.Load())
 		}
 	}
+
+	// Verify missing refs/pull/606/head stays retryable when target-only fetch
+	// succeeds but leaves PR side shallow (ErrShallowHistoryUncertain).
+	prShallowDir := filepath.Join(tmp, "managed-missing-pr-retryable")
+	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", originURL, prShallowDir)
+	runGitTest(t, prShallowDir, "fetch", "--no-tags", "--depth=1", "origin", "refs/pull/606/head:refs/treedb-pr/606")
+	runGitTest(t, prShallowDir, "fetch", "--no-tags", "--depth=1", "origin", "refs/heads/release/1.0")
+	runGitFetchFn = func(fctx context.Context, dir string, args ...string) ([]byte, error) {
+		if len(args) >= 6 && args[0] == "fetch" && args[4] == targetTip && args[5] == prHead {
+			return nil, errors.New("git fetch: exit status 128: error: Server does not allow request for unadvertised object")
+		}
+		if len(args) == 6 && args[0] == "fetch" && strings.HasPrefix(args[2], "--depth=") && strings.HasPrefix(args[4], "refs/heads/release/1.0:") && strings.HasPrefix(args[5], "refs/pull/606/head:") {
+			return nil, fmt.Errorf("git fetch --no-tags %s origin %s %s: exit status 128: fatal: couldn't find remote ref refs/pull/606/head:refs/heads/seed-1", args[2], args[4], args[5])
+		}
+		return origFetchFn(fctx, dir, args...)
+	}
+	if _, err := deepenManagedMirrorForMergeBase(ctx, prShallowDir, 606, "release/1.0", targetTip, prHead); err == nil || !IsRetryableInfraError(err) {
+		t.Fatalf("missing PR ref leaving shallow history must return retryable error, got: %v", err)
+	}
 	runGitFetchFn = origFetchFn
 }
