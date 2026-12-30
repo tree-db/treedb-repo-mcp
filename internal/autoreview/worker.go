@@ -1726,6 +1726,7 @@ func (m *Manager) CancelQueued(recID string) error {
 
 	qItem, _, err := m.precheckQueueMutation(recID)
 	timerOnly := false
+	persistedRetryOnly := false
 	if errors.Is(err, ErrQueueItemNotFound) {
 		m.mu.Lock()
 		if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
@@ -1746,8 +1747,43 @@ func (m *Manager) CancelQueued(recID string) error {
 			}
 			m.mutatingQueueIDs[recID] = struct{}{}
 			err = nil
+		} else if od, ok := m.orphanedDeferrals[recID]; ok {
+			timerOnly = true
+			prio := m.repoPriorityLocked(od.cand.Repo)
+			nowUnix := m.now().Unix()
+			qItem = buildQueueItemFromCandidate(od.cand, recID, prio, false, false, 0, od.enqueueSeq, "retry", nowUnix, nowUnix)
+			if m.mutatingQueueIDs == nil {
+				m.mutatingQueueIDs = make(map[string]struct{})
+			}
+			m.mutatingQueueIDs[recID] = struct{}{}
+			err = nil
 		}
 		m.mu.Unlock()
+	}
+	if errors.Is(err, ErrQueueItemNotFound) && m.store != nil {
+		cur, ok, gErr := m.store.GetQueueItem(recID)
+		if gErr != nil {
+			return gErr
+		}
+		if ok && cur.IsPersistedRetry {
+			m.mu.Lock()
+			if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+				m.mu.Unlock()
+				return ErrStoreClosed
+			}
+			if m.isRunningLocked(recID) {
+				m.mu.Unlock()
+				return ErrQueueItemRunning
+			}
+			persistedRetryOnly = true
+			qItem = cur
+			if m.mutatingQueueIDs == nil {
+				m.mutatingQueueIDs = make(map[string]struct{})
+			}
+			m.mutatingQueueIDs[recID] = struct{}{}
+			err = nil
+			m.mu.Unlock()
+		}
 	}
 	if err != nil {
 		return err
@@ -1756,11 +1792,13 @@ func (m *Manager) CancelQueued(recID string) error {
 	if m.store != nil {
 		prevItem := qItem
 		hadPersistedRow := !timerOnly
-		if cur, ok, gErr := m.store.GetQueueItem(recID); gErr == nil && ok {
-			prevItem = cur
-			hadPersistedRow = true
-		} else if gErr != nil {
-			return gErr
+		if !persistedRetryOnly {
+			if cur, ok, gErr := m.store.GetQueueItem(recID); gErr == nil && ok {
+				prevItem = cur
+				hadPersistedRow = true
+			} else if gErr != nil {
+				return gErr
+			}
 		}
 		existing, ok, gErr := m.store.Get(recID)
 		if gErr != nil {
@@ -1894,7 +1932,7 @@ func (m *Manager) CancelQueued(recID string) error {
 			return nil
 		}
 	}
-	if timerOnly {
+	if timerOnly || persistedRetryOnly {
 		suppressRetryLocked()
 		return nil
 	}
@@ -3068,6 +3106,9 @@ func (m *Manager) hasOtherInFlightPermit(recID string, self *inFlightWorkerPermi
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if self != nil && minSeq == 0 {
+		minSeq = self.enqueueSeq
+	}
 	for _, p := range m.inFlightPermits[recID] {
 		if p != nil && p != self && (minSeq == 0 || p.enqueueSeq >= minSeq) {
 			return true
@@ -3076,9 +3117,30 @@ func (m *Manager) hasOtherInFlightPermit(recID string, self *inFlightWorkerPermi
 	return false
 }
 
-func (m *Manager) persistOrphanedRunningDeferral(recKey string, deferredUntil int64, self *inFlightWorkerPermit, minSeq uint64) uint64 {
+func (m *Manager) checkOrphanedPermitOwnership(recID string, self *inFlightWorkerPermit) (uint64, bool) {
+	if m == nil || recID == "" {
+		return 0, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var minSeq uint64
+	if self != nil {
+		if self.hasFallbackResubmit {
+			return 0, true
+		}
+		minSeq = self.enqueueSeq
+	}
+	for _, p := range m.inFlightPermits[recID] {
+		if p != nil && p != self && (minSeq == 0 || p.enqueueSeq >= minSeq) {
+			return minSeq, true
+		}
+	}
+	return minSeq, false
+}
+
+func (m *Manager) persistOrphanedRunningDeferral(recKey string, deferredUntil int64, self *inFlightWorkerPermit, fallbackMinSeq uint64, requireOrphanEntry bool) (uint64, bool) {
 	if m == nil || m.store == nil || recKey == "" {
-		return 0
+		return 0, false
 	}
 	m.queueOpMu.Lock()
 	defer m.queueOpMu.Unlock()
@@ -3086,26 +3148,42 @@ func (m *Manager) persistOrphanedRunningDeferral(recKey string, deferredUntil in
 	m.mu.Lock()
 	if !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 		m.mu.Unlock()
-		return 0
+		return 0, true
+	}
+	curSeq := fallbackMinSeq
+	if self != nil {
+		if self.hasFallbackResubmit {
+			m.mu.Unlock()
+			return 0, true
+		}
+		curSeq = self.enqueueSeq
+	} else if requireOrphanEntry {
+		if cur, ok := m.orphanedDeferrals[recKey]; !ok || cur.enqueueSeq != fallbackMinSeq {
+			m.mu.Unlock()
+			return 0, true
+		}
 	}
 	for _, p := range m.inFlightPermits[recKey] {
-		if p != nil && p != self && (minSeq == 0 || p.enqueueSeq >= minSeq) {
+		if p != nil && p != self && (curSeq == 0 || p.enqueueSeq >= curSeq) {
 			m.mu.Unlock()
-			return 0
+			return 0, true
 		}
 	}
 	_, inQ := m.inQueued[recKey]
 	_, inDef := m.quotaDeferredModes[recKey]
 	if inQ || inDef {
 		m.mu.Unlock()
-		return 0
+		return 0, true
 	}
 	nowUnix := m.now().Unix()
 	m.mu.Unlock()
 
 	item, found, gErr := m.store.GetQueueItem(recKey)
 	if gErr != nil || !found {
-		return 0
+		return 0, false
+	}
+	if curSeq > 0 && item.EnqueueSeq > curSeq {
+		return 0, true
 	}
 	item.IsPersistedRetry = true
 	item.DeferredUntil = deferredUntil
@@ -3115,9 +3193,9 @@ func (m *Manager) persistOrphanedRunningDeferral(recKey string, deferredUntil in
 		if !errors.Is(uErr, ErrStoreClosed) {
 			m.log("autoreview: failed to persist orphaned running deferral for %s: %v", recKey, uErr)
 		}
-		return 0
+		return 0, false
 	}
-	return persisted.EnqueueSeq
+	return persisted.EnqueueSeq, false
 }
 
 func (m *Manager) deferOrphanedFreshRunning(
@@ -3130,11 +3208,7 @@ func (m *Manager) deferOrphanedFreshRunning(
 	if m == nil || recKey == "" {
 		return
 	}
-	var minSeq uint64
-	if self != nil {
-		minSeq = self.enqueueSeq
-	}
-	if m.hasOtherInFlightPermit(recKey, self, minSeq) {
+	if _, superseded := m.checkOrphanedPermitOwnership(recKey, self); superseded {
 		return
 	}
 	now := m.now()
@@ -3153,7 +3227,10 @@ func (m *Manager) deferOrphanedFreshRunning(
 	if fireAt.Nanosecond() > 0 {
 		deferredUntil++
 	}
-	persistedSeq := m.persistOrphanedRunningDeferral(recKey, deferredUntil, self, minSeq)
+	persistedSeq, superseded := m.persistOrphanedRunningDeferral(recKey, deferredUntil, self, 0, false)
+	if superseded {
+		return
+	}
 	retryCand := cand
 	retryCand.Repo = normRepo
 	retryCand.BaseSHA = baseNorm
@@ -3162,13 +3239,39 @@ func (m *Manager) deferOrphanedFreshRunning(
 	if _, _, armed := m.scheduleRetryAt(retryCand, recKey, headNorm, fireAt, 0, true, false, false); !armed {
 		if persistedSeq == 0 {
 			m.mu.Lock()
+			if !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+				m.mu.Unlock()
+				return
+			}
+			if _, inQ := m.inQueued[recKey]; inQ {
+				m.mu.Unlock()
+				return
+			}
+			if _, inDef := m.quotaDeferredModes[recKey]; inDef {
+				m.mu.Unlock()
+				return
+			}
+			var curSeq uint64
+			if self != nil {
+				if self.hasFallbackResubmit {
+					m.mu.Unlock()
+					return
+				}
+				curSeq = self.enqueueSeq
+			}
+			for _, p := range m.inFlightPermits[recKey] {
+				if p != nil && p != self && (curSeq == 0 || p.enqueueSeq >= curSeq) {
+					m.mu.Unlock()
+					return
+				}
+			}
 			if m.orphanedDeferrals == nil {
 				m.orphanedDeferrals = make(map[string]orphanedDeferralEntry)
 			}
 			m.orphanedDeferrals[recKey] = orphanedDeferralEntry{
 				cand:       retryCand,
 				fireAt:     fireAt,
-				enqueueSeq: minSeq,
+				enqueueSeq: curSeq,
 			}
 			m.retryOverflowPending = true
 			m.retryOverflowGen++
@@ -5829,44 +5932,53 @@ func (m *Manager) scheduleRetryAt(cand PRCandidate, recID, expectedHeadSHA strin
 	if m == nil || recID == "" || expectedHeadSHA == "" {
 		return 0, false, false
 	}
+	limit := m.effectiveMaxRetryTimers()
+	m.mu.Lock()
+	delay, inserted, armed, evictedID, deferredAt := m.scheduleRetryAtLocked(cand, recID, expectedHeadSHA, fireAt, queueFullAttempt, allowUnclaimed, replaceExisting, fromOverflowRefill, limit)
+	m.mu.Unlock()
+
+	if deferredAt {
+		m.log("autoreview: retry timer cap (%d) reached; deferred %s to persisted overflow recovery", limit, recID)
+	}
+	if evictedID != "" {
+		m.log("autoreview: retry timer cap (%d) reached; moved %s to persisted overflow recovery", limit, evictedID)
+	}
+	return delay, inserted, armed
+}
+
+func (m *Manager) scheduleRetryAtLocked(cand PRCandidate, recID, expectedHeadSHA string, fireAt time.Time, queueFullAttempt int, allowUnclaimed, replaceExisting, fromOverflowRefill bool, limit int) (time.Duration, bool, bool, string, bool) {
 	now := m.now()
 	delay := fireAt.Sub(now)
 	if delay < 0 {
 		delay = 0
 	}
-	limit := m.effectiveMaxRetryTimers()
 	var (
 		evictedID  string
 		deferredAt bool
 	)
-
-	m.mu.Lock()
 	if !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
-		m.mu.Unlock()
-		return 0, false, false
+		return 0, false, false, "", false
 	}
 	if fromOverflowRefill {
+		if _, mutating := m.mutatingQueueIDs[recID]; mutating {
+			return 0, false, false, "", false
+		}
 		if _, exists := m.retryTimers[recID]; exists {
-			m.mu.Unlock()
-			return 0, false, true
+			return 0, false, true, "", false
 		}
 		if _, queued := m.inQueued[recID]; queued {
-			m.mu.Unlock()
-			return 0, false, true
+			return 0, false, true, "", false
 		}
 		if _, deferred := m.quotaDeferredModes[recID]; deferred {
-			m.mu.Unlock()
-			return 0, false, true
+			return 0, false, true, "", false
 		}
 		if m.inFlightRetries[recID] > 0 {
-			m.mu.Unlock()
-			return 0, false, true
+			return 0, false, true, "", false
 		}
 	}
 	if prev, exists := m.retryTimers[recID]; exists {
 		if !replaceExisting {
-			m.mu.Unlock()
-			return 0, false, true
+			return 0, false, true, "", false
 		}
 		m.retryScheduleCalls++
 		if prev != nil && prev.timer != nil && prev.timer.Stop() {
@@ -5894,11 +6006,7 @@ func (m *Manager) scheduleRetryAt(cand PRCandidate, recID, expectedHeadSHA strin
 		}
 		if victimEntry == nil || (!allowUnclaimed && !fireAt.Before(victimEntry.fireAt)) {
 			deferredAt = !allowUnclaimed
-			m.mu.Unlock()
-			if deferredAt {
-				m.log("autoreview: retry timer cap (%d) reached; deferred %s to persisted overflow recovery", limit, recID)
-			}
-			return delay, false, false
+			return delay, false, false, "", deferredAt
 		}
 		if victimID != "" {
 			if victimEntry.timer != nil && victimEntry.timer.Stop() {
@@ -5931,12 +6039,7 @@ func (m *Manager) scheduleRetryAt(cand PRCandidate, recID, expectedHeadSHA strin
 		m.onRetryTimer(seq, cand, recID, expectedHeadSHA, queueFullAttempt, allowUnclaimed)
 	})
 	m.retryTimers[recID] = entry
-	m.mu.Unlock()
-
-	if evictedID != "" {
-		m.log("autoreview: retry timer cap (%d) reached; moved %s to persisted overflow recovery", limit, evictedID)
-	}
-	return delay, true, true
+	return delay, true, true, evictedID, false
 }
 
 func (m *Manager) refillRetryTimersFromStore() {
@@ -6239,9 +6342,15 @@ func (m *Manager) refillRetryTimersFromStore() {
 		for _, po := range pendingOrphans {
 			m.mu.Lock()
 			stopped := m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
+			curOrphan, stillOrphan := m.orphanedDeferrals[po.recID]
+			if !stopped && (!stillOrphan || curOrphan.enqueueSeq != po.entry.enqueueSeq) {
+				m.mu.Unlock()
+				continue
+			}
 			_, armed := m.retryTimers[po.recID]
 			_, queued := m.inQueued[po.recID]
 			_, deferred := m.quotaDeferredModes[po.recID]
+			_, mutating := m.mutatingQueueIDs[po.recID]
 			newerPermitInFlight := false
 			for _, p := range m.inFlightPermits[po.recID] {
 				if p != nil && p.enqueueSeq > po.entry.enqueueSeq {
@@ -6251,13 +6360,11 @@ func (m *Manager) refillRetryTimersFromStore() {
 			}
 			inFlight := m.inFlightRetries[po.recID] > 0
 			if !stopped && (armed || queued || deferred || newerPermitInFlight) {
-				if cur, ok := m.orphanedDeferrals[po.recID]; ok && cur.enqueueSeq == po.entry.enqueueSeq {
-					delete(m.orphanedDeferrals, po.recID)
-				}
+				delete(m.orphanedDeferrals, po.recID)
 				m.mu.Unlock()
 				continue
 			}
-			if !stopped && inFlight {
+			if !stopped && (inFlight || mutating) {
 				m.mu.Unlock()
 				orphanBackoffNeeded = true
 				continue
@@ -6271,20 +6378,39 @@ func (m *Manager) refillRetryTimersFromStore() {
 			if po.entry.fireAt.Nanosecond() > 0 {
 				deferredUntil++
 			}
-			persistedSeq := m.persistOrphanedRunningDeferral(po.recID, deferredUntil, nil, po.entry.enqueueSeq)
-			cand := po.entry.cand
-			cand.persistedRetrySeq = persistedSeq
-			_, _, armedNow := m.scheduleRetryAt(cand, po.recID, cand.HeadSHA, po.entry.fireAt, 0, true, false, true)
-			if persistedSeq > 0 || armedNow {
+			persistedSeq, superseded := m.persistOrphanedRunningDeferral(po.recID, deferredUntil, nil, po.entry.enqueueSeq, true)
+			if superseded {
 				m.mu.Lock()
 				if cur, ok := m.orphanedDeferrals[po.recID]; ok && cur.enqueueSeq == po.entry.enqueueSeq {
 					delete(m.orphanedDeferrals, po.recID)
 				}
 				m.mu.Unlock()
+				continue
+			}
+			cand := po.entry.cand
+			cand.persistedRetrySeq = persistedSeq
+			m.mu.Lock()
+			if cur, ok := m.orphanedDeferrals[po.recID]; !ok || cur.enqueueSeq != po.entry.enqueueSeq {
+				m.mu.Unlock()
+				continue
+			}
+			if _, mut := m.mutatingQueueIDs[po.recID]; mut {
+				m.mu.Unlock()
+				orphanBackoffNeeded = true
+				continue
+			}
+			_, _, armedNow, evictedID, _ := m.scheduleRetryAtLocked(cand, po.recID, cand.HeadSHA, po.entry.fireAt, 0, true, false, true, limit)
+			if persistedSeq > 0 || armedNow {
+				delete(m.orphanedDeferrals, po.recID)
+				m.mu.Unlock()
+				if evictedID != "" {
+					m.log("autoreview: retry timer cap (%d) reached; moved %s to persisted overflow recovery", limit, evictedID)
+				}
 				if !armedNow {
 					unscheduled++
 				}
 			} else {
+				m.mu.Unlock()
 				orphanBackoffNeeded = true
 			}
 		}

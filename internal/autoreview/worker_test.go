@@ -12746,3 +12746,116 @@ func TestManager_QueueInProcessRetryRefreshesLivePRMetadata(t *testing.T) {
 		t.Fatalf("expected runner to be called only once (closed PR skipped on in-process retry), got %d", runnerCalls.Load())
 	}
 }
+
+func TestManager_QueueCancelPersistedRetryWithoutTimerAndRefill(t *testing.T) {
+	fx := m8NewMultiPRGitFixture(t, 10067, 10068)
+	clock := m8NewManualClock(time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC))
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	st.nowFn = clock.Now
+
+	c1 := fx.Cands[0]
+	c1.Repo = "tree-db/demo"
+	c2 := fx.Cands[1]
+	c2.Repo = "tree-db/demo"
+	id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+	id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+
+	var runnerCalls atomic.Int32
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		NowFn:           clock.Now,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			runnerCalls.Add(1)
+			return ReviewOutput{Summary: "should not run canceled persisted retry"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.maxRetryTimers = 1
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	// Wait for initial startup refill goroutine to settle before seeding persisted-only retry.
+	settleDL := time.Now().Add(5 * time.Second)
+	for {
+		mgr.mu.Lock()
+		settled := !mgr.retryOverflowPending && !mgr.retryRefilling
+		mgr.mu.Unlock()
+		if settled {
+			break
+		}
+		if time.Now().After(settleDL) {
+			t.Fatal("timed out waiting for startup retry refill to settle")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Fill the single retry-timer slot with c1 so c2 remains a persisted-only retry row without a live timer.
+	if _, _, armed := mgr.scheduleRetryAt(c1, id1, c1.HeadSHA, clock.Now().Add(time.Hour), 0, true, false, false); !armed {
+		t.Fatal("expected first retry timer to arm")
+	}
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID:               id2,
+		Repo:             c2.Repo,
+		PRNumber:         c2.PRNumber,
+		BaseSHA:          c2.BaseSHA,
+		BaseRef:          "main",
+		HeadSHA:          c2.HeadSHA,
+		PRTitle:          c2.PRTitle,
+		PRAuthor:         c2.PRAuthor,
+		Mode:             config.AutoReviewModeShadow,
+		Priority:         ReviewPriorityNormal,
+		EnqueueSeq:       2,
+		EnqueuedAt:       clock.Now().Unix(),
+		IsPersistedRetry: true,
+		DeferredUntil:    clock.Now().Add(-time.Second).Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(id2): %v", err)
+	}
+	mgr.markRetryOverflow()
+
+	// MoveToTop must still reject persisted-only retries, while CancelQueued must succeed.
+	if _, mErr := mgr.MoveToTop(id2); !errors.Is(mErr, ErrQueueItemNotFound) {
+		t.Fatalf("MoveToTop on persisted-only retry = %v, want ErrQueueItemNotFound", mErr)
+	}
+	if cErr := mgr.CancelQueued(id2); cErr != nil {
+		t.Fatalf("CancelQueued on persisted-only retry failed: %v", cErr)
+	}
+	if _, found, gErr := st.GetQueueItem(id2); gErr != nil || found {
+		t.Fatalf("expected persisted retry row deleted after cancel: found=%v err=%v", found, gErr)
+	}
+	rec2, ok2, gErr2 := st.Get(id2)
+	if gErr2 != nil || !ok2 || rec2.Status != StatusSkipped || rec2.Error != OperatorCanceledError {
+		t.Fatalf("expected canceled persisted retry to record StatusSkipped+OperatorCanceledError: ok=%v rec=%+v err=%v", ok2, rec2, gErr2)
+	}
+
+	// Free the timer slot and trigger refill -> id2 must NOT be re-enqueued or executed!
+	if cErr := mgr.CancelQueued(id1); cErr != nil {
+		t.Fatalf("CancelQueued(id1): %v", cErr)
+	}
+	mgr.refillRetryTimersFromStore()
+	snap := mgr.QueueSnapshot()
+	for _, entry := range snap.Queued {
+		if entry.ID == id2 {
+			t.Fatalf("refill unexpectedly re-enqueued canceled persisted retry %s: %+v", id2, entry)
+		}
+	}
+	if runnerCalls.Load() != 0 {
+		t.Fatalf("runner unexpectedly invoked %d times after canceling persisted-only retry", runnerCalls.Load())
+	}
+}

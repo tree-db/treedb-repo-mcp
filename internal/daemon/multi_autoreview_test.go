@@ -457,6 +457,39 @@ func TestMultiDaemon_TriggerAutoReview_OmitsDefaultModeOverride(t *testing.T) {
 	if err != nil || bgDupStatus != http.StatusAccepted || bgDupRec.Mode != config.AutoReviewModeDryRun {
 		t.Fatalf("expected background-first retained mode=dry_run on dup trigger, got status=%d mode=%q err=%v", bgDupStatus, bgDupRec.Mode, err)
 	}
+
+	// Manual trigger omitting mode override against a persisted retry whose explicit mode
+	// differs from the configured default must report the effective mode retained by the manager.
+	headSHA4 := strings.Repeat("5", 40)
+	srv4 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"title":"t","body":"b","html_url":"https://github.com/tree-db/demo/pull/80","state":"open","draft":false,"user":{"login":"dev","type":"User"},"base":{"sha":%q},"head":{"sha":%q}}`, baseSHA, headSHA4)
+	}))
+	defer srv4.Close()
+	md.autoReviewAPIBase = srv4.URL
+	md.regMu.Lock()
+	md.regConfig.AutoReview.Mode = config.AutoReviewModeDryRun
+	md.regMu.Unlock()
+	recID80 := autoreview.ReviewRecordID("tree-db/demo", 80, headSHA4)
+	if _, err := st.UpsertQueueItem(autoreview.QueueItem{
+		ID:               recID80,
+		Repo:             "tree-db/demo",
+		PRNumber:         80,
+		BaseSHA:          baseSHA,
+		HeadSHA:          headSHA4,
+		Mode:             config.AutoReviewModeComment,
+		Priority:         autoreview.ReviewPriorityNormal,
+		EnqueueSeq:       99,
+		EnqueuedAt:       time.Now().UTC().Unix(),
+		IsPersistedRetry: true,
+		DeferredUntil:    time.Now().UTC().Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem #80: %v", err)
+	}
+	persistedRec, persistedStatus, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 80, "", false)
+	if err != nil || persistedStatus != http.StatusAccepted || persistedRec.Status != "queued" || persistedRec.Mode != config.AutoReviewModeComment {
+		t.Fatalf("expected manual trigger without override to report persisted retry explicit mode=comment, got status=%d rec=%+v err=%v", persistedStatus, persistedRec, err)
+	}
 }
 
 func TestMultiDaemon_TriggerAutoReview_ForceRetry(t *testing.T) {

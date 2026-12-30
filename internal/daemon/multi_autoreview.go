@@ -780,6 +780,9 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	switch subRes {
 	case autoreview.SubmitQueued:
 		statusLabel = "queued"
+		if retainedMode != "" {
+			mode = retainedMode
+		}
 	case autoreview.SubmitDuplicate:
 		statusLabel = "already_queued"
 		if retainedMode != "" {
