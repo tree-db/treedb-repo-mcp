@@ -91,6 +91,20 @@ var ErrProviderQuotaPaused = errors.New("autoreview: paused by provider quota ci
 // that is already actively running on a worker.
 var ErrQueueItemRunning = errors.New("autoreview: review is already running")
 
+// DraftPausedRetryError marks a previously retryable failed review that was
+// paused (RetryAfter=0) because the PR converted back to draft. It remains
+// eligible to resume once a non-draft poll or ready_for_review event arrives.
+const DraftPausedRetryError = "draft PR skipped (paused until ready)"
+
+// IsDraftPausedFailedRecord reports whether rec is a failed record paused
+// solely because its PR became a draft while awaiting retry.
+func IsDraftPausedFailedRecord(rec ReviewRecord) bool {
+	return rec.Status == StatusFailed &&
+		!rec.StaleReclaimed &&
+		rec.RetryAfter == 0 &&
+		rec.Error == DraftPausedRetryError
+}
+
 // ErrQueueFull indicates a queue priority change cannot cross into a
 // destination priority bucket that is already at capacity.
 var ErrQueueFull = errors.New("autoreview: destination priority queue is full")
@@ -3155,7 +3169,17 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 	if strings.TrimSpace(cand.BaseRef) == "" {
 		if val, dt, _, gErr := jsonparser.Get(rawBody, "base", "ref"); gErr == nil && dt == jsonparser.String {
 			if parsed, pErr := jsonparser.ParseString(val); pErr == nil {
-				cand.BaseRef = strings.TrimSpace(parsed)
+				baseSHAMatches := strings.TrimSpace(cand.BaseSHA) == ""
+				if !baseSHAMatches {
+					if shaVal, shaDT, _, sErr := jsonparser.Get(rawBody, "base", "sha"); sErr == nil && shaDT == jsonparser.String {
+						if parsedSHA, spErr := jsonparser.ParseString(shaVal); spErr == nil {
+							baseSHAMatches = strings.EqualFold(strings.TrimSpace(parsedSHA), strings.TrimSpace(cand.BaseSHA))
+						}
+					}
+				}
+				if baseSHAMatches {
+					cand.BaseRef = strings.TrimSpace(parsed)
+				}
 			}
 		}
 	}
@@ -3630,16 +3654,16 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			retryCand.Repo = normRepo
 			if base := strings.ToLower(strings.TrimSpace(existingItem.BaseSHA)); IsValidCommitSHA(base) {
 				retryCand.BaseSHA = base
+				retryCand.BaseRef = strings.TrimSpace(existingItem.BaseRef)
 			} else {
 				retryCand.BaseSHA = strings.ToLower(strings.TrimSpace(cand.BaseSHA))
+				if baseRef := strings.TrimSpace(existingItem.BaseRef); baseRef != "" && strings.TrimSpace(cand.BaseRef) == "" {
+					retryCand.BaseRef = baseRef
+				}
 			}
 			retryCand.HeadSHA = strings.ToLower(strings.TrimSpace(cand.HeadSHA))
 			if existingModeRaw := strings.ToLower(strings.TrimSpace(existingItem.Mode)); existingModeRaw != "" {
 				retryCand.Mode = existingModeRaw
-			}
-			if baseRef := strings.TrimSpace(existingItem.BaseRef); baseRef != "" &&
-				(strings.TrimSpace(cand.BaseSHA) == "" || strings.EqualFold(strings.TrimSpace(cand.BaseSHA), strings.TrimSpace(existingItem.BaseSHA))) {
-				retryCand.BaseRef = baseRef
 			}
 			if title := strings.TrimSpace(existingItem.PRTitle); title != "" {
 				retryCand.PRTitle = title
@@ -4072,6 +4096,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	preAlreadyPosted := false
 	hasExistingRecord := false
 	isDueRetryableExisting := false
+	resumeDraftPaused := false
 	var dueExisting ReviewRecord
 	if existing, found, gErr := m.store.Get(recKey); gErr == nil && found {
 		hasExistingRecord = true
@@ -4095,6 +4120,13 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				mode = MoreRestrictiveReviewMode(mode, existing.Mode)
 			}
 			// Fall through to preflight marker check and TryClaim(AllowRetryFailed: true).
+		} else if !cand.IsDraft && IsDraftPausedFailedRecord(existing) {
+			resumeDraftPaused = true
+			if !hasExplicitMode && strings.TrimSpace(existing.Mode) != "" {
+				mode = MoreRestrictiveReviewMode(mode, existing.Mode)
+			}
+			// Fall through to preflight marker check and TryClaim(ForceRetryFailed: true)
+			// while keeping cand.Force unchanged so policy/draft checks still apply.
 		} else if cand.ForceRetryFailed && (existing.Status == StatusFailed || existing.Status == StatusSkipped) {
 			// Apply the stored restrictive mode before any comment-mode GitHub marker
 			// check so dry_run/shadow retries never fail on unnecessary GitHub lookups
@@ -4187,6 +4219,11 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			return ReviewRecord{}, false, draftErr
 		}
 		if cand.IsDraft {
+			if isDueRetryableExisting {
+				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, DraftPausedRetryError); aErr != nil {
+					return ReviewRecord{}, false, aErr
+				}
+			}
 			deleteQueueOnTerminal(recKey)
 			return ReviewRecord{
 				ID:       recKey,
@@ -4266,7 +4303,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		Effort:           effortName,
 		Timeout:          leaseTimeout,
 		AllowRetryFailed: true,
-		ForceRetryFailed: cand.ForceRetryFailed,
+		ForceRetryFailed: cand.ForceRetryFailed || resumeDraftPaused,
 	})
 	unlockClaim()
 	if err != nil {
@@ -5519,15 +5556,16 @@ func (m *Manager) refillRetryTimersFromStore() {
 			}
 			normRepo := NormalizeRepoPattern(rec.Repo)
 			cand := PRCandidate{
-				Repo:     normRepo,
-				PRNumber: rec.PRNumber,
-				BaseSHA:  rec.BaseSHA,
-				BaseRef:  rec.BaseRef,
-				HeadSHA:  rec.HeadSHA,
-				PRTitle:  rec.PRTitle,
-				PRAuthor: rec.PRAuthor,
-				PRURL:    rec.PRURL,
-				IsBot:    strings.HasSuffix(strings.ToLower(strings.TrimSpace(rec.PRAuthor)), "[bot]"),
+				Repo:               normRepo,
+				PRNumber:           rec.PRNumber,
+				BaseSHA:            rec.BaseSHA,
+				BaseRef:            rec.BaseRef,
+				HeadSHA:            rec.HeadSHA,
+				PRTitle:            rec.PRTitle,
+				PRAuthor:           rec.PRAuthor,
+				PRURL:              rec.PRURL,
+				IsBot:              strings.HasSuffix(strings.ToLower(strings.TrimSpace(rec.PRAuthor)), "[bot]"),
+				fromPersistedQueue: true,
 			}
 			if _, _, armed := m.scheduleRetryAt(cand, rec.ID, rec.HeadSHA, fireAt, 0, false, false, true); !armed {
 				unscheduled++

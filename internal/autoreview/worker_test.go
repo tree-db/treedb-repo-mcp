@@ -10340,15 +10340,14 @@ func TestManager_QueueRehydratesBaseRefBeforeTryClaim(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"body":"recovered body","title":"recovered title","draft":false,"base":{"ref":"release/v2"}}`)
-	}))
-	defer ghSrv.Close()
-
 	c := fx.Cands[0]
 	c.Repo = "tree-db/demo"
 	recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, fmt.Sprintf(`{"body":"recovered body","title":"recovered title","draft":false,"base":{"ref":"release/v2","sha":%q}}`, c.BaseSHA))
+	}))
+	defer ghSrv.Close()
 	if _, err := st.UpsertQueueItem(QueueItem{
 		ID: recID, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
 		Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
@@ -10392,6 +10391,15 @@ func TestManager_QueueRehydratesBaseRefBeforeTryClaim(t *testing.T) {
 	}
 	if got, _ := gotBaseRefInClaim.Load().(string); got != "release/v2" {
 		t.Fatalf("ReviewRecord.BaseRef persisted at TryClaim = %q, want %q", got, "release/v2")
+	}
+	// KWOlT: mismatched base.sha must NOT populate BaseRef.
+	mismatchCand := c
+	mismatchCand.BaseSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	mismatchCand.BaseRef = ""
+	mismatchCand.fromPersistedQueue = true
+	mgr.rehydratePersistedPRMetadata(ctx, c.Repo, &mismatchCand, true)
+	if mismatchCand.BaseRef != "" {
+		t.Fatalf("mismatched base.sha unexpectedly populated BaseRef = %q", mismatchCand.BaseRef)
 	}
 }
 
@@ -11279,6 +11287,7 @@ func TestManager_QueueRestoredCachedDraftReadyOfflineQuotaBackoffAndDueRetry(t *
 	}); err != nil {
 		t.Fatalf("UpsertQueueItem(cDue): %v", err)
 	}
+	var resumedRuns atomic.Int32
 	mgr3, err := NewManager(ManagerConfig{
 		Store: st,
 		Config: config.AutoReviewConfig{
@@ -11290,7 +11299,8 @@ func TestManager_QueueRestoredCachedDraftReadyOfflineQuotaBackoffAndDueRetry(t *
 		GitHubAPIBase:   draftSrv.URL,
 		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
 		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
-			return ReviewOutput{Summary: "should not run while draft"}, nil
+			resumedRuns.Add(1)
+			return ReviewOutput{Summary: "resumed after ready_for_review"}, nil
 		}),
 		Poster: nopTestPoster{},
 	})
@@ -11314,8 +11324,18 @@ func TestManager_QueueRestoredCachedDraftReadyOfflineQuotaBackoffAndDueRetry(t *
 		time.Sleep(15 * time.Millisecond)
 	}
 	recDue, ok, err := st.Get(idDue)
-	if err != nil || !ok || recDue.Status != StatusFailed || recDue.RetryAfter != dueRetryAfter || !IsRetryableFailedRecord(recDue, time.Now().UTC()) {
-		t.Fatalf("draft skip wiped due ReviewRecord retry eligibility: ok=%v rec=%+v err=%v", ok, recDue, err)
+	if err != nil || !ok || !IsDraftPausedFailedRecord(recDue) {
+		t.Fatalf("draft skip did not durably pause due ReviewRecord (RetryAfter=0, DraftPausedRetryError): ok=%v rec=%+v err=%v", ok, recDue, err)
+	}
+	if resumedRuns.Load() != 0 {
+		t.Fatalf("runner ran while draft: %d", resumedRuns.Load())
+	}
+	// Now simulate a fresh non-draft ready_for_review event: must resume and reach StatusShadow!
+	cDueReady := cDue
+	cDueReady.IsDraft = false
+	resumedRec, rErr := mgr3.RunOnce(ctx3, cDueReady)
+	if rErr != nil || resumedRec.Status != StatusShadow || resumedRuns.Load() != 1 {
+		t.Fatalf("ready_for_review did not resume draft-paused failed record: rec=%+v err=%v runs=%d", resumedRec, rErr, resumedRuns.Load())
 	}
 }
 
@@ -11445,5 +11465,59 @@ func TestManager_QueueReconcileSeqStaleRetryGuardAndBaseRefMatch(t *testing.T) {
 	mgr.mu.Unlock()
 	if gotMeta.enqueueSeq != stored3.EnqueueSeq {
 		t.Fatalf("quotaDeferredMeta.enqueueSeq = %d, want reconciled persisted EnqueueSeq %d", gotMeta.enqueueSeq, stored3.EnqueueSeq)
+	}
+
+	// 5. KWOlT: Future-backoff poll re-arm pairs BaseSHA and BaseRef from existingItem (no cross-source mix).
+	cPair := fx.Cands[0]
+	cPair.Repo = "tree-db/demo"
+	idPair := ReviewRecordID(cPair.Repo, cPair.PRNumber, cPair.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: idPair, Repo: cPair.Repo, PRNumber: cPair.PRNumber, HeadSHA: cPair.HeadSHA, BaseSHA: cPair.BaseSHA,
+		BaseRef: "stored-base", Priority: ReviewPriorityNormal, EnqueueSeq: 20, EnqueuedAt: nowUnix,
+		PreClaimRetries: 1, IsPersistedRetry: true, DeferredUntil: nowUnix + 120,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(cPair): %v", err)
+	}
+	cPairIncoming := cPair
+	cPairIncoming.BaseSHA = "cccccccccccccccccccccccccccccccccccccccc"
+	cPairIncoming.BaseRef = "incoming-mismatched-base"
+	if res, _ := mgr.TrySubmitWithSource(cPairIncoming, "", "poll"); res != SubmitDuplicate {
+		t.Fatalf("poll on future cPair = %q, want duplicate", res)
+	}
+	mgr.mu.Lock()
+	pairTimer := mgr.retryTimers[idPair]
+	mgr.mu.Unlock()
+	if pairTimer == nil || pairTimer.cand.BaseSHA != strings.ToLower(cPair.BaseSHA) || pairTimer.cand.BaseRef != "stored-base" {
+		t.Fatalf("future-backoff re-arm mixed BaseSHA/BaseRef: %+v", pairTimer)
+	}
+
+	// 6. Cross-file: refillRetryTimersFromStore sets fromPersistedQueue=true on StatusFailed record refills.
+	cFailRefill := fx.Cands[1]
+	cFailRefill.Repo = "tree-db/demo"
+	idFailRefill := ReviewRecordID(cFailRefill.Repo, cFailRefill.PRNumber, cFailRefill.HeadSHA)
+	if err := mgr.CancelQueued(id2); err != nil {
+		t.Fatalf("CancelQueued(id2): %v", err)
+	}
+	clFail, err := st.TryClaim(cFailRefill.Repo, cFailRefill.PRNumber, cFailRefill.HeadSHA, ClaimOptions{BaseSHA: cFailRefill.BaseSHA, Mode: config.AutoReviewModeShadow})
+	if err != nil || !clFail.Claimed {
+		t.Fatalf("TryClaim(cFailRefill): claimed=%v err=%v", clFail.Claimed, err)
+	}
+	if _, err := st.MarkResult(idFailRefill, ResultUpdate{
+		ExpectedClaimToken: clFail.Record.ClaimToken,
+		Status:             StatusFailed,
+		Mode:               config.AutoReviewModeShadow,
+		Error:              "502 fail refill",
+		RetryCount:         1,
+		RetryAfter:         nowUnix + 180,
+	}); err != nil {
+		t.Fatalf("MarkResult(cFailRefill): %v", err)
+	}
+	mgr.markRetryOverflow()
+	mgr.refillRetryTimersFromStore()
+	mgr.mu.Lock()
+	failTimer := mgr.retryTimers[idFailRefill]
+	mgr.mu.Unlock()
+	if failTimer == nil || !failTimer.cand.fromPersistedQueue {
+		t.Fatalf("StatusFailed refill timer did not set fromPersistedQueue=true: %+v", failTimer)
 	}
 }
