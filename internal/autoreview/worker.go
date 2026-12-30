@@ -1713,28 +1713,69 @@ func (m *Manager) CancelQueued(recID string) error {
 	if recID == "" {
 		return ErrQueueItemNotFound
 	}
+	var triggerRefill bool
+	defer func() {
+		if triggerRefill {
+			m.refillRetryTimersFromStore()
+		}
+	}()
 	m.queueOpMu.Lock()
 	defer m.queueOpMu.Unlock()
 
 	qItem, _, err := m.precheckQueueMutation(recID)
+	timerOnly := false
+	if errors.Is(err, ErrQueueItemNotFound) {
+		m.mu.Lock()
+		if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+			m.mu.Unlock()
+			return ErrStoreClosed
+		}
+		if m.isRunningLocked(recID) {
+			m.mu.Unlock()
+			return ErrQueueItemRunning
+		}
+		if rt, ok := m.retryTimers[recID]; ok && rt != nil {
+			timerOnly = true
+			prio := m.repoPriorityLocked(rt.cand.Repo)
+			nowUnix := m.now().Unix()
+			qItem = buildQueueItemFromCandidate(rt.cand, recID, prio, false, false, 0, rt.cand.persistedRetrySeq, "retry", rt.enqueuedAt, nowUnix)
+			if m.mutatingQueueIDs == nil {
+				m.mutatingQueueIDs = make(map[string]struct{})
+			}
+			m.mutatingQueueIDs[recID] = struct{}{}
+			err = nil
+		}
+		m.mu.Unlock()
+	}
 	if err != nil {
 		return err
 	}
 	defer m.releaseMutatingQueueID(recID)
 	if m.store != nil {
 		prevItem := qItem
+		hadPersistedRow := !timerOnly
 		if cur, ok, gErr := m.store.GetQueueItem(recID); gErr == nil && ok {
 			prevItem = cur
+			hadPersistedRow = true
+		} else if gErr != nil {
+			return gErr
 		}
 		existing, ok, gErr := m.store.Get(recID)
 		if gErr != nil {
 			return gErr
 		}
-		if _, err := m.store.DeleteQueueItem(recID); err != nil {
-			if !errors.Is(err, ErrStoreClosed) {
+		restorePrevItem := func() {
+			if hadPersistedRow {
 				_, _ = m.store.UpsertQueueItem(prevItem)
 			}
-			return err
+		}
+		if hadPersistedRow {
+			if _, err := m.store.DeleteQueueItem(recID); err != nil {
+				if !errors.Is(err, ErrStoreClosed) {
+					restorePrevItem()
+				}
+				return err
+			}
 		}
 		isCancelableFailed := ok && existing.Status == StatusFailed &&
 			(existing.RetryAfter > 0 || IsReopenablePausedFailedRecord(existing) || existing.StaleReclaimed)
@@ -1751,18 +1792,18 @@ func (m *Manager) CancelQueued(recID string) error {
 		if isCancelableFailed || isOrphanedStaleRunning {
 			if _, mErr := m.store.MarkResult(recID, resultUpdateFromRecord(existing, StatusSkipped, 0, OperatorCanceledError, false)); mErr != nil {
 				if errors.Is(mErr, ErrClaimSuperseded) {
-					_, _ = m.store.UpsertQueueItem(prevItem)
+					restorePrevItem()
 					return ErrQueueItemRunning
 				}
 				if !errors.Is(mErr, ErrStoreClosed) {
 					if cur, cOk, cErr := m.store.Get(recID); cErr == nil && cOk && cur.Status == StatusSkipped && cur.Error == OperatorCanceledError {
 						_, _ = m.store.MarkResult(recID, resultUpdateFromRecord(existing, existing.Status, existing.RetryAfter, existing.Error, existing.StaleReclaimed))
 					}
-					_, _ = m.store.UpsertQueueItem(prevItem)
+					restorePrevItem()
 				}
 				return mErr
 			}
-		} else if !ok {
+		} else if !ok && prevItem.Repo != "" && prevItem.PRNumber > 0 && prevItem.HeadSHA != "" {
 			cancelMode := strings.ToLower(strings.TrimSpace(prevItem.Mode))
 			if cancelMode == "" {
 				m.mu.Lock()
@@ -1779,13 +1820,13 @@ func (m *Manager) CancelQueued(recID string) error {
 			})
 			if cErr != nil {
 				if !errors.Is(cErr, ErrStoreClosed) {
-					_, _ = m.store.UpsertQueueItem(prevItem)
+					restorePrevItem()
 				}
 				return cErr
 			}
 			if !outcome.Claimed {
 				if outcome.Record.Status == StatusRunning {
-					_, _ = m.store.UpsertQueueItem(prevItem)
+					restorePrevItem()
 					return ErrQueueItemRunning
 				}
 			} else if _, mErr := m.store.MarkResult(recID, ResultUpdate{
@@ -1802,7 +1843,7 @@ func (m *Manager) CancelQueued(recID string) error {
 							deleteUnconfirmedCancelRecord(m.store, recID, outcome.Record.ClaimToken)
 						}
 					}
-					_, _ = m.store.UpsertQueueItem(prevItem)
+					restorePrevItem()
 				}
 				return mErr
 			}
@@ -1827,6 +1868,7 @@ func (m *Manager) CancelQueued(recID string) error {
 				m.wg.Done()
 			}
 			delete(m.retryTimers, recID)
+			triggerRefill = m.retryOverflowPending
 		}
 		delete(m.orphanedDeferrals, recID)
 	}
@@ -1849,6 +1891,10 @@ func (m *Manager) CancelQueued(recID string) error {
 			suppressRetryLocked()
 			return nil
 		}
+	}
+	if timerOnly {
+		suppressRetryLocked()
+		return nil
 	}
 	return ErrQueueItemNotFound
 }
@@ -3281,9 +3327,14 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 		m.quotaGovernor.Observe(resp.StatusCode, resp.Header, "")
 	}
 	var res prMetadataRefreshResult
-	if val, dt, _, gErr := jsonparser.Get(rawBody, "body"); gErr == nil && dt == jsonparser.String {
-		if parsed, pErr := jsonparser.ParseString(val); pErr == nil {
-			cand.PRBody = parsed
+	if val, dt, _, gErr := jsonparser.Get(rawBody, "body"); gErr == nil {
+		switch dt {
+		case jsonparser.String:
+			if parsed, pErr := jsonparser.ParseString(val); pErr == nil {
+				cand.PRBody = parsed
+			}
+		case jsonparser.Null:
+			cand.PRBody = ""
 		}
 	}
 	if val, dt, _, gErr := jsonparser.Get(rawBody, "draft"); gErr == nil && dt == jsonparser.Boolean {
@@ -4324,6 +4375,14 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 						deleteQueueOnTerminal(recKey)
 						return cur, false, nil
 					}
+					if ctx.Err() == nil && IsRetryableInfraError(pErr) {
+						rearmed, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, existing, false, true, pErr, wctx.queueEnqueueSeq)
+						if persistErr == nil && !rearmed {
+							deleteQueueOnTerminal(recKey)
+						}
+					} else if ctx.Err() == nil {
+						deleteQueueOnTerminal(recKey)
+					}
 					return existing, false, pErr
 				}
 				if posted {
@@ -4352,7 +4411,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		return ReviewRecord{}, true, ErrProviderQuotaPaused
 	}
 
-	if !cand.Force && needsLiveRefresh {
+	if !cand.Force && needsLiveRefresh && !isExistingStaleRunning {
 		metaRes := m.rehydratePersistedPRMetadata(ctx, normRepo, &cand, true)
 		rehydratedMetadata = true
 		if cErr := ctx.Err(); cErr != nil {
@@ -4552,6 +4611,14 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 					(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != outcome.Record.UpdatedAtISO) {
 					deleteQueueOnTerminal(recKey)
 					return cur, false, nil
+				}
+				if ctx.Err() == nil && IsRetryableInfraError(pErr) {
+					rearmed, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, outcome.Record, false, true, pErr, wctx.queueEnqueueSeq)
+					if persistErr == nil && !rearmed {
+						deleteQueueOnTerminal(recKey)
+					}
+				} else if ctx.Err() == nil {
+					deleteQueueOnTerminal(recKey)
 				}
 				return outcome.Record, false, pErr
 			}
@@ -5308,7 +5375,7 @@ func (m *Manager) persistPreClaimRetryProgress(cand PRCandidate, recKey string, 
 	}
 	item.PreClaimRetries = cand.preClaimRetries
 	item.Force = item.Force || cand.Force
-	item.ForceRetryFailed = item.ForceRetryFailed || cand.ForceRetryFailed
+	item.ForceRetryFailed = cand.ForceRetryFailed
 	item.IsPersistedRetry = true
 	item.DeferredUntil = deferredUntil
 	item.UpdatedAt = nowUnix
@@ -5350,8 +5417,9 @@ func (m *Manager) rearmPreClaimRetry(
 	retryCand.Repo = normRepo
 	retryCand.BaseSHA = baseNorm
 	retryCand.HeadSHA = headNorm
-	preserveForcedRetry := hasExistingRecord && !isDueRetryableExisting && cand.ForceRetryFailed
-	preserveDraftResume := hasExistingRecord && !isDueRetryableExisting && !cand.IsDraft && IsReopenablePausedFailedRecord(dueExisting)
+	preserveStaleReconcile := hasExistingRecord && !isDueRetryableExisting && dueExisting.Status == StatusFailed && dueExisting.StaleReclaimed
+	preserveForcedRetry := !preserveStaleReconcile && hasExistingRecord && !isDueRetryableExisting && cand.ForceRetryFailed
+	preserveDraftResume := !preserveStaleReconcile && hasExistingRecord && !isDueRetryableExisting && !cand.IsDraft && IsReopenablePausedFailedRecord(dueExisting)
 	if !preserveForcedRetry {
 		retryCand.ForceRetryFailed = false
 	}
@@ -5391,7 +5459,7 @@ func (m *Manager) rearmPreClaimRetry(
 		return false, uErr
 	}
 
-	if (!hasExistingRecord || preserveForcedRetry || preserveDraftResume) && cand.preClaimRetries < maxInfraRetries {
+	if (!hasExistingRecord || preserveForcedRetry || preserveDraftResume || preserveStaleReconcile) && cand.preClaimRetries < maxInfraRetries {
 		m.mu.Lock()
 		started := m.started && !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil)
 		m.mu.Unlock()
@@ -6134,7 +6202,8 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 	if found && allowUnclaimed &&
 		(cur.Status == StatusRunning ||
 			(cand.ForceRetryFailed && (cur.Status == StatusFailed || cur.Status == StatusSkipped)) ||
-			(!cand.IsDraft && IsReopenablePausedFailedRecord(cur))) &&
+			(!cand.IsDraft && IsReopenablePausedFailedRecord(cur)) ||
+			(cur.Status == StatusFailed && cur.StaleReclaimed)) &&
 		strings.EqualFold(strings.TrimSpace(cur.HeadSHA), strings.TrimSpace(expectedHeadSHA)) {
 		displayMode := strings.ToLower(strings.TrimSpace(cand.Mode))
 		if displayMode == "" {

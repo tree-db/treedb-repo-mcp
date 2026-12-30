@@ -7173,8 +7173,14 @@ func TestManager_SetQueuePriorityCancelAndReadOnlyRetryTimers(t *testing.T) {
 	if _, err := mgr.SetQueuePriority(retryID, ReviewPriorityHigh); !errors.Is(err, ErrQueueItemNotFound) {
 		t.Fatalf("SetQueuePriority(retry_backoff) err = %v, want ErrQueueItemNotFound", err)
 	}
-	if err := mgr.CancelQueued(retryID); !errors.Is(err, ErrQueueItemNotFound) {
-		t.Fatalf("CancelQueued(retry_backoff) err = %v, want ErrQueueItemNotFound", err)
+	if err := mgr.CancelQueued(retryID); err != nil {
+		t.Fatalf("CancelQueued(retry_backoff) err = %v, want nil", err)
+	}
+	if snapAfterCancel := mgr.QueueSnapshot(); snapAfterCancel.Counts.QueuedTotal != 2 || snapAfterCancel.Counts.DeferredCount != 0 || len(snapAfterCancel.Queued) != 2 {
+		t.Fatalf("unexpected snapshot after canceling retry_backoff: len=%d counts=%+v", len(snapAfterCancel.Queued), snapAfterCancel.Counts)
+	}
+	if rec, ok, err := st.Get(retryID); err != nil || !ok || rec.Status != StatusSkipped || rec.Error != OperatorCanceledError {
+		t.Fatalf("canceled retry_backoff record = (ok=%v rec=%+v err=%v), want StatusSkipped+OperatorCanceledError", ok, rec, err)
 	}
 
 	// Resume -> executes promoted low1 (9922) BEFORE norm1 (9921); cancelMe (9923) never runs.
@@ -9401,8 +9407,11 @@ func TestManager_QueuePreClaimRetryProgressPersistsAndRestartsAsBackoff(t *testi
 	if snap.Queued[0].ID != recID || snap.Queued[0].WaitReason != "retry_backoff" || snap.Queued[0].DeferredUntil <= t0.Unix() {
 		t.Fatalf("unexpected hydrated retry_backoff entry: %+v", snap.Queued[0])
 	}
-	if err := mgr2.CancelQueued(recID); !errors.Is(err, ErrQueueItemNotFound) {
-		t.Fatalf("CancelQueued on timer-only hydrated retry_backoff err = %v, want ErrQueueItemNotFound", err)
+	if _, err := mgr2.MoveToTop(recID); !errors.Is(err, ErrQueueItemNotFound) {
+		t.Fatalf("MoveToTop on timer-only hydrated retry_backoff err = %v, want ErrQueueItemNotFound", err)
+	}
+	if _, err := mgr2.SetQueuePriority(recID, ReviewPriorityHigh); !errors.Is(err, ErrQueueItemNotFound) {
+		t.Fatalf("SetQueuePriority on timer-only hydrated retry_backoff err = %v, want ErrQueueItemNotFound", err)
 	}
 	mgr2.mu.Lock()
 	armedEntry := mgr2.retryTimers[recID]
@@ -9413,6 +9422,19 @@ func TestManager_QueuePreClaimRetryProgressPersistsAndRestartsAsBackoff(t *testi
 	time.Sleep(60 * time.Millisecond)
 	if dispatchedEarly.Load() {
 		t.Fatal("persisted pre-claim retry dispatched immediately before DeferredUntil deadline")
+	}
+	// CancelQueued MUST cancel timer-only hydrated retry_backoff cleanly (KXT0k).
+	if err := mgr2.CancelQueued(recID); err != nil {
+		t.Fatalf("CancelQueued on timer-only hydrated retry_backoff err = %v, want nil", err)
+	}
+	if snapAfter := mgr2.QueueSnapshot(); snapAfter.Counts.DeferredCount != 0 || len(snapAfter.Queued) != 0 {
+		t.Fatalf("expected empty snapshot after canceling hydrated retry_backoff, got %+v", snapAfter)
+	}
+	if _, found, err := st.GetQueueItem(recID); err != nil || found {
+		t.Fatalf("expected hydrated retry_backoff queue row deleted after CancelQueued, found=%v err=%v", found, err)
+	}
+	if rec, ok, err := st.Get(recID); err != nil || !ok || rec.Status != StatusSkipped || rec.Error != OperatorCanceledError {
+		t.Fatalf("canceled hydrated retry_backoff record = (ok=%v rec=%+v err=%v), want StatusSkipped+OperatorCanceledError", ok, rec, err)
 	}
 }
 
@@ -12053,5 +12075,164 @@ func TestManager_QueueCancelPreservesMetricsStaleAndSameSHABaseRefRefresh(t *tes
 	mgr.mu.Unlock()
 	if !adoptedFromPersisted {
 		t.Fatalf("poll adopting due persisted retry did not set fromPersistedQueue=true: ptr=%+v", adoptedPtr)
+	}
+}
+
+func TestManager_QueueNullBodyStaleRunningReclaimAndStaleReconcileRetry(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10051, 10052, 10053)
+	baseNow := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	clock := m8NewManualClock(baseNow)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	st.nowFn = clock.Now
+
+	cNull := fx.Cands[0]
+	cNull.Repo = "tree-db/demo"
+	cClosedStale := fx.Cands[1]
+	cClosedStale.Repo = "tree-db/demo"
+	cReconcileRetry := fx.Cands[2]
+	cReconcileRetry.Repo = "tree-db/demo"
+	differentHead := strings.Repeat("a", 40)
+	if strings.EqualFold(differentHead, cClosedStale.HeadSHA) {
+		differentHead = strings.Repeat("b", 40)
+	}
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/tree-db/demo/pulls/10051":
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"body":null,"state":"open","draft":false,"base":{"ref":"main","sha":%q},"head":{"sha":%q}}`, cNull.BaseSHA, cNull.HeadSHA))
+		case "/repos/tree-db/demo/pulls/10052":
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"body":"closed","state":"closed","draft":false,"base":{"ref":"main","sha":%q},"head":{"sha":%q}}`, cClosedStale.BaseSHA, differentHead))
+		default:
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"body":"open","state":"open","draft":false,"base":{"ref":"main","sha":%q},"head":{"sha":%q}}`, cReconcileRetry.BaseSHA, cReconcileRetry.HeadSHA))
+		}
+	}))
+	defer ghSrv.Close()
+
+	// 1. KXT0c: Explicit JSON null "body" clears cached PRBody during live refresh.
+	mgrNull, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		NowFn:           clock.Now,
+		GitHubAPIBase:   ghSrv.URL,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster:          nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(null): %v", err)
+	}
+	probeNull := cNull
+	probeNull.PRBody = "stale cached description"
+	probeNull.fromPersistedQueue = true
+	resNull := mgrNull.rehydratePersistedPRMetadata(context.Background(), cNull.Repo, &probeNull, true)
+	if !resNull.stateKnown || !resNull.baseKnown || !resNull.draftKnown || probeNull.PRBody != "" {
+		t.Fatalf("expected JSON null body to clear cached PRBody, got body=%q res=%+v", probeNull.PRBody, resNull)
+	}
+
+	// 2. KXT0g: Stale StatusRunning record is reclaimed & reconciled even when live PR is closed/head-changed.
+	staleID := ReviewRecordID(cClosedStale.Repo, cClosedStale.PRNumber, cClosedStale.HeadSHA)
+	if _, err := st.TryClaim(cClosedStale.Repo, cClosedStale.PRNumber, cClosedStale.HeadSHA, ClaimOptions{
+		BaseSHA: cClosedStale.BaseSHA, Mode: config.AutoReviewModeComment, Timeout: 30 * time.Second,
+	}); err != nil {
+		t.Fatalf("TryClaim(cClosedStale): %v", err)
+	}
+
+	// 3. Cross-file: Transient 502 during stale-claim marker reconciliation persists & retries until reconciled.
+	reconcileID := ReviewRecordID(cReconcileRetry.Repo, cReconcileRetry.PRNumber, cReconcileRetry.HeadSHA)
+	if _, err := st.TryClaim(cReconcileRetry.Repo, cReconcileRetry.PRNumber, cReconcileRetry.HeadSHA, ClaimOptions{
+		BaseSHA: cReconcileRetry.BaseSHA, Mode: config.AutoReviewModeComment, Timeout: 30 * time.Second,
+	}); err != nil {
+		t.Fatalf("TryClaim(cReconcileRetry): %v", err)
+	}
+
+	// Advance clock past staleThreshold(leaseTimeout) so both StatusRunning records are stale.
+	clock.Advance(4 * time.Hour)
+
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: staleID, Repo: cClosedStale.Repo, PRNumber: cClosedStale.PRNumber, HeadSHA: cClosedStale.HeadSHA, BaseSHA: cClosedStale.BaseSHA,
+		Mode: config.AutoReviewModeComment, Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(staleID): %v", err)
+	}
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: reconcileID, Repo: cReconcileRetry.Repo, PRNumber: cReconcileRetry.PRNumber, HeadSHA: cReconcileRetry.HeadSHA, BaseSHA: cReconcileRetry.BaseSHA,
+		Mode: config.AutoReviewModeComment, Priority: ReviewPriorityNormal, EnqueueSeq: 2, EnqueuedAt: clock.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(reconcileID): %v", err)
+	}
+
+	var reconcileAttempts atomic.Int32
+	var runnerCalls atomic.Int32
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeComment,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		NowFn:           clock.Now,
+		GitHubAPIBase:   ghSrv.URL,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			runnerCalls.Add(1)
+			return ReviewOutput{Summary: "should not run"}, nil
+		}),
+		Poster: preflightErrPoster{
+			hasPostedFn: func(_ context.Context, _ string, pr int, _ string) (bool, error) {
+				if pr == cClosedStale.PRNumber {
+					return true, nil
+				}
+				if pr == cReconcileRetry.PRNumber {
+					if reconcileAttempts.Add(1) == 1 {
+						return false, &GitHubAPIError{StatusCode: http.StatusBadGateway, Message: "temporary 502"}
+					}
+					return true, nil
+				}
+				return false, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(reconcile): %v", err)
+	}
+	mgr.retryBackoffFn = func(int, error) time.Duration { return 30 * time.Millisecond }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	// Wait for BOTH staleID (closed/head-changed PR) and reconcileID (transient 502 -> retry) to reconcile!
+	dl := time.Now().Add(10 * time.Second)
+	for {
+		rec1, ok1, _ := st.Get(staleID)
+		rec2, ok2, _ := st.Get(reconcileID)
+		_, q1, _ := st.GetQueueItem(staleID)
+		_, q2, _ := st.GetQueueItem(reconcileID)
+		if ok1 && rec1.Status == StatusSkippedAlreadyPosted && !q1 &&
+			ok2 && rec2.Status == StatusSkippedAlreadyPosted && !q2 {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("timed out waiting for stale reclaim & reconcile retry: stale=(%v %s q=%v) reconcile=(%v %s attempts=%d q=%v)",
+				ok1, rec1.Status, q1, ok2, rec2.Status, reconcileAttempts.Load(), q2)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if runnerCalls.Load() != 0 {
+		t.Fatalf("runner unexpectedly invoked %d times during stale-claim reconciliation", runnerCalls.Load())
+	}
+	if reconcileAttempts.Load() < 2 {
+		t.Fatalf("expected >= 2 reconciliation attempts for transient 502, got %d", reconcileAttempts.Load())
 	}
 }
