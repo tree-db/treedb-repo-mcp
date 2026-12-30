@@ -4803,6 +4803,25 @@ func TestListMessagesFeed_RepoScopedRecentSliceSkipsFullHistory(t *testing.T) {
 	}); !errors.Is(err, targetErr) {
 		t.Fatalf("strict busy-repo page err on matching doc = %v, want %v", err, targetErr)
 	}
+
+	// An index scan error on created_at during the filtered recency probe MUST propagate
+	// immediately instead of falling back silently to the selector path.
+	svc.testReadMessageErr = nil
+	idxErr := fmt.Errorf("injected created_at scan failure")
+	svc.SetIndexPostingErrorHookForTest(func(index string, visits int) error {
+		if index == "created_at" && visits == 1 {
+			return idxErr
+		}
+		return nil
+	})
+	defer svc.SetIndexPostingErrorHookForTest(nil)
+	if _, err := svc.ListMessagesFeed(ctx, MessageListOptions{
+		Repo:           "tree-db/busy-repo",
+		IncludeExpired: true,
+		Limit:          3,
+	}); !errors.Is(err, idxErr) {
+		t.Fatalf("busy-repo feed err on created_at scan failure = %v, want %v", err, idxErr)
+	}
 }
 
 func TestDiscoverThreadMessages_FallbackSingleSnapshotAcrossBatchBoundary(t *testing.T) {

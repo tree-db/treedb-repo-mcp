@@ -2762,4 +2762,46 @@ test('quarantines colliding reply drafts from new alias owners and ties composer
   $$('[data-channel]').find((b) => (b.textContent || '').includes('org/redir-a'))!.click();
   await tick();
   expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Original draft migrated to org/redir-a');
+
+  // 5. In-flight pre-overview composer POST that collides with an existing canonical draft
+  // during initial overview hydration clears the quarantined alias draft (and drops the
+  // "Load alias draft" banner) without touching the independent canonical draft.
+  page.unmount();
+  at({ overview: undefined, repo: '', params: {} });
+  page.mount(t.frame);
+  await show(
+    answer([
+      message('colp-1', { repo: 'legacy/colp-alias', from_agent_id: 'agent-a', body: 'alias', created_at: NOW - 10 }),
+      message('colp-2', { repo: 'org/colp-canon', from_agent_id: 'agent-b', body: 'canon', created_at: NOW - 5 }),
+    ]),
+    { overview: undefined, repo: '', params: {} },
+  );
+  $$('[data-channel]').find((b) => (b.textContent || '').includes('org/colp-canon'))!.click();
+  await tick();
+  await setVal('msgBetaBody', 'Independent canonical draft');
+  $$('[data-channel]').find((b) => (b.textContent || '').includes('legacy/colp-alias'))!.click();
+  await tick();
+  await setVal('msgBetaBody', 'Sent alias draft colliding');
+  let resolveColPost!: (v: unknown) => void;
+  api.post.mockReset();
+  api.post.mockImplementationOnce(() => new Promise((res) => { resolveColPost = res; }));
+  $('#msgBetaComposer').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  const ovColp = {
+    repos_list: [
+      { name: 'org/colp-canon', github_repo: 'org/colp-canon', aliases: ['legacy/colp-alias'], lookup_keys: ['org/colp-canon', 'legacy/colp-alias'] },
+    ],
+  };
+  await show(
+    answer([
+      message('colp-1', { repo: 'legacy/colp-alias', from_agent_id: 'agent-a', body: 'alias', created_at: NOW - 10 }),
+      message('colp-2', { repo: 'org/colp-canon', from_agent_id: 'agent-b', body: 'canon', created_at: NOW - 5 }),
+    ]),
+    { overview: ovColp, repo: '', params: {} },
+  );
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Independent canonical draft');
+  expect($('[data-conflicting-composer-draft]')).toBeTruthy();
+  resolveColPost({ delivery_mode: 'queued' });
+  await vi.waitFor(() => expect($('[data-conflicting-composer-draft]')).toBeNull());
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Independent canonical draft');
 });

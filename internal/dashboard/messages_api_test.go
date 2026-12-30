@@ -117,6 +117,13 @@ func TestMessagesAPI_PaginationFiltersAndClamping(t *testing.T) {
 
 	get := func(path string) (testMessagesListResponse, map[string]any) {
 		t.Helper()
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		if !strings.Contains(path, "include_total=") {
+			path += sep + "include_total=true"
+		}
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 		if rec.Code != http.StatusOK {
@@ -263,7 +270,7 @@ func TestMessagesAPI_PreserveRootOptInAndInboxBranchUntouched(t *testing.T) {
 	// When thread_id is set and preserve_root is omitted -> preserves root by default
 	// for backward compatibility with existing API clients.
 	recDef := httptest.NewRecorder()
-	h.ServeHTTP(recDef, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3", nil))
+	h.ServeHTTP(recDef, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3&include_total=true", nil))
 	if recDef.Code != http.StatusOK {
 		t.Fatalf("GET default thread status=%d body=%s", recDef.Code, recDef.Body.String())
 	}
@@ -278,7 +285,7 @@ func TestMessagesAPI_PreserveRootOptInAndInboxBranchUntouched(t *testing.T) {
 	// Explicit preserve_root=false / 0 opts into strict newest-first ordering (displacing root past limit=3).
 	for _, flag := range []string{"false", "0", "%20FALSE%20"} {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3&preserve_root="+flag, nil))
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3&include_total=true&preserve_root="+flag, nil))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET preserve_root=%s status=%d body=%s", flag, rec.Code, rec.Body.String())
 		}
@@ -295,7 +302,7 @@ func TestMessagesAPI_PreserveRootOptInAndInboxBranchUntouched(t *testing.T) {
 	// and walking all pages via offset recovers every message with zero drops and zero duplicates.
 	for _, flag := range []string{"true", "1", "%20TRUE%20"} {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3&preserve_root="+flag, nil))
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3&include_total=true&preserve_root="+flag, nil))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET preserve_root=%s status=%d", flag, rec.Code)
 		}
@@ -313,7 +320,7 @@ func TestMessagesAPI_PreserveRootOptInAndInboxBranchUntouched(t *testing.T) {
 	for offset := 0; ; {
 		recPage := httptest.NewRecorder()
 		h.ServeHTTP(recPage, httptest.NewRequest(http.MethodGet,
-			fmt.Sprintf("/api/messages?thread_id=%s&limit=2&offset=%d&preserve_root=true", root.ID, offset), nil))
+			fmt.Sprintf("/api/messages?thread_id=%s&limit=2&offset=%d&include_total=true&preserve_root=true", root.ID, offset), nil))
 		if recPage.Code != http.StatusOK {
 			t.Fatalf("GET preserve_root page offset=%d status=%d", offset, recPage.Code)
 		}
@@ -347,7 +354,7 @@ func TestMessagesAPI_PreserveRootOptInAndInboxBranchUntouched(t *testing.T) {
 
 	// With preserve_root=true and offset>0 -> root is NOT duplicated into the offset slice.
 	recOff := httptest.NewRecorder()
-	h.ServeHTTP(recOff, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3&offset=1&preserve_root=true", nil))
+	h.ServeHTTP(recOff, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id="+root.ID+"&limit=3&offset=1&include_total=true&preserve_root=true", nil))
 	if recOff.Code != http.StatusOK {
 		t.Fatalf("GET offset>0 status=%d", recOff.Code)
 	}
@@ -458,7 +465,7 @@ func TestMessagesAPI_NoRepoFilterAppliedBeforePaginationAndRejectsConflict(t *te
 	svc.SetNowFunc(func() time.Time { return base })
 
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id=shared-release&no_repo=true&include_expired=true&limit=2", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/messages?thread_id=shared-release&no_repo=true&include_expired=true&include_total=true&limit=2", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET no_repo=true status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -600,8 +607,8 @@ func TestMessagesAPI_IncludeTotalFalseBestEffortFeedAndArchiveCorruption(t *test
 		t.Fatalf("indexed scan error GET include_total=false status=%d body=%s, want 500", recIdxErr.Code, recIdxErr.Body.String())
 	}
 
-	// 5. Indexed document read error MUST reach the dashboard handler as HTTP 500
-	// rather than silently dropping a row and returning an inaccurate has_more.
+	// 5. Isolated document read error is skipped best-effort by include_total=false
+	// (returning readable rows sent[1], sent[0]), while strict include_total=true fails with 500.
 	coordSvc.SetMessageReadErrorHookForTest(func(id []byte) error {
 		if string(id) == sent[2].ID {
 			return fmt.Errorf("simulated document read failure")
@@ -610,9 +617,24 @@ func TestMessagesAPI_IncludeTotalFalseBestEffortFeedAndArchiveCorruption(t *test
 	})
 	recDocErr := httptest.NewRecorder()
 	h.ServeHTTP(recDocErr, httptest.NewRequest(http.MethodGet, "/api/messages?limit=2&include_total=false", nil))
+	if recDocErr.Code != http.StatusOK {
+		coordSvc.SetMessageReadErrorHookForTest(nil)
+		t.Fatalf("isolated doc read error GET include_total=false status=%d body=%s, want 200", recDocErr.Code, recDocErr.Body.String())
+	}
+	var docSkipResp testMessagesListResponse
+	if err := json.Unmarshal(recDocErr.Body.Bytes(), &docSkipResp); err != nil {
+		coordSvc.SetMessageReadErrorHookForTest(nil)
+		t.Fatalf("decode docSkipResp: %v", err)
+	}
+	if docSkipResp.HasMore || len(docSkipResp.Messages) != 2 || docSkipResp.Messages[0].ID != sent[1].ID || docSkipResp.Messages[1].ID != sent[0].ID {
+		coordSvc.SetMessageReadErrorHookForTest(nil)
+		t.Fatalf("isolated doc read error GET include_total=false = %+v, want [%s, %s] has_more=false", docSkipResp, sent[1].ID, sent[0].ID)
+	}
+	recDocStrict := httptest.NewRecorder()
+	h.ServeHTTP(recDocStrict, httptest.NewRequest(http.MethodGet, "/api/messages?limit=2&include_total=true", nil))
 	coordSvc.SetMessageReadErrorHookForTest(nil)
-	if recDocErr.Code != http.StatusInternalServerError {
-		t.Fatalf("indexed doc read error GET include_total=false status=%d body=%s, want 500", recDocErr.Code, recDocErr.Body.String())
+	if recDocStrict.Code != http.StatusInternalServerError {
+		t.Fatalf("isolated doc read error GET include_total=true status=%d body=%s, want 500", recDocStrict.Code, recDocStrict.Body.String())
 	}
 
 	// 6. Store-level failure (closed underlying store) STILL returns HTTP 500 even with include_total=false.
@@ -913,19 +935,63 @@ func TestMessagesAPI_OmittedIncludeTotalIsBestEffortWhileExplicitTrueIsStrict(t 
 		t.Fatalf("SendMessage corrupt: %v", err)
 	}
 
-	// 1. Omitted include_total returns 200 with readable message + exact total over readable rows.
+	// 1. Omitted include_total uses the fast bounded feed path: returns 200 with readable
+	// message and omits total (no full-archive count scan).
 	recDefault := httptest.NewRecorder()
 	h.ServeHTTP(recDefault, httptest.NewRequest(http.MethodGet, "/api/messages?repo=org/compat&include_expired=true&limit=10", nil))
 	if recDefault.Code != http.StatusOK {
 		t.Fatalf("omitted include_total status=%d body=%s, want 200", recDefault.Code, recDefault.Body.String())
 	}
+	var rawDefault map[string]any
+	if err := json.Unmarshal(recDefault.Body.Bytes(), &rawDefault); err != nil {
+		t.Fatalf("decode rawDefault: %v", err)
+	}
+	if _, hasTotal := rawDefault["total"]; hasTotal {
+		t.Fatalf("omitted include_total must omit total, got %#v", rawDefault["total"])
+	}
 	var defBody testMessagesListResponse
 	if err := json.Unmarshal(recDefault.Body.Bytes(), &defBody); err != nil {
 		t.Fatalf("decode default body: %v", err)
 	}
-	if defBody.Total != 1 || len(defBody.Messages) != 1 || defBody.Messages[0].ID != good.ID {
-		t.Fatalf("omitted include_total body=%+v, want [%s] total=1", defBody, good.ID)
+	if defBody.HasMore || len(defBody.Messages) != 1 || defBody.Messages[0].ID != good.ID {
+		t.Fatalf("omitted include_total body=%+v, want [%s] has_more=false", defBody, good.ID)
 	}
+
+	// 1b. Unfiltered omitted-include_total first page (limit=1) stays on the bounded
+	// recent-window path and never reads older historical archive rows.
+	oldTime := now.Add(-45 * 24 * time.Hour)
+	coordSvc.SetCorruptTemplatePayloadForTest(nil)
+	coordSvc.SetNowFunc(func() time.Time { return oldTime })
+	var archiveIDs = make(map[string]bool)
+	for i := 0; i < 6; i++ {
+		m, mErr := coordSvc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "alice", ToAgentID: "bob", Body: fmt.Sprintf("old-%d", i),
+		})
+		if mErr != nil {
+			t.Fatalf("SendMessage old %d: %v", i, mErr)
+		}
+		archiveIDs[m.ID] = true
+	}
+	coordSvc.SetNowFunc(func() time.Time { return now })
+	archiveReads := 0
+	coordSvc.SetMessageReadErrorHookForTest(func(id []byte) error {
+		if archiveIDs[string(id)] {
+			archiveReads++
+		}
+		return nil
+	})
+	recFirst := httptest.NewRecorder()
+	h.ServeHTTP(recFirst, httptest.NewRequest(http.MethodGet, "/api/messages?limit=1", nil))
+	coordSvc.SetMessageReadErrorHookForTest(nil)
+	if recFirst.Code != http.StatusOK {
+		t.Fatalf("omitted include_total limit=1 status=%d body=%s", recFirst.Code, recFirst.Body.String())
+	}
+	if archiveReads != 0 {
+		t.Fatalf("omitted include_total limit=1 read %d 45d-old archive rows, want 0", archiveReads)
+	}
+	coordSvc.SetCorruptTemplatePayloadForTest(func(id []byte) bool {
+		return string(id) != good.ID
+	})
 
 	// 2. Explicit include_total=true is strict and surfaces the corrupt record error (HTTP 500).
 	recStrict := httptest.NewRecorder()

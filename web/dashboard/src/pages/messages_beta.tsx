@@ -1117,10 +1117,12 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           changed = true;
         } else {
           // Quarantine colliding alias draft under its confirmed owner so a later
-          // alias reassignment cannot load or overwrite it.
+          // alias reassignment cannot load or overwrite it, and redirect any
+          // in-flight pre-overview submission so completion clears it cleanly.
           const collisionKey = `collision:${owner}\0${k}`;
           next[collisionKey] = stamped;
           delete next[k];
+          composerDraftKeyMapRef.current.set(k, collisionKey);
           changed = true;
         }
       }
@@ -2115,14 +2117,20 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
       }
       setDraftsByKey((prev) => {
         const cur = prev[clearKey] || EMPTY_DRAFT;
+        const updated: DraftState = {
+          ...cur,
+          subject: cur.subject === submittedDraft.subject ? '' : cur.subject,
+          body: cur.body === submittedDraft.body ? '' : cur.body,
+          taskRef: cur.taskRef === submittedDraft.taskRef ? '' : cur.taskRef,
+        };
+        if (clearKey.startsWith('collision:') && !updated.subject && !updated.body && !updated.taskRef) {
+          const next = { ...prev };
+          delete next[clearKey];
+          return next;
+        }
         return {
           ...prev,
-          [clearKey]: {
-            ...cur,
-            subject: cur.subject === submittedDraft.subject ? '' : cur.subject,
-            body: cur.body === submittedDraft.body ? '' : cur.body,
-            taskRef: cur.taskRef === submittedDraft.taskRef ? '' : cur.taskRef,
-          },
+          [clearKey]: updated,
         };
       });
       setStatusFor(clearKey, { text: receipt, tone: 'ok' });

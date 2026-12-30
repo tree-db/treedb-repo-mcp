@@ -3076,7 +3076,7 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	if raw := strings.TrimSpace(q.Get("preserve_root")); raw != "" {
 		preserveRoot = parseTruthyQueryParam(raw)
 	}
-	includeTotal := true
+	includeTotal := false
 	strictIncludeTotal := false
 	if raw := strings.TrimSpace(q.Get("include_total")); raw != "" {
 		includeTotal = parseTruthyQueryParam(raw)
