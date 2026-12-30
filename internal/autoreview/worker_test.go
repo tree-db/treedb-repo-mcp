@@ -9175,7 +9175,7 @@ func TestManager_QueueTerminalPreflightFailuresRemoveDurableRow(t *testing.T) {
 			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
 			Poster: preflightErrPoster{
 				hasPostedFn: func(context.Context, string, int, string) (bool, error) {
-					return false, &GitHubAPIError{StatusCode: http.StatusForbidden, Message: "forbidden"}
+					return false, &GitHubAPIError{StatusCode: http.StatusUnprocessableEntity, Message: "validation failed"}
 				},
 			},
 		})
@@ -15686,9 +15686,9 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		var ghStatus atomic.Int32
 		ghStatus.Store(http.StatusServiceUnavailable)
 		gh1 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/repos/tree-db/demo" {
+			if r.URL.Path == "/repos/tree-db/demo/pulls" {
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, `{"id":1,"full_name":"tree-db/demo"}`)
+				_, _ = io.WriteString(w, `[]`)
 				return
 			}
 			w.WriteHeader(int(ghStatus.Load()))
@@ -16334,9 +16334,9 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		// live metadata error (HTTP 404) for a newly accepted review MUST persist a terminal
 		// StatusFailed record before deleting the persisted queue row.
 		gh404 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/repos/tree-db/demo" {
+			if r.URL.Path == "/repos/tree-db/demo/pulls" {
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, `{"id":1,"full_name":"tree-db/demo"}`)
+				_, _ = io.WriteString(w, `[]`)
 				return
 			}
 			w.WriteHeader(http.StatusNotFound)
@@ -18123,9 +18123,9 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		stTermF.nowFn = clock.Now
 		setTermFSync, _ := installSyncHook(stTermF)
 		ghTerm404 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/repos/tree-db/demo" {
+			if r.URL.Path == "/repos/tree-db/demo/pulls" {
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, `{"id":1,"full_name":"tree-db/demo"}`)
+				_, _ = io.WriteString(w, `[]`)
 				return
 			}
 			w.WriteHeader(http.StatusNotFound)
@@ -18688,14 +18688,20 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 		}
 
 		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Even if GET /repos/{owner}/{repo} returns 200 (repository metadata access),
+			// lacking Pull requests: read masks BOTH /pulls/{n} and /pulls?state=all&per_page=1 with 404.
+			if r.URL.Path == "/repos/tree-db/demo" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":1,"full_name":"tree-db/demo"}`)
+				return
+			}
 			if r.Header.Get("Authorization") != "Bearer repo-access-token" {
-				// GitHub access-masks both /pulls/{n} and /repos/{owner}/{repo} with 404.
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			if r.URL.Path == "/repos/tree-db/demo" {
-				_, _ = io.WriteString(w, `{"id":1,"full_name":"tree-db/demo"}`)
+			if r.URL.Path == "/repos/tree-db/demo/pulls" {
+				_, _ = io.WriteString(w, `[]`)
 				return
 			}
 			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"private ok","head":{"sha":%q},"base":{"ref":"main","sha":%q}}`, c.HeadSHA, c.BaseSHA))
@@ -18790,6 +18796,239 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 			}
 			if time.Now().After(dl2) {
 				t.Fatalf("expected review to resume and complete on restart with valid token: ok=%v rec=%+v okQ=%v ran=%d", ok, rec, okQ, ran.Load())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
+
+	// (6) PRRT_kwDOV7_xSs7KkEQF: Indeterminate durability-sync submissions for distinct PR heads
+	// MUST count toward queueCap so neither buffered TreeDB rows nor indeterminateQueueIDs grow unbounded.
+	t.Run("indeterminate_submissions_count_toward_queue_cap", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+		var syncHook atomic.Pointer[func() error]
+		origSync := st.syncDurable
+		st.syncDurable = func() error {
+			if fn := syncHook.Load(); fn != nil && *fn != nil {
+				return (*fn)()
+			}
+			return origSync()
+		}
+		if err := st.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused: %v", err)
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.queueCap = 2
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		failFn := func() error { return errors.New("injected sync outage") }
+		syncHook.Store(&failFn)
+		c0, c1, c2 := fx.Cands[0], fx.Cands[1], fx.Cands[2]
+		c0.Repo, c1.Repo, c2.Repo = "tree-db/demo", "tree-db/demo", "tree-db/demo"
+		if res, _ := mgr.TrySubmit(c0); res != SubmitSyncIndeterminate {
+			t.Fatalf("c0: got %v, want SubmitSyncIndeterminate", res)
+		}
+		if res, _ := mgr.TrySubmit(c1); res != SubmitSyncIndeterminate {
+			t.Fatalf("c1: got %v, want SubmitSyncIndeterminate", res)
+		}
+		// 3rd distinct PR head MUST hit queueCap (2) and return SubmitQueueFull!
+		if res, _ := mgr.TrySubmit(c2); res != SubmitQueueFull {
+			t.Fatalf("c2: got %v, want SubmitQueueFull once indeterminate submissions fill queueCap", res)
+		}
+		// Retrying an already-indeterminate PR head once storage recovers MUST succeed and clear its indeterminate slot.
+		syncHook.Store(nil)
+		if res, _ := mgr.TrySubmit(c0); res != SubmitQueued {
+			t.Fatalf("c0 recovery retry: got %v, want SubmitQueued", res)
+		}
+	})
+
+	// (7) Cross-file finding (worker.go:6473-6494): Comment-mode HasPostedReview returning HTTP 401
+	// or non-rate-limit 403 MUST park both first attempts and due retries in CredentialBlockedPausedRetryError
+	// and retain/persist a parked queue row without consuming retry budget.
+	t.Run("comment_marker_401_403_parks_first_attempt_and_due_retry", func(t *testing.T) {
+		dir := t.TempDir()
+		st1, err := Open(dir)
+		if err != nil {
+			t.Fatalf("Open(1): %v", err)
+		}
+		st1.nowFn = clock.Now
+
+		cFirst := fx.Cands[0]
+		cFirst.Repo = "tree-db/demo"
+		idFirst := ReviewRecordID(cFirst.Repo, cFirst.PRNumber, cFirst.HeadSHA)
+		cDue := fx.Cands[1]
+		cDue.Repo = "tree-db/demo"
+		idDue := ReviewRecordID(cDue.Repo, cDue.PRNumber, cDue.HeadSHA)
+
+		// Seed cFirst as a queued first attempt (no ReviewRecord yet).
+		if _, err := st1.UpsertQueueItem(QueueItem{
+			ID: idFirst, Repo: cFirst.Repo, PRNumber: cFirst.PRNumber, BaseSHA: cFirst.BaseSHA, HeadSHA: cFirst.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(), Source: "poll",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(first): %v", err)
+		}
+		// Seed cDue as a due retryable StatusFailed with RetryCount=2 (and no QueueItem, simulating post-claim deletion).
+		clDue, err := st1.TryClaim(cDue.Repo, cDue.PRNumber, cDue.HeadSHA, ClaimOptions{
+			BaseSHA: cDue.BaseSHA, Mode: config.AutoReviewModeComment, Timeout: time.Minute,
+		})
+		if err != nil || !clDue.Claimed {
+			t.Fatalf("TryClaim(due): %v", err)
+		}
+		if _, err := st1.MarkResult(idDue, ResultUpdate{
+			ExpectedClaimToken: clDue.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeComment,
+			RetryCount:         2,
+			RetryAfter:         clock.Now().Add(-time.Second).Unix(),
+			Error:              "transient runner timeout",
+		}); err != nil {
+			t.Fatalf("MarkResult(due): %v", err)
+		}
+
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case fmt.Sprintf("/repos/tree-db/demo/pulls/%d", cFirst.PRNumber):
+				_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"first","head":{"sha":%q},"base":{"ref":"main","sha":%q}}`, cFirst.HeadSHA, cFirst.BaseSHA))
+			case fmt.Sprintf("/repos/tree-db/demo/pulls/%d", cDue.PRNumber):
+				_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"due","head":{"sha":%q},"base":{"ref":"main","sha":%q}}`, cDue.HeadSHA, cDue.BaseSHA))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer gh.Close()
+
+		var rejectCreds atomic.Bool
+		rejectCreds.Store(true)
+		var completed atomic.Int32
+		poster := preflightErrPoster{
+			hasPostedFn: func(_ context.Context, _ string, pr int, _ string) (bool, error) {
+				if rejectCreds.Load() {
+					if pr == cFirst.PRNumber {
+						return false, &GitHubAPIError{StatusCode: http.StatusUnauthorized, Message: "bad credentials"}
+					}
+					return false, &GitHubAPIError{StatusCode: http.StatusForbidden, IsRateLimited: false, Message: "resource not accessible by integration"}
+				}
+				return false, nil
+			},
+		}
+
+		mgr1, err := NewManager(ManagerConfig{
+			Store: st1,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    gh.URL,
+			GitHubHTTPClient: gh.Client(),
+			GitHubToken:      "metadata-only-token",
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				completed.Add(1)
+				return ReviewOutput{Summary: "comment review ok"}, nil
+			}),
+			Poster: poster,
+		})
+		if err != nil {
+			t.Fatalf("NewManager(1): %v", err)
+		}
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		mgr1.Start(ctx1)
+
+		dl1 := time.Now().Add(5 * time.Second)
+		for {
+			recF, okF, _ := st1.Get(idFirst)
+			qF, okQF, _ := st1.GetQueueItem(idFirst)
+			recD, okD, _ := st1.Get(idDue)
+			qD, okQD, _ := st1.GetQueueItem(idDue)
+			if okF && IsCredentialBlockedFailedRecord(recF) && recF.RetryCount == 0 && okQF && !qF.IsPersistedRetry &&
+				okD && IsCredentialBlockedFailedRecord(recD) && recD.RetryCount == 2 && recD.RetryAfter == 0 && okQD && !qD.IsPersistedRetry {
+				break
+			}
+			if time.Now().After(dl1) {
+				t.Fatalf("expected both first attempt (RetryCount=0) and due retry (RetryCount=2) parked with retained queue rows: first=(%v %+v q=%v %+v) due=(%v %+v q=%v %+v)",
+					okF, recF, okQF, qF, okD, recD, okQD, qD)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		cancel1()
+		mgr1.Close()
+		_ = st1.Close()
+
+		// Restart with fixed credentials: BOTH reviews MUST resume from auto_review_queue and complete!
+		rejectCreds.Store(false)
+		st2, err := Open(dir)
+		if err != nil {
+			t.Fatalf("Open(2): %v", err)
+		}
+		defer func() { _ = st2.Close() }()
+		st2.nowFn = clock.Now
+		mgr2, err := NewManager(ManagerConfig{
+			Store: st2,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 2,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    gh.URL,
+			GitHubHTTPClient: gh.Client(),
+			GitHubToken:      "full-pr-token",
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				completed.Add(1)
+				return ReviewOutput{Summary: "comment review resumed"}, nil
+			}),
+			Poster: poster,
+		})
+		if err != nil {
+			t.Fatalf("NewManager(2): %v", err)
+		}
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		mgr2.Start(ctx2)
+		defer mgr2.Close()
+
+		dl2 := time.Now().Add(5 * time.Second)
+		for {
+			recF, okF, _ := st2.Get(idFirst)
+			recD, okD, _ := st2.Get(idDue)
+			_, okQF, _ := st2.GetQueueItem(idFirst)
+			_, okQD, _ := st2.GetQueueItem(idDue)
+			if okF && recF.Status == StatusCompleted && !okQF &&
+				okD && recD.Status == StatusCompleted && !okQD && completed.Load() == 2 {
+				break
+			}
+			if time.Now().After(dl2) {
+				t.Fatalf("expected both marker-cred-blocked reviews to resume and complete on restart: first=(%v %q q=%v) due=(%v %q q=%v) completed=%d",
+					okF, recF.Status, okQF, okD, recD.Status, okQD, completed.Load())
 			}
 			time.Sleep(15 * time.Millisecond)
 		}
