@@ -12859,3 +12859,279 @@ func TestManager_QueueCancelPersistedRetryWithoutTimerAndRefill(t *testing.T) {
 		t.Fatalf("runner unexpectedly invoked %d times after canceling persisted-only retry", runnerCalls.Load())
 	}
 }
+
+func TestManager_CancelQueuedFreshOrphanedLeaseAndAtomicStaleRecheck(t *testing.T) {
+	fx := m8NewMultiPRGitFixture(t, 10069, 10070, 10071)
+	clock := m8NewManualClock(time.Date(2026, 12, 30, 9, 30, 0, 0, time.UTC))
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	st.nowFn = clock.Now
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		NowFn:           clock.Now,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster:          nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// 1. KYT23: Fresh orphaned StatusRunning lease rejects CancelQueued with ErrQueueItemRunning
+	// and preserves the deferred persisted retry row intact.
+	cFresh := fx.Cands[0]
+	cFresh.Repo = "tree-db/demo"
+	idFresh := ReviewRecordID(cFresh.Repo, cFresh.PRNumber, cFresh.HeadSHA)
+	clFresh, err := st.TryClaim(cFresh.Repo, cFresh.PRNumber, cFresh.HeadSHA, ClaimOptions{
+		BaseSHA: cFresh.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: 30 * time.Second,
+	})
+	if err != nil || !clFresh.Claimed {
+		t.Fatalf("TryClaim(cFresh): claimed=%v err=%v", clFresh.Claimed, err)
+	}
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID:               idFresh,
+		Repo:             cFresh.Repo,
+		PRNumber:         cFresh.PRNumber,
+		BaseSHA:          cFresh.BaseSHA,
+		HeadSHA:          cFresh.HeadSHA,
+		Mode:             config.AutoReviewModeShadow,
+		Priority:         ReviewPriorityNormal,
+		EnqueueSeq:       1,
+		EnqueuedAt:       clock.Now().Unix(),
+		IsPersistedRetry: true,
+		DeferredUntil:    clock.Now().Add(time.Minute).Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(idFresh): %v", err)
+	}
+	if err := mgr.CancelQueued(idFresh); !errors.Is(err, ErrQueueItemRunning) {
+		t.Fatalf("CancelQueued(fresh orphaned running) = %v, want ErrQueueItemRunning", err)
+	}
+	if _, found, gErr := st.GetQueueItem(idFresh); gErr != nil || !found {
+		t.Fatalf("CancelQueued(fresh orphaned running) deleted deferred queue item: found=%v err=%v", found, gErr)
+	}
+	if rec, ok, gErr := st.Get(idFresh); gErr != nil || !ok || rec.Status != StatusRunning {
+		t.Fatalf("CancelQueued(fresh orphaned running) mutated running claim: ok=%v rec=%+v err=%v", ok, rec, gErr)
+	}
+
+	// 2. KYT2o: Atomic stale check rejects cancellation if heartbeat renewed the lease OR
+	// if a worker already completed under the same claim token, and succeeds when genuinely stale.
+	_, runTimeout, _ := mgr.runtimeConfigSnapshot()
+	leaseTimeout, _ := claimLeasePolicy(runTimeout)
+	staleAfter := staleThreshold(leaseTimeout)
+
+	cHB := fx.Cands[1]
+	cHB.Repo = "tree-db/demo"
+	idHB := ReviewRecordID(cHB.Repo, cHB.PRNumber, cHB.HeadSHA)
+	clHB, err := st.TryClaim(cHB.Repo, cHB.PRNumber, cHB.HeadSHA, ClaimOptions{
+		BaseSHA: cHB.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: leaseTimeout,
+	})
+	if err != nil || !clHB.Claimed {
+		t.Fatalf("TryClaim(cHB): claimed=%v err=%v", clHB.Claimed, err)
+	}
+	// Advance past staleAfter, then renew lease via touchRunningClaim under the same ClaimToken.
+	clock.Advance(staleAfter + time.Minute)
+	if err := touchRunningClaim(st, clHB.Record); err != nil {
+		t.Fatalf("touchRunningClaim: %v", err)
+	}
+	if _, matched, cErr := cancelStaleRunningRecord(st, idHB, clHB.Record.ClaimToken, staleAfter, clock.Now()); cErr != nil || matched {
+		t.Fatalf("cancelStaleRunningRecord canceled heartbeat-renewed lease: matched=%v err=%v", matched, cErr)
+	}
+	if rec, ok, gErr := st.Get(idHB); gErr != nil || !ok || rec.Status != StatusRunning {
+		t.Fatalf("heartbeat-renewed record should stay StatusRunning: ok=%v rec=%+v err=%v", ok, rec, gErr)
+	}
+
+	// Worker completes under the same ClaimToken -> cancelStaleRunningRecord must NOT overwrite StatusCompleted.
+	cDone := fx.Cands[2]
+	cDone.Repo = "tree-db/demo"
+	idDone := ReviewRecordID(cDone.Repo, cDone.PRNumber, cDone.HeadSHA)
+	clDone, err := st.TryClaim(cDone.Repo, cDone.PRNumber, cDone.HeadSHA, ClaimOptions{
+		BaseSHA: cDone.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: leaseTimeout,
+	})
+	if err != nil || !clDone.Claimed {
+		t.Fatalf("TryClaim(cDone): claimed=%v err=%v", clDone.Claimed, err)
+	}
+	clock.Advance(staleAfter + time.Minute)
+	if _, err := st.MarkResult(idDone, ResultUpdate{
+		ExpectedClaimToken: clDone.Record.ClaimToken,
+		Status:             StatusCompleted,
+		Mode:               config.AutoReviewModeShadow,
+		Summary:            "completed cleanly",
+	}); err != nil {
+		t.Fatalf("MarkResult(cDone): %v", err)
+	}
+	if _, matched, cErr := cancelStaleRunningRecord(st, idDone, clDone.Record.ClaimToken, staleAfter, clock.Now()); cErr != nil || matched {
+		t.Fatalf("cancelStaleRunningRecord overwrote completed record: matched=%v err=%v", matched, cErr)
+	}
+	if rec, ok, gErr := st.Get(idDone); gErr != nil || !ok || rec.Status != StatusCompleted || rec.Summary != "completed cleanly" {
+		t.Fatalf("completed record corrupted: ok=%v rec=%+v err=%v", ok, rec, gErr)
+	}
+
+	// Advance past staleAfter again (without heartbeat) -> idHB is now genuinely stale and cancels cleanly,
+	// rotating ClaimToken so a zombie worker holding the old ClaimToken cannot clobber the cancellation!
+	clock.Advance(staleAfter + time.Minute)
+	if _, matched, cErr := cancelStaleRunningRecord(st, idHB, clHB.Record.ClaimToken, staleAfter, clock.Now()); cErr != nil || !matched {
+		t.Fatalf("cancelStaleRunningRecord failed on genuinely stale lease: matched=%v err=%v", matched, cErr)
+	}
+	if rec, ok, gErr := st.Get(idHB); gErr != nil || !ok || rec.Status != StatusSkipped || rec.Error != OperatorCanceledError || rec.ClaimToken == clHB.Record.ClaimToken {
+		t.Fatalf("genuinely stale lease was not marked canceled with rotated token: ok=%v rec=%+v err=%v", ok, rec, gErr)
+	}
+	if _, zErr := st.MarkResult(idHB, ResultUpdate{
+		ExpectedClaimToken: clHB.Record.ClaimToken,
+		Status:             StatusCompleted,
+		Mode:               config.AutoReviewModeShadow,
+		Summary:            "zombie overwrite",
+	}); !errors.Is(zErr, ErrClaimSuperseded) {
+		t.Fatalf("zombie MarkResult with old ClaimToken = %v, want ErrClaimSuperseded", zErr)
+	}
+}
+
+func TestManager_CancelQueuedDuringRetryTimerHandoffBlocksEnqueueAndRearm(t *testing.T) {
+	fx := newTestGitFixture(t, 10072)
+	clock := m8NewManualClock(time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC))
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	st.nowFn = clock.Now
+
+	cand := PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 10072,
+		BaseSHA:  fx.BaseSHA,
+		BaseRef:  "main",
+		HeadSHA:  fx.HeadSHA,
+		PRTitle:  "Cancel during retry handoff",
+		PRAuthor: "alice",
+	}
+	recID := ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
+	cl, err := st.TryClaim(cand.Repo, cand.PRNumber, cand.HeadSHA, ClaimOptions{
+		BaseSHA: cand.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+	})
+	if err != nil || !cl.Claimed {
+		t.Fatalf("TryClaim: claimed=%v err=%v", cl.Claimed, err)
+	}
+	// Failed infra retry backed ONLY by ReviewRecord (no persisted queue row).
+	if _, err := st.MarkResult(recID, ResultUpdate{
+		ExpectedClaimToken: cl.Record.ClaimToken,
+		Status:             StatusFailed,
+		Mode:               config.AutoReviewModeShadow,
+		Error:              "transient infra failure",
+		RetryCount:         1,
+		RetryAfter:         clock.Now().Unix() + 1,
+	}); err != nil {
+		t.Fatalf("MarkResult: %v", err)
+	}
+
+	var runnerCalls atomic.Int32
+	cancelErrCh := make(chan error, 1)
+	var mgr *Manager
+	mgr, err = NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		NowFn:           clock.Now,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			runnerCalls.Add(1)
+			return ReviewOutput{Summary: "should never run"}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	// Hook fires right AFTER onRetryTimer deletes m.retryTimers[recID] and BEFORE trySubmitWithSource/rearm.
+	mgr.retryTimerAfterPopHook = func(id string) {
+		if id != recID {
+			return
+		}
+		cancelErrCh <- mgr.CancelQueued(recID)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	// Wait for startup refill to settle before arming our deterministic handoff test timers.
+	settleDL := time.Now().Add(5 * time.Second)
+	for {
+		mgr.mu.Lock()
+		settled := !mgr.retryOverflowPending && !mgr.retryRefilling
+		mgr.mu.Unlock()
+		if settled {
+			break
+		}
+		if time.Now().After(settleDL) {
+			t.Fatal("timed out waiting for startup refill to settle")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Subcase A: Fire retry timer while now < cur.RetryAfter so onRetryTimer takes the
+	// scheduleRetryFromCallback re-arm path; CancelQueued during the handoff hook must
+	// prevent re-arming AND persist StatusSkipped+OperatorCanceledError.
+	if _, _, armed := mgr.scheduleRetryAt(cand, recID, cand.HeadSHA, clock.Now().Add(20*time.Millisecond), 0, false, true, false); !armed {
+		t.Fatal("expected retry timer to arm")
+	}
+
+	select {
+	case cErr := <-cancelErrCh:
+		if cErr != nil {
+			t.Fatalf("CancelQueued during retry timer handoff failed: %v", cErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for retry timer handoff hook")
+	}
+
+	// Wait for the in-flight callback to drain and verify nothing was enqueued, rearmed, or executed.
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		mgr.mu.Lock()
+		inFlight := mgr.inFlightRetryCallbacks[recID]
+		_, hasTimer := mgr.retryTimers[recID]
+		_, queued := mgr.inQueued[recID]
+		mgr.mu.Unlock()
+		if inFlight == 0 {
+			if hasTimer || queued {
+				t.Fatalf("canceled retry timer handoff re-armed or enqueued: hasTimer=%v queued=%v", hasTimer, queued)
+			}
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatal("timed out waiting for retry callback to finish")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	rec, ok, gErr := st.Get(recID)
+	if gErr != nil || !ok || rec.Status != StatusSkipped || rec.Error != OperatorCanceledError {
+		t.Fatalf("expected canceled retry to persist StatusSkipped+OperatorCanceledError: ok=%v rec=%+v err=%v", ok, rec, gErr)
+	}
+	if runnerCalls.Load() != 0 {
+		t.Fatalf("runner unexpectedly invoked %d times after handoff cancellation", runnerCalls.Load())
+	}
+
+	// Direct check: scheduleRetryFromCallback refuses to re-arm a canceled generation.
+	mgr.mu.Lock()
+	if mgr.canceledRetrySeq == nil {
+		mgr.canceledRetrySeq = make(map[string]uint64)
+	}
+	mgr.canceledRetrySeq[recID] = 42
+	mgr.mu.Unlock()
+	if armed, cbCanceled := mgr.scheduleRetryFromCallback(42, cand, recID, cand.HeadSHA, clock.Now().Add(time.Minute), 0, false); armed || !cbCanceled {
+		t.Fatalf("scheduleRetryFromCallback(canceled gen) = (armed=%v, canceled=%v), want (false, true)", armed, cbCanceled)
+	}
+}
