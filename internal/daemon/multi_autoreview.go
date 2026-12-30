@@ -257,6 +257,7 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 
 	apiBase = m.effectiveGitHubAPIBase()
 	var token string
+	var tokenResolver func() string
 	var tokenProvider func(context.Context) (string, error)
 	var tokenInvalidator func(string)
 	var trustedAuthorsProvider func(context.Context) ([]string, error)
@@ -276,7 +277,8 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 			return []string{login}, nil
 		}
 	} else {
-		token = resolveAutoReviewGitHubToken()
+		token = m.resolveStaticGitHubToken()
+		tokenResolver = m.resolveStaticGitHubToken
 	}
 
 	guardWriter := autoreview.GuardMemoryWriterFunc(func(wctx context.Context, cand autoreview.GuardMemoryCandidate) error {
@@ -369,6 +371,7 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 		Config:                 cfg,
 		MCPBaseURL:             mcpURL,
 		GitHubToken:            token,
+		GitHubTokenResolver:    tokenResolver,
 		GitHubTokenProvider:    tokenProvider,
 		GitHubTokenInvalidator: tokenInvalidator,
 		TrustedAuthorsProvider: trustedAuthorsProvider,
@@ -893,7 +896,33 @@ func (m *MultiDaemon) autoReviewAPIClient() (string, *http.Client, string) {
 	if reg.GitHubAuth != nil && reg.GitHubAuth.EffectiveMode() == config.GitHubAuthModeGitHubApp {
 		return apiBase, client, ""
 	}
-	return apiBase, client, resolveAutoReviewGitHubToken()
+	return apiBase, client, m.resolveStaticGitHubToken()
+}
+
+func (m *MultiDaemon) resolveStaticGitHubToken() string {
+	for _, k := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	if m == nil {
+		return resolveAutoReviewGitHubToken()
+	}
+	now := time.Now()
+	m.autoReviewMu.Lock()
+	if !m.autoReviewGHCLITokAt.IsZero() && now.Sub(m.autoReviewGHCLITokAt) < 30*time.Second {
+		tok := m.autoReviewGHCLITok
+		m.autoReviewMu.Unlock()
+		return tok
+	}
+	m.autoReviewMu.Unlock()
+
+	tok := resolveAutoReviewGitHubToken()
+	m.autoReviewMu.Lock()
+	m.autoReviewGHCLITok = tok
+	m.autoReviewGHCLITokAt = time.Now()
+	m.autoReviewMu.Unlock()
+	return tok
 }
 
 func (m *MultiDaemon) resolveGitHubAppProvider() (*githubauth.AppTokenProvider, bool, error) {

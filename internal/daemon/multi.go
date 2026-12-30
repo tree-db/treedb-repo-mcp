@@ -571,6 +571,8 @@ type MultiDaemon struct {
 	autoReviewETagCache  *autoreview.ETagCache
 	autoReviewQuota      *autoreview.GitHubQuotaGovernor
 	githubAppProvider    *githubauth.AppTokenProvider
+	autoReviewGHCLITok   string
+	autoReviewGHCLITokAt time.Time
 	autoReviewHydrated   map[string]autoReviewHydratedEntry
 
 	s3Mu  sync.RWMutex

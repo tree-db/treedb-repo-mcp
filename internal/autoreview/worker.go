@@ -64,6 +64,7 @@ type ManagerConfig struct {
 	Config                 config.AutoReviewConfig
 	MCPBaseURL             string
 	GitHubToken            string
+	GitHubTokenResolver    func() string
 	GitHubTokenProvider    func(context.Context) (string, error)
 	GitHubTokenInvalidator func(rejectedToken string)
 	TrustedAuthorsProvider func(context.Context) ([]string, error)
@@ -177,6 +178,8 @@ type ManagerStatusSnapshot struct {
 	QueuedLow          int    `json:"queued_low"`
 	QueuedPinned       int    `json:"queued_pinned"`
 	DeferredCount      int    `json:"deferred_count"`
+	ParkedCount        int    `json:"parked_count,omitempty"`
+	IndeterminateCount int    `json:"indeterminate_count,omitempty"`
 	RunningLow         int    `json:"running_low"`
 	QueueCap           int    `json:"queue_cap"`
 	LowPendingCap      int    `json:"low_pending_cap"`
@@ -237,6 +240,8 @@ type QueueCountsSnapshot struct {
 	DeferredCount        int  `json:"deferred_count"`
 	DeferredOmittedCount int  `json:"deferred_omitted_count,omitempty"`
 	DeferredTruncated    bool `json:"deferred_truncated,omitempty"`
+	ParkedCount          int  `json:"parked_count,omitempty"`
+	IndeterminateCount   int  `json:"indeterminate_count,omitempty"`
 }
 
 // QueueSnapshotResult reports the full live auto-review queue state for
@@ -258,6 +263,7 @@ type QueueSnapshotResult struct {
 	WaitSampleCount        int                    `json:"wait_sample_count"`
 	Running                []RunningEntrySnapshot `json:"running"`
 	Queued                 []QueueEntrySnapshot   `json:"queued"`
+	Parked                 []QueueEntrySnapshot   `json:"parked,omitempty"`
 	Indeterminate          []QueueEntrySnapshot   `json:"indeterminate,omitempty"`
 	Counts                 QueueCountsSnapshot    `json:"counts"`
 }
@@ -410,6 +416,7 @@ type Manager struct {
 	traceStore                      *traces.TraceStore
 	poster                          Poster
 	githubToken                     string
+	githubTokenResolver             func() string
 	githubTokenProvider             func(context.Context) (string, error)
 	githubTokenInvalidator          func(rejectedToken string)
 	githubAPIBase                   string
@@ -648,6 +655,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if poster == nil {
 		poster = &GitHubPoster{
 			Token:                  cfg.GitHubToken,
+			TokenResolver:          cfg.GitHubTokenResolver,
 			TokenProvider:          cfg.GitHubTokenProvider,
 			TokenInvalidator:       cfg.GitHubTokenInvalidator,
 			TrustedAuthorsProvider: cfg.TrustedAuthorsProvider,
@@ -672,6 +680,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		traceStore:             cfg.TraceStore,
 		poster:                 poster,
 		githubToken:            strings.TrimSpace(cfg.GitHubToken),
+		githubTokenResolver:    cfg.GitHubTokenResolver,
 		githubTokenProvider:    cfg.GitHubTokenProvider,
 		githubTokenInvalidator: cfg.GitHubTokenInvalidator,
 		githubAPIBase:          strings.TrimRight(strings.TrimSpace(cfg.GitHubAPIBase), "/"),
@@ -854,16 +863,18 @@ func (m *Manager) StatusSnapshot() ManagerStatusSnapshot {
 	now := m.now()
 	counts := m.queueCountsLocked()
 	snap := ManagerStatusSnapshot{
-		Paused:            m.queuePaused,
-		QueuedHigh:        counts.QueuedHigh,
-		QueuedNormal:      counts.QueuedNormal,
-		QueuedLow:         counts.QueuedLow,
-		QueuedPinned:      counts.QueuedPinned,
-		DeferredCount:     counts.DeferredCount,
-		RunningLow:        m.lowInFlight,
-		QueueCap:          m.queueCap,
-		LowPendingCap:     m.queueCap,
-		LowMaxConcurrency: m.lowMaxConcurrency,
+		Paused:             m.queuePaused,
+		QueuedHigh:         counts.QueuedHigh,
+		QueuedNormal:       counts.QueuedNormal,
+		QueuedLow:          counts.QueuedLow,
+		QueuedPinned:       counts.QueuedPinned,
+		DeferredCount:      counts.DeferredCount,
+		ParkedCount:        m.parkedUnqueuedCountLocked(""),
+		IndeterminateCount: m.indeterminateUnqueuedCountLocked(""),
+		RunningLow:         m.lowInFlight,
+		QueueCap:           m.queueCap,
+		LowPendingCap:      m.queueCap,
+		LowMaxConcurrency:  m.lowMaxConcurrency,
 	}
 	if !m.quotaTripped {
 		return snap
@@ -1221,9 +1232,9 @@ func (m *Manager) effectiveDisplayModeLocked(recID string, cand PRCandidate, for
 	return mode
 }
 
-func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, []QueueItem, map[string]ReviewRecord) {
+func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, []QueueItem, []QueueItem, map[string]ReviewRecord) {
 	if m == nil || m.store == nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	limit := m.effectiveMaxRetryTimers()
 	m.mu.Lock()
@@ -1235,7 +1246,14 @@ func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, []QueueItem, map[strin
 			indetIDs = append(indetIDs, id)
 		}
 	}
-	needRecIDs := make(map[string]struct{}, m.pendingLenLocked()+len(m.quotaDeferred)+len(m.retryTimers)+len(m.inFlightRetryCands)+len(m.orphanedDeferrals)+len(indetIDs))
+	var parkedIDs []string
+	if len(m.parkedCredQueueIDs) > 0 {
+		parkedIDs = make([]string, 0, len(m.parkedCredQueueIDs))
+		for id := range m.parkedCredQueueIDs {
+			parkedIDs = append(parkedIDs, id)
+		}
+	}
+	needRecIDs := make(map[string]struct{}, m.pendingLenLocked()+len(m.quotaDeferred)+len(m.retryTimers)+len(m.inFlightRetryCands)+len(m.orphanedDeferrals)+len(indetIDs)+len(parkedIDs))
 	addCand := func(recID string, cand PRCandidate) {
 		if strings.TrimSpace(cand.Mode) != "" {
 			return
@@ -1305,8 +1323,26 @@ func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, []QueueItem, map[strin
 			}
 		}
 	}
+	var parkedItems []QueueItem
+	if len(parkedIDs) > 0 {
+		for _, id := range parkedIDs {
+			item, ok, gErr := m.store.GetQueueItem(id)
+			if gErr != nil || !ok {
+				continue
+			}
+			parkedItems = append(parkedItems, item)
+			if strings.TrimSpace(item.Mode) == "" || (item.ForceRetryFailed && item.EnqueueSeq > 0) {
+				normRepo := NormalizeRepoPattern(item.Repo)
+				if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr == nil && item.PRNumber > 0 && IsValidCommitSHA(item.HeadSHA) && IsValidCommitSHA(item.BaseSHA) {
+					if recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA); recID != "" {
+						needRecIDs[recID] = struct{}{}
+					}
+				}
+			}
+		}
+	}
 	if len(needRecIDs) == 0 {
-		return items, indeterminateItems, nil
+		return items, indeterminateItems, parkedItems, nil
 	}
 	existingRecs := make(map[string]ReviewRecord, len(needRecIDs))
 	for recID := range needRecIDs {
@@ -1314,7 +1350,7 @@ func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, []QueueItem, map[strin
 			existingRecs[recID] = rec
 		}
 	}
-	return items, indeterminateItems, existingRecs
+	return items, indeterminateItems, parkedItems, existingRecs
 }
 
 func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems []QueueItem, existingRecs map[string]ReviewRecord) ([]QueueEntrySnapshot, int, bool) {
@@ -1535,7 +1571,7 @@ func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems 
 	return overflow, omitted, truncated
 }
 
-func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []QueueItem, indeterminateQueueItems []QueueItem, existingRecs map[string]ReviewRecord) QueueSnapshotResult {
+func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []QueueItem, indeterminateQueueItems []QueueItem, parkedQueueItems []QueueItem, existingRecs map[string]ReviewRecord) QueueSnapshotResult {
 	counts := m.queueCountsLocked()
 	p50, p95, sampleCount := m.waitPercentilesLocked()
 
@@ -1892,6 +1928,94 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 		}
 	}
 
+	var parked []QueueEntrySnapshot
+	if len(parkedQueueItems) > 0 && len(m.parkedCredQueueIDs) > 0 {
+		liveSeen := make(map[string]struct{}, len(running)+len(m.inFlightPermits)+len(queued)+len(indeterminate))
+		for _, r := range running {
+			liveSeen[r.ID] = struct{}{}
+		}
+		for id, permits := range m.inFlightPermits {
+			if len(permits) > 0 {
+				liveSeen[id] = struct{}{}
+			}
+		}
+		for _, q := range queued {
+			liveSeen[q.ID] = struct{}{}
+		}
+		for _, ind := range indeterminate {
+			liveSeen[ind.ID] = struct{}{}
+		}
+		parkedSeen := make(map[string]struct{}, len(parkedQueueItems))
+		for _, item := range parkedQueueItems {
+			if _, stillParked := m.parkedCredQueueIDs[item.ID]; !stillParked {
+				continue
+			}
+			normRepo := NormalizeRepoPattern(item.Repo)
+			if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+				continue
+			}
+			recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
+			if _, exists := liveSeen[recID]; exists {
+				continue
+			}
+			if _, exists := parkedSeen[recID]; exists {
+				continue
+			}
+			parkedSeen[recID] = struct{}{}
+			prio := m.repoPriorityLocked(normRepo)
+			if item.PriorityOverride {
+				if normPrio, pErr := normalizeReviewPriority(item.Priority); pErr == nil {
+					prio = normPrio
+				}
+			}
+			rec, hasRec := existingRecs[recID]
+			effectiveForceRetry := item.ForceRetryFailed && !(item.EnqueueSeq > 0 && hasRec && rec.ConsumedForceEnqueueSeq >= item.EnqueueSeq)
+			mode := strings.ToLower(strings.TrimSpace(item.Mode))
+			if mode == "" {
+				mode = m.cfg.EffectiveMode()
+				if hasRec && recordAppliesRestrictiveMode(rec, item.IsDraft, effectiveForceRetry, now) {
+					mode = MoreRestrictiveReviewMode(mode, rec.Mode)
+				}
+			}
+			parked = append(parked, QueueEntrySnapshot{
+				ID:               recID,
+				Repo:             normRepo,
+				PRNumber:         item.PRNumber,
+				HeadSHA:          strings.ToLower(strings.TrimSpace(item.HeadSHA)),
+				PRTitle:          strings.TrimSpace(item.PRTitle),
+				PRAuthor:         strings.TrimSpace(item.PRAuthor),
+				PRURL:            strings.TrimSpace(item.PRURL),
+				WaitMs:           waitMsFrom(item.EnqueuedAt, 0, nowMs),
+				WaitReason:       "credential_blocked",
+				Source:           strings.ToLower(strings.TrimSpace(item.Source)),
+				Priority:         prio,
+				PriorityOverride: item.PriorityOverride,
+				PinnedTop:        item.PinnedTop,
+				PinSeq:           item.PinSeq,
+				EnqueueSeq:       item.EnqueueSeq,
+				Mode:             mode,
+				Force:            item.Force,
+				ForceRetry:       effectiveForceRetry,
+				EnqueuedAt:       item.EnqueuedAt,
+			})
+		}
+		if len(parked) > 1 {
+			sort.Slice(parked, func(i, j int) bool {
+				if parked[i].EnqueueSeq != parked[j].EnqueueSeq {
+					return parked[i].EnqueueSeq < parked[j].EnqueueSeq
+				}
+				return parked[i].ID < parked[j].ID
+			})
+		}
+	}
+	if m.store != nil {
+		counts.ParkedCount = len(parked)
+		counts.IndeterminateCount = len(indeterminate)
+	} else {
+		counts.ParkedCount = m.parkedUnqueuedCountLocked("")
+		counts.IndeterminateCount = m.indeterminateUnqueuedCountLocked("")
+	}
+
 	return QueueSnapshotResult{
 		Paused: m.queuePaused, PauseSyncIndeterminate: m.pauseSyncIndeterminate,
 		QuotaPaused: quotaPaused, QuotaCooldownUntil: quotaUntilISO,
@@ -1899,7 +2023,7 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 		LowMaxConcurrency: m.lowMaxConcurrency, QueueCap: m.queueCap, LowPendingCap: m.queueCap,
 		RunningCount: len(running), RunningLow: m.lowInFlight,
 		WaitP50Ms: p50, WaitP95Ms: p95, WaitSampleCount: sampleCount,
-		Running: running, Queued: queued, Indeterminate: indeterminate, Counts: counts,
+		Running: running, Queued: queued, Parked: parked, Indeterminate: indeterminate, Counts: counts,
 	}
 }
 
@@ -1929,6 +2053,18 @@ func (m *Manager) indeterminateUnqueuedCountLocked(excludeID string) int {
 		if _, inDef := m.quotaDeferredModes[id]; inDef {
 			continue
 		}
+		if len(m.inFlightPermits[id]) > 0 {
+			continue
+		}
+		if e, armed := m.retryTimers[id]; armed && e != nil {
+			continue
+		}
+		if _, inRetry := m.inFlightRetryCands[id]; inRetry {
+			continue
+		}
+		if _, inOrphan := m.orphanedDeferrals[id]; inOrphan {
+			continue
+		}
 		n++
 	}
 	return n
@@ -1955,6 +2091,18 @@ func (m *Manager) parkedUnqueuedCountLocked(excludeID string) int {
 		if _, inIndet := m.indeterminateQueueIDs[id]; inIndet {
 			continue
 		}
+		if len(m.inFlightPermits[id]) > 0 {
+			continue
+		}
+		if e, armed := m.retryTimers[id]; armed && e != nil {
+			continue
+		}
+		if _, inRetry := m.inFlightRetryCands[id]; inRetry {
+			continue
+		}
+		if _, inOrphan := m.orphanedDeferrals[id]; inOrphan {
+			continue
+		}
 		n++
 	}
 	return n
@@ -1977,7 +2125,7 @@ func (m *Manager) markIndeterminateQueueID(recID string) {
 }
 
 func (m *Manager) queueEntrySnapshotLocked(recID string, now time.Time, existingRecs map[string]ReviewRecord) (QueueEntrySnapshot, bool) {
-	for _, e := range m.buildQueueSnapshotLocked(now, nil, nil, existingRecs).Queued {
+	for _, e := range m.buildQueueSnapshotLocked(now, nil, nil, nil, existingRecs).Queued {
 		if e.ID == recID {
 			return e, true
 		}
@@ -1992,10 +2140,10 @@ func (m *Manager) QueueSnapshot() QueueSnapshotResult {
 	if m == nil {
 		return QueueSnapshotResult{Running: []RunningEntrySnapshot{}, Queued: []QueueEntrySnapshot{}}
 	}
-	persistedItems, indeterminateItems, existingRecs := m.loadSnapshotStoreInputs()
+	persistedItems, indeterminateItems, parkedItems, existingRecs := m.loadSnapshotStoreInputs()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.buildQueueSnapshotLocked(m.now(), persistedItems, indeterminateItems, existingRecs)
+	return m.buildQueueSnapshotLocked(m.now(), persistedItems, indeterminateItems, parkedItems, existingRecs)
 }
 
 // QueueMatchesForPR returns all queued entries matching prNumber (and normalized
@@ -4427,26 +4575,38 @@ func tokenExchangeRateLimitHeader(texErr *githubauth.TokenExchangeError) http.He
 }
 
 type prMetadataRefreshResult struct {
-	draftKnown        bool
-	stateKnown        bool
-	baseKnown         bool
-	headKnown         bool
-	isClosed          bool
-	headMismatch      bool
-	baseMismatch      bool
-	liveBaseSHA       string
-	liveBaseRef       string
-	quotaUntil        time.Time
-	transient         bool
-	credentialBlocked bool
-	err               error
+	draftKnown           bool
+	stateKnown           bool
+	baseKnown            bool
+	headKnown            bool
+	isClosed             bool
+	headMismatch         bool
+	baseMismatch         bool
+	liveBaseSHA          string
+	liveBaseRef          string
+	quotaUntil           time.Time
+	transient            bool
+	anonymousAuthFailure bool
+	credentialBlocked    bool
+	accessConfirmed      bool
+	err                  error
+}
+
+func (m *Manager) resolveStaticGitHubToken() string {
+	if m == nil {
+		return ""
+	}
+	if m.githubTokenResolver != nil {
+		return strings.TrimSpace(m.githubTokenResolver())
+	}
+	return m.githubToken
 }
 
 func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo string, cand *PRCandidate, forceFetch bool) prMetadataRefreshResult {
 	if m == nil || cand == nil || (!forceFetch && strings.TrimSpace(cand.PRBody) != "" && strings.TrimSpace(cand.BaseRef) != "") {
 		return prMetadataRefreshResult{}
 	}
-	if m.githubTokenProvider == nil && m.githubToken == "" && m.githubAPIBase == "" {
+	if m.githubTokenProvider == nil && m.githubTokenResolver == nil && m.githubToken == "" && m.githubAPIBase == "" {
 		// Offline / unconfigured GitHub metadata client: do not block draft/state checks.
 		return prMetadataRefreshResult{draftKnown: true, stateKnown: true, baseKnown: true, headKnown: true}
 	}
@@ -4519,8 +4679,9 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 				}
 			}
 		} else {
-			token = m.githubToken
-			if token != "" {
+			token = m.resolveStaticGitHubToken()
+			allowRevalidate := cand.ForceRetryFailed || (cand.Force && !cand.fromPersistedQueue && !cand.fromRetryTimer)
+			if token != "" && !allowRevalidate {
 				m.mu.Lock()
 				staticRejected := m.rejectedStaticToken != "" && m.rejectedStaticToken == token
 				m.mu.Unlock()
@@ -4681,13 +4842,21 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 					continue
 				}
 				if probeResp.StatusCode >= 200 && probeResp.StatusCode < 300 {
+					if m.githubTokenProvider == nil && token != "" {
+						m.mu.Lock()
+						if m.rejectedStaticToken != "" {
+							m.rejectedStaticToken = ""
+						}
+						m.mu.Unlock()
+					}
 					if m.quotaGovernor != nil {
 						m.quotaGovernor.Observe(probeResp.StatusCode, probeResp.Header, "")
 					}
 					return prMetadataRefreshResult{
-						quotaUntil: quotaUntil,
-						transient:  false,
-						err:        fmt.Errorf("HTTP 404"),
+						quotaUntil:      quotaUntil,
+						transient:       false,
+						accessConfirmed: true,
+						err:             fmt.Errorf("HTTP 404"),
 					}
 				}
 				if m.quotaGovernor != nil {
@@ -4727,21 +4896,21 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 					err:        fmt.Errorf("HTTP 404 (PR access probe returned HTTP %d)", probeResp.StatusCode),
 				}
 			}
-			anonymousAuthError := token == "" && (resp.StatusCode == http.StatusNotFound ||
-				resp.StatusCode == http.StatusUnauthorized ||
-				resp.StatusCode == http.StatusForbidden)
-			staticUnauthorized := m.githubTokenProvider == nil && token != "" && resp.StatusCode == http.StatusUnauthorized
-			if staticUnauthorized {
-				m.mu.Lock()
-				m.rejectedStaticToken = token
-				m.mu.Unlock()
-			}
 			lowerBody := strings.ToLower(string(bodyBytes))
 			isRateLimited403 := resp.StatusCode == http.StatusForbidden && (!quotaUntil.IsZero() ||
 				strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0" ||
 				strings.TrimSpace(resp.Header.Get("Retry-After")) != "" ||
 				strings.Contains(lowerBody, "rate limit") ||
 				strings.Contains(lowerBody, "abuse detection"))
+			anonymousAuthError := token == "" && (resp.StatusCode == http.StatusNotFound ||
+				resp.StatusCode == http.StatusUnauthorized ||
+				(resp.StatusCode == http.StatusForbidden && !isRateLimited403))
+			staticUnauthorized := m.githubTokenProvider == nil && token != "" && resp.StatusCode == http.StatusUnauthorized
+			if staticUnauthorized {
+				m.mu.Lock()
+				m.rejectedStaticToken = token
+				m.mu.Unlock()
+			}
 			authUnauthorized := token != "" && resp.StatusCode == http.StatusUnauthorized
 			authPermissionDenied := token != "" && resp.StatusCode == http.StatusForbidden && !isRateLimited403
 			credentialBlocked := authUnauthorized || authPermissionDenied
@@ -4761,11 +4930,19 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 				errMsg = fmt.Errorf("HTTP 403: GitHub token lacks PR access")
 			}
 			return prMetadataRefreshResult{
-				quotaUntil:        quotaUntil,
-				transient:         transient,
-				credentialBlocked: credentialBlocked,
-				err:               errMsg,
+				quotaUntil:           quotaUntil,
+				transient:            transient,
+				anonymousAuthFailure: anonymousAuthError,
+				credentialBlocked:    credentialBlocked,
+				err:                  errMsg,
 			}
+		}
+		if m.githubTokenProvider == nil && token != "" {
+			m.mu.Lock()
+			if m.rejectedStaticToken != "" {
+				m.rejectedStaticToken = ""
+			}
+			m.mu.Unlock()
 		}
 		if m.quotaGovernor != nil {
 			m.quotaGovernor.Observe(resp.StatusCode, resp.Header, "")
@@ -4856,8 +5033,8 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 // probePRAccessForMarker404 runs a PR-scoped GET /repos/{owner}/{repo}/pulls?state=all&per_page=1
 // probe after a marker lookup returns HTTP 404 to distinguish confirmed missing PRs
 // from access-masked 404s or inconclusive transient errors.
-func (m *Manager) probePRAccessForMarker404(ctx context.Context, normRepo string) (prMetadataRefreshResult, bool) {
-	if m == nil || (m.githubTokenProvider == nil && m.githubToken == "" && m.githubAPIBase == "") {
+func (m *Manager) probePRAccessForMarker404(ctx context.Context, normRepo string, allowRevalidate bool) (prMetadataRefreshResult, bool) {
+	if m == nil || (m.githubTokenProvider == nil && m.githubTokenResolver == nil && m.githubToken == "" && m.githubAPIBase == "") {
 		return prMetadataRefreshResult{}, false
 	}
 	owner, repoName, ok := strings.Cut(normRepo, "/")
@@ -4925,8 +5102,8 @@ func (m *Manager) probePRAccessForMarker404(ctx context.Context, normRepo string
 				}, true
 			}
 		} else {
-			token = m.githubToken
-			if token != "" {
+			token = m.resolveStaticGitHubToken()
+			if token != "" && !allowRevalidate {
 				m.mu.Lock()
 				staticRejected := m.rejectedStaticToken != "" && m.rejectedStaticToken == token
 				m.mu.Unlock()
@@ -5013,10 +5190,17 @@ func (m *Manager) probePRAccessForMarker404(ctx context.Context, normRepo string
 			continue
 		}
 		if probeResp.StatusCode >= 200 && probeResp.StatusCode < 300 {
+			if m.githubTokenProvider == nil && token != "" {
+				m.mu.Lock()
+				if m.rejectedStaticToken != "" {
+					m.rejectedStaticToken = ""
+				}
+				m.mu.Unlock()
+			}
 			if m.quotaGovernor != nil {
 				m.quotaGovernor.Observe(probeResp.StatusCode, probeResp.Header, "")
 			}
-			return prMetadataRefreshResult{transient: false, err: fmt.Errorf("HTTP 404")}, true
+			return prMetadataRefreshResult{transient: false, accessConfirmed: true, err: fmt.Errorf("HTTP 404")}, true
 		}
 		var quotaUntil time.Time
 		if m.quotaGovernor != nil {
@@ -6520,8 +6704,10 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 						credBlocked := isCredentialBlockedAPIError(pErr)
 						retryable := !credBlocked && isRetryableMarkerLookupError(pErr)
 						retryErr := pErr
+						unconfirmedProbe404 := false
 						if !credBlocked && !retryable && isGitHubNotFoundAPIError(pErr) {
-							if probeRes, probed := m.probePRAccessForMarker404(ctx, normRepo); probed {
+							allowRevalidate := cand.ForceRetryFailed || (cand.Force && !cand.fromPersistedQueue && !cand.fromRetryTimer)
+							if probeRes, probed := m.probePRAccessForMarker404(ctx, normRepo, allowRevalidate); probed {
 								if ctx.Err() != nil {
 									return existing, false, ctx.Err()
 								}
@@ -6534,10 +6720,12 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 									} else if probeRes.err != nil {
 										retryErr = probeRes.err
 									}
+								} else if !probeRes.accessConfirmed {
+									unconfirmedProbe404 = true
 								}
 							}
 						}
-						if credBlocked {
+						if credBlocked || unconfirmedProbe404 {
 							if wctx.deleteQueueOnClaim {
 								m.parkCredentialBlockedQueueRow(cand, normRepo, baseNorm, headNorm, recKey, mode, wctx.queueEnqueueSeq, false)
 							}
@@ -6638,7 +6826,10 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			} else {
 				refreshErr = fmt.Errorf("autoreview: unable to verify live PR metadata for %s#%d", normRepo, cand.PRNumber)
 			}
-			if !metaRes.quotaUntil.IsZero() || metaRes.transient {
+			anonExhausted := metaRes.anonymousAuthFailure && metaRes.quotaUntil.IsZero() &&
+				((isDueRetryableExisting && !cand.ForceRetryFailed && dueExisting.MetadataFailureStreak >= maxInfraRetries) ||
+					((!isDueRetryableExisting || cand.ForceRetryFailed) && cand.metadataFailureStreak >= maxInfraRetries))
+			if (!metaRes.quotaUntil.IsZero() || metaRes.transient) && !anonExhausted {
 				retryCand := cand
 				retryCand.Repo = normRepo
 				retryCand.BaseSHA = baseNorm
@@ -6719,7 +6910,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				}
 				return ReviewRecord{}, false, refreshErr
 			}
-			if metaRes.credentialBlocked {
+			if metaRes.credentialBlocked || anonExhausted {
 				// Park the review in a credential-blocked state without consuming
 				// retry budget or deleting the persisted queue row, so restarting
 				// with updated credentials or an explicit operator retry can resume it.
@@ -6820,8 +7011,10 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				retryable := !credBlocked && isRetryableMarkerLookupError(pErr)
 				retryErr := pErr
 				confirmedMissing404 := false
+				unconfirmedProbe404 := false
 				if !credBlocked && !retryable && isGitHubNotFoundAPIError(pErr) {
-					if probeRes, probed := m.probePRAccessForMarker404(ctx, normRepo); probed {
+					allowRevalidate := cand.ForceRetryFailed || (cand.Force && !cand.fromPersistedQueue && !cand.fromRetryTimer)
+					if probeRes, probed := m.probePRAccessForMarker404(ctx, normRepo, allowRevalidate); probed {
 						if ctx.Err() != nil {
 							return ReviewRecord{}, false, ctx.Err()
 						}
@@ -6837,8 +7030,10 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 							} else if probeRes.err != nil {
 								retryErr = probeRes.err
 							}
-						} else {
+						} else if probeRes.accessConfirmed {
 							confirmedMissing404 = true
+						} else {
+							unconfirmedProbe404 = true
 						}
 					}
 				}
@@ -6867,6 +7062,10 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 					if persistErr == nil && !retainedRow && (isDueRetryableExisting || (!rearmed && !resumingCredBlocked)) {
 						deleteQueueOnTerminal(recKey)
 					} else if persistErr == nil && !retainedRow && !rearmed && resumingCredBlocked {
+						m.parkCredentialBlockedQueueRow(cand, normRepo, baseNorm, headNorm, recKey, mode, wctx.queueEnqueueSeq, false)
+					}
+				} else if unconfirmedProbe404 {
+					if wctx.deleteQueueOnClaim {
 						m.parkCredentialBlockedQueueRow(cand, normRepo, baseNorm, headNorm, recKey, mode, wctx.queueEnqueueSeq, false)
 					}
 				} else if isDueRetryableExisting || (resumingCredBlocked && confirmedMissing404) {
@@ -6987,8 +7186,10 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 					credBlocked := isCredentialBlockedAPIError(pErr)
 					retryable := !credBlocked && isRetryableMarkerLookupError(pErr)
 					retryErr := pErr
+					unconfirmedProbe404 := false
 					if !credBlocked && !retryable && isGitHubNotFoundAPIError(pErr) {
-						if probeRes, probed := m.probePRAccessForMarker404(ctx, normRepo); probed {
+						allowRevalidate := cand.ForceRetryFailed || (cand.Force && !cand.fromPersistedQueue && !cand.fromRetryTimer)
+						if probeRes, probed := m.probePRAccessForMarker404(ctx, normRepo, allowRevalidate); probed {
 							if ctx.Err() != nil {
 								return outcome.Record, false, ctx.Err()
 							}
@@ -7001,10 +7202,12 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 								} else if probeRes.err != nil {
 									retryErr = probeRes.err
 								}
+							} else if !probeRes.accessConfirmed {
+								unconfirmedProbe404 = true
 							}
 						}
 					}
-					if credBlocked {
+					if credBlocked || unconfirmedProbe404 {
 						if wctx.deleteQueueOnClaim {
 							m.parkCredentialBlockedQueueRow(cand, normRepo, baseNorm, headNorm, recKey, mode, wctx.queueEnqueueSeq, false)
 						}

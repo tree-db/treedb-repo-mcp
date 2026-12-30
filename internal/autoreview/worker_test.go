@@ -20050,4 +20050,342 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 			t.Fatalf("expected 2nd marker lookup to make 0 /app calls during backoff, got %d total calls", appCalls.Load())
 		}
 	})
+
+	// (18) PRRT_kwDOV7_xSs7Klopj: Static token rejection can be revalidated by an explicit retry
+	// (clearing rejectedStaticToken on 2xx) AND rotated tokens from GitHubTokenResolver work immediately.
+	t.Run("explicit_retry_revalidates_rejected_static_token_and_resolver_rotation", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		c := fx.Cands[4]
+		c.Repo = "tree-db/demo"
+		var acceptTok atomic.Value
+		acceptTok.Store("tok-v1")
+		var curStaticTok atomic.Value
+		curStaticTok.Store("tok-v1")
+		var failV1 atomic.Bool
+		failV1.Store(true)
+		var hits atomic.Int32
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			want := "Bearer " + acceptTok.Load().(string)
+			if r.Header.Get("Authorization") != want || (want == "Bearer tok-v1" && failV1.Load()) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"ok","head":{"sha":%q},"base":{"ref":"main","sha":%q}}`, c.HeadSHA, c.BaseSHA))
+		}))
+		defer gh.Close()
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:               clock.Now,
+			GitHubAPIBase:       gh.URL,
+			GitHubHTTPClient:    gh.Client(),
+			GitHubToken:         "tok-v1",
+			GitHubTokenResolver: func() string { return curStaticTok.Load().(string) },
+			RepoDirResolver:     func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer mgr.Close()
+
+		// 1st background check gets 401 and caches rejectedStaticToken="tok-v1".
+		cBg := c
+		cBg.fromPersistedQueue = true
+		res1 := mgr.rehydratePersistedPRMetadata(context.Background(), c.Repo, &cBg, true)
+		if !res1.credentialBlocked || hits.Load() != 1 {
+			t.Fatalf("1st check = (credBlocked=%v hits=%d), want (true, 1)", res1.credentialBlocked, hits.Load())
+		}
+		// 2nd background check short-circuits without HTTP.
+		res2 := mgr.rehydratePersistedPRMetadata(context.Background(), c.Repo, &cBg, true)
+		if !res2.credentialBlocked || hits.Load() != 1 {
+			t.Fatalf("2nd background check should short-circuit: credBlocked=%v hits=%d", res2.credentialBlocked, hits.Load())
+		}
+		// Token recovers; explicit retry (ForceRetryFailed=true) revalidates once, succeeds, and clears rejection!
+		failV1.Store(false)
+		cExplicit := cBg
+		cExplicit.ForceRetryFailed = true
+		res3 := mgr.rehydratePersistedPRMetadata(context.Background(), c.Repo, &cExplicit, true)
+		if res3.credentialBlocked || !res3.stateKnown || hits.Load() != 2 {
+			t.Fatalf("explicit retry should revalidate and succeed: res=%+v hits=%d", res3, hits.Load())
+		}
+		// Subsequent background check now succeeds again because rejectedStaticToken was cleared!
+		res4 := mgr.rehydratePersistedPRMetadata(context.Background(), c.Repo, &cBg, true)
+		if res4.credentialBlocked || !res4.stateKnown || hits.Load() != 3 {
+			t.Fatalf("background check after recovery should succeed: res=%+v hits=%d", res4, hits.Load())
+		}
+		// Reject tok-v1 again, then rotate GitHubTokenResolver to tok-v2 -> background check immediately uses tok-v2!
+		failV1.Store(true)
+		_ = mgr.rehydratePersistedPRMetadata(context.Background(), c.Repo, &cBg, true)
+		acceptTok.Store("tok-v2")
+		curStaticTok.Store("tok-v2")
+		res5 := mgr.rehydratePersistedPRMetadata(context.Background(), c.Repo, &cBg, true)
+		if res5.credentialBlocked || !res5.stateKnown {
+			t.Fatalf("rotated static token from GitHubTokenResolver should work immediately: res=%+v", res5)
+		}
+	})
+
+	// (19) PRRT_kwDOV7_xSs7Klopr: QueueSnapshot and StatusSnapshot expose parked rows and counts.
+	t.Run("queue_snapshot_and_status_expose_parked_rows_and_counts", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer gh.Close()
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    gh.URL,
+			GitHubHTTPClient: gh.Client(),
+			GitHubToken:      "bad-pat",
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.queueCap = 2
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		c0 := fx.Cands[0]
+		c0.Repo = "tree-db/demo"
+		c0.fromPersistedQueue = true
+		id0 := ReviewRecordID(c0.Repo, c0.PRNumber, c0.HeadSHA)
+		if res, _ := mgr.TrySubmit(c0); res != SubmitQueued {
+			t.Fatalf("TrySubmit = %v", res)
+		}
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			qSnap := mgr.QueueSnapshot()
+			sSnap := mgr.StatusSnapshot()
+			if len(qSnap.Parked) == 1 && qSnap.Parked[0].ID == id0 && qSnap.Parked[0].WaitReason == "credential_blocked" &&
+				qSnap.Counts.ParkedCount == 1 && sSnap.ParkedCount == 1 {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("expected parked row exposed in QueueSnapshot and StatusSnapshot: qSnap.Parked=%+v counts=%+v sSnap=%+v",
+					qSnap.Parked, qSnap.Counts, sSnap)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if err := mgr.CancelQueued(id0); err != nil {
+			t.Fatalf("CancelQueued(parked): %v", err)
+		}
+		if qSnap := mgr.QueueSnapshot(); len(qSnap.Parked) != 0 || qSnap.Counts.ParkedCount != 0 || mgr.StatusSnapshot().ParkedCount != 0 {
+			t.Fatalf("expected parked cleared after CancelQueued: parked=%+v counts=%+v", qSnap.Parked, qSnap.Counts)
+		}
+	})
+
+	// (20) PRRT_kwDOV7_xSs7Klopv: Persistent anonymous 404 defers up to maxInfraRetries times
+	// then parks in CredentialBlockedPausedRetryError instead of polling indefinitely.
+	t.Run("anonymous_access_failures_bounded_then_parked", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer gh.Close()
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    gh.URL,
+			GitHubHTTPClient: gh.Client(),
+			GitHubToken:      "", // anonymous
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.retryBackoffFn = func(int, error) time.Duration { return 20 * time.Millisecond }
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		c := fx.Cands[5]
+		c.Repo = "tree-db/demo"
+		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id, Repo: c.Repo, PRNumber: c.PRNumber, BaseSHA: c.BaseSHA, HeadSHA: c.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(),
+			MetadataFailureStreak: maxInfraRetries, Source: "webhook",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem: %v", err)
+		}
+		cExh := c
+		cExh.fromPersistedQueue = true
+		cExh.metadataFailureStreak = maxInfraRetries
+		if _, _, rErr := mgr.runOnceInternal(ctx, cExh, workerRunContext{fromWorker: true, deleteQueueOnClaim: true, queueEnqueueSeq: 1}); rErr == nil {
+			t.Fatal("expected anonymous 404 error")
+		}
+		rec, ok, _ := st.Get(id)
+		q, okQ, _ := st.GetQueueItem(id)
+		if !ok || !IsCredentialBlockedFailedRecord(rec) || !okQ || q.IsPersistedRetry {
+			t.Fatalf("persistent anonymous 404 at maxInfraRetries should park cleanly: ok=%v rec=%+v okQ=%v q=%+v", ok, rec, okQ, q)
+		}
+	})
+
+	// (21) PRRT_kwDOV7_xSs7Klopx: Marker 404 probe redirect refusal MUST NOT confirm missing PR
+	// or clear a parked credential-blocked review.
+	t.Run("marker_404_probe_redirect_refusal_preserves_parked_review", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		c := fx.Cands[1]
+		c.Repo = "tree-db/demo"
+		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		if _, _, err := st.RecordFailedIfAbsent(c.Repo, c.PRNumber, c.HeadSHA, ClaimOptions{
+			BaseSHA: c.BaseSHA, Mode: config.AutoReviewModeComment,
+		}, CredentialBlockedPausedRetryError+" (HTTP 401)", 0); err != nil {
+			t.Fatalf("RecordFailedIfAbsent: %v", err)
+		}
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id, Repo: c.Repo, PRNumber: c.PRNumber, BaseSHA: c.BaseSHA, HeadSHA: c.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(), Source: "poll",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem: %v", err)
+		}
+
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/repos/tree-db/demo/pulls" {
+				// Cross-origin redirect refused by CheckRedirect!
+				http.Redirect(w, r, "https://evil.example/pulls", http.StatusFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"ok","head":{"sha":%q},"base":{"ref":"main","sha":%q}}`, c.HeadSHA, c.BaseSHA))
+		}))
+		defer gh.Close()
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    gh.URL,
+			GitHubHTTPClient: gh.Client(),
+			GitHubToken:      "scoped-token",
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster: preflightErrPoster{
+				hasPostedFn: func(context.Context, string, int, string) (bool, error) {
+					return false, &GitHubAPIError{StatusCode: http.StatusNotFound, Message: "Not Found"}
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			_, parked := mgr.parkedCredQueueIDs[id]
+			mgr.mu.Unlock()
+			if parked {
+				break
+			}
+			if time.Now().After(dl) {
+				rec, ok, _ := st.Get(id)
+				q, okQ, _ := st.GetQueueItem(id)
+				t.Fatalf("redirect refusal on marker 404 probe must preserve parked credential-blocked review: ok=%v rec=%+v okQ=%v q=%+v", ok, rec, okQ, q)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		rec, ok, _ := st.Get(id)
+		_, okQ, _ := st.GetQueueItem(id)
+		if !ok || !IsCredentialBlockedFailedRecord(rec) || !okQ {
+			t.Fatalf("expected credential-blocked record and queue row preserved: ok=%v rec=%+v okQ=%v", ok, rec, okQ)
+		}
+	})
+
+	// (22) Cross-file finding (poster.go:798-815): Headerless HTTP 403 abuse detection in GitHubPoster
+	// classifies as IsRateLimited=true and schedules a retry instead of parking as credential-blocked.
+	t.Run("poster_headerless_abuse_detection_403_retries_not_parks", func(t *testing.T) {
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, `{"message":"You have triggered an abuse detection mechanism. Please wait a few minutes before you try again."}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[]`)
+		}))
+		defer gh.Close()
+
+		gov := NewGitHubQuotaGovernor()
+		gov.nowFn = clock.Now
+		p := &GitHubPoster{
+			APIBase:        gh.URL,
+			HTTPClient:     gh.Client(),
+			Token:          "valid-tok",
+			TrustedAuthors: []string{"treedb-autoreview[bot]"},
+			QuotaGovernor:  gov,
+			nowFn:          clock.Now,
+		}
+		c := fx.Cands[2]
+		c.Repo = "tree-db/demo"
+		_, err := p.PostReview(context.Background(), PostRequest{
+			Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
+			Mode: config.AutoReviewModeComment, Summary: "ok",
+		})
+		var apiErr *GitHubAPIError
+		if !errors.As(err, &apiErr) || !apiErr.IsRateLimited {
+			t.Fatalf("expected headerless 403 abuse detection to set IsRateLimited=true, got err=%v", err)
+		}
+		if isCredentialBlockedAPIError(err) || !IsRetryableInfraError(err) {
+			t.Fatalf("headerless 403 abuse detection must be retryable (not credential-blocked): cred=%v retryable=%v",
+				isCredentialBlockedAPIError(err), IsRetryableInfraError(err))
+		}
+		if _, limited := gov.BackoffUntil(); !limited {
+			t.Fatal("expected QuotaGovernor backoff activated on headerless 403 abuse detection")
+		}
+	})
 }

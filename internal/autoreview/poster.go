@@ -131,6 +131,7 @@ type Poster interface {
 // GitHubPoster implements Poster against the GitHub REST API.
 type GitHubPoster struct {
 	Token                  string
+	TokenResolver          func() string
 	TokenProvider          func(context.Context) (string, error)
 	TokenInvalidator       func(rejectedToken string)
 	TrustedAuthorsProvider func(context.Context) ([]string, error)
@@ -141,12 +142,13 @@ type GitHubPoster struct {
 	TrustedAuthors         []string // optional configured GitHub login(s) trusted to own dedup markers; defaults to GET /user login for Token
 	QuotaGovernor          *GitHubQuotaGovernor
 
-	mu             sync.Mutex
-	resolvedLogin  string
-	loginResolved  bool
-	rateLimitUntil time.Time
-	nowFn          func() time.Time
-	etagCache      *ETagCache
+	mu               sync.Mutex
+	resolvedLogin    string
+	resolvedLoginTok string
+	loginResolved    bool
+	rateLimitUntil   time.Time
+	nowFn            func() time.Time
+	etagCache        *ETagCache
 }
 
 func (p *GitHubPoster) getETagCache() *ETagCache {
@@ -660,15 +662,18 @@ func (p *GitHubPoster) userAgent() string {
 }
 
 func (p *GitHubPoster) resolveToken(ctx context.Context) (string, error) {
-	if p != nil && p.TokenProvider != nil {
+	if p == nil {
+		return "", nil
+	}
+	if p.TokenProvider != nil {
 		tok, err := p.TokenProvider(ctx)
 		if err != nil {
 			return "", err
 		}
 		return strings.TrimSpace(tok), nil
 	}
-	if p == nil {
-		return "", nil
+	if p.TokenResolver != nil {
+		return strings.TrimSpace(p.TokenResolver()), nil
 	}
 	return strings.TrimSpace(p.Token), nil
 }
@@ -811,7 +816,7 @@ func isRateLimitResponse(status int, hdr http.Header, msg string) bool {
 		}
 	}
 	low := strings.ToLower(msg)
-	return strings.Contains(low, "rate limit") || strings.Contains(low, "secondary rate")
+	return strings.Contains(low, "rate limit") || strings.Contains(low, "secondary rate") || strings.Contains(low, "abuse detection")
 }
 
 func (p *GitHubPoster) recordRateLimit(until time.Time) {
@@ -1080,12 +1085,16 @@ func (p *GitHubPoster) resolveTrustedAuthors(ctx context.Context, baseOrigin str
 		}
 		return set, nil
 	}
-	if strings.TrimSpace(p.Token) == "" {
+	staticTok := strings.TrimSpace(p.Token)
+	if p.TokenResolver != nil {
+		staticTok = strings.TrimSpace(p.TokenResolver())
+	}
+	if staticTok == "" {
 		return nil, ErrUntrustedPosterIdentity
 	}
 
 	p.mu.Lock()
-	if p.loginResolved {
+	if p.loginResolved && p.resolvedLoginTok == staticTok {
 		login := p.resolvedLogin
 		p.mu.Unlock()
 		if login == "" {
@@ -1121,6 +1130,7 @@ func (p *GitHubPoster) resolveTrustedAuthors(ctx context.Context, baseOrigin str
 
 	p.mu.Lock()
 	p.resolvedLogin = norm
+	p.resolvedLoginTok = staticTok
 	p.loginResolved = true
 	p.mu.Unlock()
 
