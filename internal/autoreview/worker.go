@@ -5309,7 +5309,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		return ReviewRecord{}, true, ErrProviderQuotaPaused
 	}
 
-	if needsLiveRefresh && !isExistingStaleRunning {
+	if (needsLiveRefresh || resumeDraftPaused) && !isExistingStaleRunning {
 		metaRes := m.rehydratePersistedPRMetadata(ctx, normRepo, &cand, true)
 		rehydratedMetadata = true
 		if cErr := ctx.Err(); cErr != nil {
@@ -5333,7 +5333,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			}, false, nil
 		}
 		if metaRes.headMismatch {
-			if isDueRetryableExisting {
+			if isDueRetryableExisting || resumeDraftPaused {
 				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, "PR head superseded"); aErr != nil {
 					return ReviewRecord{}, false, aErr
 				}

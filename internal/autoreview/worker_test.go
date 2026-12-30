@@ -11360,14 +11360,24 @@ func TestManager_QueueRestoredCachedDraftReadyOfflineQuotaBackoffAndDueRetry(t *
 		t.Fatal("runner ran during active GitHubQuotaGovernor backoff")
 	}
 
-	// 3. KVyXx: Live draft check finding draft on isDueRetryableExisting pauses it durably (RetryAfter=0)
-	// so ready_for_review resumes it cleanly.
+	// 3. KVyXx + PRRT_kwDOV7_xSs7KbOqm: Live draft check finding draft on isDueRetryableExisting pauses
+	// it durably (RetryAfter=0), stale non-draft resume while PR is still draft/closed keeps it paused,
+	// and ready_for_review once live PR is open & non-draft resumes it cleanly.
 	cDue := fx.Cands[2]
 	cDue.Repo = "tree-db/demo"
 	idDue := ReviewRecordID(cDue.Repo, cDue.PRNumber, cDue.HeadSHA)
+	var (
+		liveDraft  atomic.Bool
+		liveClosed atomic.Bool
+	)
+	liveDraft.Store(true)
 	draftSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":true,"body":"converted to draft","base":{"ref":"main","sha":%q}}`, cDue.BaseSHA))
+		state := "open"
+		if liveClosed.Load() {
+			state = "closed"
+		}
+		_, _ = io.WriteString(w, fmt.Sprintf(`{"state":%q,"draft":%t,"body":"live body","base":{"ref":"main","sha":%q}}`, state, liveDraft.Load(), cDue.BaseSHA))
 	}))
 	defer draftSrv.Close()
 	clDue, err := st.TryClaim(cDue.Repo, cDue.PRNumber, cDue.HeadSHA, ClaimOptions{BaseSHA: cDue.BaseSHA, Mode: config.AutoReviewModeShadow})
@@ -11434,9 +11444,26 @@ func TestManager_QueueRestoredCachedDraftReadyOfflineQuotaBackoffAndDueRetry(t *
 	if resumedRuns.Load() != 0 {
 		t.Fatalf("runner ran while draft: %d", resumedRuns.Load())
 	}
-	// Now simulate a fresh non-draft ready_for_review event: must resume and reach StatusShadow!
+	// Stale non-draft event while live PR is still draft or closed MUST keep the failed record paused.
 	cDueReady := cDue
 	cDueReady.IsDraft = false
+	if staleDraftRec, sErr := mgr3.RunOnce(ctx3, cDueReady); sErr != nil || staleDraftRec.Status != StatusSkipped || resumedRuns.Load() != 0 {
+		t.Fatalf("stale non-draft event while live PR still draft should skip without running: rec=%+v err=%v runs=%d", staleDraftRec, sErr, resumedRuns.Load())
+	}
+	if recStillPaused, okStill, errStill := st.Get(idDue); errStill != nil || !okStill || !IsDraftPausedFailedRecord(recStillPaused) {
+		t.Fatalf("stale non-draft event altered paused record while live PR still draft: ok=%v rec=%+v err=%v", okStill, recStillPaused, errStill)
+	}
+	liveDraft.Store(false)
+	liveClosed.Store(true)
+	if staleClosedRec, sErr := mgr3.RunOnce(ctx3, cDueReady); sErr != nil || staleClosedRec.Status != StatusSkipped || resumedRuns.Load() != 0 {
+		t.Fatalf("stale non-draft event while live PR closed should skip without running: rec=%+v err=%v runs=%d", staleClosedRec, sErr, resumedRuns.Load())
+	}
+	if recStillPaused, okStill, errStill := st.Get(idDue); errStill != nil || !okStill || !IsReopenablePausedFailedRecord(recStillPaused) {
+		t.Fatalf("stale non-draft event altered paused record while live PR closed: ok=%v rec=%+v err=%v", okStill, recStillPaused, errStill)
+	}
+
+	// Now transition live PR to open & non-draft and simulate ready_for_review: must resume and reach StatusShadow!
+	liveClosed.Store(false)
 	resumedRec, rErr := mgr3.RunOnce(ctx3, cDueReady)
 	if rErr != nil || resumedRec.Status != StatusShadow || resumedRuns.Load() != 1 {
 		t.Fatalf("ready_for_review did not resume draft-paused failed record: rec=%+v err=%v runs=%d", resumedRec, rErr, resumedRuns.Load())
