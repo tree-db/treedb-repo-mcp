@@ -831,6 +831,10 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 				err = handleExisting(raw)
 				return
 			}
+			if opts.AllowResumePausedFailed && !opts.ForceRetryFailed {
+				outcome = ClaimOutcome{Claimed: false}
+				return
+			}
 
 			rec := ReviewRecord{
 				ID:           id,

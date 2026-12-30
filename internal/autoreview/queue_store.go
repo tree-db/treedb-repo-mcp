@@ -295,28 +295,54 @@ func (s *Store) resetQueueSeqReconciled() {
 	s.mu.Unlock()
 }
 
+// QueueUpsertOptions controls optional sequence allocation and optimistic
+// sequence ownership verification during UpsertQueueItemWithOptions.
+type QueueUpsertOptions struct {
+	// AllocateEnqueueSeq allocates a fresh monotonic EnqueueSeq under the
+	// store write lock and persists queue metadata + queue item in one flush.
+	AllocateEnqueueSeq bool
+	// OnlyIfSeqNotNewer skips overwriting (returning written=false, err=nil)
+	// when an existing row has EnqueueSeq > item.EnqueueSeq (for item.EnqueueSeq > 0).
+	OnlyIfSeqNotNewer bool
+}
+
 // UpsertQueueItem validates, normalizes, and durably persists item inside
 // auto_review_queue. If item carries EnqueueSeq or PinSeq higher than the
 // persisted high-water marks in auto_review_queue_meta, those marks are
 // advanced before writing the item so sequence allocation never regresses.
 func (s *Store) UpsertQueueItem(item QueueItem) (QueueItem, error) {
+	persisted, _, err := s.UpsertQueueItemWithOptions(item, QueueUpsertOptions{})
+	return persisted, err
+}
+
+// UpsertQueueItemWithOptions validates, normalizes, and durably persists item
+// inside auto_review_queue with optional single-flush EnqueueSeq allocation and
+// optimistic sequence ownership checking under the store write lock.
+func (s *Store) UpsertQueueItemWithOptions(item QueueItem, opts QueueUpsertOptions) (QueueItem, bool, error) {
 	if s == nil {
-		return QueueItem{}, ErrStoreClosed
+		return QueueItem{}, false, ErrStoreClosed
 	}
 	nowUnix := s.now().Unix()
 	norm, err := validateAndNormalizeQueueItem(item, nowUnix)
 	if err != nil {
-		return QueueItem{}, err
+		return QueueItem{}, false, err
 	}
-	payload, err := jsoncodec.Marshal(norm)
-	if err != nil {
-		return QueueItem{}, fmt.Errorf("autoreview: encode queue item %q: %w", norm.ID, err)
+	var payload []byte
+	if !opts.AllocateEnqueueSeq {
+		payload, err = jsoncodec.Marshal(norm)
+		if err != nil {
+			return QueueItem{}, false, fmt.Errorf("autoreview: encode queue item %q: %w", norm.ID, err)
+		}
 	}
 
 	s.closeMu.RLock()
 	defer s.closeMu.RUnlock()
 
-	var needFlush bool
+	var (
+		needFlush bool
+		written   bool
+		result    QueueItem
+	)
 	func() {
 		unlock := s.lockWriteHoldingClose()
 		defer unlock()
@@ -336,6 +362,10 @@ func (s *Store) UpsertQueueItem(item QueueItem) (QueueItem, error) {
 				err = fmt.Errorf("autoreview: decode existing queue item %q: %w", norm.ID, dErr)
 				return
 			}
+			if opts.OnlyIfSeqNotNewer && norm.EnqueueSeq > 0 && prev.EnqueueSeq > norm.EnqueueSeq {
+				result = prev
+				return
+			}
 			if prev.EnqueueSeq > maxEnq {
 				maxEnq = prev.EnqueueSeq
 			}
@@ -343,7 +373,39 @@ func (s *Store) UpsertQueueItem(item QueueItem) (QueueItem, error) {
 				maxPin = prev.PinSeq
 			}
 		}
-		if bErr := s.bumpQueueMetaSeqsLocked(maxEnq, maxPin, nowUnix); bErr != nil {
+		if opts.AllocateEnqueueSeq {
+			meta, _, rErr := s.reconcileQueueMetaLocked()
+			if rErr != nil {
+				err = rErr
+				return
+			}
+			if maxEnq > meta.EnqueueSeq {
+				meta.EnqueueSeq = maxEnq
+			}
+			nextSeq, seqErr := checkedNextSeq(meta.EnqueueSeq, "enqueue_seq")
+			if seqErr != nil {
+				err = seqErr
+				return
+			}
+			norm.EnqueueSeq = nextSeq
+			meta.EnqueueSeq = nextSeq
+			if maxPin > meta.PinSeq {
+				meta.PinSeq = maxPin
+			}
+			meta.UpdatedAt = nowUnix
+			p, mErr := jsoncodec.Marshal(norm)
+			if mErr != nil {
+				err = fmt.Errorf("autoreview: encode queue item %q: %w", norm.ID, mErr)
+				return
+			}
+			payload = p
+			if wErr := s.writeQueueMetaLocked(meta); wErr != nil {
+				s.queueSeqReconciled = false
+				err = wErr
+				return
+			}
+			s.queueSeqReconciled = true
+		} else if bErr := s.bumpQueueMetaSeqsLocked(maxEnq, maxPin, nowUnix); bErr != nil {
 			err = bErr
 			return
 		}
@@ -351,18 +413,20 @@ func (s *Store) UpsertQueueItem(item QueueItem) (QueueItem, error) {
 			err = fmt.Errorf("autoreview: persist queue item %q: %w", norm.ID, uErr)
 			return
 		}
+		result = norm
+		written = true
 		needFlush = true
 	}()
 	if err != nil {
-		return QueueItem{}, err
+		return QueueItem{}, false, err
 	}
 	if needFlush {
 		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
 			s.resetQueueSeqReconciled()
-			return QueueItem{}, fmt.Errorf("autoreview: flush queue item %q: %w", norm.ID, fErr)
+			return QueueItem{}, false, fmt.Errorf("autoreview: flush queue item %q: %w", norm.ID, fErr)
 		}
 	}
-	return norm, nil
+	return result, written, nil
 }
 
 // GetQueueItem retrieves one persisted QueueItem by ID.

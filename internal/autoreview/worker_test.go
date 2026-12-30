@@ -8759,12 +8759,12 @@ func TestManager_QueueFailedInsertCleanupPreventsGhostReplay(t *testing.T) {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	// Allow NextEnqueueSeq() flush (1st call) to succeed, fail UpsertQueueItem() flush (2nd call)
+	// Fail the single UpsertQueueItemWithOptions(AllocateEnqueueSeq) flush (1st call)
 	// after the collection buffer was mutated, then allow subsequent flushes to succeed.
 	var syncCalls atomic.Int32
 	origSync := st.syncDurable
 	st.syncDurable = func() error {
-		if syncCalls.Add(1) == 2 {
+		if syncCalls.Add(1) == 1 {
 			return errors.New("injected upsert SyncDurable failure")
 		}
 		if origSync != nil {
@@ -9044,11 +9044,11 @@ func TestManager_QueueRollbackDoesNotDeleteRunningWorkerRow(t *testing.T) {
 		t.Fatal("timed out waiting for worker 1 to enter runner")
 	}
 
-	// Second submission fails UpsertQueueItem flush; rollback MUST NOT delete Worker 1's durable row.
+	// Second submission fails the single UpsertQueueItemWithOptions flush; rollback MUST NOT delete Worker 1's durable row.
 	var syncCalls atomic.Int32
 	origSync := st.syncDurable
 	st.syncDurable = func() error {
-		if syncCalls.Add(1) == 2 {
+		if syncCalls.Add(1) == 1 {
 			return errors.New("injected upsert flush error")
 		}
 		if origSync != nil {
@@ -14336,10 +14336,31 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}
 
 		// (e) Bounded compact overflowFailedCache cap enforcement (<= maxOverflowFailedCacheEntries)
-		// AND DeferredOmittedCount / DeferredTruncated reporting in QueueSnapshot!
+		// AND distinct persisted DeferredOmittedCount / DeferredTruncated reporting in QueueSnapshot!
+		for i := 0; i < 40; i++ {
+			prNum := 2000 + maxOverflowFailedCacheEntries + i
+			sha := fmt.Sprintf("%040x", maxOverflowFailedCacheEntries+i+1)
+			cl, cErr := st.TryClaim("tree-db/demo", prNum, sha, ClaimOptions{
+				BaseSHA: cPin.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+			})
+			if cErr != nil || !cl.Claimed {
+				t.Fatalf("TryClaim(omitted %d): claimed=%v err=%v", i, cl.Claimed, cErr)
+			}
+			if _, mErr := st.MarkResult(cl.Record.ID, ResultUpdate{
+				ExpectedClaimToken: cl.Record.ClaimToken,
+				Status:             StatusFailed,
+				Mode:               config.AutoReviewModeShadow,
+				RetryCount:         1,
+				RetryAfter:         clock.Now().Unix() + int64(maxOverflowFailedCacheEntries+i+10),
+				Error:              "transient overflow",
+			}); mErr != nil {
+				t.Fatalf("MarkResult(omitted %d): %v", i, mErr)
+			}
+		}
 		mgrPin.mu.Lock()
 		mgrPin.overflowFailedCache = nil
 		mgrPin.overflowFailedOmitted = 0
+		mgrPin.overflowFailedTruncated = false
 		for i := 0; i < maxOverflowFailedCacheEntries+40; i++ {
 			mgrPin.putOverflowFailedSummaryLocked(overflowFailedSummary{
 				id:         fmt.Sprintf("tree-db/demo#%d@%040x", 2000+i, i+1),
@@ -16206,6 +16227,120 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		recGitResumed, errGitResumed := mgrSup.RunOnce(context.Background(), cSup)
 		if errGitResumed != nil || recGitResumed.Status != StatusShadow || supRan.Load() != 1 || supClaimedRetryCount.Load() != 2 {
 			t.Fatalf("expected resumed review after PR ref returned to original SHA: rec=%+v err=%v ran=%d claimedRetryCount=%d", recGitResumed, errGitResumed, supRan.Load(), supClaimedRetryCount.Load())
+		}
+	})
+
+	t.Run("paused_resume_missing_row_and_distinct_omitted_count_and_conditional_upsert", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		// (a) Review 6561366598 cross-file: TryClaim with AllowResumePausedFailed=true and
+		// ForceRetryFailed=false MUST return Claimed=false when no review record exists.
+		cMiss := fx.Cands[0]
+		cMiss.Repo = "tree-db/demo"
+		idMiss := ReviewRecordID(cMiss.Repo, cMiss.PRNumber, cMiss.HeadSHA)
+		outMiss, err := st.TryClaim(cMiss.Repo, cMiss.PRNumber, cMiss.HeadSHA, ClaimOptions{
+			BaseSHA:                 cMiss.BaseSHA,
+			Mode:                    config.AutoReviewModeShadow,
+			AllowResumePausedFailed: true,
+			ExpectedClaimToken:      "stale-token",
+			ExpectedUpdatedAtISO:    clock.Now().Format(time.RFC3339Nano),
+		})
+		if err != nil || outMiss.Claimed {
+			t.Fatalf("TryClaim(AllowResumePausedFailed) on missing row: claimed=%v err=%v, want false/nil", outMiss.Claimed, err)
+		}
+		if _, found, gErr := st.Get(idMiss); gErr != nil || found {
+			t.Fatalf("missing-row paused resume unexpectedly created record: found=%v err=%v", found, gErr)
+		}
+
+		// (b) PRRT_kwDOV7_xSs7KewaQ + PRRT_kwDOV7_xSs7Kewac: Single-flush AllocateEnqueueSeq and
+		// atomic OnlyIfSeqNotNewer refuse to overwrite a newer EnqueueSeq under the write lock.
+		cSeq := fx.Cands[1]
+		cSeq.Repo = "tree-db/demo"
+		idSeq := ReviewRecordID(cSeq.Repo, cSeq.PRNumber, cSeq.HeadSHA)
+		first, written1, err := st.UpsertQueueItemWithOptions(QueueItem{
+			ID: idSeq, Repo: cSeq.Repo, PRNumber: cSeq.PRNumber, HeadSHA: cSeq.HeadSHA, BaseSHA: cSeq.BaseSHA,
+			Priority: ReviewPriorityNormal, EnqueuedAt: clock.Now().Unix(), Source: "poll",
+		}, QueueUpsertOptions{AllocateEnqueueSeq: true})
+		if err != nil || !written1 || first.EnqueueSeq == 0 {
+			t.Fatalf("UpsertQueueItemWithOptions(AllocateEnqueueSeq): written=%v seq=%d err=%v", written1, first.EnqueueSeq, err)
+		}
+		newer, written2, err := st.UpsertQueueItemWithOptions(QueueItem{
+			ID: idSeq, Repo: cSeq.Repo, PRNumber: cSeq.PRNumber, HeadSHA: cSeq.HeadSHA, BaseSHA: cSeq.BaseSHA,
+			Priority: ReviewPriorityHigh, Force: true, ForceRetryFailed: true, EnqueuedAt: clock.Now().Unix(), Source: "manual",
+		}, QueueUpsertOptions{AllocateEnqueueSeq: true})
+		if err != nil || !written2 || newer.EnqueueSeq <= first.EnqueueSeq {
+			t.Fatalf("second AllocateEnqueueSeq did not advance: first=%d newer=%d written=%v err=%v", first.EnqueueSeq, newer.EnqueueSeq, written2, err)
+		}
+		// Stale overwrite with OnlyIfSeqNotNewer must skip without clobbering newer ForceRetryFailed.
+		got, writtenStale, err := st.UpsertQueueItemWithOptions(first, QueueUpsertOptions{OnlyIfSeqNotNewer: true})
+		if err != nil || writtenStale || got.EnqueueSeq != newer.EnqueueSeq || !got.ForceRetryFailed {
+			t.Fatalf("OnlyIfSeqNotNewer overwrote newer item: written=%v got=%+v err=%v", writtenStale, got, err)
+		}
+
+		// (c) PRRT_kwDOV7_xSs7KewaL: Repeated rejections of the same retry ID at bounded cache cap
+		// MUST NOT inflate DeferredOmittedCount or DeferredCount in QueueSnapshot.
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		// Seed 1 extra persisted retryable failed record and fill overflowFailedCache to 256 earlier entries.
+		cExtra := fx.Cands[2]
+		cExtra.Repo = "tree-db/demo"
+		idExtra := ReviewRecordID(cExtra.Repo, cExtra.PRNumber, cExtra.HeadSHA)
+		clExtra, err := st.TryClaim(cExtra.Repo, cExtra.PRNumber, cExtra.HeadSHA, ClaimOptions{
+			BaseSHA: cExtra.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !clExtra.Claimed {
+			t.Fatalf("TryClaim(cExtra): claimed=%v err=%v", clExtra.Claimed, err)
+		}
+		if _, err := st.MarkResult(idExtra, ResultUpdate{
+			ExpectedClaimToken: clExtra.Record.ClaimToken,
+			Status:             StatusFailed, Mode: config.AutoReviewModeShadow,
+			RetryCount: 1, RetryAfter: clock.Now().Add(2 * time.Hour).Unix(), Error: "transient",
+		}); err != nil {
+			t.Fatalf("MarkResult(cExtra): %v", err)
+		}
+		mgr.mu.Lock()
+		mgr.overflowFailedCache = make(map[string]overflowFailedSummary, maxOverflowFailedCacheEntries)
+		for i := 0; i < maxOverflowFailedCacheEntries; i++ {
+			id := fmt.Sprintf("tree-db/demo#%d@%040x", 50000+i, i+1)
+			mgr.overflowFailedCache[id] = overflowFailedSummary{
+				id: id, repo: "tree-db/demo", prNumber: 50000 + i,
+				headSHA: fmt.Sprintf("%040x", i+1), baseSHA: cExtra.BaseSHA,
+				mode: config.AutoReviewModeShadow, retryAfter: clock.Now().Add(time.Duration(i+1) * time.Second).Unix(),
+			}
+		}
+		// Reject the same later retry ID 10 times; distinct omitted count must stay 1, never 10.
+		for i := 0; i < 10; i++ {
+			mgr.recordOverflowFailedLocked(idExtra, cExtra, clock.Now().Add(2*time.Hour), clock.Now().Unix())
+		}
+		mgr.mu.Unlock()
+		snap := mgr.QueueSnapshot()
+		if snap.Counts.DeferredOmittedCount != 1 || !snap.Counts.DeferredTruncated {
+			t.Fatalf("repeated cache rejections inflated omitted count: omitted=%d truncated=%v, want 1/true", snap.Counts.DeferredOmittedCount, snap.Counts.DeferredTruncated)
 		}
 	})
 }
