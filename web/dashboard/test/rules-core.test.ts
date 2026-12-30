@@ -17,9 +17,11 @@ import {
 import {
   buildMessagesPath,
   describeSearchScope,
+  isMessageInTimeExpiryScope,
   isUnfilteredMessageScope,
   mergeMessagesById,
   parseMessagesPage,
+  windowDurationMs,
 } from '../src/rules/message-rules';
 import { syncLabel } from '../src/rules/repos-rules';
 
@@ -557,6 +559,17 @@ describe('knowledge-rules, message-rules, and repos-rules', () => {
     assert.equal(isUnfilteredMessageScope('', { channel: 'org/a' }), false);
     assert.match(describeSearchScope('24h', false), /past 24h.*expired excluded/i);
     assert.match(describeSearchScope('all', false), /all time.*expired excluded/i);
+
+    const nowMs = 1_700_000_000_000;
+    const nowSec = Math.floor(nowMs / 1000);
+    assert.equal(windowDurationMs('all'), 0);
+    assert.equal(windowDurationMs('1h'), 3_600_000);
+    assert.equal(windowDurationMs('bogus'), 86_400_000);
+    assert.equal(isMessageInTimeExpiryScope({ created_at: nowSec - 60, expires_at: nowSec - 1 }, '24h', false, nowMs), false);
+    assert.equal(isMessageInTimeExpiryScope({ created_at: nowSec - 60, expires_at: nowSec - 1 }, '24h', true, nowMs), true);
+    assert.equal(isMessageInTimeExpiryScope({ created_at: nowSec - 7200 }, '1h', false, nowMs), false);
+    assert.equal(isMessageInTimeExpiryScope({ created_at: nowSec - 600 }, '1h', false, nowMs), true);
+    assert.equal(isMessageInTimeExpiryScope({ created_at: nowSec - 86400 * 365 }, 'all', false, nowMs), true);
   });
 
   test('a project is called empty only when nothing else explains it', () => {

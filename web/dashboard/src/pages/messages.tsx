@@ -44,6 +44,7 @@ import {
   filterThreads,
   groupThreads,
   isBroadcastMessage,
+  isMessageInTimeExpiryScope,
   isSpecialChannel,
   isUnfilteredMessageScope,
   loadDensity,
@@ -94,6 +95,7 @@ interface LoadMoreState {
 
 interface FeedData {
   path: string;
+  feedGen: number;
   messages: BoardMessage[] | null;
   total: number;
   hasExplicitTotal: boolean;
@@ -142,6 +144,7 @@ let lastRepoScope = '';
 let pendingOpenThread: string | null = null;
 let olderPages: OlderPagesState | null = null;
 let loadMoreState: LoadMoreState | null = null;
+let nextFeedGen = 1;
 let knownRepoCache: { scopeRepo: string; repos: string[] } = { scopeRepo: '', repos: [] };
 
 function recordKnownRepos(scopeRepo: string, msgs: readonly BoardMessage[], replaceList: boolean) {
@@ -183,6 +186,7 @@ function still(loaded: Loaded<FeedData> | null, frame: Frame): FeedData {
   const sameBase = loaded !== null && withoutSearch(loaded.key) === withoutSearch(path);
   return {
     path: sameBase ? loaded.data.path : '',
+    feedGen: sameBase ? loaded.data.feedGen : 0,
     messages: sameBase ? loaded.data.messages : null,
     total: sameBase ? loaded.data.total : 0,
     hasExplicitTotal: sameBase ? loaded.data.hasExplicitTotal : false,
@@ -230,6 +234,12 @@ async function load(frame: Frame, { signal, shown }: Loading<FeedData>): Promise
         error: found?.body?.error || `HTTP ${found?.status || 503}`,
       };
     }
+    // Abort any in-flight Load more from an older pagination boundary before replacing page 0.
+    if (loadMoreState) {
+      loadMoreState.controller.abort();
+      loadMoreState = null;
+    }
+    const nowMs = Date.now();
     const page0 = parseMessagesPage(found.body, 0);
     let messages = page0.messages;
     let total = page0.hasExplicitTotal ? Math.max(page0.total, messages.length) : messages.length;
@@ -240,18 +250,30 @@ async function load(frame: Frame, { signal, shown }: Loading<FeedData>): Promise
     let nextBeforeId = page0.nextBeforeId;
 
     const retained = olderPages && olderPages.path === path ? olderPages : null;
-    if (retained && retained.messages.length > 0 && (page0.messages.length > 0 || page0.total > 0)) {
-      messages = mergeMessagesById(page0.messages, retained.messages);
-      const hasLoadedOlder = retained.messages.length > page0.messages.length || retained.nextOffset > page0.nextOffset;
-      if (hasLoadedOlder) {
-        nextOffset = retained.nextOffset;
-        nextBeforeCreatedAt = retained.nextBeforeCreatedAt;
-        nextBeforeId = retained.nextBeforeId;
-        hasMore = page0.hasExplicitTotal ? retained.nextOffset < page0.total && retained.hasMore : retained.hasMore;
+    if (retained && retained.messages.length > 0 && page0.hasMore && page0.messages.length > 0) {
+      const validRetained = retained.messages.filter((m) =>
+        isMessageInTimeExpiryScope(m, frame.state.window, snapshotFilters.includeExpired, nowMs),
+      );
+      const page0Ids = new Set(page0.messages.map((m) => m.id));
+      const isContiguous = validRetained.some((m) => page0Ids.has(m.id));
+      if (isContiguous) {
+        messages = mergeMessagesById(page0.messages, validRetained);
+        const hasLoadedOlder = messages.length > page0.messages.length;
+        if (hasLoadedOlder) {
+          const agedOut = validRetained.length < retained.messages.length;
+          nextOffset = agedOut ? messages.length : retained.nextOffset;
+          nextBeforeCreatedAt = retained.nextBeforeCreatedAt;
+          nextBeforeId = retained.nextBeforeId;
+          hasMore = page0.hasExplicitTotal
+            ? (nextOffset < page0.total && retained.hasMore)
+            : retained.hasMore;
+        }
+        hasExplicitTotal = page0.hasExplicitTotal || retained.hasExplicitTotal;
+        total = hasExplicitTotal ? Math.max(page0.total, messages.length) : messages.length;
+        olderPages = { path, messages, total, hasExplicitTotal, hasMore, nextOffset, nextBeforeCreatedAt, nextBeforeId };
+      } else {
+        olderPages = null;
       }
-      hasExplicitTotal = page0.hasExplicitTotal || retained.hasExplicitTotal;
-      total = hasExplicitTotal ? Math.max(page0.total, retained.total, messages.length) : messages.length;
-      olderPages = { path, messages, total, hasExplicitTotal, hasMore, nextOffset, nextBeforeCreatedAt, nextBeforeId };
     } else if (retained) {
       olderPages = null;
     }
@@ -263,6 +285,7 @@ async function load(frame: Frame, { signal, shown }: Loading<FeedData>): Promise
     }
     return {
       path,
+      feedGen: nextFeedGen++,
       messages,
       total,
       hasExplicitTotal,
@@ -1279,7 +1302,15 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
     if (parsed.kind === 'repo') {
       const canon = displayRepoForChannel(parsed.repo, resolveRepo);
       if (canon && threadKeyOf(canon) !== threadKeyOf(parsed.repo)) {
-        setActiveChannelSilent(repoChannelId(canon));
+        const prevPath = buildMessagesPath(frame, filters);
+        const nextChan = repoChannelId(canon);
+        setActiveChannelSilent(nextChan);
+        const nextPath = buildMessagesPath(frame, { ...filters, channel: nextChan });
+        if (nextPath !== prevPath) {
+          queueMicrotask(() => {
+            if (here.current) again();
+          });
+        }
       }
     }
     setDraftsByKey((prev) => {
@@ -2024,13 +2055,16 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
     });
   }, [hasOverview, mountedRepos, canonicalRepos, threadsByRepoAndKey, activeThread, activeLock, pendingUnscopedLock, resolvingLegacyPinKey, fetchThreadScope, effectiveThreadScope, resolvedThreadScope, repoScopeKey, resolveRepo]);
 
+  // Trust the server's Unicode search matching once the current feed has loaded
+  // (Go and JS lowercase rules differ, e.g. 'istanbul' vs 'İstanbul'); apply the
+  // local text matcher only to stale rows shown while a new search is pending.
   const visibleThreads = useMemo(() => filterThreads(allThreads, {
     channel: activeChannel,
     dmAgent,
     sender: senderFilter,
     priority: filters.priority,
-    query: activeSearch,
-  }, resolveRepo), [allThreads, activeChannel, dmAgent, senderFilter, filters.priority, activeSearch, resolveRepo]);
+    query: isCurrentFeed ? '' : activeSearch,
+  }, resolveRepo), [allThreads, activeChannel, dmAgent, senderFilter, filters.priority, isCurrentFeed, activeSearch, resolveRepo]);
 
   useLayoutEffect(() => {
     if (messages) {
@@ -2271,19 +2305,23 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
     const base = loadedRef.current;
     if (loadMoreBusyRef.current || !base || base.data.path !== currentPath || !base.data.hasMore) return;
     const targetPath = currentPath;
+    const reqFeedGen = base.data.feedGen;
+    const reqOffset = base.data.nextOffset;
+    const reqBeforeCreatedAt = base.data.nextBeforeCreatedAt;
+    const reqBeforeId = base.data.nextBeforeId;
     const scopeRepo = (frame.state.repo || '').trim();
-    const useCursor = base.data.nextBeforeCreatedAt > 0 && base.data.nextBeforeId !== '';
+    const useCursor = reqBeforeCreatedAt > 0 && reqBeforeId !== '';
     const reqPath = buildMessagesPath(
       frame,
       filters,
       useCursor
         ? {
-            beforeCreatedAt: base.data.nextBeforeCreatedAt,
-            beforeId: base.data.nextBeforeId,
+            beforeCreatedAt: reqBeforeCreatedAt,
+            beforeId: reqBeforeId,
             includeTotal: false,
           }
         : {
-            offset: base.data.nextOffset,
+            offset: reqOffset,
             includeTotal: false,
           },
     );
@@ -2299,8 +2337,18 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
       const res = await api.get(reqPath, { signal: ctrl.signal });
       if (ctrl.signal.aborted || !here.current || keyOf(currentFrame) !== targetPath) return;
       const latest = loadedRef.current;
-      if (!latest || latest.data.path !== targetPath || latest.data.messages === null) return;
-      const nextPage = parseMessagesPage(res, latest.data.nextOffset);
+      if (
+        !latest
+        || latest.data.path !== targetPath
+        || latest.data.messages === null
+        || latest.data.feedGen !== reqFeedGen
+        || latest.data.nextOffset !== reqOffset
+        || latest.data.nextBeforeCreatedAt !== reqBeforeCreatedAt
+        || latest.data.nextBeforeId !== reqBeforeId
+      ) {
+        return;
+      }
+      const nextPage = parseMessagesPage(res, reqOffset);
       const merged = mergeMessagesById(latest.data.messages, nextPage.messages);
       const hasExplicit = latest.data.hasExplicitTotal || nextPage.hasExplicitTotal;
       const nextTotal = hasExplicit ? Math.max(latest.data.total, nextPage.total, merged.length) : merged.length;

@@ -3176,4 +3176,131 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
   expect(offsetURL.searchParams.get('offset')).toBe('1');
   expect(offsetURL.searchParams.get('q')).toBe('retry-me');
   expect(offsetURL.searchParams.get('include_total')).toBe('false');
+
+  // 5. Server Unicode match ('İstanbul' for query 'istanbul') is preserved once current feed loaded.
+  page.unmount();
+  at({ repo: '', window: 'all', search: 'istanbul' });
+  page.mount(t.frame);
+  api.batch.mockResolvedValue(answer([
+    message('uni-1', { subject: 'İstanbul cluster status', body: 'Healthy', created_at: NOW - 10 }),
+  ]));
+  await page.refresh(at({ repo: '', window: 'all', search: 'istanbul' }));
+  await tick();
+  expect($('#msgFeed').textContent).toContain('İstanbul cluster status');
+
+  // 6. Refresh revalidates retained older pages against expiry/window and drops disjoint caches.
+  page.unmount();
+  at({ repo: '', window: '1h', search: '' });
+  page.mount(t.frame);
+  const p0Fresh = message('win-0', { subject: 'Fresh 0', created_at: NOW - 60 });
+  const p0Overlap = message('win-1', { subject: 'Overlap 1', created_at: NOW - 120 });
+  const p1Expired = message('win-exp', { subject: 'Will expire', created_at: NOW - 180, expires_at: NOW - 1 });
+  const p1AgedOut = message('win-old', { subject: 'Aged out', created_at: NOW - 7200 });
+  const p1Valid = message('win-ok', { subject: 'Still valid', created_at: NOW - 300 });
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [p0Fresh, p0Overlap],
+          has_more: true,
+          next_before_created_at: NOW - 120,
+          next_before_id: 'win-1',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  await page.refresh(at({ repo: '', window: '1h', search: '' }));
+  await tick();
+  api.get.mockReset();
+  api.get.mockResolvedValueOnce({
+    messages: [p0Overlap, p1Expired, p1AgedOut, p1Valid],
+    has_more: true,
+    next_before_created_at: NOW - 300,
+    next_before_id: 'win-ok',
+  });
+  $('#msgLoadMoreBtn').click();
+  await vi.waitFor(() => expect($('#msgFeed').textContent).toContain('Still valid'));
+  // Refresh with overlapping page 0 drops expired & aged-out rows while keeping still-valid row.
+  await page.refresh(at({ repo: '', window: '1h', search: '' }));
+  await tick();
+  expect($('#msgFeed').textContent).toContain('Still valid');
+  expect($('#msgFeed').textContent).not.toContain('Will expire');
+  expect($('#msgFeed').textContent).not.toContain('Aged out');
+
+  // Disjoint refresh drops retained older pages so Load more resumes from new page-zero cursor.
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('gap-0', { subject: 'Brand new head', created_at: NOW - 5 })],
+          has_more: true,
+          next_before_created_at: NOW - 5,
+          next_before_id: 'gap-0',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  await page.refresh(at({ repo: '', window: '1h', search: '' }));
+  await tick();
+  expect($('#msgFeed').textContent).toContain('Brand new head');
+  expect($('#msgFeed').textContent).not.toContain('Still valid');
+
+  // 7. In-flight Load more response is discarded if a same-path refresh changed page 0.
+  let resolveStaleMore!: (v: unknown) => void;
+  api.get.mockReset();
+  api.get.mockImplementationOnce(() => new Promise((res) => { resolveStaleMore = res; }));
+  $('#msgLoadMoreBtn').click();
+  await tick();
+  api.batch.mockResolvedValue({
+    results: {
+      messages: {
+        status: 200,
+        body: {
+          messages: [message('gen2-0', { subject: 'Refreshed gen 2', created_at: NOW - 2 })],
+          has_more: true,
+          next_before_created_at: NOW - 2,
+          next_before_id: 'gen2-0',
+        },
+      },
+      agents: { status: 200, body: { agents: [agent('worker-alpha')] } },
+    },
+  });
+  await page.refresh(at({ repo: '', window: '1h', search: '' }));
+  await tick();
+  resolveStaleMore({
+    messages: [message('stale-older', { subject: 'Should be discarded', created_at: NOW - 500 })],
+    has_more: false,
+  });
+  await tick();
+  expect($('#msgFeed').textContent).toContain('Refreshed gen 2');
+  expect($('#msgFeed').textContent).not.toContain('Should be discarded');
+
+  // 8. Canonicalizing an alias channel during initial overview hydration reloads the feed.
+  page.unmount();
+  at({ overview: undefined, repo: '', window: 'all', search: '' });
+  page.mount(t.frame);
+  await show(
+    answer([message('al-1', { repo: 'legacy/hyd-alias', subject: 'Alias item', created_at: NOW - 10 })]),
+    { overview: undefined, repo: '', window: 'all', search: '' },
+  );
+  $('[data-channel="legacy/hyd-alias"]').click();
+  await tick();
+  api.batch.mockClear();
+  const ovHyd = {
+    repos_list: [
+      { name: 'org/hyd-canon', github_repo: 'org/hyd-canon', aliases: ['legacy/hyd-alias'], lookup_keys: ['org/hyd-canon', 'legacy/hyd-alias'] },
+    ],
+  };
+  await show(
+    answer([message('al-1', { repo: 'org/hyd-canon', subject: 'Canonical item', created_at: NOW - 10 })]),
+    { overview: ovHyd, repo: '', window: 'all', search: '' },
+  );
+  await vi.waitFor(() => {
+    const reqs = api.batch.mock.calls.flatMap((c) => (c[0] as Array<{ id: string; path: string }>).filter((x) => x.id === 'messages').map((x) => x.path));
+    expect(reqs.some((p) => p.includes('repo=org%2Fhyd-canon'))).toBe(true);
+  });
 });
