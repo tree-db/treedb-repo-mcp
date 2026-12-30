@@ -7767,7 +7767,7 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 				reqCount.Add(1)
 				gotAuth.Store(r.Header.Get("Authorization"))
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"body":"Restored PR body\nline 2","title":"Restored Title","html_url":"https://github.com/tree-db/demo/pull/9971","base":{"ref":"main"}}`))
+				_, _ = w.Write([]byte(`{"body":"Restored PR body\nline 2","title":"Restored Title","html_url":"https://github.com/tree-db/demo/pull/9971","draft":false,"base":{"ref":"main"}}`))
 				return
 			}
 			w.WriteHeader(http.StatusNotFound)
@@ -7866,6 +7866,7 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 		}
 
 		doneCh := make(chan ReviewRequest, 1)
+		skipDraftsFalse := false
 		mgr, err := NewManager(ManagerConfig{
 			Store: st,
 			Config: config.AutoReviewConfig{
@@ -7873,6 +7874,7 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 				Mode:           config.AutoReviewModeShadow,
 				Allowlist:      []string{"tree-db/*"},
 				MaxConcurrency: 1,
+				SkipDrafts:     &skipDraftsFalse,
 			},
 			GitHubAPIBase:    srv.URL, // plain http://
 			GitHubHTTPClient: srv.Client(),
@@ -7999,6 +8001,7 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 		}
 
 		doneCh := make(chan ReviewRequest, 1)
+		skipDraftsFalse := false
 		mgr, err := NewManager(ManagerConfig{
 			Store: st,
 			Config: config.AutoReviewConfig{
@@ -8006,6 +8009,7 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 				Mode:           config.AutoReviewModeShadow,
 				Allowlist:      []string{"tree-db/*"},
 				MaxConcurrency: 1,
+				SkipDrafts:     &skipDraftsFalse,
 			},
 			GitHubAPIBase:    srv.URL,
 			GitHubHTTPClient: srv.Client(),
@@ -8036,6 +8040,81 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 		}
 		if got := reqCount.Load(); got != 1 {
 			t.Fatalf("expected 1 PR metadata refetch attempt, got %d", got)
+		}
+	})
+
+	t.Run("http_500_defers_when_skip_drafts_enabled", func(t *testing.T) {
+		t.Parallel()
+		fx := m8NewMultiPRGitFixture(t, 9975)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			reqCount.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"upstream boom"}`))
+		}))
+		defer srv.Close()
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem: %v", err)
+		}
+
+		var runnerRan atomic.Bool
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			GitHubAPIBase:    srv.URL,
+			GitHubHTTPClient: srv.Client(),
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+				runnerRan.Store(true)
+				return ReviewOutput{Summary: "should not run while draft unknown"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.retryBackoffFn = func(int, error) time.Duration { return 2 * time.Minute }
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			item, found, gErr := st.GetQueueItem(id)
+			if gErr == nil && found && item.IsPersistedRetry && item.PreClaimRetries == 1 && item.DeferredUntil > time.Now().UTC().Unix() {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("expected non-forced restored review to defer on HTTP 500 draft check: found=%v item=%+v err=%v", found, item, gErr)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if runnerRan.Load() {
+			t.Fatal("runner ran despite inability to verify draft status")
+		}
+		if reqCount.Load() < 1 {
+			t.Fatalf("expected >= 1 GitHub draft check request, got %d", reqCount.Load())
 		}
 	})
 }
@@ -10262,7 +10341,7 @@ func TestManager_QueueRehydratesBaseRefBeforeTryClaim(t *testing.T) {
 
 	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"body":"recovered body","title":"recovered title","base":{"ref":"release/v2"}}`)
+		_, _ = io.WriteString(w, `{"body":"recovered body","title":"recovered title","draft":false,"base":{"ref":"release/v2"}}`)
 	}))
 	defer ghSrv.Close()
 
@@ -10720,5 +10799,179 @@ func TestManager_QueueForcedReviewPreflightAndTryClaimContentionRetry(t *testing
 	st.syncDurable = origSync
 	if claimFlushFailures.Load() != 1 {
 		t.Fatalf("expected 1 injected TryClaim contention failure, got %d", claimFlushFailures.Load())
+	}
+}
+
+func TestManager_QueuePromotionRollbackSeqOwnershipCancelRestoreAndOrphanBackoff(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10032, 10033, 10034)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	nowUnix := time.Now().UTC().Unix()
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster:          nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.maxRetryTimers = 1
+	mgr.retryRefillRetryDelay = 30 * time.Millisecond
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+	var (
+		failNext   atomic.Bool
+		failOnStep atomic.Int32
+		syncStep   atomic.Int32
+		origSync   = st.syncDurable
+	)
+	st.syncDurable = func() error {
+		if target := failOnStep.Load(); target > 0 && syncStep.Add(1) == target {
+			failOnStep.Store(0)
+			return errors.New("injected step flush failure")
+		}
+		if failNext.Swap(false) {
+			return errors.New("injected flush failure")
+		}
+		if origSync != nil {
+			return origSync()
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		mgr.Close()
+		st.syncDurable = origSync
+	}()
+	mgr.Start(ctx)
+	for dlStart := time.Now().Add(2 * time.Second); ; {
+		mgr.mu.Lock()
+		startupRefillDone := !mgr.retryOverflowPending && !mgr.retryRefilling
+		mgr.mu.Unlock()
+		if startupRefillDone || time.Now().After(dlStart) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 1. KVVXZ: Failed promotion of a persisted retry restores existingItem (IsPersistedRetry + DeferredUntil) on disk.
+	c1 := fx.Cands[0]
+	c1.Repo = "tree-db/demo"
+	id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: id1, Repo: c1.Repo, PRNumber: c1.PRNumber, HeadSHA: c1.HeadSHA, BaseSHA: c1.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: nowUnix - 10,
+		PreClaimRetries: 2, IsPersistedRetry: true, DeferredUntil: nowUnix - 1,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(c1): %v", err)
+	}
+	failNext.Store(true)
+	if res, _ := mgr.TrySubmitWithSource(c1, "", "retry"); res != SubmitQueueFull {
+		t.Fatalf("failed retry promote = %q, want queue_full", res)
+	}
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("unrelated flush: %v", err)
+	}
+	if cur1, found, err := st.GetQueueItem(id1); err != nil || !found || !cur1.IsPersistedRetry || cur1.DeferredUntil != nowUnix-1 || cur1.PreClaimRetries != 2 {
+		t.Fatalf("failed promotion did not restore prior persisted retry: found=%v item=%+v err=%v", found, cur1, err)
+	}
+
+	// 2. KVVXf: hasOtherInFlightPermit ties ownership to enqueueSeq.
+	mgr.mu.Lock()
+	pOld := mgr.newWorkerPermitLocked(c1, id1, config.AutoReviewModeShadow, ReviewPriorityNormal, queuedMeta{enqueueSeq: 1}, false, 1, time.Now().UTC())
+	pNew := mgr.newWorkerPermitLocked(c1, id1, config.AutoReviewModeShadow, ReviewPriorityNormal, queuedMeta{enqueueSeq: 2}, false, 1, time.Now().UTC())
+	mgr.mu.Unlock()
+	if mgr.hasOtherInFlightPermit(id1, pNew.inFlight, pNew.inFlight.enqueueSeq) {
+		t.Fatal("hasOtherInFlightPermit treated older permit (seq 1) as owner for newer permit (seq 2)")
+	}
+	if !mgr.hasOtherInFlightPermit(id1, pOld.inFlight, pOld.inFlight.enqueueSeq) {
+		t.Fatal("hasOtherInFlightPermit failed to see newer permit (seq 2) for older permit (seq 1)")
+	}
+	mgr.releaseWorkerPermit(pNew, false, false)
+	mgr.releaseWorkerPermit(pOld, false, false)
+
+	// 3. KVVXn: CancelQueued restores ReviewRecord.RetryAfter when advanceDuePreClaimRetry fails on flush.
+	c2 := fx.Cands[1]
+	c2.Repo = "tree-db/demo"
+	id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+	cl2, err := st.TryClaim(c2.Repo, c2.PRNumber, c2.HeadSHA, ClaimOptions{BaseSHA: c2.BaseSHA, Mode: config.AutoReviewModeShadow})
+	if err != nil || !cl2.Claimed {
+		t.Fatalf("TryClaim(c2): claimed=%v err=%v", cl2.Claimed, err)
+	}
+	origRetryAfter := nowUnix + 300
+	if _, err := st.MarkResult(id2, ResultUpdate{
+		ExpectedClaimToken: cl2.Record.ClaimToken,
+		Status:             StatusFailed,
+		Mode:               config.AutoReviewModeShadow,
+		Error:              "502 prior",
+		RetryCount:         1,
+		RetryAfter:         origRetryAfter,
+	}); err != nil {
+		t.Fatalf("MarkResult(c2): %v", err)
+	}
+	if res, _ := mgr.TrySubmitWithSource(c2, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(c2) = %q", res)
+	}
+	// Fail the 2nd flush in CancelQueued (1st is DeleteQueueItem, 2nd is advanceDuePreClaimRetry!).
+	syncStep.Store(0)
+	failOnStep.Store(2)
+	if err := mgr.CancelQueued(id2); err == nil {
+		t.Fatal("expected CancelQueued to fail on advanceDuePreClaimRetry flush error")
+	}
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("unrelated flush after CancelQueued fail: %v", err)
+	}
+	if rec2, ok, err := st.Get(id2); err != nil || !ok || rec2.RetryAfter != origRetryAfter {
+		t.Fatalf("CancelQueued did not restore ReviewRecord.RetryAfter on flush failure: ok=%v retryAfter=%d want=%d err=%v", ok, rec2.RetryAfter, origRetryAfter, err)
+	}
+	if _, found, err := st.GetQueueItem(id2); err != nil || !found {
+		t.Fatalf("CancelQueued did not restore QueueItem on advanceDuePreClaimRetry flush failure: found=%v err=%v", found, err)
+	}
+
+	// 4. KVVXs: When BOTH persistOrphanedRunningDeferral AND scheduleRetryAt fail, orphanedDeferrals + backoff recovers it.
+	c3 := fx.Cands[2]
+	c3.Repo = "tree-db/demo"
+	id3 := ReviewRecordID(c3.Repo, c3.PRNumber, c3.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: id3, Repo: c3.Repo, PRNumber: c3.PRNumber, HeadSHA: c3.HeadSHA, BaseSHA: c3.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 9, EnqueuedAt: nowUnix,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(c3): %v", err)
+	}
+	// Occupy the single timer slot (maxRetryTimers=1) with an earlier future timer so scheduleRetryAt fails.
+	mgr.scheduleRetryAt(c1, id1, c1.HeadSHA, time.Now().UTC().Add(10*time.Second), 0, true, false, false)
+	// Also fail the durable UpsertQueueItem once so BOTH persist AND schedule fail.
+	failNext.Store(true)
+	mgr.deferOrphanedFreshRunning(c3, c3.Repo, c3.BaseSHA, c3.HeadSHA, id3, ReviewRecord{
+		Status: StatusRunning, UpdatedAt: nowUnix,
+	}, 20*time.Second, nil)
+
+	// Wait for the backoff refill timer to persist id3 to TreeDB and drain orphanedDeferrals!
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		cur3, found, gErr := st.GetQueueItem(id3)
+		mgr.mu.Lock()
+		_, stillOrphan := mgr.orphanedDeferrals[id3]
+		mgr.mu.Unlock()
+		if gErr == nil && found && cur3.IsPersistedRetry && cur3.DeferredUntil > nowUnix && !stillOrphan {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("orphanedDeferrals backoff did not persist id3: found=%v item=%+v stillOrphan=%v err=%v", found, cur3, stillOrphan, gErr)
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 }

@@ -241,11 +241,18 @@ type retryTimerEntry struct {
 	enqueuedAtMs   int64
 }
 
+type orphanedDeferralEntry struct {
+	cand       PRCandidate
+	fireAt     time.Time
+	enqueueSeq uint64
+}
+
 type inFlightWorkerPermit struct {
 	cand                PRCandidate
 	recID               string
 	effMode             string
 	priority            ReviewPriority
+	enqueueSeq          uint64
 	isProbe             bool
 	epoch               uint64
 	enteredRunner       bool
@@ -356,6 +363,7 @@ type Manager struct {
 	retryTimerSeq          uint64
 	retryTimers            map[string]*retryTimerEntry
 	canceledRetrySeq       map[string]uint64
+	orphanedDeferrals      map[string]orphanedDeferralEntry
 	retryOverflowPending   bool
 	retryOverflowGen       uint64
 	retryRefilling         bool
@@ -566,6 +574,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		pendingReleases:        make(map[string]pendingReleaseEntry),
 		retryTimers:            make(map[string]*retryTimerEntry),
 		canceledRetrySeq:       make(map[string]uint64),
+		orphanedDeferrals:      make(map[string]orphanedDeferralEntry),
 		quotaNotifyCh:          make(chan struct{}),
 		quotaDeferredModes:     make(map[string]string),
 		quotaDeferredMeta:      make(map[string]queuedMeta),
@@ -1647,8 +1656,11 @@ func (m *Manager) CancelQueued(recID string) error {
 			return err
 		}
 		if ok && existing.Status == StatusFailed && !existing.StaleReclaimed && existing.RetryAfter > 0 {
-			if _, _, aErr := advanceDuePreClaimRetry(m.store, existing, existing.Mode, existing.RetryCount, 0, existing.Error); aErr != nil {
+			if updatedRec, matched, aErr := advanceDuePreClaimRetry(m.store, existing, existing.Mode, existing.RetryCount, 0, existing.Error); aErr != nil {
 				if !errors.Is(aErr, ErrStoreClosed) {
+					if matched {
+						_, _, _ = advanceDuePreClaimRetry(m.store, updatedRec, existing.Mode, existing.RetryCount, existing.RetryAfter, existing.Error)
+					}
 					_, _ = m.store.UpsertQueueItem(prevItem)
 				}
 				return aErr
@@ -1675,6 +1687,7 @@ func (m *Manager) CancelQueued(recID string) error {
 			}
 			delete(m.retryTimers, recID)
 		}
+		delete(m.orphanedDeferrals, recID)
 	}
 	for _, tier := range []*[]queuedCandidate{&m.pendingPinned, &m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
 		if _, ok := removeQueuedByID(tier, recID); ok {
@@ -1920,12 +1933,13 @@ func (m *Manager) newWorkerPermitLocked(cand PRCandidate, recID, effMode string,
 	if recID != "" {
 		m.inFlightRetries[recID]++
 		inFlight = &inFlightWorkerPermit{
-			cand:     cand,
-			recID:    recID,
-			effMode:  effMode,
-			priority: priority,
-			isProbe:  isProbe,
-			epoch:    epoch,
+			cand:       cand,
+			recID:      recID,
+			effMode:    effMode,
+			priority:   priority,
+			enqueueSeq: meta.enqueueSeq,
+			isProbe:    isProbe,
+			epoch:      epoch,
 		}
 		if m.inFlightPermits == nil {
 			m.inFlightPermits = make(map[string][]*inFlightWorkerPermit)
@@ -2823,21 +2837,21 @@ func (m *Manager) markRetryOverflow() {
 	m.mu.Unlock()
 }
 
-func (m *Manager) hasOtherInFlightPermit(recID string, self *inFlightWorkerPermit) bool {
+func (m *Manager) hasOtherInFlightPermit(recID string, self *inFlightWorkerPermit, minSeq uint64) bool {
 	if m == nil || recID == "" {
 		return false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, p := range m.inFlightPermits[recID] {
-		if p != nil && p != self {
+		if p != nil && p != self && (minSeq == 0 || p.enqueueSeq >= minSeq) {
 			return true
 		}
 	}
 	return false
 }
 
-func (m *Manager) persistOrphanedRunningDeferral(recKey string, deferredUntil int64, self *inFlightWorkerPermit) uint64 {
+func (m *Manager) persistOrphanedRunningDeferral(recKey string, deferredUntil int64, self *inFlightWorkerPermit, minSeq uint64) uint64 {
 	if m == nil || m.store == nil || recKey == "" {
 		return 0
 	}
@@ -2850,7 +2864,7 @@ func (m *Manager) persistOrphanedRunningDeferral(recKey string, deferredUntil in
 		return 0
 	}
 	for _, p := range m.inFlightPermits[recKey] {
-		if p != nil && p != self {
+		if p != nil && p != self && (minSeq == 0 || p.enqueueSeq >= minSeq) {
 			m.mu.Unlock()
 			return 0
 		}
@@ -2888,7 +2902,14 @@ func (m *Manager) deferOrphanedFreshRunning(
 	staleAfter time.Duration,
 	self *inFlightWorkerPermit,
 ) {
-	if m == nil || recKey == "" || m.hasOtherInFlightPermit(recKey, self) {
+	if m == nil || recKey == "" {
+		return
+	}
+	var minSeq uint64
+	if self != nil {
+		minSeq = self.enqueueSeq
+	}
+	if m.hasOtherInFlightPermit(recKey, self, minSeq) {
 		return
 	}
 	now := m.now()
@@ -2907,14 +2928,30 @@ func (m *Manager) deferOrphanedFreshRunning(
 	if fireAt.Nanosecond() > 0 {
 		deferredUntil++
 	}
-	persistedSeq := m.persistOrphanedRunningDeferral(recKey, deferredUntil, self)
+	persistedSeq := m.persistOrphanedRunningDeferral(recKey, deferredUntil, self, minSeq)
 	retryCand := cand
 	retryCand.Repo = normRepo
 	retryCand.BaseSHA = baseNorm
 	retryCand.HeadSHA = headNorm
 	retryCand.persistedRetrySeq = persistedSeq
 	if _, _, armed := m.scheduleRetryAt(retryCand, recKey, headNorm, fireAt, 0, true, false, false); !armed {
-		m.markRetryOverflow()
+		if persistedSeq == 0 {
+			m.mu.Lock()
+			if m.orphanedDeferrals == nil {
+				m.orphanedDeferrals = make(map[string]orphanedDeferralEntry)
+			}
+			m.orphanedDeferrals[recKey] = orphanedDeferralEntry{
+				cand:       retryCand,
+				fireAt:     fireAt,
+				enqueueSeq: minSeq,
+			}
+			m.retryOverflowPending = true
+			m.retryOverflowGen++
+			m.scheduleRefillBackoffTimerLocked()
+			m.mu.Unlock()
+		} else {
+			m.markRetryOverflow()
+		}
 	}
 }
 
@@ -2946,9 +2983,9 @@ func (m *Manager) disarmPersistedForceRetryBeforeResult(recID string, expectedEn
 	}
 }
 
-func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo string, cand *PRCandidate, forceFetch bool) {
+func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo string, cand *PRCandidate, forceFetch bool) bool {
 	if m == nil || cand == nil || (!forceFetch && strings.TrimSpace(cand.PRBody) != "" && strings.TrimSpace(cand.BaseRef) != "") {
-		return
+		return false
 	}
 	var token string
 	if m.githubTokenProvider != nil {
@@ -2957,7 +2994,7 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 			if ctx.Err() == nil {
 				m.log("autoreview: warning: resolve GitHub token for PR body rehydration %s#%d: %v", normRepo, cand.PRNumber, err)
 			}
-			return
+			return false
 		}
 		token = strings.TrimSpace(tok)
 	} else {
@@ -2965,7 +3002,8 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 	}
 	apiBase := m.githubAPIBase
 	if token == "" && apiBase == "" {
-		return
+		// Offline / unconfigured GitHub metadata client: do not block draft checks.
+		return true
 	}
 	if apiBase == "" {
 		apiBase = DefaultGitHubAPIBase
@@ -2974,12 +3012,12 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 		if until, limited := m.quotaGovernor.BackoffUntil(); limited {
 			m.log("autoreview: skipping PR body rehydration for %s#%d during GitHub quota backoff until %s",
 				normRepo, cand.PRNumber, until.UTC().Format(time.RFC3339))
-			return
+			return false
 		}
 	}
 	owner, repoName, ok := strings.Cut(normRepo, "/")
 	if !ok || owner == "" || repoName == "" {
-		return
+		return false
 	}
 	rawURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", strings.TrimRight(apiBase, "/"), url.PathEscape(owner), url.PathEscape(repoName), cand.PRNumber)
 
@@ -2988,7 +3026,7 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		m.log("autoreview: warning: build PR body rehydration request for %s#%d: %v", normRepo, cand.PRNumber, err)
-		return
+		return false
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
@@ -2996,7 +3034,7 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 	if token != "" {
 		if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
 			m.log("autoreview: warning: refusing to send GitHub token over non-HTTPS URL for PR body rehydration %s#%d", normRepo, cand.PRNumber)
-			return
+			return false
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -3031,7 +3069,7 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 		if ctx.Err() == nil {
 			m.log("autoreview: warning: refetch PR body for %s#%d failed: %v", normRepo, cand.PRNumber, err)
 		}
-		return
+		return false
 	}
 	defer func() { _ = resp.Body.Close() }()
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
@@ -3039,7 +3077,7 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 		if ctx.Err() == nil {
 			m.log("autoreview: warning: read PR body response for %s#%d failed: %v", normRepo, cand.PRNumber, err)
 		}
-		return
+		return false
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if m.quotaGovernor != nil {
@@ -3048,7 +3086,7 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 		if ctx.Err() == nil {
 			m.log("autoreview: warning: refetch PR body for %s#%d returned HTTP %d", normRepo, cand.PRNumber, resp.StatusCode)
 		}
-		return
+		return false
 	}
 	if m.quotaGovernor != nil {
 		m.quotaGovernor.Observe(resp.StatusCode, resp.Header, "")
@@ -3058,9 +3096,11 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 			cand.PRBody = parsed
 		}
 	}
+	draftKnown := false
 	if val, dt, _, gErr := jsonparser.Get(rawBody, "draft"); gErr == nil && dt == jsonparser.Boolean {
 		if isDraft, pErr := jsonparser.ParseBoolean(val); pErr == nil {
 			cand.IsDraft = isDraft
+			draftKnown = true
 		}
 	}
 	if strings.TrimSpace(cand.PRTitle) == "" {
@@ -3084,6 +3124,7 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 			}
 		}
 	}
+	return draftKnown
 }
 
 // Start launches the bounded worker pool consuming submitted PR candidates.
@@ -3655,7 +3696,9 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		m.mu.Lock()
 		running := m.isRunningLocked(recID)
 		m.mu.Unlock()
-		if !existedBefore && !running {
+		if existedBefore && existingItem.IsPersistedRetry {
+			_, _ = m.store.UpsertQueueItem(existingItem)
+		} else if !existedBefore && !running {
 			_, _ = m.store.DeleteQueueItem(recID)
 		}
 		m.log("autoreview: failed to persist queue item %s: %v", recID, uErr)
@@ -3666,7 +3709,9 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 		running := m.isRunningLocked(recID)
 		m.mu.Unlock()
-		if !existedBefore && !running {
+		if existedBefore && existingItem.IsPersistedRetry {
+			_, _ = m.store.UpsertQueueItem(existingItem)
+		} else if !existedBefore && !running {
 			_, _ = m.store.DeleteQueueItem(recID)
 		}
 		return SubmitClosed, "", false
@@ -3744,6 +3789,7 @@ func (m *Manager) cancelRetryTimerOnEnqueueLocked(recID string, suppressInFlight
 		}
 		delete(m.retryTimers, recID)
 	}
+	delete(m.orphanedDeferrals, recID)
 	if suppressInFlight && m.inFlightRetryCallbacks[recID] > 0 {
 		m.retryTimerSeq++
 		if m.canceledRetrySeq == nil {
@@ -3844,10 +3890,18 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	if !cand.Force && cand.fromPersistedQueue && arCfg.EffectiveSkipDrafts() &&
 		!(cand.IsBot && arCfg.EffectiveSkipBots()) &&
 		((len(arCfg.Allowlist) == 0 && len(arCfg.Denylist) == 0) || MatchAllowlist(normRepo, arCfg.Allowlist, arCfg.Denylist)) {
-		m.rehydratePersistedPRMetadata(ctx, normRepo, &cand, true)
+		draftKnown := m.rehydratePersistedPRMetadata(ctx, normRepo, &cand, true)
 		rehydratedMetadata = true
 		if cErr := ctx.Err(); cErr != nil {
 			return ReviewRecord{}, false, cErr
+		}
+		if !draftKnown {
+			draftErr := fmt.Errorf("autoreview: unable to verify PR draft status for %s#%d", normRepo, cand.PRNumber)
+			rearmed, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, arCfg.EffectiveMode(), ReviewRecord{}, false, false, draftErr)
+			if persistErr == nil && !rearmed {
+				deleteQueueOnTerminal(recKey)
+			}
+			return ReviewRecord{}, false, draftErr
 		}
 	}
 	if !cand.Force {
@@ -5186,7 +5240,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 		m.mu.Unlock()
 		return
 	}
-	if len(m.retryTimers) >= limit {
+	if len(m.retryTimers) >= limit && len(m.orphanedDeferrals) == 0 {
 		m.mu.Unlock()
 		return
 	}
@@ -5209,32 +5263,15 @@ func (m *Manager) refillRetryTimersFromStore() {
 		m.mu.Lock()
 		m.retryRefilling = false
 		m.retryRefillRequested = false
-		if !isClosedErr && m.retryOverflowPending && m.started && !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil) && m.retryRefillTimer == nil {
-			wait := m.effectiveRefillRetryDelay(m.retryRefillFailures)
-			m.retryRefillFailures = min(m.retryRefillFailures+1, 32)
-			m.retryRefillTimerSeq++
-			seq := m.retryRefillTimerSeq
-			m.wg.Add(1)
-			m.retryRefillTimer = time.AfterFunc(wait, func() {
-				defer m.wg.Done()
-				m.mu.Lock()
-				if m.retryRefillTimerSeq == seq {
-					m.retryRefillTimer = nil
-				}
-				stopped := !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
-				m.mu.Unlock()
-				if stopped {
-					return
-				}
-				m.refillRetryTimersFromStore()
-			})
+		if !isClosedErr {
+			m.scheduleRefillBackoffTimerLocked()
 		}
 		m.mu.Unlock()
 	}
 
 	for {
 		m.mu.Lock()
-		if !m.retryOverflowPending || !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) || len(m.retryTimers) >= limit {
+		if !m.retryOverflowPending || !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) || (len(m.retryTimers) >= limit && len(m.orphanedDeferrals) == 0) {
 			m.retryRefilling = false
 			m.retryRefillRequested = false
 			m.mu.Unlock()
@@ -5453,7 +5490,16 @@ func (m *Manager) refillRetryTimersFromStore() {
 					unscheduled += len(deferredQueueItems) - i
 					break
 				}
-				if curItem, ok, gErr := m.store.GetQueueItem(recID); gErr != nil || !ok || !curItem.IsPersistedRetry || curItem.EnqueueSeq != item.EnqueueSeq {
+				curItem, ok, gErr := m.store.GetQueueItem(recID)
+				if gErr != nil {
+					if errors.Is(gErr, ErrStoreClosed) {
+						finishRefill()
+						return
+					}
+					scheduleRefillBackoff("autoreview: verify persisted pre-claim retry failed", gErr)
+					return
+				}
+				if !ok || !curItem.IsPersistedRetry || curItem.EnqueueSeq != item.EnqueueSeq {
 					continue
 				}
 				fireAt := time.Unix(item.DeferredUntil, 0).UTC()
@@ -5461,6 +5507,66 @@ func (m *Manager) refillRetryTimersFromStore() {
 					unscheduled++
 				}
 			}
+		}
+
+		// Drain any in-memory orphaned-running deferrals whose durable persistence
+		// AND timer scheduling both failed transiently.
+		m.mu.Lock()
+		var pendingOrphans []struct {
+			recID string
+			entry orphanedDeferralEntry
+		}
+		for id, entry := range m.orphanedDeferrals {
+			pendingOrphans = append(pendingOrphans, struct {
+				recID string
+				entry orphanedDeferralEntry
+			}{recID: id, entry: entry})
+		}
+		m.mu.Unlock()
+		orphanBackoffNeeded := false
+		for _, po := range pendingOrphans {
+			m.mu.Lock()
+			stopped := m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
+			_, armed := m.retryTimers[po.recID]
+			_, queued := m.inQueued[po.recID]
+			_, deferred := m.quotaDeferredModes[po.recID]
+			inFlight := m.inFlightRetries[po.recID] > 0
+			if !stopped && (armed || queued || deferred || inFlight) {
+				if cur, ok := m.orphanedDeferrals[po.recID]; ok && cur.enqueueSeq == po.entry.enqueueSeq {
+					delete(m.orphanedDeferrals, po.recID)
+				}
+				m.mu.Unlock()
+				continue
+			}
+			m.mu.Unlock()
+			if stopped {
+				finishRefill()
+				return
+			}
+			deferredUntil := po.entry.fireAt.Unix()
+			if po.entry.fireAt.Nanosecond() > 0 {
+				deferredUntil++
+			}
+			persistedSeq := m.persistOrphanedRunningDeferral(po.recID, deferredUntil, nil, po.entry.enqueueSeq)
+			cand := po.entry.cand
+			cand.persistedRetrySeq = persistedSeq
+			_, _, armedNow := m.scheduleRetryAt(cand, po.recID, cand.HeadSHA, po.entry.fireAt, 0, true, false, true)
+			if persistedSeq > 0 || armedNow {
+				m.mu.Lock()
+				if cur, ok := m.orphanedDeferrals[po.recID]; ok && cur.enqueueSeq == po.entry.enqueueSeq {
+					delete(m.orphanedDeferrals, po.recID)
+				}
+				m.mu.Unlock()
+				if !armedNow {
+					unscheduled++
+				}
+			} else {
+				orphanBackoffNeeded = true
+			}
+		}
+		if orphanBackoffNeeded {
+			scheduleRefillBackoff("autoreview: orphaned deferral persistence and timer retry deferred", errors.New("storage and timer pool unavailable"))
+			return
 		}
 
 		if m.retryRefillAfterScheduleHook != nil {
@@ -5494,6 +5600,30 @@ func (m *Manager) refillRetryTimersFromStore() {
 		m.mu.Unlock()
 		return
 	}
+}
+
+func (m *Manager) scheduleRefillBackoffTimerLocked() {
+	if !m.retryOverflowPending || !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) || m.retryRefillTimer != nil {
+		return
+	}
+	wait := m.effectiveRefillRetryDelay(m.retryRefillFailures)
+	m.retryRefillFailures = min(m.retryRefillFailures+1, 32)
+	m.retryRefillTimerSeq++
+	seq := m.retryRefillTimerSeq
+	m.wg.Add(1)
+	m.retryRefillTimer = time.AfterFunc(wait, func() {
+		defer m.wg.Done()
+		m.mu.Lock()
+		if m.retryRefillTimerSeq == seq {
+			m.retryRefillTimer = nil
+		}
+		stopped := !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
+		m.mu.Unlock()
+		if stopped {
+			return
+		}
+		m.refillRetryTimersFromStore()
+	})
 }
 
 func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHeadSHA string, queueFullAttempt int, allowUnclaimed bool) {
