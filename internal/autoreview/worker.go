@@ -648,6 +648,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		poster = &GitHubPoster{
 			Token:                  cfg.GitHubToken,
 			TokenProvider:          cfg.GitHubTokenProvider,
+			TokenInvalidator:       cfg.GitHubTokenInvalidator,
 			TrustedAuthorsProvider: cfg.TrustedAuthorsProvider,
 			APIBase:                apiBase,
 			HTTPClient:             cfg.GitHubHTTPClient,
@@ -6249,7 +6250,11 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 						deleteQueueOnTerminal(recKey)
 						return cur, false, nil
 					}
-					if ctx.Err() == nil && IsRetryableInfraError(pErr) {
+					if ctx.Err() == nil && isCredentialBlockedAPIError(pErr) {
+						if wctx.deleteQueueOnClaim {
+							m.parkCredentialBlockedQueueRow(cand, normRepo, baseNorm, headNorm, recKey, mode, wctx.queueEnqueueSeq, false)
+						}
+					} else if ctx.Err() == nil && IsRetryableInfraError(pErr) {
 						rearmed, retainedRow, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, existing, false, true, pErr, wctx.queueEnqueueSeq)
 						if persistErr == nil && !retainedRow && !rearmed {
 							deleteQueueOnTerminal(recKey)
@@ -6663,7 +6668,11 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 					deleteQueueOnTerminal(recKey)
 					return cur, false, nil
 				}
-				if ctx.Err() == nil && IsRetryableInfraError(pErr) {
+				if ctx.Err() == nil && isCredentialBlockedAPIError(pErr) {
+					if wctx.deleteQueueOnClaim {
+						m.parkCredentialBlockedQueueRow(cand, normRepo, baseNorm, headNorm, recKey, mode, wctx.queueEnqueueSeq, false)
+					}
+				} else if ctx.Err() == nil && IsRetryableInfraError(pErr) {
 					rearmed, retainedRow, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, outcome.Record, false, true, pErr, wctx.queueEnqueueSeq)
 					if persistErr == nil && !retainedRow && !rearmed {
 						deleteQueueOnTerminal(recKey)
@@ -6756,7 +6765,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	stopHeartbeat := startRunningClaimHeartbeat(m.store, outcome.Record, hbInterval)
 	defer stopHeartbeat()
 
-	handleStepErr := func(stepErr error, out ReviewOutput, findings []ReviewFinding, reportMD string) (ReviewRecord, bool, error) {
+	handleStepErr := func(stepErr error, out ReviewOutput, findings []ReviewFinding, reportMD string, allowCredentialBlock bool) (ReviewRecord, bool, error) {
 		stopHeartbeat()
 		// Parent context cancellation must release the claim rather than persisting
 		// a permanent StatusFailed record so a subsequent live call can review the head.
@@ -6791,7 +6800,11 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			retryAfter int64
 			retryAt    time.Time
 		)
-		if IsRetryableInfraError(stepErr) && retryCount < maxInfraRetries {
+		credBlocked := allowCredentialBlock && isCredentialBlockedAPIError(stepErr)
+		errText := stepErr.Error()
+		if credBlocked {
+			errText = fmt.Sprintf("%s (%v)", CredentialBlockedPausedRetryError, stepErr)
+		} else if IsRetryableInfraError(stepErr) && retryCount < maxInfraRetries {
 			retryCount++
 			retryAt, retryAfter = m.computeNextRetryDeadline(retryCount, stepErr)
 		}
@@ -6819,7 +6832,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			ReasoningTokens:    out.ReasoningTokens,
 			DurationMs:         durMs,
 			TraceID:            tid,
-			Error:              stepErr.Error(),
+			Error:              errText,
 			RetryCount:         retryCount,
 			RetryAfter:         retryAfter,
 		})
@@ -6829,7 +6842,11 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			}
 			return outcome.Record, false, fmt.Errorf("%w (also failed to persist failure state: %v)", stepErr, mErr)
 		}
-		if rec.RetryAfter > 0 && rec.RetryCount <= maxInfraRetries {
+		if credBlocked {
+			m.cancelRetryTimerMaxSeq(recID, preMarkSeq)
+			ensureRow := wctx.deleteQueueOnClaim || wctx.fromWorker || cand.fromPersistedQueue || cand.fromRetryTimer
+			m.parkCredentialBlockedQueueRow(cand, normRepo, baseNorm, headNorm, recID, mode, wctx.queueEnqueueSeq, ensureRow)
+		} else if rec.RetryAfter > 0 && rec.RetryCount <= maxInfraRetries {
 			persistedMeta := false
 			if retryCand.retryMeta.pinnedTop || retryCand.retryMeta.priorityOverride {
 				if pSeq, ok := m.persistExecutionRetryMeta(retryCand, rec, wctx.queueEnqueueSeq); ok {
@@ -6860,7 +6877,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 
 	repoDir, err := m.repoDirResolver(ctx, normRepo)
 	if err != nil {
-		return handleStepErr(fmt.Errorf("resolve repo dir: %w", err), ReviewOutput{}, nil, "")
+		return handleStepErr(fmt.Errorf("resolve repo dir: %w", err), ReviewOutput{}, nil, "", false)
 	}
 	if !m.allowRunnerInvoke(activeProbe, probeEpoch) {
 		return abortForQuota()
@@ -6948,7 +6965,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			deleteQueueOnTerminal(recID)
 			return rec, false, err
 		}
-		return handleStepErr(err, ReviewOutput{}, nil, "")
+		return handleStepErr(err, ReviewOutput{}, nil, "", false)
 	}
 	if !m.allowRunnerInvoke(activeProbe, probeEpoch) {
 		return abortForQuota()
@@ -6965,18 +6982,18 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		reviewBase, err = deepenManagedMirrorForMergeBase(ctx, repoDir, cand.PRNumber, effectiveBaseRef, baseNorm, headNorm)
 	}
 	if err != nil {
-		return handleStepErr(err, ReviewOutput{}, nil, "")
+		return handleStepErr(err, ReviewOutput{}, nil, "", false)
 	}
 	if !IsValidCommitSHA(reviewBase) {
-		return handleStepErr(errors.New("review requires one merge base"), ReviewOutput{}, nil, "")
+		return handleStepErr(errors.New("review requires one merge base"), ReviewOutput{}, nil, "", false)
 	}
 	diffText, truncated, err := GetBoundedDirectDiff(ctx, repoDir, reviewBase, headNorm, DefaultMaxDiffBytes)
 	if err != nil {
-		return handleStepErr(err, ReviewOutput{}, nil, "")
+		return handleStepErr(err, ReviewOutput{}, nil, "", false)
 	}
 	hunks, err := GetDirectDiffHunks(ctx, repoDir, reviewBase, headNorm)
 	if err != nil {
-		return handleStepErr(err, ReviewOutput{}, nil, "")
+		return handleStepErr(err, ReviewOutput{}, nil, "", false)
 	}
 
 	var staticResults []StaticAnalyzeResult
@@ -7032,7 +7049,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		if activeProbe && ctx.Err() == nil {
 			m.clearQuotaCircuitBreakerIfEpoch(probeEpoch)
 		}
-		return handleStepErr(err, out, nil, "")
+		return handleStepErr(err, out, nil, "", false)
 	}
 	if activeProbe {
 		m.clearQuotaCircuitBreakerIfEpoch(probeEpoch)
@@ -7041,7 +7058,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	// Enforce citation grounding against head_sha regardless of which Runner was used.
 	verified, dropped, err := VerifyFindingCitations(ctx, repoDir, headNorm, out.Findings, hunks)
 	if err != nil {
-		return handleStepErr(err, out, nil, "")
+		return handleStepErr(err, out, nil, "", false)
 	}
 	if dropped > 0 {
 		m.log("autoreview: dropped %d ungrounded finding(s) for %s#%d@%s", dropped, normRepo, cand.PRNumber, shortSHA(headNorm))
@@ -7177,10 +7194,10 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			m.log("autoreview: claim record missing for %s before PostReview; exiting attempt: %v", recID, verifyErr)
 			return outcome.Record, false, verifyErr
 		}
-		return handleStepErr(verifyErr, out, filtered, "")
+		return handleStepErr(verifyErr, out, filtered, "", false)
 	}
 	if postErr != nil {
-		return handleStepErr(postErr, out, filtered, postRes.ReportMarkdown)
+		return handleStepErr(postErr, out, filtered, postRes.ReportMarkdown, true)
 	}
 	if markErr != nil {
 		if errors.Is(markErr, ErrClaimSuperseded) {

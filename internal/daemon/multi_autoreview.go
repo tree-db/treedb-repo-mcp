@@ -960,83 +960,103 @@ func (m *MultiDaemon) autoReviewETags() *autoreview.ETagCache {
 
 func (m *MultiDaemon) doGitHubGET(ctx context.Context, rawURL string) ([]byte, int, error) {
 	gov := m.autoReviewQuotaGovernor()
-	if until, limited := gov.BackoffUntil(); limited {
-		return nil, http.StatusTooManyRequests, fmt.Errorf("github REST rate limit backoff active until %s", until.UTC().Format(time.RFC3339))
-	}
-	apiBase, baseClient, token := m.autoReviewAPIClient()
+	apiBase, baseClient, staticToken := m.autoReviewAPIClient()
 	appProv, isAppMode, appErr := m.resolveGitHubAppProvider()
-	if isAppMode {
-		if appErr != nil {
-			return nil, http.StatusUnauthorized, appErr
-		}
-		appTok, err := appProv.Token(ctx)
-		if err != nil {
-			return nil, http.StatusUnauthorized, err
-		}
-		token = appTok
+	if isAppMode && appErr != nil {
+		return nil, http.StatusUnauthorized, appErr
 	}
 	originU, originErr := url.Parse(apiBase)
-	copied := *baseClient
-	origCheck := baseClient.CheckRedirect
-	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if token != "" && (req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https")) {
-			return errors.New("auto-review: refusing non-HTTPS redirect with GitHub token")
-		}
-		if originErr != nil || req.URL == nil ||
-			!strings.EqualFold(req.URL.Scheme, originU.Scheme) ||
-			!strings.EqualFold(req.URL.Host, originU.Host) {
-			return errors.New("auto-review: refusing cross-origin GitHub redirect")
-		}
-		if origCheck != nil {
-			return origCheck(req, via)
-		}
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		return nil
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "treedb-repo-mcp-autoreview")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
 	etagCache := m.autoReviewETags()
-	var cachedBody []byte
-	var hasCachedETag bool
-	if etag, prevBody, ok := etagCache.Get(token, rawURL); ok {
-		req.Header.Set("If-None-Match", etag)
-		cachedBody = prevBody
-		hasCachedETag = true
-	}
-	resp, err := copied.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusNotModified && hasCachedETag {
-		gov.Observe(resp.StatusCode, resp.Header, "")
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return cachedBody, http.StatusOK, nil
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAutoReviewGitHubRespBytes))
-	if err != nil {
-		return nil, resp.StatusCode, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		gov.Observe(resp.StatusCode, resp.Header, string(body))
-		return body, resp.StatusCode, fmt.Errorf("github GET %s returned HTTP %d", rawURL, resp.StatusCode)
-	}
-	gov.Observe(resp.StatusCode, resp.Header, "")
-	if resp.StatusCode == http.StatusOK {
-		if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
-			etagCache.Put(token, rawURL, etag, body)
+
+	var (
+		retriedAuthRefresh bool
+		prevRejectedToken  string
+	)
+	for {
+		if until, limited := gov.BackoffUntil(); limited {
+			return nil, http.StatusTooManyRequests, fmt.Errorf("github REST rate limit backoff active until %s", until.UTC().Format(time.RFC3339))
 		}
+		token := staticToken
+		if isAppMode {
+			appTok, err := appProv.Token(ctx)
+			if err != nil {
+				return nil, http.StatusUnauthorized, err
+			}
+			token = strings.TrimSpace(appTok)
+			if retriedAuthRefresh && (token == "" || token == prevRejectedToken) {
+				return nil, http.StatusUnauthorized, fmt.Errorf("github GET %s returned HTTP 401 (refreshed GitHub App token unavailable or unchanged)", rawURL)
+			}
+		}
+		copied := *baseClient
+		origCheck := baseClient.CheckRedirect
+		copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if token != "" && (req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https")) {
+				return errors.New("auto-review: refusing non-HTTPS redirect with GitHub token")
+			}
+			if originErr != nil || req.URL == nil ||
+				!strings.EqualFold(req.URL.Scheme, originU.Scheme) ||
+				!strings.EqualFold(req.URL.Host, originU.Host) {
+				return errors.New("auto-review: refusing cross-origin GitHub redirect")
+			}
+			if origCheck != nil {
+				return origCheck(req, via)
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "treedb-repo-mcp-autoreview")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		var cachedBody []byte
+		var hasCachedETag bool
+		if etag, prevBody, ok := etagCache.Get(token, rawURL); ok {
+			req.Header.Set("If-None-Match", etag)
+			cachedBody = prevBody
+			hasCachedETag = true
+		}
+		resp, err := copied.Do(req)
+		if err != nil {
+			return nil, 0, err
+		}
+		if resp.StatusCode == http.StatusUnauthorized && isAppMode && appProv != nil && token != "" && !retriedAuthRefresh {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			appProv.InvalidateToken(token)
+			prevRejectedToken = token
+			retriedAuthRefresh = true
+			continue
+		}
+		if resp.StatusCode == http.StatusNotModified && hasCachedETag {
+			gov.Observe(resp.StatusCode, resp.Header, "")
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			return cachedBody, http.StatusOK, nil
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxAutoReviewGitHubRespBytes))
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, resp.StatusCode, err
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			gov.Observe(resp.StatusCode, resp.Header, string(body))
+			return body, resp.StatusCode, fmt.Errorf("github GET %s returned HTTP %d", rawURL, resp.StatusCode)
+		}
+		gov.Observe(resp.StatusCode, resp.Header, "")
+		if resp.StatusCode == http.StatusOK {
+			if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+				etagCache.Put(token, rawURL, etag, body)
+			}
+		}
+		return body, resp.StatusCode, nil
 	}
-	return body, resp.StatusCode, nil
 }
 
 func (m *MultiDaemon) discoverOrgOpenPRs(ctx context.Context, org string, cfg config.AutoReviewConfig, skipBefore time.Time) ([]autoreview.PRCandidate, error) {

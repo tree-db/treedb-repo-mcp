@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/githubauth"
 )
 
 func TestDeriveAutoReviewMCPBaseURL(t *testing.T) {
@@ -1037,5 +1040,88 @@ func TestMultiDaemon_TriggerAutoReview_SyncIndeterminateReturnsRecordIDAndSnapsh
 	}
 	if snapAfter := mgr.QueueSnapshot(); len(snapAfter.Indeterminate) != 0 {
 		t.Fatalf("expected empty Indeterminate after cancel, got %+v", snapAfter.Indeterminate)
+	}
+}
+
+func TestDoGitHubGET_AppModeRefreshesRevokedTokenOnce(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	var tokenMints atomic.Int32
+	var getCalls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/app/installations/99/access_tokens" && r.Method == http.MethodPost {
+			n := tokenMints.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			exp := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+			_, _ = fmt.Fprintf(w, `{"token":"app-tok-%d","expires_at":%q}`, n, exp)
+			return
+		}
+		if r.URL.Path == "/repos/tree-db/demo/pulls/1" {
+			getCalls.Add(1)
+			if r.Header.Get("Authorization") != "Bearer app-tok-2" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"message":"Bad credentials"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"number":1,"state":"open"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	prov, err := githubauth.NewAppTokenProvider(githubauth.AppTokenConfig{
+		AppID:          123,
+		InstallationID: 99,
+		PrivateKey:     key,
+		APIBase:        srv.URL,
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewAppTokenProvider: %v", err)
+	}
+	cfg := config.AutoReviewConfig{
+		Enabled: true,
+	}
+	md := &MultiDaemon{
+		regConfig: config.RegistryConfig{
+			AutoReview: &cfg,
+			GitHubAuth: &config.GitHubAuthConfig{
+				Mode:           config.GitHubAuthModeGitHubApp,
+				AppID:          123,
+				InstallationID: 99,
+			},
+		},
+		autoReviewAPIBase:    srv.URL,
+		autoReviewHTTPClient: srv.Client(),
+		githubAppProvider:    prov,
+	}
+
+	body, status, err := md.doGitHubGET(context.Background(), srv.URL+"/repos/tree-db/demo/pulls/1")
+	if err != nil || status != http.StatusOK || !strings.Contains(string(body), `"number":1`) {
+		t.Fatalf("doGitHubGET(app mode) = (status=%d body=%q err=%v), want 200 after 401 refresh", status, string(body), err)
+	}
+	if tokenMints.Load() != 2 || getCalls.Load() != 2 {
+		t.Fatalf("expected 2 token mints and 2 GET calls, got mints=%d gets=%d", tokenMints.Load(), getCalls.Load())
+	}
+
+	// Static token mode must NOT retry on 401.
+	t.Setenv("GITHUB_TOKEN", "static-bad-token")
+	var staticGets atomic.Int32
+	srvStatic := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		staticGets.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srvStatic.Close()
+	mdStatic := &MultiDaemon{
+		regConfig:            config.RegistryConfig{AutoReview: &config.AutoReviewConfig{Enabled: true}},
+		autoReviewAPIBase:    srvStatic.URL,
+		autoReviewHTTPClient: srvStatic.Client(),
+	}
+	if _, st, err := mdStatic.doGitHubGET(context.Background(), srvStatic.URL+"/repos/tree-db/demo/pulls/1"); err == nil || st != http.StatusUnauthorized || staticGets.Load() != 1 {
+		t.Fatalf("static mode should fail immediately on 401 without retry: status=%d gets=%d err=%v", st, staticGets.Load(), err)
 	}
 }

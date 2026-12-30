@@ -131,6 +131,7 @@ type Poster interface {
 type GitHubPoster struct {
 	Token                  string
 	TokenProvider          func(context.Context) (string, error)
+	TokenInvalidator       func(rejectedToken string)
 	TrustedAuthorsProvider func(context.Context) ([]string, error)
 	APIBase                string
 	HTTPClient             *http.Client
@@ -824,90 +825,116 @@ func (p *GitHubPoster) recordRateLimit(until time.Time) {
 }
 
 func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payload []byte) ([]byte, http.Header, int, error) {
-	if until, limited := p.activeRateLimitUntil(); limited {
-		return nil, nil, http.StatusTooManyRequests, &GitHubAPIError{
-			Method:         method,
-			URL:            sanitizeURLForErr(rawURL),
-			StatusCode:     http.StatusTooManyRequests,
-			IsRateLimited:  true,
-			RateLimitReset: until,
-			Message:        fmt.Sprintf("github REST rate limit backoff active until %s", until.UTC().Format(time.RFC3339)),
+	var (
+		retriedAuthRefresh bool
+		prevRejectedToken  string
+	)
+	for {
+		if until, limited := p.activeRateLimitUntil(); limited {
+			return nil, nil, http.StatusTooManyRequests, &GitHubAPIError{
+				Method:         method,
+				URL:            sanitizeURLForErr(rawURL),
+				StatusCode:     http.StatusTooManyRequests,
+				IsRateLimited:  true,
+				RateLimitReset: until,
+				Message:        fmt.Sprintf("github REST rate limit backoff active until %s", until.UTC().Format(time.RFC3339)),
+			}
 		}
-	}
-	tok, err := p.resolveToken(ctx)
-	if err != nil {
-		return nil, nil, 0, fmt.Errorf("autoreview: resolve github token: %w", err)
-	}
-	req, err := p.newRequest(ctx, method, rawURL, payload, tok)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	var cachedBody []byte
-	var cachedLink string
-	var hasCachedETag bool
-	if method == http.MethodGet {
-		if etag, link, body, ok := p.getETagCache().GetWithLink(tok, rawURL); ok {
-			req.Header.Set("If-None-Match", etag)
-			cachedLink = link
-			cachedBody = body
-			hasCachedETag = true
+		tok, err := p.resolveToken(ctx)
+		if err != nil {
+			return nil, nil, 0, fmt.Errorf("autoreview: resolve github token: %w", err)
 		}
-	}
-	hasToken := tok != ""
-	resp, err := p.clientForRequest(hasToken).Do(req)
-	if err != nil {
-		return nil, nil, 0, fmt.Errorf("autoreview: github %s %s: %w", method, sanitizeURLForErr(rawURL), err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.Request != nil && resp.Request.Method != method {
-		return nil, resp.Header, resp.StatusCode, fmt.Errorf("autoreview: github %s %s was redirected to %s", method, sanitizeURLForErr(rawURL), resp.Request.Method)
-	}
+		if retriedAuthRefresh && (tok == "" || tok == prevRejectedToken) {
+			return nil, nil, http.StatusUnauthorized, &GitHubAPIError{
+				Method:     method,
+				URL:        sanitizeURLForErr(rawURL),
+				StatusCode: http.StatusUnauthorized,
+				Message:    "refreshed GitHub token unavailable or unchanged",
+			}
+		}
+		req, err := p.newRequest(ctx, method, rawURL, payload, tok)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		var cachedBody []byte
+		var cachedLink string
+		var hasCachedETag bool
+		if method == http.MethodGet {
+			if etag, link, body, ok := p.getETagCache().GetWithLink(tok, rawURL); ok {
+				req.Header.Set("If-None-Match", etag)
+				cachedLink = link
+				cachedBody = body
+				hasCachedETag = true
+			}
+		}
+		hasToken := tok != ""
+		resp, err := p.clientForRequest(hasToken).Do(req)
+		if err != nil {
+			return nil, nil, 0, fmt.Errorf("autoreview: github %s %s: %w", method, sanitizeURLForErr(rawURL), err)
+		}
+		if resp.Request != nil && resp.Request.Method != method {
+			_ = resp.Body.Close()
+			return nil, resp.Header, resp.StatusCode, fmt.Errorf("autoreview: github %s %s was redirected to %s", method, sanitizeURLForErr(rawURL), resp.Request.Method)
+		}
 
-	if p.QuotaGovernor != nil {
-		p.QuotaGovernor.Observe(resp.StatusCode, resp.Header, "")
-	}
-	if resp.StatusCode == http.StatusNotModified && hasCachedETag {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		hdr := resp.Header.Clone()
-		if hdr == nil {
-			hdr = make(http.Header)
+		if resp.StatusCode == http.StatusUnauthorized && method == http.MethodGet &&
+			tok != "" && p.TokenProvider != nil && p.TokenInvalidator != nil && !retriedAuthRefresh {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			p.TokenInvalidator(tok)
+			prevRejectedToken = tok
+			retriedAuthRefresh = true
+			continue
 		}
-		if hdr.Get("Link") == "" && cachedLink != "" {
-			hdr.Set("Link", cachedLink)
-		}
-		return cachedBody, hdr, http.StatusOK, nil
-	}
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubResponseBytes))
-	if err != nil {
-		return nil, resp.Header, resp.StatusCode, fmt.Errorf("autoreview: read github response: %w", err)
-	}
-	if method == http.MethodGet && resp.StatusCode == http.StatusOK {
-		if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
-			p.getETagCache().PutWithLink(tok, rawURL, etag, resp.Header.Get("Link"), respBody)
-		}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := extractGitHubErrorMessage(respBody)
-		apiErr := &GitHubAPIError{
-			Method:     method,
-			URL:        sanitizeURLForErr(rawURL),
-			StatusCode: resp.StatusCode,
-			Message:    msg,
-			RetryAfter: strings.TrimSpace(resp.Header.Get("Retry-After")),
-		}
 		if p.QuotaGovernor != nil {
-			p.QuotaGovernor.Observe(resp.StatusCode, resp.Header, msg)
+			p.QuotaGovernor.Observe(resp.StatusCode, resp.Header, "")
 		}
-		if isRateLimitResponse(resp.StatusCode, resp.Header, msg) {
-			until := parseGitHubRateLimitReset(p.now(), resp.Header)
-			p.recordRateLimit(until)
-			apiErr.IsRateLimited = true
-			apiErr.RateLimitReset = until
+		if resp.StatusCode == http.StatusNotModified && hasCachedETag {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			hdr := resp.Header.Clone()
+			if hdr == nil {
+				hdr = make(http.Header)
+			}
+			if hdr.Get("Link") == "" && cachedLink != "" {
+				hdr.Set("Link", cachedLink)
+			}
+			return cachedBody, hdr, http.StatusOK, nil
 		}
-		return respBody, resp.Header, resp.StatusCode, apiErr
+
+		respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubResponseBytes))
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, resp.Header, resp.StatusCode, fmt.Errorf("autoreview: read github response: %w", err)
+		}
+		if method == http.MethodGet && resp.StatusCode == http.StatusOK {
+			if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+				p.getETagCache().PutWithLink(tok, rawURL, etag, resp.Header.Get("Link"), respBody)
+			}
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			msg := extractGitHubErrorMessage(respBody)
+			apiErr := &GitHubAPIError{
+				Method:     method,
+				URL:        sanitizeURLForErr(rawURL),
+				StatusCode: resp.StatusCode,
+				Message:    msg,
+				RetryAfter: strings.TrimSpace(resp.Header.Get("Retry-After")),
+			}
+			if p.QuotaGovernor != nil {
+				p.QuotaGovernor.Observe(resp.StatusCode, resp.Header, msg)
+			}
+			if isRateLimitResponse(resp.StatusCode, resp.Header, msg) {
+				until := parseGitHubRateLimitReset(p.now(), resp.Header)
+				p.recordRateLimit(until)
+				apiErr.IsRateLimited = true
+				apiErr.RateLimitReset = until
+			}
+			return respBody, resp.Header, resp.StatusCode, apiErr
+		}
+		return respBody, resp.Header, resp.StatusCode, nil
 	}
-	return respBody, resp.Header, resp.StatusCode, nil
 }
 
 func sanitizeURLForErr(rawURL string) string {
