@@ -306,7 +306,10 @@ type inFlightRetryEntry struct {
 	enqueuedAtMs   int64
 }
 
-const maxOverflowFailedCacheEntries = 256
+const (
+	maxOverflowFailedCacheEntries = 256
+	maxOverflowFailedOmittedIDs   = 4096
+)
 
 type overflowFailedSummary struct {
 	id         string
@@ -451,9 +454,10 @@ type Manager struct {
 	retryTimers             map[string]*retryTimerEntry
 	canceledRetrySeq        map[string]uint64
 	orphanedDeferrals       map[string]orphanedDeferralEntry
-	overflowFailedCache     map[string]overflowFailedSummary
-	overflowFailedOmitted   int
-	overflowFailedTruncated bool
+	overflowFailedCache      map[string]overflowFailedSummary
+	overflowFailedOmittedIDs map[string]struct{}
+	overflowFailedOmitted    int
+	overflowFailedTruncated  bool
 	retryOverflowPending    bool
 	retryOverflowGen        uint64
 	retryRefilling          bool
@@ -1192,14 +1196,13 @@ func (m *Manager) effectiveDisplayModeLocked(recID string, cand PRCandidate, for
 	return mode
 }
 
-func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, []QueueItem, map[string]ReviewRecord, []ReviewRecord) {
+func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, []QueueItem, map[string]ReviewRecord) {
 	if m == nil || m.store == nil {
-		return nil, nil, nil, nil
+		return nil, nil, nil
 	}
 	limit := m.effectiveMaxRetryTimers()
 	m.mu.Lock()
 	canScan := m.started && !m.closed && (m.retryOverflowPending || len(m.retryTimers) >= limit)
-	needFailedOmittedScan := m.started && !m.closed && (m.overflowFailedTruncated || m.overflowFailedOmitted > 0)
 	var indetIDs []string
 	if len(m.indeterminateQueueIDs) > 0 {
 		indetIDs = make([]string, 0, len(m.indeterminateQueueIDs))
@@ -1241,7 +1244,7 @@ func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, []QueueItem, map[strin
 	m.mu.Unlock()
 
 	var items []QueueItem
-	if canScan || needFailedOmittedScan {
+	if canScan {
 		if listed, err := m.store.ListQueueItems(); err == nil {
 			items = listed
 			for _, item := range items {
@@ -1289,14 +1292,8 @@ func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, []QueueItem, map[strin
 			m.mu.Unlock()
 		}
 	}
-	var failedRecs []ReviewRecord
-	if needFailedOmittedScan {
-		if listed, err := m.store.List(ListFilter{Status: StatusFailed}); err == nil {
-			failedRecs = listed
-		}
-	}
 	if len(needRecIDs) == 0 {
-		return items, indeterminateItems, nil, failedRecs
+		return items, indeterminateItems, nil
 	}
 	existingRecs := make(map[string]ReviewRecord, len(needRecIDs))
 	for recID := range needRecIDs {
@@ -1304,12 +1301,12 @@ func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, []QueueItem, map[strin
 			existingRecs[recID] = rec
 		}
 	}
-	return items, indeterminateItems, existingRecs, failedRecs
+	return items, indeterminateItems, existingRecs
 }
 
-func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems []QueueItem, existingRecs map[string]ReviewRecord, failedRecs []ReviewRecord) ([]QueueEntrySnapshot, int, bool) {
-	if m == nil || m.closed || (len(m.orphanedDeferrals) == 0 && len(persistedQueueItems) == 0 && len(m.overflowFailedCache) == 0 && len(failedRecs) == 0) {
-		return nil, m.overflowFailedOmitted, m.overflowFailedTruncated || m.overflowFailedOmitted > 0
+func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems []QueueItem, existingRecs map[string]ReviewRecord) ([]QueueEntrySnapshot, int, bool) {
+	if m == nil || m.closed || (len(m.orphanedDeferrals) == 0 && len(persistedQueueItems) == 0 && len(m.overflowFailedCache) == 0 && len(m.overflowFailedOmittedIDs) == 0 && m.overflowFailedOmitted == 0) {
+		return nil, 0, false
 	}
 	seen := make(map[string]struct{}, len(m.runningEntries)+len(m.inFlightPermits)+len(m.inFlightRetries)+len(m.inFlightRetryCands)+len(m.inQueued)+len(m.quotaDeferredModes)+len(m.retryTimers))
 	for _, e := range m.runningEntries {
@@ -1515,39 +1512,17 @@ func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems 
 		})
 	}
 	omitted := m.overflowFailedOmitted
-	truncated := m.overflowFailedTruncated || omitted > 0
-	if failedRecs != nil {
-		distinctOmitted := make(map[string]struct{})
-		for _, rec := range failedRecs {
-			if rec.Status != StatusFailed || rec.StaleReclaimed || rec.RetryAfter <= 0 || rec.RetryCount > maxInfraRetries {
-				continue
-			}
-			normRepo := NormalizeRepoPattern(rec.Repo)
-			if strings.TrimSpace(rec.ID) == "" || rec.PRNumber <= 0 || !IsValidCommitSHA(rec.HeadSHA) || !IsValidCommitSHA(rec.BaseSHA) {
-				continue
-			}
-			if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil {
-				continue
-			}
-			if (len(m.cfg.Allowlist) > 0 || len(m.cfg.Denylist) > 0) &&
-				!MatchAllowlist(normRepo, m.cfg.Allowlist, m.cfg.Denylist) {
-				continue
-			}
-			if m.cfg.EffectiveSkipBots() && strings.HasSuffix(strings.ToLower(strings.TrimSpace(rec.PRAuthor)), "[bot]") {
-				continue
-			}
-			if _, exists := seen[rec.ID]; exists {
-				continue
-			}
-			distinctOmitted[rec.ID] = struct{}{}
+	for id := range m.overflowFailedOmittedIDs {
+		if _, exists := seen[id]; exists {
+			continue
 		}
-		omitted = len(distinctOmitted)
-		truncated = omitted > 0
+		omitted++
 	}
+	truncated := omitted > 0
 	return overflow, omitted, truncated
 }
 
-func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []QueueItem, indeterminateQueueItems []QueueItem, existingRecs map[string]ReviewRecord, failedRecs []ReviewRecord) QueueSnapshotResult {
+func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []QueueItem, indeterminateQueueItems []QueueItem, existingRecs map[string]ReviewRecord) QueueSnapshotResult {
 	counts := m.queueCountsLocked()
 	p50, p95, sampleCount := m.waitPercentilesLocked()
 
@@ -1811,7 +1786,7 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 		}
 	}
 
-	overflow, omittedCount, truncated := m.overflowRetryEntriesLocked(now, persistedQueueItems, existingRecs, failedRecs)
+	overflow, omittedCount, truncated := m.overflowRetryEntriesLocked(now, persistedQueueItems, existingRecs)
 	if len(overflow) > 0 {
 		for i := range overflow {
 			overflow[i].Position = len(queued) + 1
@@ -1936,7 +1911,7 @@ func (m *Manager) markIndeterminateQueueID(recID string) {
 }
 
 func (m *Manager) queueEntrySnapshotLocked(recID string, now time.Time, existingRecs map[string]ReviewRecord) (QueueEntrySnapshot, bool) {
-	for _, e := range m.buildQueueSnapshotLocked(now, nil, nil, existingRecs, nil).Queued {
+	for _, e := range m.buildQueueSnapshotLocked(now, nil, nil, existingRecs).Queued {
 		if e.ID == recID {
 			return e, true
 		}
@@ -1951,10 +1926,10 @@ func (m *Manager) QueueSnapshot() QueueSnapshotResult {
 	if m == nil {
 		return QueueSnapshotResult{Running: []RunningEntrySnapshot{}, Queued: []QueueEntrySnapshot{}}
 	}
-	persistedItems, indeterminateItems, existingRecs, failedRecs := m.loadSnapshotStoreInputs()
+	persistedItems, indeterminateItems, existingRecs := m.loadSnapshotStoreInputs()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.buildQueueSnapshotLocked(m.now(), persistedItems, indeterminateItems, existingRecs, failedRecs)
+	return m.buildQueueSnapshotLocked(m.now(), persistedItems, indeterminateItems, existingRecs)
 }
 
 // QueueMatchesForPR returns all queued entries matching prNumber (and normalized
@@ -2691,6 +2666,7 @@ func (m *Manager) CancelQueued(recID string) error {
 		delete(m.inFlightRetryCands, recID)
 		delete(m.orphanedDeferrals, recID)
 		delete(m.overflowFailedCache, recID)
+		delete(m.overflowFailedOmittedIDs, recID)
 		delete(m.indeterminateQueueIDs, recID)
 	}
 	for _, tier := range []*[]queuedCandidate{&m.pendingPinned, &m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
@@ -4597,6 +4573,7 @@ func (m *Manager) deletePersistedQueueItemOnDispatch(ctx context.Context, recID 
 	}
 	m.mu.Lock()
 	delete(m.indeterminateQueueIDs, recID)
+	delete(m.overflowFailedOmittedIDs, recID)
 	m.mu.Unlock()
 }
 
@@ -5312,8 +5289,14 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			if prURL := strings.TrimSpace(existingItem.PRURL); prURL != "" {
 				retryCand.PRURL = prURL
 			}
+			existingForceRetry := existingItem.ForceRetryFailed
+			if existingForceRetry && existingItem.EnqueueSeq > 0 && m.store != nil {
+				if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.ConsumedForceEnqueueSeq >= existingItem.EnqueueSeq {
+					existingForceRetry = false
+				}
+			}
 			retryCand.Force = existingItem.Force
-			retryCand.ForceRetryFailed = existingItem.ForceRetryFailed
+			retryCand.ForceRetryFailed = existingForceRetry
 			retryCand.preClaimRetries = existingItem.PreClaimRetries
 			retryCand.metadataFailureStreak = existingItem.MetadataFailureStreak
 			retryCand.fromPersistedQueue = true
@@ -5342,10 +5325,17 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		dupCand := cand
 		dupCand.Mode = strings.ToLower(strings.TrimSpace(existingItem.Mode))
 		dupCand.IsDraft = existingItem.IsDraft
-		return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, dupCand, existingItem.ForceRetryFailed, cfgMode, existingMode), false
+		dupForceRetry := existingItem.ForceRetryFailed
+		if dupForceRetry && existingItem.EnqueueSeq > 0 && m.store != nil {
+			if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.ConsumedForceEnqueueSeq >= existingItem.EnqueueSeq {
+				dupForceRetry = false
+			}
+		}
+		return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, dupCand, dupForceRetry, cfgMode, existingMode), false
 	}
 
 	// Resolve final effective mode, priority, pin, and force flags BEFORE checking tier capacity.
+	explicitForceRetry := cand.ForceRetryFailed
 	effPrio := prio
 	effPrioOverride := false
 	effPinnedTop := false
@@ -5380,8 +5370,16 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			effEnqueuedAt = existingItem.EnqueuedAt
 		}
 		cand.Force = cand.Force || existingItem.Force
-		if !runningBefore {
-			cand.ForceRetryFailed = cand.ForceRetryFailed || existingItem.ForceRetryFailed
+		if !runningBefore && existingItem.ForceRetryFailed && !cand.ForceRetryFailed {
+			inheritForceRetry := true
+			if existingItem.EnqueueSeq > 0 && m.store != nil {
+				if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.ConsumedForceEnqueueSeq >= existingItem.EnqueueSeq {
+					inheritForceRetry = false
+				}
+			}
+			if inheritForceRetry {
+				cand.ForceRetryFailed = true
+			}
 		}
 	}
 	if existedBefore && runningBefore {
@@ -5444,7 +5442,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		seq         uint64
 		allocateSeq bool
 	)
-	if existedBefore && (!existingItem.IsPersistedRetry || normSource == "retry") && existingItem.EnqueueSeq > 0 && !runningBefore && (!cand.ForceRetryFailed || normSource == "retry") {
+	if existedBefore && (!existingItem.IsPersistedRetry || normSource == "retry") && existingItem.EnqueueSeq > 0 && !runningBefore && (!explicitForceRetry || normSource == "retry") {
 		seq = existingItem.EnqueueSeq
 	} else {
 		allocateSeq = true
@@ -5467,6 +5465,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 
 	m.mu.Lock()
 	delete(m.indeterminateQueueIDs, recID)
+	delete(m.overflowFailedOmittedIDs, recID)
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 		m.mu.Unlock()
 		return SubmitClosed, "", false
@@ -6842,6 +6841,7 @@ func (m *Manager) cancelRetryTimersLocked() {
 		delete(m.retryTimers, id)
 	}
 	m.overflowFailedCache = nil
+	m.overflowFailedOmittedIDs = nil
 	m.overflowFailedOmitted = 0
 	m.overflowFailedTruncated = false
 }
@@ -7544,6 +7544,25 @@ func overflowFailedSummaryFromRecord(rec ReviewRecord) overflowFailedSummary {
 	}
 }
 
+func (m *Manager) recordOverflowOmittedIDLocked(id string) {
+	if id == "" {
+		return
+	}
+	if m.overflowFailedOmittedIDs == nil {
+		m.overflowFailedOmittedIDs = make(map[string]struct{})
+	}
+	if _, exists := m.overflowFailedOmittedIDs[id]; exists {
+		m.overflowFailedTruncated = true
+		return
+	}
+	if len(m.overflowFailedOmittedIDs) < maxOverflowFailedOmittedIDs {
+		m.overflowFailedOmittedIDs[id] = struct{}{}
+	} else {
+		m.overflowFailedOmitted++
+	}
+	m.overflowFailedTruncated = true
+}
+
 func (m *Manager) putOverflowFailedSummaryLocked(summary overflowFailedSummary) {
 	if summary.id == "" || summary.retryAfter <= 0 {
 		return
@@ -7553,6 +7572,7 @@ func (m *Manager) putOverflowFailedSummaryLocked(summary overflowFailedSummary) 
 	}
 	if _, exists := m.overflowFailedCache[summary.id]; exists {
 		m.overflowFailedCache[summary.id] = summary
+		delete(m.overflowFailedOmittedIDs, summary.id)
 		return
 	}
 	if len(m.overflowFailedCache) >= maxOverflowFailedCacheEntries {
@@ -7572,12 +7592,13 @@ func (m *Manager) putOverflowFailedSummaryLocked(summary overflowFailedSummary) 
 			return
 		}
 		if summary.retryAfter > worst.retryAfter || (summary.retryAfter == worst.retryAfter && summary.id >= worstID) {
-			m.overflowFailedTruncated = true
+			m.recordOverflowOmittedIDLocked(summary.id)
 			return
 		}
 		delete(m.overflowFailedCache, worstID)
-		m.overflowFailedTruncated = true
+		m.recordOverflowOmittedIDLocked(worstID)
 	}
+	delete(m.overflowFailedOmittedIDs, summary.id)
 	m.overflowFailedCache[summary.id] = summary
 }
 
@@ -7721,6 +7742,7 @@ func (m *Manager) scheduleRetryAtLocked(cand PRCandidate, recID, expectedHeadSHA
 	})
 	m.retryTimers[recID] = entry
 	delete(m.overflowFailedCache, recID)
+	delete(m.overflowFailedOmittedIDs, recID)
 	return delay, true, true, evictedID, false
 }
 
@@ -7879,6 +7901,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 				(rec.ClaimToken != "" && cur.ClaimToken != rec.ClaimToken) {
 				m.mu.Lock()
 				delete(m.overflowFailedCache, rec.ID)
+				delete(m.overflowFailedOmittedIDs, rec.ID)
 				m.mu.Unlock()
 				m.queueOpMu.Unlock()
 				continue
@@ -7899,6 +7922,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 				// its DeferredUntil and Force flags are honored instead of the old RetryAfter.
 				m.mu.Lock()
 				delete(m.overflowFailedCache, cur.ID)
+				delete(m.overflowFailedOmittedIDs, cur.ID)
 				m.mu.Unlock()
 				m.queueOpMu.Unlock()
 				continue
@@ -8003,6 +8027,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 		if !m.closed && m.retryOverflowGen == gen {
 			if len(unscheduledFailedIDs) == 0 {
 				m.overflowFailedCache = nil
+				m.overflowFailedOmittedIDs = nil
 				m.overflowFailedOmitted = 0
 				m.overflowFailedTruncated = false
 			} else {
@@ -8011,7 +8036,8 @@ func (m *Manager) refillRetryTimersFromStore() {
 						delete(m.overflowFailedCache, id)
 					}
 				}
-				omitted := 0
+				m.overflowFailedOmittedIDs = nil
+				m.overflowFailedOmitted = 0
 				for id := range unscheduledFailedIDs {
 					if _, cached := m.overflowFailedCache[id]; cached {
 						continue
@@ -8019,10 +8045,9 @@ func (m *Manager) refillRetryTimersFromStore() {
 					if _, hasQueueRow := persistedRetryIDs[id]; hasQueueRow {
 						continue
 					}
-					omitted++
+					m.recordOverflowOmittedIDLocked(id)
 				}
-				m.overflowFailedOmitted = omitted
-				m.overflowFailedTruncated = omitted > 0
+				m.overflowFailedTruncated = len(m.overflowFailedOmittedIDs) > 0 || m.overflowFailedOmitted > 0
 			}
 		}
 		m.mu.Unlock()

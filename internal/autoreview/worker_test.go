@@ -17401,5 +17401,154 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}
 		cancelCR()
 		mgrCR.Close()
+
+		// (5) PRRT_kwDOV7_xSs7Khknv: Non-forced submission MUST NOT inherit a consumed
+		// ForceRetryFailed flag from a surviving queue row or allocate a fresh force sequence.
+		stCons, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stCons): %v", err)
+		}
+		defer func() { _ = stCons.Close() }()
+		stCons.nowFn = clock.Now
+		cCons := fxR.Cands[0]
+		cCons.Repo = "tree-db/demo"
+		idCons := ReviewRecordID(cCons.Repo, cCons.PRNumber, cCons.HeadSHA)
+		outCons, err := stCons.TryClaim(cCons.Repo, cCons.PRNumber, cCons.HeadSHA, ClaimOptions{
+			BaseSHA:                 cCons.BaseSHA,
+			Mode:                    config.AutoReviewModeShadow,
+			ForceRetryFailed:        true,
+			ConsumedForceEnqueueSeq: 5,
+		})
+		if err != nil || !outCons.Claimed {
+			t.Fatalf("TryClaim(cons): claimed=%v err=%v", outCons.Claimed, err)
+		}
+		if _, err := stCons.MarkResult(idCons, ResultUpdate{
+			ExpectedClaimToken: outCons.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeShadow,
+			StaleReclaimed:     true,
+			Error:              "stale reclaimed",
+		}); err != nil {
+			t.Fatalf("MarkResult(cons): %v", err)
+		}
+		// Seed surviving armed queue row with consumed EnqueueSeq=5.
+		if _, err := stCons.UpsertQueueItem(QueueItem{
+			ID: idCons, Repo: cCons.Repo, PRNumber: cCons.PRNumber, BaseSHA: cCons.BaseSHA, HeadSHA: cCons.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 5, EnqueuedAt: clock.Now().Unix(),
+			Force: true, ForceRetryFailed: true, Source: "manual",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(cons): %v", err)
+		}
+		var consRuns atomic.Int32
+		mgrCons, err := NewManager(ManagerConfig{
+			Store: stCons,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				consRuns.Add(1)
+				return ReviewOutput{Summary: "should not run without explicit force"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(cons): %v", err)
+		}
+		// Start paused, clear live queue to simulate surviving store-only row, then submit non-forced poll.
+		if err := stCons.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(cons): %v", err)
+		}
+		ctxCons, cancelCons := context.WithCancel(context.Background())
+		mgrCons.Start(ctxCons)
+		mgrCons.mu.Lock()
+		mgrCons.pendingNormal = nil
+		delete(mgrCons.inQueued, idCons)
+		delete(mgrCons.inQueuedForce, idCons)
+		mgrCons.mu.Unlock()
+		cNonForce := cCons
+		cNonForce.Force = false
+		cNonForce.ForceRetryFailed = false
+		if res, _ := mgrCons.TrySubmitWithSource(cNonForce, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(non-force over consumed row): %q", res)
+		}
+		if qAfter, okQ, gErr := stCons.GetQueueItem(idCons); gErr != nil || !okQ || qAfter.ForceRetryFailed || qAfter.EnqueueSeq != 5 {
+			t.Fatalf("non-forced submit rearmed consumed ForceRetryFailed or bumped seq: ok=%v forceRetry=%v seq=%d err=%v", okQ, qAfter.ForceRetryFailed, qAfter.EnqueueSeq, gErr)
+		}
+		if err := mgrCons.SetQueuePaused(false); err != nil {
+			t.Fatalf("unpause cons: %v", err)
+		}
+		dlCons := time.Now().Add(5 * time.Second)
+		for {
+			if _, okQ, _ := stCons.GetQueueItem(idCons); !okQ {
+				break
+			}
+			if time.Now().After(dlCons) {
+				t.Fatal("timed out waiting for non-forced submission over stale-reclaimed row to drain")
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if consRuns.Load() != 0 {
+			t.Fatalf("non-forced submission over consumed ForceRetryFailed unexpectedly ran runner (runs=%d)", consRuns.Load())
+		}
+		cancelCons()
+		mgrCons.Close()
+
+		// (6) PRRT_kwDOV7_xSs7Khkn5: QueueSnapshot maintains distinct omitted count in memory
+		// without scanning failed-review history in Store.
+		stSnap, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stSnap): %v", err)
+		}
+		defer func() { _ = stSnap.Close() }()
+		stSnap.nowFn = clock.Now
+		mgrSnap, err := NewManager(ManagerConfig{
+			Store: stSnap,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(snap): %v", err)
+		}
+		ctxSnap, cancelSnap := context.WithCancel(context.Background())
+		mgrSnap.Start(ctxSnap)
+		mgrSnap.mu.Lock()
+		mgrSnap.overflowFailedCache = make(map[string]overflowFailedSummary, maxOverflowFailedCacheEntries)
+		for i := 0; i < maxOverflowFailedCacheEntries; i++ {
+			id := fmt.Sprintf("tree-db/demo#%d@%040x", 60000+i, i+1)
+			mgrSnap.overflowFailedCache[id] = overflowFailedSummary{
+				id: id, repo: "tree-db/demo", prNumber: 60000 + i,
+				headSHA: fmt.Sprintf("%040x", i+1), baseSHA: cCons.BaseSHA,
+				mode: config.AutoReviewModeShadow, retryAfter: clock.Now().Add(time.Duration(i+1) * time.Second).Unix(),
+			}
+		}
+		omittedID := fmt.Sprintf("tree-db/demo#70001@%040x", 70001)
+		// Not even persisted in Store — proves QueueSnapshot counts distinct omitted IDs purely in memory without Store.List!
+		for i := 0; i < 5; i++ {
+			mgrSnap.putOverflowFailedSummaryLocked(overflowFailedSummary{
+				id: omittedID, repo: "tree-db/demo", prNumber: 70001,
+				headSHA: fmt.Sprintf("%040x", 70001), baseSHA: cCons.BaseSHA,
+				mode: config.AutoReviewModeShadow, retryAfter: clock.Now().Add(2 * time.Hour).Unix(),
+			})
+		}
+		mgrSnap.mu.Unlock()
+		snapMem := mgrSnap.QueueSnapshot()
+		if !snapMem.Counts.DeferredTruncated || snapMem.Counts.DeferredOmittedCount != 1 {
+			t.Fatalf("expected in-memory distinct omitted count=1 without Store scan, got omitted=%d truncated=%v", snapMem.Counts.DeferredOmittedCount, snapMem.Counts.DeferredTruncated)
+		}
+		cancelSnap()
+		mgrSnap.Close()
 	})
 }
