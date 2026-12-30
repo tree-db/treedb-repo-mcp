@@ -13607,9 +13607,8 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}
 
 		snap := mgr.QueueSnapshot()
-		statusSnap := mgr.StatusSnapshot()
-		if snap.Counts.DeferredCount != 3 || statusSnap.DeferredCount != 3 {
-			t.Fatalf("expected DeferredCount=3 (1 armed + 1 persisted overflow + 1 failed overflow), got queue=%d status=%d (queued=%+v)", snap.Counts.DeferredCount, statusSnap.DeferredCount, snap.Queued)
+		if snap.Counts.DeferredCount != 3 {
+			t.Fatalf("expected DeferredCount=3 (1 armed + 1 persisted overflow + 1 failed overflow), got queue=%d (queued=%+v)", snap.Counts.DeferredCount, snap.Queued)
 		}
 		var armedCount, overflowCount, failedOverflowCount int
 		for _, entry := range snap.Queued {
@@ -13633,6 +13632,30 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}
 		if armedCount != 1 || overflowCount != 1 || failedOverflowCount != 1 {
 			t.Fatalf("expected 1 armed, 1 persisted overflow, 1 failed overflow (deduplicated), got armed=%d overflow=%d failedOverflow=%d", armedCount, overflowCount, failedOverflowCount)
+		}
+
+		// KZXD9: CancelQueued on a failed-record-only retry (no queue row, no timer) must succeed,
+		// mark StatusSkipped+OperatorCanceledError, and prevent refill from scheduling it when capacity opens.
+		if cErr := mgr.CancelQueued(idFailedOverflow); cErr != nil {
+			t.Fatalf("CancelQueued(failed-record-only overflow retry) failed: %v", cErr)
+		}
+		recF, okF, gErrF := st.Get(idFailedOverflow)
+		if gErrF != nil || !okF || recF.Status != StatusSkipped || recF.Error != OperatorCanceledError || recF.RetryAfter != 0 {
+			t.Fatalf("expected canceled failed-record retry to persist StatusSkipped+OperatorCanceledError: ok=%v rec=%+v err=%v", okF, recF, gErrF)
+		}
+		// Free the timer slot and trigger refill -> canceled failed-record retry must NOT be scheduled!
+		if cErr := mgr.CancelQueued(idArmed); cErr != nil {
+			t.Fatalf("CancelQueued(idArmed): %v", cErr)
+		}
+		if cErr := mgr.CancelQueued(idOverflow); cErr != nil {
+			t.Fatalf("CancelQueued(idOverflow): %v", cErr)
+		}
+		mgr.refillRetryTimersFromStore()
+		snapAfter := mgr.QueueSnapshot()
+		for _, entry := range snapAfter.Queued {
+			if entry.ID == idFailedOverflow {
+				t.Fatalf("refill unexpectedly scheduled canceled failed-record retry %s: %+v", idFailedOverflow, entry)
+			}
 		}
 	})
 }

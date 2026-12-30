@@ -774,14 +774,10 @@ func (m *Manager) StatusSnapshot() ManagerStatusSnapshot {
 	if m == nil {
 		return ManagerStatusSnapshot{}
 	}
-	persistedItems, overflowFailedRecs := m.loadSnapshotOverflowInputs()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
 	counts := m.queueCountsLocked()
-	if overflow := m.overflowRetryEntriesLocked(now, persistedItems, overflowFailedRecs); len(overflow) > 0 {
-		counts.DeferredCount += len(overflow)
-	}
 	snap := ManagerStatusSnapshot{
 		Paused:            m.queuePaused,
 		QueuedHigh:        counts.QueuedHigh,
@@ -1111,9 +1107,9 @@ func (m *Manager) loadSnapshotOverflowInputs() ([]QueueItem, []ReviewRecord) {
 	if m == nil || m.store == nil {
 		return nil, nil
 	}
+	limit := m.effectiveMaxRetryTimers()
 	m.mu.Lock()
-	canScan := m.started && !m.closed
-	scanFailed := canScan && m.retryOverflowPending
+	canScan := m.started && !m.closed && (m.retryOverflowPending || len(m.retryTimers) >= limit)
 	m.mu.Unlock()
 	if !canScan {
 		return nil, nil
@@ -1125,10 +1121,8 @@ func (m *Manager) loadSnapshotOverflowInputs() ([]QueueItem, []ReviewRecord) {
 	if items, err := m.store.ListQueueItems(); err == nil {
 		persistedItems = items
 	}
-	if scanFailed {
-		if recs, err := m.listFailedRecordsForRefill(); err == nil {
-			overflowFailedRecs = recs
-		}
+	if recs, err := m.listFailedRecordsForRefill(); err == nil {
+		overflowFailedRecs = recs
 	}
 	return persistedItems, overflowFailedRecs
 }
@@ -1970,6 +1964,7 @@ func (m *Manager) CancelQueued(recID string) error {
 	qItem, _, err := m.precheckQueueMutation(recID)
 	timerOnly := false
 	persistedRetryOnly := false
+	failedRecordRetryOnly := false
 	if errors.Is(err, ErrQueueItemNotFound) {
 		m.mu.Lock()
 		if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
@@ -2030,6 +2025,31 @@ func (m *Manager) CancelQueued(recID string) error {
 			}
 			persistedRetryOnly = true
 			qItem = cur
+			if m.mutatingQueueIDs == nil {
+				m.mutatingQueueIDs = make(map[string]struct{})
+			}
+			m.mutatingQueueIDs[recID] = struct{}{}
+			err = nil
+			m.mu.Unlock()
+		}
+	}
+	if errors.Is(err, ErrQueueItemNotFound) && m.store != nil {
+		rec, foundRec, gErr := m.store.Get(recID)
+		if gErr != nil {
+			return gErr
+		}
+		if foundRec && rec.Status == StatusFailed && !rec.StaleReclaimed && rec.RetryAfter > 0 && rec.RetryCount <= maxInfraRetries {
+			m.mu.Lock()
+			if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+				m.mu.Unlock()
+				return ErrStoreClosed
+			}
+			if m.isRunningLocked(recID) {
+				m.mu.Unlock()
+				return ErrQueueItemRunning
+			}
+			failedRecordRetryOnly = true
+			timerOnly = true
 			if m.mutatingQueueIDs == nil {
 				m.mutatingQueueIDs = make(map[string]struct{})
 			}
@@ -2114,6 +2134,9 @@ func (m *Manager) CancelQueued(recID string) error {
 				}
 				isOrphanedStaleRunning = false
 			}
+		}
+		if failedRecordRetryOnly && !isCancelableFailed && !isOrphanedStaleRunning {
+			return ErrQueueItemNotFound
 		}
 		if !isOrphanedStaleRunning && isCancelableFailed {
 			if _, mErr := m.store.MarkResult(recID, resultUpdateFromRecord(existing, StatusSkipped, 0, OperatorCanceledError, false)); mErr != nil {
