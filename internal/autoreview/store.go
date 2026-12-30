@@ -83,50 +83,51 @@ type ReviewFinding struct {
 // ReviewRecord is one idempotent PR auto-review execution record persisted in
 // control.db's auto_reviews collection.
 type ReviewRecord struct {
-	ID              string          `json:"id"`
-	Repo            string          `json:"repo"`
-	PRNumber        int             `json:"pr_number"`
-	HeadSHA         string          `json:"head_sha"`
-	BaseSHA         string          `json:"base_sha,omitempty"`
-	BaseRef         string          `json:"base_ref,omitempty"`
-	PRTitle         string          `json:"pr_title,omitempty"`
-	PRAuthor        string          `json:"pr_author,omitempty"`
-	PRURL           string          `json:"pr_url,omitempty"`
-	Mode            string          `json:"mode,omitempty"`
-	Status          string          `json:"status"`
-	ClaimToken      string          `json:"claim_token,omitempty"`
-	Runner          string          `json:"runner,omitempty"`
-	Provider        string          `json:"provider,omitempty"`
-	Model           string          `json:"model,omitempty"`
-	Effort          string          `json:"effort,omitempty"`
-	FollowupRounds  int             `json:"followup_rounds,omitempty"`
-	Turns           int             `json:"turns,omitempty"`
-	ToolCalls       int             `json:"tool_calls,omitempty"`
-	FindingsCount   int             `json:"findings_count,omitempty"`
-	InlineCount     int             `json:"inline_count,omitempty"`
-	RemovedCount    int             `json:"removed_count,omitempty"`
-	Findings        []ReviewFinding `json:"findings,omitempty"`
-	Summary         string          `json:"summary,omitempty"`
-	ReportMarkdown  string          `json:"report_markdown,omitempty"`
-	PostedURL       string          `json:"posted_url,omitempty"`
-	GitHubReviewID  int64           `json:"github_review_id,omitempty"`
-	GitHubCommentID int64           `json:"github_comment_id,omitempty"`
-	InputTokens     int64           `json:"input_tokens,omitempty"`
-	OutputTokens    int64           `json:"output_tokens,omitempty"`
-	CacheReadTokens int64           `json:"cache_read_tokens,omitempty"`
-	ReasoningTokens int64           `json:"reasoning_tokens,omitempty"`
-	DurationMs      int64           `json:"duration_ms,omitempty"`
-	TraceID         string          `json:"trace_id,omitempty"`
-	Error           string          `json:"error,omitempty"`
-	StaleReclaimed  bool            `json:"stale_reclaimed,omitempty"`
-	RetryCount      int             `json:"retry_count,omitempty"`
-	RetryAfter      int64           `json:"retry_after,omitempty"`
-	CreatedAt       int64           `json:"created_at"`
-	CreatedAtISO    string          `json:"created_at_iso"`
-	UpdatedAt       int64           `json:"updated_at"`
-	UpdatedAtISO    string          `json:"updated_at_iso"`
-	CompletedAt     int64           `json:"completed_at,omitempty"`
-	CompletedAtISO  string          `json:"completed_at_iso,omitempty"`
+	ID                    string          `json:"id"`
+	Repo                  string          `json:"repo"`
+	PRNumber              int             `json:"pr_number"`
+	HeadSHA               string          `json:"head_sha"`
+	BaseSHA               string          `json:"base_sha,omitempty"`
+	BaseRef               string          `json:"base_ref,omitempty"`
+	PRTitle               string          `json:"pr_title,omitempty"`
+	PRAuthor              string          `json:"pr_author,omitempty"`
+	PRURL                 string          `json:"pr_url,omitempty"`
+	Mode                  string          `json:"mode,omitempty"`
+	Status                string          `json:"status"`
+	ClaimToken            string          `json:"claim_token,omitempty"`
+	Runner                string          `json:"runner,omitempty"`
+	Provider              string          `json:"provider,omitempty"`
+	Model                 string          `json:"model,omitempty"`
+	Effort                string          `json:"effort,omitempty"`
+	FollowupRounds        int             `json:"followup_rounds,omitempty"`
+	Turns                 int             `json:"turns,omitempty"`
+	ToolCalls             int             `json:"tool_calls,omitempty"`
+	FindingsCount         int             `json:"findings_count,omitempty"`
+	InlineCount           int             `json:"inline_count,omitempty"`
+	RemovedCount          int             `json:"removed_count,omitempty"`
+	Findings              []ReviewFinding `json:"findings,omitempty"`
+	Summary               string          `json:"summary,omitempty"`
+	ReportMarkdown        string          `json:"report_markdown,omitempty"`
+	PostedURL             string          `json:"posted_url,omitempty"`
+	GitHubReviewID        int64           `json:"github_review_id,omitempty"`
+	GitHubCommentID       int64           `json:"github_comment_id,omitempty"`
+	InputTokens           int64           `json:"input_tokens,omitempty"`
+	OutputTokens          int64           `json:"output_tokens,omitempty"`
+	CacheReadTokens       int64           `json:"cache_read_tokens,omitempty"`
+	ReasoningTokens       int64           `json:"reasoning_tokens,omitempty"`
+	DurationMs            int64           `json:"duration_ms,omitempty"`
+	TraceID               string          `json:"trace_id,omitempty"`
+	Error                 string          `json:"error,omitempty"`
+	StaleReclaimed        bool            `json:"stale_reclaimed,omitempty"`
+	RetryCount            int             `json:"retry_count,omitempty"`
+	RetryAfter            int64           `json:"retry_after,omitempty"`
+	MetadataFailureStreak int             `json:"metadata_failure_streak,omitempty"`
+	CreatedAt             int64           `json:"created_at"`
+	CreatedAtISO          string          `json:"created_at_iso"`
+	UpdatedAt             int64           `json:"updated_at"`
+	UpdatedAtISO          string          `json:"updated_at_iso"`
+	CompletedAt           int64           `json:"completed_at,omitempty"`
+	CompletedAtISO        string          `json:"completed_at_iso,omitempty"`
 }
 
 // ClaimOptions supplies optional metadata and timeout settings for TryClaim.
@@ -161,36 +162,37 @@ type ClaimOutcome struct {
 
 // ResultUpdate supplies terminal or progress updates for MarkResult.
 type ResultUpdate struct {
-	ExpectedClaimToken string
-	Status             string
-	Mode               string
-	Runner             string
-	Provider           string
-	Model              string
-	Effort             string
-	FollowupRounds     int
-	Turns              int
-	ToolCalls          int
-	FindingsCount      int
-	InlineCount        int
-	RemovedCount       int
-	Findings           []ReviewFinding
-	Summary            string
-	ReportMarkdown     string
-	PostedURL          string
-	GitHubReviewID     int64
-	GitHubCommentID    int64
-	InputTokens        int64
-	OutputTokens       int64
-	CacheReadTokens    int64
-	ReasoningTokens    int64
-	DurationMs         int64
-	TraceID            string
-	Error              string
-	StaleReclaimed     bool
-	RetryCount         int
-	RetryAfter         int64
-	Now                time.Time
+	ExpectedClaimToken    string
+	Status                string
+	Mode                  string
+	Runner                string
+	Provider              string
+	Model                 string
+	Effort                string
+	FollowupRounds        int
+	Turns                 int
+	ToolCalls             int
+	FindingsCount         int
+	InlineCount           int
+	RemovedCount          int
+	Findings              []ReviewFinding
+	Summary               string
+	ReportMarkdown        string
+	PostedURL             string
+	GitHubReviewID        int64
+	GitHubCommentID       int64
+	InputTokens           int64
+	OutputTokens          int64
+	CacheReadTokens       int64
+	ReasoningTokens       int64
+	DurationMs            int64
+	TraceID               string
+	Error                 string
+	StaleReclaimed        bool
+	RetryCount            int
+	RetryAfter            int64
+	MetadataFailureStreak int
+	Now                   time.Time
 }
 
 // ListFilter filters List/ListPage/Summarize queries using TreeDB secondary indexes where available.
@@ -778,6 +780,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 			existing.DurationMs = 0
 			existing.Error = ""
 			existing.RetryAfter = 0
+			existing.MetadataFailureStreak = 0
 			existing.StaleReclaimed = false
 			existing.CreatedAt = nowUnix
 			existing.CreatedAtISO = nowISO
@@ -1044,6 +1047,7 @@ func (s *Store) MarkResult(id string, update ResultUpdate) (ReviewRecord, error)
 		rec.StaleReclaimed = update.StaleReclaimed
 		rec.RetryCount = update.RetryCount
 		rec.RetryAfter = update.RetryAfter
+		rec.MetadataFailureStreak = update.MetadataFailureStreak
 		rec.UpdatedAt = nowUnix
 		rec.UpdatedAtISO = nowISO
 		if status == StatusRunning {
@@ -1982,6 +1986,8 @@ func decodeReviewRecordJSON(data []byte, out *ReviewRecord) error {
 			out.RetryCount, err = jsoncodec.Int(val, dt)
 		case "retry_after":
 			out.RetryAfter, err = jsoncodec.Int64(val, dt)
+		case "metadata_failure_streak":
+			out.MetadataFailureStreak, err = jsoncodec.Int(val, dt)
 		case "created_at":
 			out.CreatedAt, err = jsoncodec.Int64(val, dt)
 		case "created_at_iso":

@@ -33,33 +33,34 @@ func checkedNextSeq(cur uint64, name string) (uint64, error) {
 // TreeDB's auto_review_queue collection. PRBody is intentionally omitted so
 // queue documents stay compact and is refetched/hydrated on claim if empty.
 type QueueItem struct {
-	ID               string         `json:"id"`
-	Repo             string         `json:"repo"`
-	PRNumber         int            `json:"pr_number"`
-	HeadSHA          string         `json:"head_sha"`
-	BaseSHA          string         `json:"base_sha,omitempty"`
-	BaseRef          string         `json:"base_ref,omitempty"`
-	PRTitle          string         `json:"pr_title,omitempty"`
-	PRAuthor         string         `json:"pr_author,omitempty"`
-	PRURL            string         `json:"pr_url,omitempty"`
-	IsDraft          bool           `json:"is_draft,omitempty"`
-	IsBot            bool           `json:"is_bot,omitempty"`
-	PRCreatedAt      int64          `json:"pr_created_at,omitempty"`
-	PRUpdatedAt      int64          `json:"pr_updated_at,omitempty"`
-	Mode             string         `json:"mode,omitempty"`
-	Force            bool           `json:"force,omitempty"`
-	ForceRetryFailed bool           `json:"force_retry_failed,omitempty"`
-	PreClaimRetries  int            `json:"pre_claim_retries,omitempty"`
-	IsPersistedRetry bool           `json:"is_persisted_retry,omitempty"`
-	Priority         ReviewPriority `json:"priority"`
-	PriorityOverride bool           `json:"priority_override,omitempty"`
-	PinnedTop        bool           `json:"pinned_top,omitempty"`
-	PinSeq           uint64         `json:"pin_seq,omitempty"`
-	EnqueueSeq       uint64         `json:"enqueue_seq"`
-	Source           string         `json:"source,omitempty"`
-	EnqueuedAt       int64          `json:"enqueued_at"`
-	UpdatedAt        int64          `json:"updated_at"`
-	DeferredUntil    int64          `json:"deferred_until,omitempty"`
+	ID                    string         `json:"id"`
+	Repo                  string         `json:"repo"`
+	PRNumber              int            `json:"pr_number"`
+	HeadSHA               string         `json:"head_sha"`
+	BaseSHA               string         `json:"base_sha,omitempty"`
+	BaseRef               string         `json:"base_ref,omitempty"`
+	PRTitle               string         `json:"pr_title,omitempty"`
+	PRAuthor              string         `json:"pr_author,omitempty"`
+	PRURL                 string         `json:"pr_url,omitempty"`
+	IsDraft               bool           `json:"is_draft,omitempty"`
+	IsBot                 bool           `json:"is_bot,omitempty"`
+	PRCreatedAt           int64          `json:"pr_created_at,omitempty"`
+	PRUpdatedAt           int64          `json:"pr_updated_at,omitempty"`
+	Mode                  string         `json:"mode,omitempty"`
+	Force                 bool           `json:"force,omitempty"`
+	ForceRetryFailed      bool           `json:"force_retry_failed,omitempty"`
+	PreClaimRetries       int            `json:"pre_claim_retries,omitempty"`
+	MetadataFailureStreak int            `json:"metadata_failure_streak,omitempty"`
+	IsPersistedRetry      bool           `json:"is_persisted_retry,omitempty"`
+	Priority              ReviewPriority `json:"priority"`
+	PriorityOverride      bool           `json:"priority_override,omitempty"`
+	PinnedTop             bool           `json:"pinned_top,omitempty"`
+	PinSeq                uint64         `json:"pin_seq,omitempty"`
+	EnqueueSeq            uint64         `json:"enqueue_seq"`
+	Source                string         `json:"source,omitempty"`
+	EnqueuedAt            int64          `json:"enqueued_at"`
+	UpdatedAt             int64          `json:"updated_at"`
+	DeferredUntil         int64          `json:"deferred_until,omitempty"`
 }
 
 // QueueMeta persists durable auto-review queue control state and monotonic
@@ -167,6 +168,9 @@ func validateAndNormalizeQueueItem(item QueueItem, nowUnix int64) (QueueItem, er
 	item.Source = strings.ToLower(strings.TrimSpace(item.Source))
 	if item.PreClaimRetries < 0 {
 		return QueueItem{}, fmt.Errorf("autoreview: pre_claim_retries must be >= 0, got %d", item.PreClaimRetries)
+	}
+	if item.MetadataFailureStreak < 0 {
+		return QueueItem{}, fmt.Errorf("autoreview: metadata_failure_streak must be >= 0, got %d", item.MetadataFailureStreak)
 	}
 	if item.EnqueuedAt < 0 {
 		return QueueItem{}, fmt.Errorf("autoreview: enqueued_at must be >= 0, got %d", item.EnqueuedAt)
@@ -951,6 +955,8 @@ func decodeQueueItemJSON(data []byte, out *QueueItem) error {
 			out.ForceRetryFailed, err = jsoncodec.Bool(val, dt)
 		case "pre_claim_retries":
 			out.PreClaimRetries, err = jsoncodec.Int(val, dt)
+		case "metadata_failure_streak":
+			out.MetadataFailureStreak, err = jsoncodec.Int(val, dt)
 		case "is_persisted_retry":
 			out.IsPersistedRetry, err = jsoncodec.Bool(val, dt)
 		case "priority":

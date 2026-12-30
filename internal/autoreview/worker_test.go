@@ -15916,4 +15916,198 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			time.Sleep(15 * time.Millisecond)
 		}
 	})
+
+	t.Run("metadata_backoff_streak_hydrated_duplicate_mode_and_pre_token_quota", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		// (a) PRRT_kwDOV7_xSs7KeJKM: Consecutive transient metadata failures back off (30s -> 2m -> 10m),
+		// persist streak independently of RetryCount/PreClaimRetries, honor later quota deadline,
+		// and reset streak after successful refresh.
+		c1 := fx.Cands[0]
+		c1.Repo = "tree-db/demo"
+		id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+		cl1, err := st.TryClaim(c1.Repo, c1.PRNumber, c1.HeadSHA, ClaimOptions{
+			BaseSHA: c1.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !cl1.Claimed {
+			t.Fatalf("TryClaim(c1): claimed=%v err=%v", cl1.Claimed, err)
+		}
+		if _, err := st.MarkResult(id1, ResultUpdate{
+			ExpectedClaimToken: cl1.Record.ClaimToken,
+			Status:             StatusFailed, Mode: config.AutoReviewModeShadow,
+			RetryCount: 1, RetryAfter: clock.Now().Add(-time.Second).Unix(), Error: "transient runner error",
+		}); err != nil {
+			t.Fatalf("MarkResult(c1): %v", err)
+		}
+
+		var ghMode atomic.Int32 // 0=503, 1=200 ok
+		gh1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if ghMode.Load() == 0 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"ok","head":{"sha":%q},"base":{"ref":"main","sha":%q}}`, c1.HeadSHA, c1.BaseSHA))
+		}))
+		defer gh1.Close()
+
+		gov1 := NewGitHubQuotaGovernor()
+		gov1.nowFn = clock.Now
+		mgr1, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			QuotaGovernor:   gov1,
+			GitHubAPIBase:   gh1.URL,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{Summary: "ok"}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(1): %v", err)
+		}
+		defer mgr1.Close()
+
+		c1Delayed := c1
+		c1Delayed.fromRetryTimer = true
+		wantDelays := []int64{30, 120, 600, 600}
+		for i, wantSec := range wantDelays {
+			before := clock.Now().Unix()
+			if _, rErr := mgr1.RunOnce(context.Background(), c1Delayed); rErr == nil {
+				t.Fatalf("attempt %d: expected 503 error", i+1)
+			}
+			cur, ok, gErr := st.Get(id1)
+			if gErr != nil || !ok {
+				t.Fatalf("attempt %d: Get failed: ok=%v err=%v", i+1, ok, gErr)
+			}
+			if cur.RetryCount != 1 {
+				t.Fatalf("attempt %d: RetryCount mutated to %d, want 1", i+1, cur.RetryCount)
+			}
+			if cur.MetadataFailureStreak != i+1 {
+				t.Fatalf("attempt %d: MetadataFailureStreak = %d, want %d", i+1, cur.MetadataFailureStreak, i+1)
+			}
+			gotDelay := cur.RetryAfter - before
+			if gotDelay < wantSec || gotDelay > wantSec+2 {
+				t.Fatalf("attempt %d: backoff delay = %ds, want ~%ds", i+1, gotDelay, wantSec)
+			}
+			clock.Advance(time.Duration(gotDelay+1) * time.Second)
+		}
+		// Successful refresh clears MetadataFailureStreak back to 0.
+		ghMode.Store(1)
+		rec1, rErr1 := mgr1.RunOnce(context.Background(), c1Delayed)
+		if rErr1 != nil || rec1.Status != StatusShadow || rec1.MetadataFailureStreak != 0 {
+			t.Fatalf("expected recovery clearing MetadataFailureStreak: rec=%+v err=%v", rec1, rErr1)
+		}
+
+		// (b) PRRT_kwDOV7_xSs7KeJKP: Hydrated ready retry with no explicit Mode override returns
+		// effective restrictive mode on duplicate submission after default mode changed shadow->comment.
+		c2 := fx.Cands[1]
+		c2.Repo = "tree-db/demo"
+		id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+		cl2, err := st.TryClaim(c2.Repo, c2.PRNumber, c2.HeadSHA, ClaimOptions{
+			BaseSHA: c2.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !cl2.Claimed {
+			t.Fatalf("TryClaim(c2): claimed=%v err=%v", cl2.Claimed, err)
+		}
+		if _, err := st.MarkResult(id2, ResultUpdate{
+			ExpectedClaimToken: cl2.Record.ClaimToken,
+			Status:             StatusFailed, Mode: config.AutoReviewModeShadow,
+			RetryCount: 1, RetryAfter: clock.Now().Add(-time.Second).Unix(), Error: "transient timeout",
+		}); err != nil {
+			t.Fatalf("MarkResult(c2): %v", err)
+		}
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id2, Repo: c2.Repo, PRNumber: c2.PRNumber, BaseSHA: c2.BaseSHA, HeadSHA: c2.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(), Source: "poll",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(c2): %v", err)
+		}
+		if err := st.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused: %v", err)
+		}
+		mgr2, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(2): %v", err)
+		}
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		mgr2.Start(ctx2)
+		defer mgr2.Close()
+
+		resDup, retainedMode := mgr2.TrySubmitWithSource(c2, config.AutoReviewModeComment, "manual")
+		if resDup != SubmitDuplicate || retainedMode != config.AutoReviewModeShadow {
+			t.Fatalf("duplicate submit on hydrated shadow retry = (%q, %q), want (duplicate, shadow)", resDup, retainedMode)
+		}
+		if row2, ok2, gErr2 := st.GetQueueItem(id2); gErr2 != nil || !ok2 || row2.Mode != "" {
+			t.Fatalf("persisted queue row should keep empty explicit Mode: ok=%v mode=%q err=%v", ok2, row2.Mode, gErr2)
+		}
+
+		// (c) PRRT_kwDOV7_xSs7KeJKT: Active GitHub quota backoff must short-circuit BEFORE calling
+		// GitHubTokenProvider so queued reviews do not make installation-token POSTs during backoff.
+		c3 := fx.Cands[2]
+		c3.Repo = "tree-db/demo"
+		c3.fromPersistedQueue = true
+		var tokenCalls atomic.Int32
+		gov3 := NewGitHubQuotaGovernor()
+		gov3.nowFn = clock.Now
+		h := http.Header{}
+		h.Set("Retry-After", "180")
+		gov3.Observe(http.StatusTooManyRequests, h, "rate limit")
+
+		mgr3, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:         clock.Now,
+			QuotaGovernor: gov3,
+			GitHubTokenProvider: func(context.Context) (string, error) {
+				tokenCalls.Add(1)
+				return "should-not-be-called", nil
+			},
+			GitHubAPIBase:   gh1.URL,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(3): %v", err)
+		}
+		defer mgr3.Close()
+
+		_, rErr3 := mgr3.RunOnce(context.Background(), c3)
+		if rErr3 == nil || !strings.Contains(rErr3.Error(), "GitHub quota backoff active") {
+			t.Fatalf("expected GitHub quota backoff error before token refresh, got: %v", rErr3)
+		}
+		if got := tokenCalls.Load(); got != 0 {
+			t.Fatalf("GitHubTokenProvider called %d times during active quota backoff, want 0", got)
+		}
+	})
 }

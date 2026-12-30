@@ -29,30 +29,31 @@ type RepoDirResolver = func(ctx context.Context, repo string) (string, error)
 
 // PRCandidate describes one GitHub pull request head commit queued for automated review.
 type PRCandidate struct {
-	Repo               string
-	PRNumber           int
-	BaseSHA            string
-	BaseRef            string
-	HeadSHA            string
-	PRTitle            string
-	PRBody             string
-	PRAuthor           string
-	PRURL              string
-	IsDraft            bool
-	IsBot              bool
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
-	Mode               string // optional override ("dry_run", "shadow", "comment"); defaults to Config.EffectiveMode()
-	Force              bool
-	ForceRetryFailed   bool       // manually re-claim terminal StatusFailed (including stale-reclaimed) or StatusSkipped records via TryClaim
-	preClaimRetries    int        // bounded in-memory counter for unclaimed preflight retries
-	fromPersistedQueue bool       // true only when hydrated from durable auto_review_queue (PRBody omitted)
-	waitedWhilePaused  bool       // true when candidate waited while operator queue was paused
-	waitedOnQuota      bool       // true when candidate waited through a provider quota cooldown
-	fromRetryTimer     bool       // true when resubmitted by an in-process retry timer
-	persistedRetrySeq  uint64     // durable QueueItem.EnqueueSeq fence for persisted retry timers/refill
-	storedRetryMode    string     // persisted ReviewRecord.Mode for restrictive armed-retry display
-	retryMeta          queuedMeta // preserved priority/pin/seq metadata for armed persisted retries
+	Repo                  string
+	PRNumber              int
+	BaseSHA               string
+	BaseRef               string
+	HeadSHA               string
+	PRTitle               string
+	PRBody                string
+	PRAuthor              string
+	PRURL                 string
+	IsDraft               bool
+	IsBot                 bool
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+	Mode                  string // optional override ("dry_run", "shadow", "comment"); defaults to Config.EffectiveMode()
+	Force                 bool
+	ForceRetryFailed      bool       // manually re-claim terminal StatusFailed (including stale-reclaimed) or StatusSkipped records via TryClaim
+	preClaimRetries       int        // bounded in-memory counter for unclaimed preflight retries
+	metadataFailureStreak int        // consecutive transient GitHub metadata refresh failures (independent of review retry budget)
+	fromPersistedQueue    bool       // true only when hydrated from durable auto_review_queue (PRBody omitted)
+	waitedWhilePaused     bool       // true when candidate waited while operator queue was paused
+	waitedOnQuota         bool       // true when candidate waited through a provider quota cooldown
+	fromRetryTimer        bool       // true when resubmitted by an in-process retry timer
+	persistedRetrySeq     uint64     // durable QueueItem.EnqueueSeq fence for persisted retry timers/refill
+	storedRetryMode       string     // persisted ReviewRecord.Mode for restrictive armed-retry display
+	retryMeta             queuedMeta // preserved priority/pin/seq metadata for armed persisted retries
 }
 
 // ManagerConfig configures an auto-review Manager.
@@ -881,31 +882,32 @@ func buildQueueItemFromCandidate(
 		prUpdatedAt = cand.UpdatedAt.UTC().Unix()
 	}
 	return QueueItem{
-		ID:               recID,
-		Repo:             normRepo,
-		PRNumber:         cand.PRNumber,
-		HeadSHA:          strings.ToLower(strings.TrimSpace(cand.HeadSHA)),
-		BaseSHA:          strings.ToLower(strings.TrimSpace(cand.BaseSHA)),
-		BaseRef:          strings.TrimSpace(cand.BaseRef),
-		PRTitle:          strings.TrimSpace(cand.PRTitle),
-		PRAuthor:         strings.TrimSpace(cand.PRAuthor),
-		PRURL:            strings.TrimSpace(cand.PRURL),
-		IsDraft:          cand.IsDraft,
-		IsBot:            cand.IsBot,
-		PRCreatedAt:      prCreatedAt,
-		PRUpdatedAt:      prUpdatedAt,
-		Mode:             strings.ToLower(strings.TrimSpace(cand.Mode)), // ONLY explicit override
-		Force:            cand.Force,
-		ForceRetryFailed: cand.ForceRetryFailed,
-		PreClaimRetries:  cand.preClaimRetries,
-		Priority:         prio,
-		PriorityOverride: prioOverride,
-		PinnedTop:        pinnedTop,
-		PinSeq:           pinSeq,
-		EnqueueSeq:       enqueueSeq,
-		Source:           strings.ToLower(strings.TrimSpace(source)),
-		EnqueuedAt:       enqueuedAt,
-		UpdatedAt:        nowUnix,
+		ID:                    recID,
+		Repo:                  normRepo,
+		PRNumber:              cand.PRNumber,
+		HeadSHA:               strings.ToLower(strings.TrimSpace(cand.HeadSHA)),
+		BaseSHA:               strings.ToLower(strings.TrimSpace(cand.BaseSHA)),
+		BaseRef:               strings.TrimSpace(cand.BaseRef),
+		PRTitle:               strings.TrimSpace(cand.PRTitle),
+		PRAuthor:              strings.TrimSpace(cand.PRAuthor),
+		PRURL:                 strings.TrimSpace(cand.PRURL),
+		IsDraft:               cand.IsDraft,
+		IsBot:                 cand.IsBot,
+		PRCreatedAt:           prCreatedAt,
+		PRUpdatedAt:           prUpdatedAt,
+		Mode:                  strings.ToLower(strings.TrimSpace(cand.Mode)), // ONLY explicit override
+		Force:                 cand.Force,
+		ForceRetryFailed:      cand.ForceRetryFailed,
+		PreClaimRetries:       cand.preClaimRetries,
+		MetadataFailureStreak: cand.metadataFailureStreak,
+		Priority:              prio,
+		PriorityOverride:      prioOverride,
+		PinnedTop:             pinnedTop,
+		PinSeq:                pinSeq,
+		EnqueueSeq:            enqueueSeq,
+		Source:                strings.ToLower(strings.TrimSpace(source)),
+		EnqueuedAt:            enqueuedAt,
+		UpdatedAt:             nowUnix,
 	}
 }
 
@@ -1815,13 +1817,17 @@ func (m *Manager) SetQueuePaused(paused bool) error {
 	needRetryHydrate := !paused && m.hydrationFailed && m.store != nil
 	m.mu.Unlock()
 
-	var hydratedItems []QueueItem
+	var (
+		hydratedItems        []QueueItem
+		hydratedExistingRecs map[string]ReviewRecord
+	)
 	if needRetryHydrate {
 		items, err := m.store.ListQueueItems()
 		if err != nil {
 			return err
 		}
 		hydratedItems = items
+		hydratedExistingRecs = m.loadHydrationExistingRecords(items)
 	}
 
 	if m.store != nil {
@@ -1839,7 +1845,7 @@ func (m *Manager) SetQueuePaused(paused bool) error {
 	)
 	m.mu.Lock()
 	if needRetryHydrate {
-		deferredRetries, invalidIDs = m.hydrateQueueItemsLocked(hydratedItems)
+		deferredRetries, invalidIDs = m.hydrateQueueItemsLocked(hydratedItems, hydratedExistingRecs)
 		m.hydrationFailed = false
 	}
 	m.queuePaused = paused
@@ -3571,11 +3577,39 @@ func (m *Manager) discardMalformedPersistedQueueItems(ids []string) {
 	}
 }
 
-func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) ([]QueueItem, []string) {
+func (m *Manager) loadHydrationExistingRecords(items []QueueItem) map[string]ReviewRecord {
+	if m == nil || m.store == nil || len(items) == 0 {
+		return nil
+	}
+	var existingRecs map[string]ReviewRecord
+	for _, item := range items {
+		if strings.TrimSpace(item.Mode) != "" {
+			continue
+		}
+		normRepo := NormalizeRepoPattern(item.Repo)
+		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+			continue
+		}
+		recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
+		if _, seen := existingRecs[recID]; seen {
+			continue
+		}
+		if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok {
+			if existingRecs == nil {
+				existingRecs = make(map[string]ReviewRecord)
+			}
+			existingRecs[recID] = rec
+		}
+	}
+	return existingRecs
+}
+
+func (m *Manager) hydrateQueueItemsLocked(items []QueueItem, existingRecs map[string]ReviewRecord) ([]QueueItem, []string) {
 	if len(items) == 0 {
 		return nil, nil
 	}
-	nowUnix := m.now().Unix()
+	now := m.now()
+	nowUnix := now.Unix()
 	sorted := make([]QueueItem, len(items))
 	copy(sorted, items)
 	for i := range sorted {
@@ -3628,21 +3662,22 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) ([]QueueItem, []str
 		}
 		explicitMode := strings.ToLower(strings.TrimSpace(item.Mode))
 		cand := PRCandidate{
-			Repo:               normRepo,
-			PRNumber:           item.PRNumber,
-			BaseSHA:            strings.ToLower(strings.TrimSpace(item.BaseSHA)),
-			BaseRef:            strings.TrimSpace(item.BaseRef),
-			HeadSHA:            strings.ToLower(strings.TrimSpace(item.HeadSHA)),
-			PRTitle:            strings.TrimSpace(item.PRTitle),
-			PRAuthor:           strings.TrimSpace(item.PRAuthor),
-			PRURL:              strings.TrimSpace(item.PRURL),
-			IsDraft:            item.IsDraft,
-			IsBot:              item.IsBot,
-			Mode:               explicitMode,
-			Force:              item.Force,
-			ForceRetryFailed:   item.ForceRetryFailed,
-			preClaimRetries:    item.PreClaimRetries,
-			fromPersistedQueue: true,
+			Repo:                  normRepo,
+			PRNumber:              item.PRNumber,
+			BaseSHA:               strings.ToLower(strings.TrimSpace(item.BaseSHA)),
+			BaseRef:               strings.TrimSpace(item.BaseRef),
+			HeadSHA:               strings.ToLower(strings.TrimSpace(item.HeadSHA)),
+			PRTitle:               strings.TrimSpace(item.PRTitle),
+			PRAuthor:              strings.TrimSpace(item.PRAuthor),
+			PRURL:                 strings.TrimSpace(item.PRURL),
+			IsDraft:               item.IsDraft,
+			IsBot:                 item.IsBot,
+			Mode:                  explicitMode,
+			Force:                 item.Force,
+			ForceRetryFailed:      item.ForceRetryFailed,
+			preClaimRetries:       item.PreClaimRetries,
+			metadataFailureStreak: item.MetadataFailureStreak,
+			fromPersistedQueue:    true,
 		}
 		if item.PRCreatedAt > 0 {
 			cand.CreatedAt = time.Unix(item.PRCreatedAt, 0).UTC()
@@ -3650,10 +3685,7 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) ([]QueueItem, []str
 		if item.PRUpdatedAt > 0 {
 			cand.UpdatedAt = time.Unix(item.PRUpdatedAt, 0).UTC()
 		}
-		displayMode := explicitMode
-		if displayMode == "" {
-			displayMode = m.cfg.EffectiveMode()
-		}
+		displayMode := m.effectiveDisplayModeLocked(recID, cand, cand.ForceRetryFailed, existingRecs, now)
 		qc := queuedCandidate{
 			cand:             cand,
 			recID:            recID,
@@ -3701,22 +3733,23 @@ func (m *Manager) armHydratedDeferredRetries(items []QueueItem) {
 		}
 		recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
 		cand := PRCandidate{
-			Repo:               normRepo,
-			PRNumber:           item.PRNumber,
-			BaseSHA:            strings.ToLower(strings.TrimSpace(item.BaseSHA)),
-			BaseRef:            strings.TrimSpace(item.BaseRef),
-			HeadSHA:            strings.ToLower(strings.TrimSpace(item.HeadSHA)),
-			PRTitle:            strings.TrimSpace(item.PRTitle),
-			PRAuthor:           strings.TrimSpace(item.PRAuthor),
-			PRURL:              strings.TrimSpace(item.PRURL),
-			IsDraft:            item.IsDraft,
-			IsBot:              item.IsBot,
-			Mode:               strings.ToLower(strings.TrimSpace(item.Mode)),
-			Force:              item.Force,
-			ForceRetryFailed:   item.ForceRetryFailed,
-			preClaimRetries:    item.PreClaimRetries,
-			fromPersistedQueue: true,
-			persistedRetrySeq:  item.EnqueueSeq,
+			Repo:                  normRepo,
+			PRNumber:              item.PRNumber,
+			BaseSHA:               strings.ToLower(strings.TrimSpace(item.BaseSHA)),
+			BaseRef:               strings.TrimSpace(item.BaseRef),
+			HeadSHA:               strings.ToLower(strings.TrimSpace(item.HeadSHA)),
+			PRTitle:               strings.TrimSpace(item.PRTitle),
+			PRAuthor:              strings.TrimSpace(item.PRAuthor),
+			PRURL:                 strings.TrimSpace(item.PRURL),
+			IsDraft:               item.IsDraft,
+			IsBot:                 item.IsBot,
+			Mode:                  strings.ToLower(strings.TrimSpace(item.Mode)),
+			Force:                 item.Force,
+			ForceRetryFailed:      item.ForceRetryFailed,
+			preClaimRetries:       item.PreClaimRetries,
+			metadataFailureStreak: item.MetadataFailureStreak,
+			fromPersistedQueue:    true,
+			persistedRetrySeq:     item.EnqueueSeq,
 			retryMeta: queuedMeta{
 				priority:         item.Priority,
 				priorityOverride: item.PriorityOverride,
@@ -3992,14 +4025,31 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 	if m == nil || cand == nil || (!forceFetch && strings.TrimSpace(cand.PRBody) != "" && strings.TrimSpace(cand.BaseRef) != "") {
 		return prMetadataRefreshResult{}
 	}
+	if m.githubTokenProvider == nil && m.githubToken == "" && m.githubAPIBase == "" {
+		// Offline / unconfigured GitHub metadata client: do not block draft/state checks.
+		return prMetadataRefreshResult{draftKnown: true, stateKnown: true, baseKnown: true, headKnown: true}
+	}
+	if m.quotaGovernor != nil {
+		if until, limited := m.quotaGovernor.BackoffUntil(); limited {
+			m.log("autoreview: skipping PR body rehydration for %s#%d during GitHub quota backoff until %s",
+				normRepo, cand.PRNumber, until.UTC().Format(time.RFC3339))
+			return prMetadataRefreshResult{quotaUntil: until}
+		}
+	}
 	var token string
 	if m.githubTokenProvider != nil {
 		tok, err := m.githubTokenProvider(ctx)
 		if err != nil {
+			var quotaUntil time.Time
+			if m.quotaGovernor != nil {
+				if until, limited := m.quotaGovernor.BackoffUntil(); limited {
+					quotaUntil = until
+				}
+			}
 			if ctx.Err() == nil {
 				m.log("autoreview: warning: resolve GitHub token for PR body rehydration %s#%d: %v", normRepo, cand.PRNumber, err)
 			}
-			return prMetadataRefreshResult{err: err, transient: IsRetryableInfraError(err)}
+			return prMetadataRefreshResult{quotaUntil: quotaUntil, err: err, transient: IsRetryableInfraError(err)}
 		}
 		token = strings.TrimSpace(tok)
 	} else {
@@ -4236,6 +4286,10 @@ func (m *Manager) Start(ctx context.Context) {
 		}
 	}
 
+	var loadedExistingRecs map[string]ReviewRecord
+	if hydrateOK && len(loadedItems) > 0 {
+		loadedExistingRecs = m.loadHydrationExistingRecords(loadedItems)
+	}
 	var (
 		deferredRetries []QueueItem
 		invalidIDs      []string
@@ -4251,7 +4305,7 @@ func (m *Manager) Start(ctx context.Context) {
 	} else if hydrateOK {
 		m.queuePaused = loadedPaused
 		m.hydrationFailed = false
-		deferredRetries, invalidIDs = m.hydrateQueueItemsLocked(loadedItems)
+		deferredRetries, invalidIDs = m.hydrateQueueItemsLocked(loadedItems, loadedExistingRecs)
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
 	m.workerCtx = workerCtx
@@ -4394,6 +4448,32 @@ func (m *Manager) findPendingEntryPtrLocked(recID string) *queuedCandidate {
 	return nil
 }
 
+func (m *Manager) resolveDuplicateDisplayMode(recID string, retainedCand PRCandidate, forceRetry bool, cfgMode, fallback string) string {
+	if explicit := strings.ToLower(strings.TrimSpace(retainedCand.Mode)); explicit != "" {
+		return explicit
+	}
+	if m == nil || m.store == nil {
+		if fallback != "" {
+			return fallback
+		}
+		return cfgMode
+	}
+	mode := cfgMode
+	if mode == "" {
+		mode = fallback
+	}
+	if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok {
+		if recordAppliesRestrictiveMode(rec, retainedCand.IsDraft, forceRetry, m.now()) {
+			return MoreRestrictiveReviewMode(mode, rec.Mode)
+		}
+		return mode
+	}
+	if strings.TrimSpace(retainedCand.storedRetryMode) != "" {
+		return MoreRestrictiveReviewMode(mode, retainedCand.storedRetryMode)
+	}
+	return mode
+}
+
 // TrySubmitWithSource behaves like TrySubmitWithDisplayMode while also
 // recording the submission source ("poll", "webhook", "manual", "retry", or "")
 // and writing through to TreeDB when a store is configured.
@@ -4481,8 +4561,15 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			if cand.ForceRetryFailed {
 				m.inQueuedForce[recID] = true
 			}
+			retainedCand := cand
+			forceRetry := cand.ForceRetryFailed || m.inQueuedForce[recID]
+			if ptr != nil {
+				retainedCand = ptr.cand
+				forceRetry = forceRetry || ptr.cand.ForceRetryFailed
+			}
+			cfgMode := m.cfg.EffectiveMode()
 			m.mu.Unlock()
-			return SubmitDuplicate, existingMode, false
+			return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, retainedCand, forceRetry, cfgMode, existingMode), false
 		}
 		nowUnix := m.now().Unix()
 		prevCand := ptr.cand
@@ -4523,17 +4610,23 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		}
 
 		m.mu.Lock()
+		retainedCand := prevCand
+		retainedCand.Force = retainedCand.Force || cand.Force
+		retainedCand.ForceRetryFailed = retainedCand.ForceRetryFailed || cand.ForceRetryFailed
 		if cur := m.findPendingEntryPtrLocked(recID); cur != nil {
 			cur.cand.Force = cur.cand.Force || cand.Force
 			cur.cand.ForceRetryFailed = cur.cand.ForceRetryFailed || cand.ForceRetryFailed
+			retainedCand = cur.cand
 		}
 		if cand.ForceRetryFailed {
 			if _, stillInQ := m.inQueued[recID]; stillInQ {
 				m.inQueuedForce[recID] = true
 			}
 		}
+		forceRetry := retainedCand.ForceRetryFailed || m.inQueuedForce[recID]
+		cfgMode := m.cfg.EffectiveMode()
 		m.mu.Unlock()
-		return SubmitDuplicate, existingMode, false
+		return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, retainedCand, forceRetry, cfgMode, existingMode), false
 	}
 	if existingMode, exists := m.quotaDeferredModes[recID]; exists {
 		defIdx := -1
@@ -4550,8 +4643,15 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			if cand.ForceRetryFailed {
 				m.inQueuedForce[recID] = true
 			}
+			retainedCand := cand
+			forceRetry := cand.ForceRetryFailed || m.inQueuedForce[recID]
+			if defIdx >= 0 {
+				retainedCand = m.quotaDeferred[defIdx]
+				forceRetry = forceRetry || retainedCand.ForceRetryFailed
+			}
+			cfgMode := m.cfg.EffectiveMode()
 			m.mu.Unlock()
-			return SubmitDuplicate, existingMode, false
+			return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, retainedCand, forceRetry, cfgMode, existingMode), false
 		}
 		prevItem, _, _ := m.findLiveQueuedItemLocked(recID)
 		upgradedItem := prevItem
@@ -4582,10 +4682,12 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		}
 
 		m.mu.Lock()
+		retainedCand := cand
 		for i := range m.quotaDeferred {
 			if candidateRecordID(m.quotaDeferred[i]) == recID {
 				m.quotaDeferred[i].Force = m.quotaDeferred[i].Force || cand.Force
 				m.quotaDeferred[i].ForceRetryFailed = m.quotaDeferred[i].ForceRetryFailed || cand.ForceRetryFailed
+				retainedCand = m.quotaDeferred[i]
 				break
 			}
 		}
@@ -4594,8 +4696,10 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				m.inQueuedForce[recID] = true
 			}
 		}
+		forceRetry := retainedCand.ForceRetryFailed || m.inQueuedForce[recID]
+		cfgMode := m.cfg.EffectiveMode()
 		m.mu.Unlock()
-		return SubmitDuplicate, existingMode, false
+		return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, retainedCand, forceRetry, cfgMode, existingMode), false
 	}
 	if m.quotaTripped {
 		if p := m.findWindingDownQuotaPermitLocked(recID); p != nil {
@@ -4934,6 +5038,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			retryCand.Force = existingItem.Force
 			retryCand.ForceRetryFailed = existingItem.ForceRetryFailed
 			retryCand.preClaimRetries = existingItem.PreClaimRetries
+			retryCand.metadataFailureStreak = existingItem.MetadataFailureStreak
 			retryCand.fromPersistedQueue = true
 			retryCand.persistedRetrySeq = existingItem.EnqueueSeq
 			itemPrio := ReviewPriorityNormal
@@ -4954,7 +5059,13 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				m.markRetryOverflow()
 			}
 		}
-		return SubmitDuplicate, existingMode, false
+		m.mu.Lock()
+		cfgMode := m.cfg.EffectiveMode()
+		m.mu.Unlock()
+		dupCand := cand
+		dupCand.Mode = strings.ToLower(strings.TrimSpace(existingItem.Mode))
+		dupCand.IsDraft = existingItem.IsDraft
+		return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, dupCand, existingItem.ForceRetryFailed, cfgMode, existingMode), false
 	}
 
 	// Resolve final effective mode, priority, pin, and force flags BEFORE checking tier capacity.
@@ -5011,6 +5122,9 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		}
 		if existingItem.PreClaimRetries > cand.preClaimRetries {
 			cand.preClaimRetries = existingItem.PreClaimRetries
+		}
+		if normSource == "retry" && existingItem.MetadataFailureStreak > cand.metadataFailureStreak {
+			cand.metadataFailureStreak = existingItem.MetadataFailureStreak
 		}
 	}
 	if existedBefore && !cand.Force && !cand.ForceRetryFailed && existingItem.PreClaimRetries > cand.preClaimRetries {
@@ -5088,12 +5202,19 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		}
 		return SubmitClosed, "", false
 	}
-	defer m.mu.Unlock()
 	if existingMode, exists := m.inQueued[recID]; exists {
 		if cand.ForceRetryFailed {
 			m.inQueuedForce[recID] = true
 		}
-		return SubmitDuplicate, existingMode, false
+		retainedCand := cand
+		forceRetry := cand.ForceRetryFailed || m.inQueuedForce[recID]
+		if ptr := m.findPendingEntryPtrLocked(recID); ptr != nil {
+			retainedCand = ptr.cand
+			forceRetry = forceRetry || ptr.cand.ForceRetryFailed
+		}
+		cfgMode := m.cfg.EffectiveMode()
+		m.mu.Unlock()
+		return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, retainedCand, forceRetry, cfgMode, existingMode), false
 	}
 	if existingMode, exists := m.quotaDeferredModes[recID]; exists {
 		if persisted.EnqueueSeq > m.enqueueSeq {
@@ -5122,17 +5243,23 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		if cand.ForceRetryFailed {
 			m.inQueuedForce[recID] = true
 		}
-		if cand.Force || cand.ForceRetryFailed {
-			for i := range m.quotaDeferred {
-				if candidateRecordID(m.quotaDeferred[i]) == recID {
+		retainedCand := cand
+		for i := range m.quotaDeferred {
+			if candidateRecordID(m.quotaDeferred[i]) == recID {
+				if cand.Force || cand.ForceRetryFailed {
 					m.quotaDeferred[i].Force = m.quotaDeferred[i].Force || cand.Force
 					m.quotaDeferred[i].ForceRetryFailed = m.quotaDeferred[i].ForceRetryFailed || cand.ForceRetryFailed
-					break
 				}
+				retainedCand = m.quotaDeferred[i]
+				break
 			}
 		}
-		return SubmitDuplicate, existingMode, false
+		forceRetry := retainedCand.ForceRetryFailed || m.inQueuedForce[recID]
+		cfgMode := m.cfg.EffectiveMode()
+		m.mu.Unlock()
+		return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, retainedCand, forceRetry, cfgMode, existingMode), false
 	}
+	defer m.mu.Unlock()
 	if persisted.EnqueueSeq > m.enqueueSeq {
 		m.enqueueSeq = persisted.EnqueueSeq
 	}
@@ -5564,23 +5691,25 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				refreshErr = fmt.Errorf("autoreview: unable to verify live PR metadata for %s#%d", normRepo, cand.PRNumber)
 			}
 			if !metaRes.quotaUntil.IsZero() || metaRes.transient {
-				deferUntil := metaRes.quotaUntil
-				if deferUntil.IsZero() {
-					deferUntil, _ = m.computeNextRetryDeadline(1, refreshErr)
-				}
 				retryCand := cand
 				retryCand.Repo = normRepo
 				retryCand.BaseSHA = baseNorm
 				retryCand.HeadSHA = headNorm
-				deferredUntil := deferUntil.Unix()
-				if deferUntil.Nanosecond() > 0 {
-					deferredUntil++
-				}
-				if deferredUntil <= 0 {
-					deferredUntil = m.now().Unix() + 1
-				}
 				if isDueRetryableExisting {
 					retryCand.ForceRetryFailed = false
+					nextStreak := dueExisting.MetadataFailureStreak
+					deferUntil := metaRes.quotaUntil
+					if deferUntil.IsZero() {
+						nextStreak = min(nextStreak+1, maxMetadataFailureStreak)
+						deferUntil, _ = m.computeNextRetryDeadline(nextStreak, refreshErr)
+					}
+					deferredUntil := deferUntil.Unix()
+					if deferUntil.Nanosecond() > 0 {
+						deferredUntil++
+					}
+					if deferredUntil <= 0 {
+						deferredUntil = m.now().Unix() + 1
+					}
 					if deferredUntil < dueExisting.RetryAfter {
 						deferredUntil = dueExisting.RetryAfter
 					}
@@ -5588,7 +5717,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 					if strings.TrimSpace(persistErrMsg) == "" {
 						persistErrMsg = refreshErr.Error()
 					}
-					updatedDue, matched, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, deferredUntil, persistErrMsg)
+					updatedDue, matched, aErr := advanceDuePreClaimRetryWithMetadataStreak(m.store, dueExisting, mode, dueExisting.RetryCount, deferredUntil, nextStreak, persistErrMsg)
 					if aErr == nil {
 						if !matched {
 							deleteQueueOnTerminal(recKey)
@@ -5612,6 +5741,20 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 						m.markRetryOverflow()
 					}
 				} else {
+					nextStreak := cand.metadataFailureStreak
+					deferUntil := metaRes.quotaUntil
+					if deferUntil.IsZero() {
+						nextStreak = min(nextStreak+1, maxMetadataFailureStreak)
+						deferUntil, _ = m.computeNextRetryDeadline(nextStreak, refreshErr)
+					}
+					retryCand.metadataFailureStreak = nextStreak
+					deferredUntil := deferUntil.Unix()
+					if deferUntil.Nanosecond() > 0 {
+						deferredUntil++
+					}
+					if deferredUntil <= 0 {
+						deferredUntil = m.now().Unix() + 1
+					}
 					persistedSeq, pErr := m.persistPreClaimRetryProgress(retryCand, recKey, deferredUntil, wctx.queueEnqueueSeq)
 					if !errors.Is(pErr, errStaleQueueOwner) {
 						if pErr == nil && persistedSeq > 0 {
@@ -5634,6 +5777,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			}
 			return ReviewRecord{}, false, refreshErr
 		}
+		cand.metadataFailureStreak = 0
 		if metaRes.baseMismatch {
 			cand.BaseSHA = metaRes.liveBaseSHA
 			baseNorm = metaRes.liveBaseSHA
@@ -6319,6 +6463,7 @@ const (
 	defaultMaxRetryTimers     = 256
 	defaultRetryQueueFullWait = 5 * time.Second
 	maxRetryQueueFullWait     = 30 * time.Second
+	maxMetadataFailureStreak  = 8
 )
 
 func (m *Manager) effectiveInfraRetryBackoff(attempt int, err error) time.Duration {
@@ -6605,6 +6750,7 @@ func (m *Manager) persistExecutionRetryMeta(cand PRCandidate, rec ReviewRecord, 
 		}
 	}
 	item.PreClaimRetries = 0
+	item.MetadataFailureStreak = 0
 	item.ForceRetryFailed = false
 	item.IsPersistedRetry = true
 	item.DeferredUntil = rec.RetryAfter
@@ -6678,6 +6824,7 @@ func (m *Manager) persistPreClaimRetryProgressWithGuard(cand PRCandidate, recKey
 		item = buildQueueItemFromCandidate(cand, recKey, prio, false, false, 0, seq, "retry", nowUnix, nowUnix)
 	}
 	item.PreClaimRetries = cand.preClaimRetries
+	item.MetadataFailureStreak = cand.metadataFailureStreak
 	item.Force = item.Force || cand.Force
 	item.ForceRetryFailed = cand.ForceRetryFailed
 	item.IsPersistedRetry = true
@@ -6905,6 +7052,10 @@ func cancelStaleRunningViaStore(s *Store, existing ReviewRecord, leaseTimeout ti
 }
 
 func advanceDuePreClaimRetry(s *Store, expected ReviewRecord, mode string, retryCount int, retryAfter int64, errMsg string) (ReviewRecord, bool, error) {
+	return advanceDuePreClaimRetryWithMetadataStreak(s, expected, mode, retryCount, retryAfter, 0, errMsg)
+}
+
+func advanceDuePreClaimRetryWithMetadataStreak(s *Store, expected ReviewRecord, mode string, retryCount int, retryAfter int64, metadataStreak int, errMsg string) (ReviewRecord, bool, error) {
 	if s == nil {
 		return expected, false, ErrStoreClosed
 	}
@@ -6950,6 +7101,7 @@ func advanceDuePreClaimRetry(s *Store, expected ReviewRecord, mode string, retry
 		}
 		cur.RetryCount = retryCount
 		cur.RetryAfter = retryAfter
+		cur.MetadataFailureStreak = metadataStreak
 		if errMsg != "" {
 			cur.Error = errMsg
 		}
@@ -7374,7 +7526,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 			}
 			qItem, qOK, qErr := m.store.GetQueueItem(cur.ID)
 			if qErr == nil && qOK && qItem.IsPersistedRetry &&
-				(qItem.Force || qItem.ForceRetryFailed || qItem.PreClaimRetries > 0 || (qItem.DeferredUntil > 0 && qItem.DeferredUntil < cur.RetryAfter)) {
+				(qItem.Force || qItem.ForceRetryFailed || qItem.PreClaimRetries > 0 || qItem.MetadataFailureStreak > 0 || (qItem.DeferredUntil > 0 && qItem.DeferredUntil < cur.RetryAfter)) {
 				// Let the persisted pre-claim retry recovery loop own scheduling so
 				// its DeferredUntil and Force flags are honored instead of the old RetryAfter.
 				m.mu.Lock()
@@ -7567,22 +7719,23 @@ func (m *Manager) refillRetryTimersFromStore() {
 					itemPrioInit = normPrio
 				}
 				cand := PRCandidate{
-					Repo:               normRepo,
-					PRNumber:           item.PRNumber,
-					BaseSHA:            strings.ToLower(strings.TrimSpace(item.BaseSHA)),
-					BaseRef:            strings.TrimSpace(item.BaseRef),
-					HeadSHA:            strings.ToLower(strings.TrimSpace(item.HeadSHA)),
-					PRTitle:            strings.TrimSpace(item.PRTitle),
-					PRAuthor:           strings.TrimSpace(item.PRAuthor),
-					PRURL:              strings.TrimSpace(item.PRURL),
-					IsDraft:            item.IsDraft,
-					IsBot:              item.IsBot,
-					Mode:               strings.ToLower(strings.TrimSpace(item.Mode)),
-					Force:              item.Force,
-					ForceRetryFailed:   item.ForceRetryFailed,
-					preClaimRetries:    item.PreClaimRetries,
-					fromPersistedQueue: true,
-					persistedRetrySeq:  item.EnqueueSeq,
+					Repo:                  normRepo,
+					PRNumber:              item.PRNumber,
+					BaseSHA:               strings.ToLower(strings.TrimSpace(item.BaseSHA)),
+					BaseRef:               strings.TrimSpace(item.BaseRef),
+					HeadSHA:               strings.ToLower(strings.TrimSpace(item.HeadSHA)),
+					PRTitle:               strings.TrimSpace(item.PRTitle),
+					PRAuthor:              strings.TrimSpace(item.PRAuthor),
+					PRURL:                 strings.TrimSpace(item.PRURL),
+					IsDraft:               item.IsDraft,
+					IsBot:                 item.IsBot,
+					Mode:                  strings.ToLower(strings.TrimSpace(item.Mode)),
+					Force:                 item.Force,
+					ForceRetryFailed:      item.ForceRetryFailed,
+					preClaimRetries:       item.PreClaimRetries,
+					metadataFailureStreak: item.MetadataFailureStreak,
+					fromPersistedQueue:    true,
+					persistedRetrySeq:     item.EnqueueSeq,
 					retryMeta: queuedMeta{
 						priority:         itemPrioInit,
 						priorityOverride: item.PriorityOverride,
