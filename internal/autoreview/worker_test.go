@@ -7860,7 +7860,7 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
 		if _, err := st.UpsertQueueItem(QueueItem{
 			ID: id, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
-			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
+			Force: true, Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
 		}); err != nil {
 			t.Fatalf("UpsertQueueItem: %v", err)
 		}
@@ -7995,7 +7995,7 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
 		if _, err := st.UpsertQueueItem(QueueItem{
 			ID: id, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
-			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
+			Force: true, Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
 		}); err != nil {
 			t.Fatalf("UpsertQueueItem: %v", err)
 		}
@@ -8115,6 +8115,83 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 		}
 		if reqCount.Load() < 1 {
 			t.Fatalf("expected >= 1 GitHub draft check request, got %d", reqCount.Load())
+		}
+	})
+
+	t.Run("http_500_defers_even_when_skip_drafts_disabled", func(t *testing.T) {
+		t.Parallel()
+		fx := m8NewMultiPRGitFixture(t, 9976)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		var reqCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			reqCount.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"upstream boom"}`))
+		}))
+		defer srv.Close()
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem: %v", err)
+		}
+
+		var runnerRan atomic.Bool
+		skipDraftsFalse := false
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+				SkipDrafts:     &skipDraftsFalse,
+			},
+			GitHubAPIBase:    srv.URL,
+			GitHubHTTPClient: srv.Client(),
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+				runnerRan.Store(true)
+				return ReviewOutput{Summary: "should not run when live PR state unknown"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.retryBackoffFn = func(int, error) time.Duration { return 2 * time.Minute }
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			item, found, gErr := st.GetQueueItem(id)
+			if gErr == nil && found && item.IsPersistedRetry && item.PreClaimRetries == 1 && item.DeferredUntil > time.Now().UTC().Unix() {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("expected non-forced restored review with skip_drafts=false to defer on HTTP 500: found=%v item=%+v err=%v", found, item, gErr)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if runnerRan.Load() {
+			t.Fatal("runner ran despite inability to verify live PR state")
+		}
+		if reqCount.Load() < 1 {
+			t.Fatalf("expected >= 1 GitHub state check request, got %d", reqCount.Load())
 		}
 	})
 }
@@ -8465,8 +8542,8 @@ func TestManager_QueueMutatingReservationAndForceUpgradeError(t *testing.T) {
 	dupForce.ForceRetryFailed = true
 	res, _ := mgr.TrySubmitWithSource(dupForce, "", "manual")
 	st.syncDurable = origSync
-	if res != SubmitQueueFull {
-		t.Fatalf("failed duplicate force-upgrade returned %q, want queue_full", res)
+	if res != SubmitStoreError {
+		t.Fatalf("failed duplicate force-upgrade returned %q, want store_error", res)
 	}
 	snap := mgr.QueueSnapshot()
 	for _, entry := range snap.Queued {
@@ -8660,8 +8737,8 @@ func TestManager_QueueFailedInsertCleanupPreventsGhostReplay(t *testing.T) {
 	c.Repo = "tree-db/demo"
 	res, _ := mgr.TrySubmitWithSource(c, "", "manual")
 	st.syncDurable = origSync
-	if res != SubmitQueueFull {
-		t.Fatalf("TrySubmitWithSource on failed UpsertQueueItem flush = %q, want queue_full", res)
+	if res != SubmitStoreError {
+		t.Fatalf("TrySubmitWithSource on failed UpsertQueueItem flush = %q, want store_error", res)
 	}
 
 	// Perform an unrelated durable sync; the rejected item MUST NOT remain in TreeDB.
@@ -8941,8 +9018,8 @@ func TestManager_QueueRollbackDoesNotDeleteRunningWorkerRow(t *testing.T) {
 	}
 	res, _ := mgr.TrySubmitWithSource(c, "", "webhook")
 	st.syncDurable = origSync
-	if res != SubmitQueueFull {
-		t.Fatalf("TrySubmit(2) on flush error = %q, want queue_full", res)
+	if res != SubmitStoreError {
+		t.Fatalf("TrySubmit(2) on flush error = %q, want store_error", res)
 	}
 	if _, found, err := st.GetQueueItem(recID); err != nil || !found {
 		t.Fatalf("failed second submission deleted running worker's durable row: found=%v err=%v", found, err)
@@ -10066,8 +10143,8 @@ func TestManager_QueueFailedUpgradeAndUnpauseRollbackPreventsGhostPublish(t *tes
 	dupForce := c1
 	dupForce.Force = true
 	dupForce.ForceRetryFailed = true
-	if res, _ := mgr.TrySubmitWithSource(dupForce, "", "manual"); res != SubmitQueueFull {
-		t.Fatalf("failed force-upgrade = %q, want queue_full", res)
+	if res, _ := mgr.TrySubmitWithSource(dupForce, "", "manual"); res != SubmitStoreError {
+		t.Fatalf("failed force-upgrade = %q, want store_error", res)
 	}
 	st.syncDurable = origSync
 
@@ -10888,8 +10965,8 @@ func TestManager_QueuePromotionRollbackSeqOwnershipCancelRestoreAndOrphanBackoff
 		t.Fatalf("UpsertQueueItem(c1): %v", err)
 	}
 	failNext.Store(true)
-	if res, _ := mgr.TrySubmitWithSource(c1, "", "retry"); res != SubmitQueueFull {
-		t.Fatalf("failed retry promote = %q, want queue_full", res)
+	if res, _ := mgr.TrySubmitWithSource(c1, "", "retry"); res != SubmitStoreError {
+		t.Fatalf("failed retry promote = %q, want store_error", res)
 	}
 	if err := mgr.SetQueuePaused(true); err != nil {
 		t.Fatalf("unrelated flush: %v", err)
@@ -11104,8 +11181,8 @@ func TestManager_QueueSingleWorkerPerRecIDAndSeqOwnershipFencing(t *testing.T) {
 	failNext.Store(true)
 	c2Weak := c2
 	c2Weak.Force = true
-	if res, _ := mgr.TrySubmitWithSource(c2Weak, "", "manual"); res != SubmitQueueFull {
-		t.Fatalf("failed replacement upsert = %q, want queue_full", res)
+	if res, _ := mgr.TrySubmitWithSource(c2Weak, "", "manual"); res != SubmitStoreError {
+		t.Fatalf("failed replacement upsert = %q, want store_error", res)
 	}
 	if err := mgr.SetQueuePaused(true); err != nil {
 		t.Fatalf("unrelated flush: %v", err)
@@ -11121,8 +11198,8 @@ func TestManager_QueueSingleWorkerPerRecIDAndSeqOwnershipFencing(t *testing.T) {
 	p2 := mgr.newWorkerPermitLocked(c2, id2, config.AutoReviewModeShadow, ReviewPriorityNormal, queuedMeta{enqueueSeq: 10}, false, 1, time.Now().UTC())
 	mgr.mu.Unlock()
 	failNext.Store(true)
-	if res, _ := mgr.TrySubmitWithSource(c2, "", "poll"); res != SubmitQueueFull {
-		t.Fatalf("failed fresh insert while running = %q, want queue_full", res)
+	if res, _ := mgr.TrySubmitWithSource(c2, "", "poll"); res != SubmitStoreError {
+		t.Fatalf("failed fresh insert while running = %q, want store_error", res)
 	}
 	mgr.releaseWorkerPermit(p2, false, false)
 	if err := mgr.SetQueuePaused(true); err != nil {
@@ -11792,5 +11869,123 @@ func TestManager_QueuePauseLiveRefreshClosedAndRetargetedPR(t *testing.T) {
 	if err != nil || !ok || !strings.EqualFold(recRetarget.BaseSHA, newLiveBaseSHA) || recRetarget.BaseRef != "release/new" {
 		t.Fatalf("retargeted ReviewRecord BaseSHA/BaseRef mismatch: ok=%v baseSHA=%q wantSHA=%q baseRef=%q err=%v",
 			ok, recRetarget.BaseSHA, newLiveBaseSHA, recRetarget.BaseRef, err)
+	}
+}
+
+func TestManager_QueueCancelPreservesMetricsStaleAndSameSHABaseRefRefresh(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10048, 10049, 10050)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cSameSHA := fx.Cands[2]
+	cSameSHA.Repo = "tree-db/demo"
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"same sha retarget","head":{"sha":%q},"base":{"ref":"new-target-branch","sha":%q}}`, cSameSHA.HeadSHA, cSameSHA.BaseSHA))
+	}))
+	defer ghSrv.Close()
+
+	var fakeNow atomic.Int64
+	baseNow := time.Now().UTC().Truncate(time.Second)
+	fakeNow.Store(baseNow.Unix())
+	st.nowFn = func() time.Time { return time.Unix(fakeNow.Load(), 0).UTC() }
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		GitHubAPIBase:   ghSrv.URL,
+		NowFn:           func() time.Time { return time.Unix(fakeNow.Load(), 0).UTC() },
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster:          nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	// 1. KW3Fn + KW3Fr: CancelQueued on a StaleReclaimed StatusFailed record preserves prior summary/findings/tokens
+	// and marks StatusSkipped + StaleReclaimed=false + OperatorCanceledError.
+	c1 := fx.Cands[0]
+	c1.Repo = "tree-db/demo"
+	id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+	cl1, err := st.TryClaim(c1.Repo, c1.PRNumber, c1.HeadSHA, ClaimOptions{BaseSHA: c1.BaseSHA, Mode: config.AutoReviewModeShadow})
+	if err != nil || !cl1.Claimed {
+		t.Fatalf("TryClaim(c1): claimed=%v err=%v", cl1.Claimed, err)
+	}
+	if _, err := st.MarkResult(id1, ResultUpdate{
+		ExpectedClaimToken: cl1.Record.ClaimToken,
+		Status:             StatusFailed,
+		Mode:               config.AutoReviewModeShadow,
+		Runner:             "codex",
+		Model:              "gpt-5",
+		Summary:            "preserved partial summary",
+		ReportMarkdown:     "# partial report",
+		FindingsCount:      1,
+		Findings:           []ReviewFinding{{Severity: "medium", Path: "a.go", Line: 10, Title: "preserved finding"}},
+		InputTokens:        1234,
+		OutputTokens:       567,
+		DurationMs:         890,
+		Error:              "stale reclaimed",
+		StaleReclaimed:     true,
+		RetryCount:         2,
+		RetryAfter:         0,
+	}); err != nil {
+		t.Fatalf("MarkResult(c1): %v", err)
+	}
+	if res, _ := mgr.TrySubmitWithSource(c1, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(c1) = %q", res)
+	}
+	if err := mgr.CancelQueued(id1); err != nil {
+		t.Fatalf("CancelQueued(c1 stale-reclaimed): %v", err)
+	}
+	rec1, ok, err := st.Get(id1)
+	if err != nil || !ok || rec1.Status != StatusSkipped || rec1.StaleReclaimed || rec1.Error != OperatorCanceledError ||
+		rec1.Summary != "preserved partial summary" || rec1.ReportMarkdown != "# partial report" ||
+		len(rec1.Findings) != 1 || rec1.InputTokens != 1234 || rec1.OutputTokens != 567 || rec1.DurationMs != 890 {
+		t.Fatalf("CancelQueued lost prior metrics/output or failed to clear StaleReclaimed: ok=%v rec=%+v err=%v", ok, rec1, err)
+	}
+
+	// 2. KW3Fr: CancelQueued on an orphaned stale StatusRunning record marks StatusSkipped + OperatorCanceledError.
+	c2 := fx.Cands[1]
+	c2.Repo = "tree-db/demo"
+	id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+	cl2, err := st.TryClaim(c2.Repo, c2.PRNumber, c2.HeadSHA, ClaimOptions{BaseSHA: c2.BaseSHA, Mode: config.AutoReviewModeShadow})
+	if err != nil || !cl2.Claimed {
+		t.Fatalf("TryClaim(c2): claimed=%v err=%v", cl2.Claimed, err)
+	}
+	// Advance clock well past staleAfter so cl2 is an orphaned stale StatusRunning claim with no local worker.
+	fakeNow.Store(baseNow.Add(2 * time.Hour).Unix())
+	if res, _ := mgr.TrySubmitWithSource(c2, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(c2) = %q", res)
+	}
+	if err := mgr.CancelQueued(id2); err != nil {
+		t.Fatalf("CancelQueued(c2 orphaned stale running): %v", err)
+	}
+	rec2, ok, err := st.Get(id2)
+	if err != nil || !ok || rec2.Status != StatusSkipped || rec2.Error != OperatorCanceledError {
+		t.Fatalf("CancelQueued(orphaned stale running) did not mark StatusSkipped: ok=%v rec=%+v err=%v", ok, rec2, err)
+	}
+
+	// 3. KW3Fu: Same-SHA retarget refreshes cand.BaseRef even when cand.BaseRef was already populated.
+	cSameSHA.BaseRef = "old-target-branch"
+	cSameSHA.fromPersistedQueue = true
+	resMeta := mgr.rehydratePersistedPRMetadata(ctx, cSameSHA.Repo, &cSameSHA, true)
+	if !resMeta.stateKnown || resMeta.baseMismatch || cSameSHA.BaseRef != "new-target-branch" {
+		t.Fatalf("same-SHA retarget did not refresh BaseRef: res=%+v baseRef=%q", resMeta, cSameSHA.BaseRef)
 	}
 }

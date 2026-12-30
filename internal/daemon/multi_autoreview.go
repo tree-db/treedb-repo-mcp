@@ -787,6 +787,8 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 		}
 	case autoreview.SubmitQueueFull:
 		return autoreview.ReviewRecord{}, http.StatusTooManyRequests, errors.New("auto-review queue is full; retry later")
+	case autoreview.SubmitStoreError:
+		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, errors.New("queue storage error")
 	case autoreview.SubmitClosed:
 		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, ErrAutoReviewUnavailable
 	default:
