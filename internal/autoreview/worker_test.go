@@ -7758,6 +7758,9 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 		}
 		defer func() { _ = st.Close() }()
 
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
 		var (
 			reqCount atomic.Int32
 			gotAuth  atomic.Value
@@ -7767,16 +7770,13 @@ func TestManager_RestartHydrationRehydratesPRBody(t *testing.T) {
 				reqCount.Add(1)
 				gotAuth.Store(r.Header.Get("Authorization"))
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"body":"Restored PR body\nline 2","title":"Restored Title","html_url":"https://github.com/tree-db/demo/pull/9971","draft":false,"base":{"ref":"main"}}`))
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"state":"open","body":"Restored PR body\nline 2","title":"Restored Title","html_url":"https://github.com/tree-db/demo/pull/9971","draft":false,"base":{"ref":"main","sha":%q}}`, c.BaseSHA)))
 				return
 			}
 			w.WriteHeader(http.StatusNotFound)
 		}))
 		defer srv.Close()
 
-		c := fx.Cands[0]
-		c.Repo = "tree-db/demo"
-		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
 		if _, err := st.UpsertQueueItem(QueueItem{
 			ID: id, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
 			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
@@ -8567,7 +8567,8 @@ func TestManager_QueueHydrationFailedRetriesOnResume(t *testing.T) {
 	recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
 	if _, err := st.UpsertQueueItem(QueueItem{
 		ID: recID, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
-		Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
+		Mode: config.AutoReviewModeShadow, Priority: ReviewPriorityHigh, PriorityOverride: true,
+		PinnedTop: true, PinSeq: 3, Force: true, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
 	}); err != nil {
 		t.Fatalf("UpsertQueueItem: %v", err)
 	}
@@ -8604,6 +8605,13 @@ func TestManager_QueueHydrationFailedRetriesOnResume(t *testing.T) {
 
 	if !mgr.QueuePaused() {
 		t.Fatal("expected manager to fail closed on corrupt queue meta")
+	}
+	// KXFrV: Same-head poll while hydrationFailed=true must return SubmitStoreError and keep durable row intact!
+	if res, _ := mgr.TrySubmitWithSource(c, "", "poll"); res != SubmitStoreError {
+		t.Fatalf("TrySubmit while hydrationFailed = %q, want store_error", res)
+	}
+	if cur, found, gErr := st.GetQueueItem(recID); gErr != nil || !found || !cur.PinnedTop || cur.PinSeq != 3 || !cur.Force || cur.Priority != ReviewPriorityHigh || cur.EnqueueSeq != 1 {
+		t.Fatalf("poll during hydrationFailed mutated durable queue row: found=%v item=%+v err=%v", found, cur, gErr)
 	}
 	// Resume while store still corrupt MUST fail and remain paused.
 	if err := mgr.SetQueuePaused(false); err == nil {
@@ -10422,7 +10430,7 @@ func TestManager_QueueRehydratesBaseRefBeforeTryClaim(t *testing.T) {
 	recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
 	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, fmt.Sprintf(`{"body":"recovered body","title":"recovered title","draft":false,"base":{"ref":"release/v2","sha":%q}}`, c.BaseSHA))
+		_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","body":"recovered body","title":"recovered title","draft":false,"base":{"ref":"release/v2","sha":%q}}`, c.BaseSHA))
 	}))
 	defer ghSrv.Close()
 	if _, err := st.UpsertQueueItem(QueueItem{
@@ -10675,18 +10683,17 @@ func TestManager_QueueBaseRefRoundtripAndOfflineDraftRecheck(t *testing.T) {
 	}
 
 	// 2. KVAix: Restored non-forced candidate whose PR became draft while offline is rechecked, skipped, and deleted.
-	var draftFetches atomic.Int32
-	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		draftFetches.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"draft":true,"body":"converted to draft","base":{"ref":"main"}}`)
-	}))
-	defer ghSrv.Close()
-
 	c2 := fx.Cands[1]
 	c2.Repo = "tree-db/demo"
 	c2.BaseRef = "main"
 	id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+	var draftFetches atomic.Int32
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		draftFetches.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":true,"body":"converted to draft","base":{"ref":"main","sha":%q}}`, c2.BaseSHA))
+	}))
+	defer ghSrv.Close()
 	if _, err := st.UpsertQueueItem(QueueItem{
 		ID: id2, Repo: c2.Repo, PRNumber: c2.PRNumber, HeadSHA: c2.HeadSHA, BaseSHA: c2.BaseSHA,
 		BaseRef: "main", IsDraft: false, Priority: ReviewPriorityNormal, EnqueueSeq: 10, EnqueuedAt: time.Now().UTC().Unix(),
@@ -11223,15 +11230,14 @@ func TestManager_QueueRestoredCachedDraftReadyOfflineQuotaBackoffAndDueRetry(t *
 
 	// 1. Cached IsDraft=true restored candidate (including via overflow refill) whose PR became ready offline
 	// must NOT be dropped before live refresh and must run to completion.
-	readySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"draft":false,"body":"ready now","base":{"ref":"main"}}`)
-	}))
-	defer readySrv.Close()
-
 	cReady := fx.Cands[0]
 	cReady.Repo = "tree-db/demo"
 	idReady := ReviewRecordID(cReady.Repo, cReady.PRNumber, cReady.HeadSHA)
+	readySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":false,"body":"ready now","base":{"ref":"main","sha":%q}}`, cReady.BaseSHA))
+	}))
+	defer readySrv.Close()
 	if _, err := st.UpsertQueueItem(QueueItem{
 		ID: idReady, Repo: cReady.Repo, PRNumber: cReady.PRNumber, HeadSHA: cReady.HeadSHA, BaseSHA: cReady.BaseSHA,
 		IsDraft: true, Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: nowUnix - 10,
@@ -11332,17 +11338,16 @@ func TestManager_QueueRestoredCachedDraftReadyOfflineQuotaBackoffAndDueRetry(t *
 		t.Fatal("runner ran during active GitHubQuotaGovernor backoff")
 	}
 
-	// 3. KVyXx: Live draft check finding draft on isDueRetryableExisting leaves ReviewRecord.RetryAfter intact
+	// 3. KVyXx: Live draft check finding draft on isDueRetryableExisting pauses it durably (RetryAfter=0)
 	// so ready_for_review resumes it cleanly.
-	draftSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"draft":true,"body":"converted to draft","base":{"ref":"main"}}`)
-	}))
-	defer draftSrv.Close()
-
 	cDue := fx.Cands[2]
 	cDue.Repo = "tree-db/demo"
 	idDue := ReviewRecordID(cDue.Repo, cDue.PRNumber, cDue.HeadSHA)
+	draftSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":true,"body":"converted to draft","base":{"ref":"main","sha":%q}}`, cDue.BaseSHA))
+	}))
+	defer draftSrv.Close()
 	clDue, err := st.TryClaim(cDue.Repo, cDue.PRNumber, cDue.HeadSHA, ClaimOptions{BaseSHA: cDue.BaseSHA, Mode: config.AutoReviewModeShadow})
 	if err != nil || !clDue.Claimed {
 		t.Fatalf("TryClaim(cDue): claimed=%v err=%v", clDue.Claimed, err)
@@ -11985,7 +11990,68 @@ func TestManager_QueueCancelPreservesMetricsStaleAndSameSHABaseRefRefresh(t *tes
 	cSameSHA.BaseRef = "old-target-branch"
 	cSameSHA.fromPersistedQueue = true
 	resMeta := mgr.rehydratePersistedPRMetadata(ctx, cSameSHA.Repo, &cSameSHA, true)
-	if !resMeta.stateKnown || resMeta.baseMismatch || cSameSHA.BaseRef != "new-target-branch" {
+	if !resMeta.stateKnown || !resMeta.baseKnown || resMeta.baseMismatch || cSameSHA.BaseRef != "new-target-branch" {
 		t.Fatalf("same-SHA retarget did not refresh BaseRef: res=%+v baseRef=%q", resMeta, cSameSHA.BaseRef)
+	}
+
+	// 4. KXFrY + KXFrj: Missing/unrecognized "state" and missing/invalid "base.sha" leave stateKnown/baseKnown false.
+	badMetaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/tree-db/demo/pulls/10048":
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"unknown_state","draft":false,"base":{"ref":"main","sha":%q}}`, c1.BaseSHA))
+		case "/repos/tree-db/demo/pulls/10049":
+			_, _ = io.WriteString(w, `{"state":"open","draft":false,"base":{"ref":"main","sha":"not-a-sha"}}`)
+		default:
+			_, _ = io.WriteString(w, `{"draft":false,"base":{"ref":"main"}}`)
+		}
+	}))
+	defer badMetaSrv.Close()
+	mgrBadMeta, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		GitHubAPIBase:   badMetaSrv.URL,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster:          nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(badMeta): %v", err)
+	}
+	probeBadState := c1
+	probeBadState.fromPersistedQueue = true
+	if r := mgrBadMeta.rehydratePersistedPRMetadata(ctx, c1.Repo, &probeBadState, true); r.stateKnown {
+		t.Fatalf("unrecognized state unexpectedly set stateKnown=true: %+v", r)
+	}
+	probeBadBase := c2
+	probeBadBase.fromPersistedQueue = true
+	if r := mgrBadMeta.rehydratePersistedPRMetadata(ctx, c2.Repo, &probeBadBase, true); !r.stateKnown || r.baseKnown {
+		t.Fatalf("invalid base.sha unexpectedly set baseKnown=true: %+v", r)
+	}
+
+	// 5. KXFrd: Poll adopting an existing durable due retry sets fromPersistedQueue=true on the live queued entry.
+	cAdopt := fx.Cands[2]
+	cAdopt.Repo = "tree-db/demo"
+	idAdopt := ReviewRecordID(cAdopt.Repo, cAdopt.PRNumber, cAdopt.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: idAdopt, Repo: cAdopt.Repo, PRNumber: cAdopt.PRNumber, HeadSHA: cAdopt.HeadSHA, BaseSHA: cAdopt.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 40, EnqueuedAt: baseNow.Unix(),
+		PreClaimRetries: 1, IsPersistedRetry: true, DeferredUntil: baseNow.Unix() - 1,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(cAdopt): %v", err)
+	}
+	if res, _ := mgr.TrySubmitWithSource(cAdopt, "", "poll"); res != SubmitQueued {
+		t.Fatalf("poll adopting due persisted retry = %q, want queued", res)
+	}
+	mgr.mu.Lock()
+	adoptedPtr := mgr.findPendingEntryPtrLocked(idAdopt)
+	adoptedFromPersisted := adoptedPtr != nil && adoptedPtr.cand.fromPersistedQueue
+	mgr.mu.Unlock()
+	if !adoptedFromPersisted {
+		t.Fatalf("poll adopting due persisted retry did not set fromPersistedQueue=true: ptr=%+v", adoptedPtr)
 	}
 }

@@ -3159,6 +3159,7 @@ func (m *Manager) disarmPersistedForceRetryBeforeResult(recID string, expectedEn
 type prMetadataRefreshResult struct {
 	draftKnown   bool
 	stateKnown   bool
+	baseKnown    bool
 	isClosed     bool
 	headMismatch bool
 	baseMismatch bool
@@ -3187,7 +3188,7 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 	apiBase := m.githubAPIBase
 	if token == "" && apiBase == "" {
 		// Offline / unconfigured GitHub metadata client: do not block draft/state checks.
-		return prMetadataRefreshResult{draftKnown: true, stateKnown: true}
+		return prMetadataRefreshResult{draftKnown: true, stateKnown: true, baseKnown: true}
 	}
 	if apiBase == "" {
 		apiBase = DefaultGitHubAPIBase
@@ -3279,7 +3280,7 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 	if m.quotaGovernor != nil {
 		m.quotaGovernor.Observe(resp.StatusCode, resp.Header, "")
 	}
-	res := prMetadataRefreshResult{stateKnown: true}
+	var res prMetadataRefreshResult
 	if val, dt, _, gErr := jsonparser.Get(rawBody, "body"); gErr == nil && dt == jsonparser.String {
 		if parsed, pErr := jsonparser.ParseString(val); pErr == nil {
 			cand.PRBody = parsed
@@ -3293,7 +3294,14 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 	}
 	if val, dt, _, gErr := jsonparser.Get(rawBody, "state"); gErr == nil && dt == jsonparser.String {
 		if parsed, pErr := jsonparser.ParseString(val); pErr == nil {
-			res.isClosed = !strings.EqualFold(strings.TrimSpace(parsed), "open")
+			switch strings.ToLower(strings.TrimSpace(parsed)) {
+			case "open":
+				res.stateKnown = true
+				res.isClosed = false
+			case "closed":
+				res.stateKnown = true
+				res.isClosed = true
+			}
 		}
 	}
 	if val, dt, _, gErr := jsonparser.Get(rawBody, "head", "sha"); gErr == nil && dt == jsonparser.String {
@@ -3329,12 +3337,15 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 			liveBaseRef = strings.TrimSpace(parsed)
 		}
 	}
-	if !res.headMismatch && IsValidCommitSHA(liveBaseSHA) && strings.TrimSpace(cand.BaseSHA) != "" && !strings.EqualFold(liveBaseSHA, strings.TrimSpace(cand.BaseSHA)) {
+	if IsValidCommitSHA(liveBaseSHA) {
+		res.baseKnown = true
+	}
+	if !res.headMismatch && res.baseKnown && strings.TrimSpace(cand.BaseSHA) != "" && !strings.EqualFold(liveBaseSHA, strings.TrimSpace(cand.BaseSHA)) {
 		res.baseMismatch = true
 		res.liveBaseSHA = liveBaseSHA
 		res.liveBaseRef = liveBaseRef
 	} else if !res.headMismatch && liveBaseRef != "" {
-		if strings.TrimSpace(cand.BaseSHA) == "" || strings.EqualFold(liveBaseSHA, strings.TrimSpace(cand.BaseSHA)) {
+		if strings.TrimSpace(cand.BaseSHA) == "" || (res.baseKnown && strings.EqualFold(liveBaseSHA, strings.TrimSpace(cand.BaseSHA))) {
 			cand.BaseRef = liveBaseRef
 		}
 	}
@@ -3568,6 +3579,10 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 		m.mu.Unlock()
 		return SubmitClosed, "", false
+	}
+	if m.hydrationFailed {
+		m.mu.Unlock()
+		return SubmitStoreError, "", false
 	}
 	if retrySeqGuard > 0 && retrySeqGuard <= m.canceledRetrySeq[recID] {
 		m.mu.Unlock()
@@ -3849,7 +3864,8 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	effPinnedTop := false
 	effPinSeq := uint64(0)
 	effEnqueuedAt := enqueuedAt
-	if existedBefore && existingItem.IsPersistedRetry {
+	if existedBefore && (existingItem.IsPersistedRetry || !runningBefore) {
+		cand.fromPersistedQueue = true
 		if strings.TrimSpace(cand.Mode) == "" {
 			if preservedMode := strings.ToLower(strings.TrimSpace(existingItem.Mode)); preservedMode != "" {
 				cand.Mode = preservedMode
@@ -3922,7 +3938,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	}
 
 	var seq uint64
-	if existedBefore && existingItem.IsPersistedRetry && existingItem.EnqueueSeq > 0 && !runningBefore {
+	if existedBefore && (existingItem.IsPersistedRetry || !runningBefore) && existingItem.EnqueueSeq > 0 && !runningBefore {
 		seq = existingItem.EnqueueSeq
 	} else {
 		var sErr error
@@ -4342,7 +4358,41 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		if cErr := ctx.Err(); cErr != nil {
 			return ReviewRecord{}, false, cErr
 		}
-		if !metaRes.stateKnown || (arCfg.EffectiveSkipDrafts() && !metaRes.draftKnown) {
+		if metaRes.stateKnown && metaRes.isClosed {
+			if isDueRetryableExisting {
+				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, ClosedPausedRetryError); aErr != nil {
+					return ReviewRecord{}, false, aErr
+				}
+			}
+			deleteQueueOnTerminal(recKey)
+			return ReviewRecord{
+				ID:       recKey,
+				Repo:     normRepo,
+				PRNumber: cand.PRNumber,
+				HeadSHA:  headNorm,
+				BaseSHA:  baseNorm,
+				Status:   StatusSkipped,
+				Error:    "PR is no longer open",
+			}, false, nil
+		}
+		if metaRes.headMismatch {
+			if isDueRetryableExisting {
+				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, "PR head superseded"); aErr != nil {
+					return ReviewRecord{}, false, aErr
+				}
+			}
+			deleteQueueOnTerminal(recKey)
+			return ReviewRecord{
+				ID:       recKey,
+				Repo:     normRepo,
+				PRNumber: cand.PRNumber,
+				HeadSHA:  headNorm,
+				BaseSHA:  baseNorm,
+				Status:   StatusSkipped,
+				Error:    "PR head SHA changed while queued",
+			}, false, nil
+		}
+		if !metaRes.stateKnown || !metaRes.baseKnown || (arCfg.EffectiveSkipDrafts() && !metaRes.draftKnown) {
 			if !metaRes.quotaUntil.IsZero() {
 				refreshErr := fmt.Errorf("autoreview: GitHub quota backoff active until %s while verifying PR state for %s#%d",
 					metaRes.quotaUntil.UTC().Format(time.RFC3339), normRepo, cand.PRNumber)
@@ -4381,40 +4431,6 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				deleteQueueOnTerminal(recKey)
 			}
 			return ReviewRecord{}, false, refreshErr
-		}
-		if metaRes.isClosed {
-			if isDueRetryableExisting {
-				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, ClosedPausedRetryError); aErr != nil {
-					return ReviewRecord{}, false, aErr
-				}
-			}
-			deleteQueueOnTerminal(recKey)
-			return ReviewRecord{
-				ID:       recKey,
-				Repo:     normRepo,
-				PRNumber: cand.PRNumber,
-				HeadSHA:  headNorm,
-				BaseSHA:  baseNorm,
-				Status:   StatusSkipped,
-				Error:    "PR is no longer open",
-			}, false, nil
-		}
-		if metaRes.headMismatch {
-			if isDueRetryableExisting {
-				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, "PR head superseded"); aErr != nil {
-					return ReviewRecord{}, false, aErr
-				}
-			}
-			deleteQueueOnTerminal(recKey)
-			return ReviewRecord{
-				ID:       recKey,
-				Repo:     normRepo,
-				PRNumber: cand.PRNumber,
-				HeadSHA:  headNorm,
-				BaseSHA:  baseNorm,
-				Status:   StatusSkipped,
-				Error:    "PR head SHA changed while queued",
-			}, false, nil
 		}
 		if metaRes.baseMismatch {
 			cand.BaseSHA = metaRes.liveBaseSHA
