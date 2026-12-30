@@ -327,7 +327,7 @@ type Manager struct {
 	inQueuedForce        map[string]bool
 	inFlightRetries      map[string]int
 	inFlightPermits      map[string][]*inFlightWorkerPermit
-	runningEntries       map[string]*runningEntry
+	runningEntries       map[*inFlightWorkerPermit]*runningEntry
 	waitSamples          [64]int64
 	waitSamplePos        int
 	waitSampleCount      int
@@ -534,7 +534,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		inQueuedForce:         make(map[string]bool),
 		inFlightRetries:       make(map[string]int),
 		inFlightPermits:       make(map[string][]*inFlightWorkerPermit),
-		runningEntries:        make(map[string]*runningEntry),
+		runningEntries:        make(map[*inFlightWorkerPermit]*runningEntry),
 		pendingReleases:       make(map[string]pendingReleaseEntry),
 		retryTimers:           make(map[string]*retryTimerEntry),
 		quotaNotifyCh:         make(chan struct{}),
@@ -996,8 +996,15 @@ func (m *Manager) isRunningLocked(recID string) bool {
 	if recID == "" {
 		return false
 	}
-	_, hasEntry := m.runningEntries[recID]
-	return hasEntry || len(m.inFlightPermits[recID]) > 0
+	if len(m.inFlightPermits[recID]) > 0 {
+		return true
+	}
+	for _, e := range m.runningEntries {
+		if e != nil && e.id == recID {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) effectiveDisplayModeLocked(recID string, cand PRCandidate, modeMap map[string]string) string {
@@ -1023,11 +1030,17 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time) QueueSnapshotResult {
 		m.notifyQuotaWaitersLocked()
 	}
 
-	running := make([]RunningEntrySnapshot, 0, len(m.runningEntries))
+	dedupRunning := make(map[string]*runningEntry, len(m.runningEntries))
 	for _, e := range m.runningEntries {
 		if e == nil {
 			continue
 		}
+		if cur, ok := dedupRunning[e.id]; !ok || e.startedAt.Before(cur.startedAt) || (e.startedAt.Equal(cur.startedAt) && e.pinnedTop && !cur.pinnedTop) {
+			dedupRunning[e.id] = e
+		}
+	}
+	running := make([]RunningEntrySnapshot, 0, len(dedupRunning))
+	for _, e := range dedupRunning {
 		running = append(running, RunningEntrySnapshot{
 			ID: e.id, Repo: e.repo, PRNumber: e.prNumber, HeadSHA: e.headSHA,
 			PRTitle: e.prTitle, PRURL: e.prURL, Mode: e.mode,
@@ -1786,13 +1799,13 @@ func (m *Manager) newWorkerPermitLocked(cand PRCandidate, recID, effMode string,
 		}
 		m.inFlightPermits[recID] = append(m.inFlightPermits[recID], inFlight)
 		if m.runningEntries == nil {
-			m.runningEntries = make(map[string]*runningEntry)
+			m.runningEntries = make(map[*inFlightWorkerPermit]*runningEntry)
 		}
 		normRepo := NormalizeRepoPattern(cand.Repo)
 		if normRepo == "" {
 			normRepo = cand.Repo
 		}
-		m.runningEntries[recID] = &runningEntry{
+		m.runningEntries[inFlight] = &runningEntry{
 			id:          recID,
 			repo:        normRepo,
 			prNumber:    cand.PRNumber,
@@ -2155,10 +2168,8 @@ func (m *Manager) releaseWorkerPermit(permit workerPermit, reQueueForQuota, trig
 		m.notifyQuotaWaitersLocked()
 	}
 	m.removeInFlightPermitLocked(permit.recID, p)
-	if permit.recID != "" {
-		if cur, ok := m.runningEntries[permit.recID]; ok && cur != nil && (p == nil || cur.permit == p) {
-			delete(m.runningEntries, permit.recID)
-		}
+	if p != nil {
+		delete(m.runningEntries, p)
 	}
 	if permit.countedAsLow {
 		if m.lowInFlight > 0 {
@@ -2427,6 +2438,19 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem) {
 	}
 	sorted := make([]QueueItem, len(items))
 	copy(sorted, items)
+	for i := range sorted {
+		normRepo := NormalizeRepoPattern(sorted[i].Repo)
+		if normRepo != "" {
+			sorted[i].Repo = normRepo
+		}
+		if !sorted[i].PriorityOverride {
+			sorted[i].Priority = m.repoPriorityLocked(sorted[i].Repo)
+		} else if normPrio, pErr := normalizeReviewPriority(sorted[i].Priority); pErr == nil {
+			sorted[i].Priority = normPrio
+		} else {
+			sorted[i].Priority = m.repoPriorityLocked(sorted[i].Repo)
+		}
+	}
 	SortQueueItems(sorted)
 
 	for _, item := range sorted {
@@ -2601,7 +2625,7 @@ func (m *Manager) workerLoop(ctx context.Context) {
 	}
 }
 
-func (m *Manager) deletePersistedQueueItemOnDispatch(recID string) {
+func (m *Manager) deletePersistedQueueItemOnDispatch(ctx context.Context, recID string) {
 	if m == nil || m.store == nil || recID == "" {
 		return
 	}
@@ -2609,10 +2633,11 @@ func (m *Manager) deletePersistedQueueItemOnDispatch(recID string) {
 	defer m.queueOpMu.Unlock()
 
 	m.mu.Lock()
+	closing := m.closed || (ctx != nil && ctx.Err() != nil) || (m.workerCtx != nil && m.workerCtx.Err() != nil)
 	_, stillQueued := m.inQueued[recID]
 	_, stillDeferred := m.quotaDeferredModes[recID]
 	m.mu.Unlock()
-	if stillQueued || stillDeferred {
+	if closing || stillQueued || stillDeferred {
 		return
 	}
 	if _, err := m.store.DeleteQueueItem(recID); err != nil && !errors.Is(err, ErrStoreClosed) {
@@ -2629,7 +2654,10 @@ func (m *Manager) runWorkerPermit(ctx context.Context, permit workerPermit) bool
 	if ctx.Err() != nil {
 		return false
 	}
-	m.deletePersistedQueueItemOnDispatch(permit.recID)
+	m.deletePersistedQueueItemOnDispatch(ctx, permit.recID)
+	if ctx.Err() != nil {
+		return false
+	}
 	triggerRefill = true
 	_, deferred, err := m.runOnceInternal(ctx, permit.cand, workerRunContext{
 		fromWorker: true,
@@ -2863,6 +2891,14 @@ func (m *Manager) TrySubmitWithSource(cand PRCandidate, displayMode, source stri
 	if existingMode, exists := m.quotaDeferredModes[recID]; exists {
 		if cand.ForceRetryFailed {
 			m.inQueuedForce[recID] = true
+		}
+		if cand.Force {
+			for i := range m.quotaDeferred {
+				if candidateRecordID(m.quotaDeferred[i]) == recID {
+					m.quotaDeferred[i].Force = true
+					break
+				}
+			}
 		}
 		return SubmitDuplicate, existingMode
 	}

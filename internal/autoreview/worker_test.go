@@ -7434,3 +7434,188 @@ func (f posterFunc) HasPostedReview(context.Context, string, int, string) (bool,
 func (f posterFunc) PostReview(ctx context.Context, req PostRequest) (PostResult, error) {
 	return f(ctx, req)
 }
+
+func TestManager_QueueOverlappingPermitsRetainRunningEntry(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9951)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	t0 := time.Date(2026, 12, 30, 3, 0, 0, 0, time.UTC)
+	clock := m8NewManualClock(t0)
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 2,
+		},
+		NowFn: clock.Now,
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	cand := fx.Cands[0]
+	cand.Repo = "tree-db/demo"
+	recID := ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
+
+	mgr.mu.Lock()
+	p1 := mgr.newWorkerPermitLocked(cand, recID, config.AutoReviewModeShadow, ReviewPriorityNormal, queuedMeta{}, false, 1, t0)
+	p2 := mgr.newWorkerPermitLocked(cand, recID, config.AutoReviewModeShadow, ReviewPriorityNormal, queuedMeta{}, false, 1, t0.Add(5*time.Second))
+	mgr.mu.Unlock()
+
+	clock.Advance(7 * time.Second)
+	snapBoth := mgr.QueueSnapshot()
+	if snapBoth.RunningCount != 1 || len(snapBoth.Running) != 1 || snapBoth.Running[0].ID != recID || snapBoth.Running[0].StartedAt != t0.Unix() {
+		t.Fatalf("expected 1 deduplicated running entry anchored at t0, got %+v", snapBoth)
+	}
+
+	// Worker 2 exits early on StatusRunning; Worker 1 must remain visible in Running[].
+	mgr.releaseWorkerPermit(p2, false, false)
+	snapAfterP2 := mgr.QueueSnapshot()
+	if snapAfterP2.RunningCount != 1 || len(snapAfterP2.Running) != 1 || snapAfterP2.Running[0].ID != recID || snapAfterP2.Running[0].StartedAt != t0.Unix() {
+		t.Fatalf("releasing overlapping permit p2 erased live permit p1: %+v", snapAfterP2)
+	}
+	if _, err := mgr.MoveToTop(recID); !errors.Is(err, ErrQueueItemRunning) {
+		t.Fatalf("MoveToTop while p1 still running err = %v, want ErrQueueItemRunning", err)
+	}
+
+	mgr.releaseWorkerPermit(p1, false, false)
+	if snapDone := mgr.QueueSnapshot(); snapDone.RunningCount != 0 || len(snapDone.Running) != 0 {
+		t.Fatalf("expected empty Running after releasing both permits, got %+v", snapDone)
+	}
+}
+
+func TestManager_QueueShutdownSkipsPersistedDeleteOnDispatch(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9952)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	cand := fx.Cands[0]
+	cand.Repo = "tree-db/demo"
+	recID := ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: recID, Repo: cand.Repo, PRNumber: cand.PRNumber, HeadSHA: cand.HeadSHA, BaseSHA: cand.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem: %v", err)
+	}
+
+	// 1. Canceled dispatch context must not delete the persisted queue item.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	mgr.deletePersistedQueueItemOnDispatch(canceledCtx, recID)
+	if _, found, err := st.GetQueueItem(recID); err != nil || !found {
+		t.Fatalf("canceled ctx deleted persisted queue item: found=%v err=%v", found, err)
+	}
+
+	// 2. Closed manager must not delete the persisted queue item even with live ctx.
+	mgr.Close()
+	mgr.deletePersistedQueueItemOnDispatch(context.Background(), recID)
+	if _, found, err := st.GetQueueItem(recID); err != nil || !found {
+		t.Fatalf("closed manager deleted persisted queue item: found=%v err=%v", found, err)
+	}
+}
+
+func TestManager_RestartHydrationRecomputesNonOverriddenPriority(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 9953, 9954, 9955)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := st.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused: %v", err)
+	}
+	nowUnix := time.Now().UTC().Unix()
+	a := fx.Cands[0]
+	a.Repo = "tree-db/promoted"
+	b := fx.Cands[1]
+	b.Repo = "tree-db/demoted"
+	c := fx.Cands[2]
+	c.Repo = "tree-db/demoted"
+
+	idA := ReviewRecordID(a.Repo, a.PRNumber, a.HeadSHA)
+	idB := ReviewRecordID(b.Repo, b.PRNumber, b.HeadSHA)
+	idC := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+
+	for _, item := range []QueueItem{
+		{ID: idA, Repo: a.Repo, PRNumber: a.PRNumber, HeadSHA: a.HeadSHA, BaseSHA: a.BaseSHA, Priority: ReviewPriorityLow, PriorityOverride: false, EnqueueSeq: 1, EnqueuedAt: nowUnix},
+		{ID: idB, Repo: b.Repo, PRNumber: b.PRNumber, HeadSHA: b.HeadSHA, BaseSHA: b.BaseSHA, Priority: ReviewPriorityHigh, PriorityOverride: false, EnqueueSeq: 2, EnqueuedAt: nowUnix},
+		{ID: idC, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA, Priority: ReviewPriorityHigh, PriorityOverride: true, EnqueueSeq: 3, EnqueuedAt: nowUnix},
+	} {
+		if _, err := st.UpsertQueueItem(item); err != nil {
+			t.Fatalf("UpsertQueueItem(%s): %v", item.ID, err)
+		}
+	}
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:           true,
+			Mode:              config.AutoReviewModeShadow,
+			Allowlist:         []string{"tree-db/*"},
+			HighPriorityRepos: []string{"tree-db/promoted"},
+			LowPriorityRepos:  []string{"tree-db/demoted"},
+			MaxConcurrency:    1,
+		},
+		QueueSize: 2,
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	snap := mgr.QueueSnapshot()
+	if len(snap.Queued) != 3 || snap.Counts.QueuedHigh != 2 || snap.Counts.QueuedLow != 1 {
+		t.Fatalf("unexpected hydrated counts after config priority change: len=%d counts=%+v", len(snap.Queued), snap.Counts)
+	}
+	if snap.Queued[0].ID != idA || snap.Queued[0].Priority != ReviewPriorityHigh || snap.Queued[0].PriorityOverride {
+		t.Fatalf("expected non-overridden promoted item A at Position 1 with high priority, got %+v", snap.Queued[0])
+	}
+	if snap.Queued[1].ID != idC || snap.Queued[1].Priority != ReviewPriorityHigh || !snap.Queued[1].PriorityOverride {
+		t.Fatalf("expected manually overridden item C at Position 2 preserving high priority, got %+v", snap.Queued[1])
+	}
+	if snap.Queued[2].ID != idB || snap.Queued[2].Priority != ReviewPriorityLow || snap.Queued[2].PriorityOverride {
+		t.Fatalf("expected non-overridden demoted item B at Position 3 with low priority, got %+v", snap.Queued[2])
+	}
+}
