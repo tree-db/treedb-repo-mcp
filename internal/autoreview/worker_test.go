@@ -15419,4 +15419,225 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			t.Fatalf("explicit manual submit did not bypass DeferredUntil: res=%q, want queued", res)
 		}
 	})
+
+	t.Run("hydrated_and_live_config_display_mode_matches_execution", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		// Seed a retryable dry_run failure and a persisted queue row with NO explicit mode override.
+		c1 := fx.Cands[0]
+		c1.Repo = "tree-db/demo"
+		id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+		claim1, err := st.TryClaim(c1.Repo, c1.PRNumber, c1.HeadSHA, ClaimOptions{
+			BaseSHA: c1.BaseSHA, Mode: config.AutoReviewModeDryRun, Timeout: time.Minute,
+		})
+		if err != nil || !claim1.Claimed {
+			t.Fatalf("TryClaim(c1): claimed=%v err=%v", claim1.Claimed, err)
+		}
+		if _, err := st.MarkResult(id1, ResultUpdate{
+			ExpectedClaimToken: claim1.Record.ClaimToken,
+			Status:             StatusFailed, Mode: config.AutoReviewModeDryRun,
+			RetryCount: 1, RetryAfter: clock.Now().Add(-time.Second).Unix(), Error: "transient timeout",
+		}); err != nil {
+			t.Fatalf("MarkResult(c1): %v", err)
+		}
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id1, Repo: c1.Repo, PRNumber: c1.PRNumber, BaseSHA: c1.BaseSHA, HeadSHA: c1.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(), Source: "poll",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(c1): %v", err)
+		}
+		if err := st.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused: %v", err)
+		}
+
+		// Restart manager under comment default -> hydrated queue snapshot must display dry_run
+		// while keeping persisted item.Mode empty (separate from execution override).
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		findMode := func(snap QueueSnapshotResult, id string) string {
+			for _, q := range snap.Queued {
+				if q.ID == id {
+					return q.Mode
+				}
+			}
+			return ""
+		}
+		if got := findMode(mgr.QueueSnapshot(), id1); got != config.AutoReviewModeDryRun {
+			t.Fatalf("hydrated retry snapshot mode = %q, want %q", got, config.AutoReviewModeDryRun)
+		}
+		if row, ok, gErr := st.GetQueueItem(id1); gErr != nil || !ok || row.Mode != "" {
+			t.Fatalf("persisted queue row should keep empty explicit Mode: ok=%v mode=%q err=%v", ok, row.Mode, gErr)
+		}
+		moved, err := mgr.MoveToTop(id1)
+		if err != nil || moved.Mode != config.AutoReviewModeDryRun {
+			t.Fatalf("MoveToTop(c1) mode = %q err=%v, want %q", moved.Mode, err, config.AutoReviewModeDryRun)
+		}
+
+		// Enqueue c2 (no explicit override, no failed record) and c3 (explicit shadow override).
+		c2 := fx.Cands[1]
+		c2.Repo = "tree-db/demo"
+		id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+		if res, _ := mgr.TrySubmitWithSource(c2, config.AutoReviewModeComment, "poll"); res != SubmitQueued {
+			t.Fatalf("submit c2: %q", res)
+		}
+		c3 := fx.Cands[2]
+		c3.Repo = "tree-db/demo"
+		c3.Mode = config.AutoReviewModeShadow
+		id3 := ReviewRecordID(c3.Repo, c3.PRNumber, c3.HeadSHA)
+		if res, _ := mgr.TrySubmitWithSource(c3, config.AutoReviewModeShadow, "manual"); res != SubmitQueued {
+			t.Fatalf("submit c3: %q", res)
+		}
+
+		// Live UpdateConfig -> dry_run updates c2 display mode immediately while c3 keeps explicit shadow.
+		if err := mgr.UpdateConfig(config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeDryRun,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		}); err != nil {
+			t.Fatalf("UpdateConfig(dry_run): %v", err)
+		}
+		snap := mgr.QueueSnapshot()
+		if got := findMode(snap, id2); got != config.AutoReviewModeDryRun {
+			t.Fatalf("c2 snapshot mode after UpdateConfig(dry_run) = %q, want dry_run", got)
+		}
+		if got := findMode(snap, id3); got != config.AutoReviewModeShadow {
+			t.Fatalf("c3 explicit override mode after UpdateConfig(dry_run) = %q, want shadow", got)
+		}
+		// Switch back to comment -> c2 returns to comment while c1 still honors dry_run failure record.
+		if err := mgr.UpdateConfig(config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeComment,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		}); err != nil {
+			t.Fatalf("UpdateConfig(comment): %v", err)
+		}
+		snap = mgr.QueueSnapshot()
+		if got := findMode(snap, id1); got != config.AutoReviewModeDryRun {
+			t.Fatalf("c1 snapshot mode after UpdateConfig(comment) = %q, want dry_run", got)
+		}
+		if got := findMode(snap, id2); got != config.AutoReviewModeComment {
+			t.Fatalf("c2 snapshot mode after UpdateConfig(comment) = %q, want comment", got)
+		}
+	})
+
+	t.Run("paused_resume_requires_live_non_draft_even_when_skip_drafts_false", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		c1 := fx.Cands[0]
+		c1.Repo = "tree-db/demo"
+		id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+		claim1, err := st.TryClaim(c1.Repo, c1.PRNumber, c1.HeadSHA, ClaimOptions{
+			BaseSHA: c1.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !claim1.Claimed {
+			t.Fatalf("TryClaim(c1): claimed=%v err=%v", claim1.Claimed, err)
+		}
+		if _, err := st.MarkResult(id1, ResultUpdate{
+			ExpectedClaimToken: claim1.Record.ClaimToken,
+			Status:             StatusFailed, Mode: config.AutoReviewModeShadow,
+			RetryCount: 1, RetryAfter: 0, Error: DraftPausedRetryError,
+		}); err != nil {
+			t.Fatalf("MarkResult(c1): %v", err)
+		}
+
+		// Live PR became draft after enqueue; skip_drafts is explicitly false.
+		var serveMissingDraft atomic.Bool
+		ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if serveMissingDraft.Load() {
+				_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","body":"missing draft field","base":{"ref":"main","sha":%q}}`, c1.BaseSHA))
+				return
+			}
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"open","draft":true,"body":"converted back to draft","base":{"ref":"main","sha":%q}}`, c1.BaseSHA))
+		}))
+		defer ghServer.Close()
+
+		skipDraftsFalse := false
+		var ran atomic.Bool
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+				SkipDrafts:     &skipDraftsFalse,
+			},
+			NowFn:           clock.Now,
+			GitHubAPIBase:   ghServer.URL,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				ran.Store(true)
+				return ReviewOutput{Summary: "should not run"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		defer mgr.Close()
+
+		// Non-forced background resume candidate (cand.IsDraft=false at enqueue, live PR now draft=true).
+		rec, rErr := mgr.RunOnce(context.Background(), c1)
+		if rErr != nil || rec.Status != StatusSkipped || ran.Load() {
+			t.Fatalf("background paused resume ran on live draft PR with skip_drafts=false: rec=%+v err=%v ran=%v", rec, rErr, ran.Load())
+		}
+		if cur, ok, gErr := st.Get(id1); gErr != nil || !ok || !IsReopenablePausedFailedRecord(cur) {
+			t.Fatalf("paused record should remain paused after draft skip: ok=%v rec=%+v err=%v", ok, cur, gErr)
+		}
+
+		// Non-forced manual resume candidate (Force=true, ForceRetryFailed=false) must also keep record paused.
+		manualNonForce := c1
+		manualNonForce.Force = true
+		manualNonForce.ForceRetryFailed = false
+		rec2, rErr2 := mgr.RunOnce(context.Background(), manualNonForce)
+		if rErr2 != nil || rec2.Status != StatusSkipped || ran.Load() {
+			t.Fatalf("manual non-force paused resume ran on live draft PR with skip_drafts=false: rec=%+v err=%v ran=%v", rec2, rErr2, ran.Load())
+		}
+		if cur, ok, gErr := st.Get(id1); gErr != nil || !ok || !IsReopenablePausedFailedRecord(cur) {
+			t.Fatalf("paused record should remain paused after manual non-force draft skip: ok=%v rec=%+v err=%v", ok, cur, gErr)
+		}
+
+		// Missing live draft field must fail closed instead of claiming the paused record.
+		serveMissingDraft.Store(true)
+		if _, rErr3 := mgr.RunOnce(context.Background(), c1); rErr3 == nil || ran.Load() {
+			t.Fatalf("paused resume with missing live draft field should fail closed: err=%v ran=%v", rErr3, ran.Load())
+		}
+		if cur, ok, gErr := st.Get(id1); gErr != nil || !ok || !IsReopenablePausedFailedRecord(cur) {
+			t.Fatalf("paused record should remain paused when live draft field is missing: ok=%v rec=%+v err=%v", ok, cur, gErr)
+		}
+	})
 }

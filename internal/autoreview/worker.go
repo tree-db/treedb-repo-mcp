@@ -1138,52 +1138,114 @@ func (m *Manager) isRunningLocked(recID string) bool {
 	return false
 }
 
-func (m *Manager) effectiveDisplayModeLocked(recID string, cand PRCandidate, modeMap map[string]string) string {
-	if mode := modeMap[recID]; mode != "" {
-		return mode
+func recordAppliesRestrictiveMode(rec ReviewRecord, isDraft, forceRetry bool, now time.Time) bool {
+	if strings.TrimSpace(rec.Mode) == "" {
+		return false
 	}
+	if IsRetryableFailedRecord(rec, now) {
+		return true
+	}
+	if rec.Status == StatusFailed && !rec.StaleReclaimed && rec.RetryAfter > 0 && rec.RetryCount <= maxInfraRetries {
+		return true
+	}
+	if !isDraft && IsReopenablePausedFailedRecord(rec) {
+		return true
+	}
+	if forceRetry && (rec.Status == StatusFailed || rec.Status == StatusSkipped) {
+		return true
+	}
+	return false
+}
+
+func (m *Manager) effectiveDisplayModeLocked(recID string, cand PRCandidate, forceRetry bool, existingRecs map[string]ReviewRecord, now time.Time) string {
 	if mode := strings.ToLower(strings.TrimSpace(cand.Mode)); mode != "" {
 		return mode
 	}
-	return m.cfg.EffectiveMode()
+	mode := m.cfg.EffectiveMode()
+	if rec, ok := existingRecs[recID]; ok {
+		if recordAppliesRestrictiveMode(rec, cand.IsDraft, forceRetry, now) {
+			return MoreRestrictiveReviewMode(mode, rec.Mode)
+		}
+		return mode
+	}
+	if strings.TrimSpace(cand.storedRetryMode) != "" {
+		return MoreRestrictiveReviewMode(mode, cand.storedRetryMode)
+	}
+	return mode
 }
 
-func (m *Manager) loadSnapshotOverflowInputs() ([]QueueItem, map[string]string) {
+func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, map[string]ReviewRecord) {
 	if m == nil || m.store == nil {
 		return nil, nil
 	}
 	limit := m.effectiveMaxRetryTimers()
 	m.mu.Lock()
 	canScan := m.started && !m.closed && (m.retryOverflowPending || len(m.retryTimers) >= limit)
+	needRecIDs := make(map[string]struct{}, m.pendingLenLocked()+len(m.quotaDeferred)+len(m.retryTimers)+len(m.inFlightRetryCands)+len(m.orphanedDeferrals))
+	addCand := func(recID string, cand PRCandidate) {
+		if strings.TrimSpace(cand.Mode) != "" {
+			return
+		}
+		if recID == "" {
+			recID = candidateRecordID(cand)
+		}
+		if recID != "" {
+			needRecIDs[recID] = struct{}{}
+		}
+	}
+	for _, tier := range [][]queuedCandidate{m.pendingPinned, m.pendingHigh, m.pendingNormal, m.pendingLow} {
+		for _, qc := range tier {
+			addCand(qc.recID, qc.cand)
+		}
+	}
+	for _, cand := range m.quotaDeferred {
+		addCand("", cand)
+	}
+	for id, e := range m.retryTimers {
+		if e != nil {
+			addCand(id, e.cand)
+		}
+	}
+	for id, ir := range m.inFlightRetryCands {
+		addCand(id, ir.cand)
+	}
+	for id, od := range m.orphanedDeferrals {
+		addCand(id, od.cand)
+	}
 	m.mu.Unlock()
-	if !canScan {
-		return nil, nil
-	}
-	items, err := m.store.ListQueueItems()
-	if err != nil {
-		return nil, nil
-	}
-	var failedModes map[string]string
-	for _, item := range items {
-		if !item.IsPersistedRetry || item.DeferredUntil <= 0 || strings.TrimSpace(item.Mode) != "" {
-			continue
-		}
-		normRepo := NormalizeRepoPattern(item.Repo)
-		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
-			continue
-		}
-		recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
-		if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.Status == StatusFailed && !rec.StaleReclaimed && rec.RetryAfter > 0 && strings.TrimSpace(rec.Mode) != "" {
-			if failedModes == nil {
-				failedModes = make(map[string]string)
+
+	var items []QueueItem
+	if canScan {
+		if listed, err := m.store.ListQueueItems(); err == nil {
+			items = listed
+			for _, item := range items {
+				if !item.IsPersistedRetry || item.DeferredUntil <= 0 || strings.TrimSpace(item.Mode) != "" {
+					continue
+				}
+				normRepo := NormalizeRepoPattern(item.Repo)
+				if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+					continue
+				}
+				recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
+				if recID != "" {
+					needRecIDs[recID] = struct{}{}
+				}
 			}
-			failedModes[recID] = strings.TrimSpace(rec.Mode)
 		}
 	}
-	return items, failedModes
+	if len(needRecIDs) == 0 {
+		return items, nil
+	}
+	existingRecs := make(map[string]ReviewRecord, len(needRecIDs))
+	for recID := range needRecIDs {
+		if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok {
+			existingRecs[recID] = rec
+		}
+	}
+	return items, existingRecs
 }
 
-func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems []QueueItem, persistedFailedModes map[string]string) []QueueEntrySnapshot {
+func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems []QueueItem, existingRecs map[string]ReviewRecord) []QueueEntrySnapshot {
 	if m == nil || m.closed || (len(m.orphanedDeferrals) == 0 && len(persistedQueueItems) == 0 && len(m.overflowFailedCache) == 0) {
 		return nil
 	}
@@ -1263,7 +1325,7 @@ func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems 
 			PinnedTop:        od.cand.retryMeta.pinnedTop,
 			PinSeq:           od.cand.retryMeta.pinSeq,
 			EnqueueSeq:       od.enqueueSeq,
-			Mode:             m.effectiveDisplayModeLocked(id, od.cand, nil),
+			Mode:             m.effectiveDisplayModeLocked(id, od.cand, od.cand.ForceRetryFailed, existingRecs, now),
 			Force:            od.cand.Force,
 			ForceRetry:       od.cand.ForceRetryFailed,
 			DeferredUntil:    deferredUntil,
@@ -1298,8 +1360,10 @@ func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems 
 		mode := strings.ToLower(strings.TrimSpace(item.Mode))
 		if mode == "" {
 			mode = m.cfg.EffectiveMode()
-			if storedMode := strings.TrimSpace(persistedFailedModes[recID]); storedMode != "" {
-				mode = MoreRestrictiveReviewMode(mode, storedMode)
+			if rec, ok := existingRecs[recID]; ok {
+				if recordAppliesRestrictiveMode(rec, item.IsDraft, item.ForceRetryFailed, now) {
+					mode = MoreRestrictiveReviewMode(mode, rec.Mode)
+				}
 			} else if cached, ok := m.overflowFailedCache[recID]; ok && strings.TrimSpace(cached.mode) != "" {
 				mode = MoreRestrictiveReviewMode(mode, cached.mode)
 			}
@@ -1389,7 +1453,7 @@ func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems 
 	return overflow
 }
 
-func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []QueueItem, persistedFailedModes map[string]string) QueueSnapshotResult {
+func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []QueueItem, existingRecs map[string]ReviewRecord) QueueSnapshotResult {
 	counts := m.queueCountsLocked()
 	p50, p95, sampleCount := m.waitPercentilesLocked()
 
@@ -1483,10 +1547,8 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 		if recID == "" {
 			recID = candidateRecordID(qc.cand)
 		}
-		mode := m.effectiveDisplayModeLocked(recID, qc.cand, m.inQueued)
-		if _, inQ := m.inQueued[recID]; !inQ {
-			mode = m.effectiveDisplayModeLocked(recID, qc.cand, m.quotaDeferredModes)
-		}
+		forceRetry := qc.cand.ForceRetryFailed || m.inQueuedForce[recID]
+		mode := m.effectiveDisplayModeLocked(recID, qc.cand, forceRetry, existingRecs, now)
 		waitReason := "concurrency_full"
 		switch {
 		case m.queuePaused:
@@ -1526,10 +1588,8 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 		if recID == "" {
 			recID = candidateRecordID(qc.cand)
 		}
-		mode := m.effectiveDisplayModeLocked(recID, qc.cand, m.inQueued)
-		if _, inQ := m.inQueued[recID]; !inQ {
-			mode = m.effectiveDisplayModeLocked(recID, qc.cand, m.quotaDeferredModes)
-		}
+		forceRetry := qc.cand.ForceRetryFailed || m.inQueuedForce[recID]
+		mode := m.effectiveDisplayModeLocked(recID, qc.cand, forceRetry, existingRecs, now)
 		waitReason := "queue_mutation_in_progress"
 		if len(m.inFlightPermits[recID]) > 0 {
 			waitReason = "active_run_in_flight"
@@ -1623,13 +1683,7 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 			if enqSeq == 0 {
 				enqSeq = ri.cand.persistedRetrySeq
 			}
-			mode := strings.ToLower(strings.TrimSpace(ri.cand.Mode))
-			if mode == "" {
-				mode = m.cfg.EffectiveMode()
-				if strings.TrimSpace(ri.cand.storedRetryMode) != "" {
-					mode = MoreRestrictiveReviewMode(mode, ri.cand.storedRetryMode)
-				}
-			}
+			mode := m.effectiveDisplayModeLocked(ri.id, ri.cand, ri.cand.ForceRetryFailed, existingRecs, now)
 			deferredUntil := int64(0)
 			etaMs := int64(0)
 			if !ri.fireAt.IsZero() {
@@ -1659,7 +1713,7 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 		}
 	}
 
-	if overflow := m.overflowRetryEntriesLocked(now, persistedQueueItems, persistedFailedModes); len(overflow) > 0 {
+	if overflow := m.overflowRetryEntriesLocked(now, persistedQueueItems, existingRecs); len(overflow) > 0 {
 		for i := range overflow {
 			overflow[i].Position = len(queued) + 1
 			queued = append(queued, overflow[i])
@@ -1682,8 +1736,8 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 	}
 }
 
-func (m *Manager) queueEntrySnapshotLocked(recID string, now time.Time) (QueueEntrySnapshot, bool) {
-	for _, e := range m.buildQueueSnapshotLocked(now, nil, nil).Queued {
+func (m *Manager) queueEntrySnapshotLocked(recID string, now time.Time, existingRecs map[string]ReviewRecord) (QueueEntrySnapshot, bool) {
+	for _, e := range m.buildQueueSnapshotLocked(now, nil, existingRecs).Queued {
 		if e.ID == recID {
 			return e, true
 		}
@@ -1698,10 +1752,10 @@ func (m *Manager) QueueSnapshot() QueueSnapshotResult {
 	if m == nil {
 		return QueueSnapshotResult{Running: []RunningEntrySnapshot{}, Queued: []QueueEntrySnapshot{}}
 	}
-	persistedItems, persistedFailedModes := m.loadSnapshotOverflowInputs()
+	persistedItems, existingRecs := m.loadSnapshotStoreInputs()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.buildQueueSnapshotLocked(m.now(), persistedItems, persistedFailedModes)
+	return m.buildQueueSnapshotLocked(m.now(), persistedItems, existingRecs)
 }
 
 // QueueMatchesForPR returns all queued entries matching prNumber (and normalized
@@ -1938,6 +1992,12 @@ func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
 		}
 		newPinSeq = updated.PinSeq
 	}
+	var existingRecs map[string]ReviewRecord
+	if m.store != nil {
+		if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok {
+			existingRecs = map[string]ReviewRecord{recID: rec}
+		}
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1990,7 +2050,7 @@ func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
 	}
 	delete(m.mutatingQueueIDs, recID)
 	m.notifyQuotaWaitersLocked()
-	entry, ok := m.queueEntrySnapshotLocked(recID, m.now())
+	entry, ok := m.queueEntrySnapshotLocked(recID, m.now(), existingRecs)
 	if !ok {
 		return QueueEntrySnapshot{}, ErrQueueItemNotFound
 	}
@@ -2048,6 +2108,12 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 			return QueueEntrySnapshot{}, m.mapStoreNotFoundErr(recID, err)
 		}
 	}
+	var existingRecs map[string]ReviewRecord
+	if m.store != nil {
+		if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok {
+			existingRecs = map[string]ReviewRecord{recID: rec}
+		}
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -2092,7 +2158,7 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 	}
 	delete(m.mutatingQueueIDs, recID)
 	m.notifyQuotaWaitersLocked()
-	entry, ok := m.queueEntrySnapshotLocked(recID, m.now())
+	entry, ok := m.queueEntrySnapshotLocked(recID, m.now(), existingRecs)
 	if !ok {
 		return QueueEntrySnapshot{}, ErrQueueItemNotFound
 	}
@@ -2831,16 +2897,16 @@ func (m *Manager) popQuotaDeferredAtLocked(idx int) (PRCandidate, string, string
 	meta := m.quotaDeferredMeta[recID]
 	meta.priority = prio
 	delete(m.quotaDeferredMeta, recID)
-	effMode := m.quotaDeferredModes[recID]
 	delete(m.quotaDeferredModes, recID)
 	if m.inQueuedForce[recID] {
 		cand.ForceRetryFailed = true
 		delete(m.inQueuedForce, recID)
 	}
+	effMode := strings.ToLower(strings.TrimSpace(cand.Mode))
 	if effMode == "" {
-		effMode = strings.ToLower(strings.TrimSpace(cand.Mode))
-		if effMode == "" {
-			effMode = m.cfg.EffectiveMode()
+		effMode = m.cfg.EffectiveMode()
+		if strings.TrimSpace(cand.storedRetryMode) != "" {
+			effMode = MoreRestrictiveReviewMode(effMode, cand.storedRetryMode)
 		}
 	}
 	return cand, recID, effMode, prio, meta
@@ -2884,16 +2950,16 @@ func (m *Manager) popPendingTierAtLocked(tier *[]queuedCandidate, idx int) (PRCa
 	if recID == "" {
 		recID = candidateRecordID(cand)
 	}
-	effMode := m.inQueued[recID]
 	delete(m.inQueued, recID)
 	if m.inQueuedForce[recID] {
 		cand.ForceRetryFailed = true
 		delete(m.inQueuedForce, recID)
 	}
+	effMode := strings.ToLower(strings.TrimSpace(cand.Mode))
 	if effMode == "" {
-		effMode = strings.ToLower(strings.TrimSpace(cand.Mode))
-		if effMode == "" {
-			effMode = m.cfg.EffectiveMode()
+		effMode = m.cfg.EffectiveMode()
+		if strings.TrimSpace(cand.storedRetryMode) != "" {
+			effMode = MoreRestrictiveReviewMode(effMode, cand.storedRetryMode)
 		}
 	}
 	prio := item.priority
@@ -5418,6 +5484,8 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 
 	if (needsLiveRefresh || resumeDraftPaused) && !isExistingStaleRunning {
 		enforceLivePRState := !cand.Force || (resumeDraftPaused && !cand.ForceRetryFailed)
+		requireLiveNonDraft := resumeDraftPaused && !cand.ForceRetryFailed
+		checkLiveDraft := enforceLivePRState && (arCfg.EffectiveSkipDrafts() || requireLiveNonDraft)
 		metaRes := m.rehydratePersistedPRMetadata(ctx, normRepo, &cand, true)
 		rehydratedMetadata = true
 		if cErr := ctx.Err(); cErr != nil {
@@ -5457,7 +5525,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				Error:    "PR head SHA changed while queued",
 			}, false, nil
 		}
-		missingMetadata := enforceLivePRState && (!metaRes.stateKnown || !metaRes.baseKnown || (arCfg.EffectiveSkipDrafts() && !metaRes.draftKnown))
+		missingMetadata := enforceLivePRState && (!metaRes.stateKnown || !metaRes.baseKnown || (checkLiveDraft && !metaRes.draftKnown))
 		if missingMetadata {
 			if !metaRes.quotaUntil.IsZero() {
 				refreshErr := fmt.Errorf("autoreview: GitHub quota backoff active until %s while verifying PR state for %s#%d",
@@ -5538,7 +5606,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			baseNorm = metaRes.liveBaseSHA
 			cand.BaseRef = metaRes.liveBaseRef
 		}
-		if enforceLivePRState && arCfg.EffectiveSkipDrafts() && cand.IsDraft {
+		if checkLiveDraft && cand.IsDraft {
 			if isDueRetryableExisting {
 				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, DraftPausedRetryError); aErr != nil {
 					return ReviewRecord{}, false, aErr
