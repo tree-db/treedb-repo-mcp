@@ -2392,6 +2392,121 @@ func removeQueuedByID(slice *[]queuedCandidate, recID string) (queuedCandidate, 
 	return queuedCandidate{}, false
 }
 
+func effectiveStoredQueueForceRetry(item QueueItem, rec ReviewRecord, hasRec bool) bool {
+	return item.ForceRetryFailed && !(item.EnqueueSeq > 0 && hasRec && rec.ConsumedForceEnqueueSeq >= item.EnqueueSeq)
+}
+
+// reconcileLiveEntryFromStoredLocked synchronizes a live pending or
+// quota-deferred entry in memory with the authoritative persisted QueueItem
+// returned by a durable store mutation (MoveToTop, SetQueuePriority, or
+// duplicate force-upgrade) before clearing SyncIndeterminate.
+func (m *Manager) reconcileLiveEntryFromStoredLocked(recID string, stored QueueItem, effectiveStoredForceRetry bool) bool {
+	if m == nil || recID == "" {
+		return false
+	}
+	if stored.PinSeq > m.pinSeq {
+		m.pinSeq = stored.PinSeq
+	}
+	if stored.EnqueueSeq > m.enqueueSeq {
+		m.enqueueSeq = stored.EnqueueSeq
+	}
+	normRepo := NormalizeRepoPattern(stored.Repo)
+	storedPrio := m.repoPriorityLocked(normRepo)
+	if stored.PriorityOverride {
+		if normPrio, pErr := normalizeReviewPriority(stored.Priority); pErr == nil {
+			storedPrio = normPrio
+		}
+	}
+
+	applyStoredToQueued := func(item *queuedCandidate) {
+		item.priority = storedPrio
+		item.priorityOverride = stored.PriorityOverride
+		item.pinnedTop = stored.PinnedTop
+		if stored.PinnedTop {
+			if stored.PinSeq > item.pinSeq {
+				item.pinSeq = stored.PinSeq
+			}
+		} else {
+			item.pinSeq = 0
+		}
+		if stored.EnqueueSeq > 0 {
+			item.seq = stored.EnqueueSeq
+		}
+		item.cand.Force = item.cand.Force || stored.Force
+		item.cand.ForceRetryFailed = item.cand.ForceRetryFailed || effectiveStoredForceRetry
+		if item.cand.ForceRetryFailed {
+			if _, stillInQ := m.inQueued[recID]; stillInQ {
+				if m.inQueuedForce == nil {
+					m.inQueuedForce = make(map[string]bool)
+				}
+				m.inQueuedForce[recID] = true
+			}
+		}
+	}
+
+	for _, tier := range []*[]queuedCandidate{&m.pendingPinned, &m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
+		if item, ok := removeQueuedByID(tier, recID); ok {
+			applyStoredToQueued(&item)
+			if item.pinnedTop {
+				m.pendingPinned = append(m.pendingPinned, item)
+			} else {
+				m.enqueuePendingLocked(item, item.priority)
+			}
+			sortPinnedCandidates(m.pendingPinned)
+			sortQueuedTierBySeq(m.pendingHigh)
+			sortQueuedTierBySeq(m.pendingNormal)
+			sortQueuedTierBySeq(m.pendingLow)
+			return true
+		}
+	}
+
+	for i := range m.quotaDeferred {
+		if candidateRecordID(m.quotaDeferred[i]) == recID {
+			meta := m.quotaDeferredMeta[recID]
+			meta.priority = storedPrio
+			meta.priorityOverride = stored.PriorityOverride
+			meta.pinnedTop = stored.PinnedTop
+			if stored.PinnedTop {
+				if stored.PinSeq > meta.pinSeq {
+					meta.pinSeq = stored.PinSeq
+				}
+			} else {
+				meta.pinSeq = 0
+			}
+			seqChanged := false
+			if stored.EnqueueSeq > 0 && meta.enqueueSeq != stored.EnqueueSeq {
+				meta.enqueueSeq = stored.EnqueueSeq
+				seqChanged = true
+			}
+			m.quotaDeferredMeta[recID] = meta
+			m.quotaDeferred[i].Force = m.quotaDeferred[i].Force || stored.Force
+			m.quotaDeferred[i].ForceRetryFailed = m.quotaDeferred[i].ForceRetryFailed || effectiveStoredForceRetry
+			if m.quotaDeferred[i].ForceRetryFailed {
+				if _, stillDef := m.quotaDeferredModes[recID]; stillDef {
+					if m.inQueuedForce == nil {
+						m.inQueuedForce = make(map[string]bool)
+					}
+					m.inQueuedForce[recID] = true
+				}
+			}
+			if seqChanged && len(m.quotaDeferred) > 1 {
+				sort.SliceStable(m.quotaDeferred, func(a, b int) bool {
+					idA := candidateRecordID(m.quotaDeferred[a])
+					idB := candidateRecordID(m.quotaDeferred[b])
+					seqA := m.quotaDeferredMeta[idA].enqueueSeq
+					seqB := m.quotaDeferredMeta[idB].enqueueSeq
+					if seqA != seqB {
+						return seqA < seqB
+					}
+					return idA < idB
+				})
+			}
+			return true
+		}
+	}
+	return false
+}
+
 // MoveToTop pins a queued review to Position 1 (LIFO among pinned items) and
 // exempts it from the low-priority concurrency cap.
 func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
@@ -2454,55 +2569,42 @@ func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
 		m.pinSeq = newPinSeq
 	}
 
-	applyStoredPriority := func(prio *ReviewPriority, prioOverride *bool, cand *PRCandidate) {
-		if !hasStored {
-			return
-		}
-		if storedItem.PriorityOverride {
-			if normPrio, pErr := normalizeReviewPriority(storedItem.Priority); pErr == nil {
-				*prio = normPrio
-				*prioOverride = true
-			}
-		}
-		if cand != nil {
-			cand.Force = cand.Force || storedItem.Force
-		}
-	}
-
 	updatedMem := false
-	for i := range m.pendingPinned {
-		if m.pendingPinned[i].recID == recID {
-			m.pendingPinned[i].pinnedTop, m.pendingPinned[i].pinSeq = true, newPinSeq
-			applyStoredPriority(&m.pendingPinned[i].priority, &m.pendingPinned[i].priorityOverride, &m.pendingPinned[i].cand)
-			sortPinnedCandidates(m.pendingPinned)
-			updatedMem = true
-			break
-		}
-	}
-	if !updatedMem {
-		for _, tier := range []*[]queuedCandidate{&m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
-			if item, ok := removeQueuedByID(tier, recID); ok {
-				item.pinnedTop, item.pinSeq = true, newPinSeq
-				applyStoredPriority(&item.priority, &item.priorityOverride, &item.cand)
-				m.pendingPinned = append(m.pendingPinned, item)
+	if hasStored {
+		rec, hasRec := existingRecs[recID]
+		updatedMem = m.reconcileLiveEntryFromStoredLocked(recID, storedItem, effectiveStoredQueueForceRetry(storedItem, rec, hasRec))
+	} else {
+		for i := range m.pendingPinned {
+			if m.pendingPinned[i].recID == recID {
+				m.pendingPinned[i].pinnedTop, m.pendingPinned[i].pinSeq = true, newPinSeq
 				sortPinnedCandidates(m.pendingPinned)
 				updatedMem = true
 				break
 			}
 		}
-	}
-	if !updatedMem {
-		for i := range m.quotaDeferred {
-			if candidateRecordID(m.quotaDeferred[i]) == recID {
-				meta := m.quotaDeferredMeta[recID]
-				if meta.priority == "" {
-					meta.priority = m.quotaDeferredPriorityLocked(m.quotaDeferred[i], recID)
+		if !updatedMem {
+			for _, tier := range []*[]queuedCandidate{&m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
+				if item, ok := removeQueuedByID(tier, recID); ok {
+					item.pinnedTop, item.pinSeq = true, newPinSeq
+					m.pendingPinned = append(m.pendingPinned, item)
+					sortPinnedCandidates(m.pendingPinned)
+					updatedMem = true
+					break
 				}
-				meta.pinnedTop, meta.pinSeq = true, newPinSeq
-				applyStoredPriority(&meta.priority, &meta.priorityOverride, &m.quotaDeferred[i])
-				m.quotaDeferredMeta[recID] = meta
-				updatedMem = true
-				break
+			}
+		}
+		if !updatedMem {
+			for i := range m.quotaDeferred {
+				if candidateRecordID(m.quotaDeferred[i]) == recID {
+					meta := m.quotaDeferredMeta[recID]
+					if meta.priority == "" {
+						meta.priority = m.quotaDeferredPriorityLocked(m.quotaDeferred[i], recID)
+					}
+					meta.pinnedTop, meta.pinSeq = true, newPinSeq
+					m.quotaDeferredMeta[recID] = meta
+					updatedMem = true
+					break
+				}
 			}
 		}
 	}
@@ -2591,60 +2693,41 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 	}
 
 	updatedMem := false
-	for i := range m.pendingPinned {
-		if m.pendingPinned[i].recID == recID {
-			m.pendingPinned[i].priority, m.pendingPinned[i].priorityOverride = normPrio, true
-			if hasStored {
-				if storedItem.PinSeq > m.pendingPinned[i].pinSeq {
-					m.pendingPinned[i].pinSeq = storedItem.PinSeq
-				}
-				m.pendingPinned[i].cand.Force = m.pendingPinned[i].cand.Force || storedItem.Force
-			}
-			sortPinnedCandidates(m.pendingPinned)
-			updatedMem = true
-			break
-		}
-	}
-	if !updatedMem {
-		for _, tier := range []*[]queuedCandidate{&m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
-			if item, ok := removeQueuedByID(tier, recID); ok {
-				item.priority, item.priorityOverride = normPrio, true
-				if hasStored {
-					item.cand.Force = item.cand.Force || storedItem.Force
-					if storedItem.PinnedTop {
-						item.pinnedTop = true
-						if storedItem.PinSeq > item.pinSeq {
-							item.pinSeq = storedItem.PinSeq
-						}
-					}
-				}
-				m.enqueuePendingLocked(item, normPrio)
+	if hasStored {
+		rec, hasRec := existingRecs[recID]
+		updatedMem = m.reconcileLiveEntryFromStoredLocked(recID, storedItem, effectiveStoredQueueForceRetry(storedItem, rec, hasRec))
+	} else {
+		for i := range m.pendingPinned {
+			if m.pendingPinned[i].recID == recID {
+				m.pendingPinned[i].priority, m.pendingPinned[i].priorityOverride = normPrio, true
 				sortPinnedCandidates(m.pendingPinned)
-				sortQueuedTierBySeq(m.pendingHigh)
-				sortQueuedTierBySeq(m.pendingNormal)
-				sortQueuedTierBySeq(m.pendingLow)
 				updatedMem = true
 				break
 			}
 		}
-	}
-	if !updatedMem {
-		for i := range m.quotaDeferred {
-			if candidateRecordID(m.quotaDeferred[i]) == recID {
-				meta := m.quotaDeferredMeta[recID]
-				meta.priority, meta.priorityOverride = normPrio, true
-				if hasStored {
-					m.quotaDeferred[i].Force = m.quotaDeferred[i].Force || storedItem.Force
-					if storedItem.PinnedTop {
-						meta.pinnedTop = true
-						if storedItem.PinSeq > meta.pinSeq {
-							meta.pinSeq = storedItem.PinSeq
-						}
-					}
+		if !updatedMem {
+			for _, tier := range []*[]queuedCandidate{&m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
+				if item, ok := removeQueuedByID(tier, recID); ok {
+					item.priority, item.priorityOverride = normPrio, true
+					m.enqueuePendingLocked(item, normPrio)
+					sortPinnedCandidates(m.pendingPinned)
+					sortQueuedTierBySeq(m.pendingHigh)
+					sortQueuedTierBySeq(m.pendingNormal)
+					sortQueuedTierBySeq(m.pendingLow)
+					updatedMem = true
+					break
 				}
-				m.quotaDeferredMeta[recID] = meta
-				updatedMem = true
-				break
+			}
+		}
+		if !updatedMem {
+			for i := range m.quotaDeferred {
+				if candidateRecordID(m.quotaDeferred[i]) == recID {
+					meta := m.quotaDeferredMeta[recID]
+					meta.priority, meta.priorityOverride = normPrio, true
+					m.quotaDeferredMeta[recID] = meta
+					updatedMem = true
+					break
+				}
 			}
 		}
 	}
@@ -5664,15 +5747,30 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		m.mu.Unlock()
 		defer m.releaseMutatingQueueID(recID)
 
-		var persistedUpgradeSeq uint64
+		var (
+			persistedUp        QueueItem
+			hasStoredUp        bool
+			effStoredUpForceRt bool
+		)
 		if m.store != nil {
-			allocSeq := false
-			if upgradedItem.ForceRetryFailed {
-				if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.ConsumedForceEnqueueSeq >= upgradedItem.EnqueueSeq {
-					allocSeq = true
+			rec, hasRec, _ := m.store.Get(recID)
+			if curStored, ok, gErr := m.store.GetQueueItem(recID); gErr != nil {
+				if errors.Is(gErr, ErrStoreClosed) {
+					return SubmitClosed, "", false
 				}
+				m.log("autoreview: failed to read stored queue row for duplicate upgrade %s: %v", recID, gErr)
+				return SubmitStoreError, "", false
+			} else if ok {
+				upgradedItem = curStored
+				upgradedItem.IsPersistedRetry = false
+				upgradedItem.DeferredUntil = 0
+				upgradedItem.Force = upgradedItem.Force || cand.Force
+				upgradedItem.ForceRetryFailed = effectiveStoredQueueForceRetry(curStored, rec, hasRec) || cand.ForceRetryFailed
+				upgradedItem.UpdatedAt = nowUnix
 			}
-			persistedUp, _, err := m.store.UpsertQueueItemWithOptions(upgradedItem, QueueUpsertOptions{
+			allocSeq := upgradedItem.EnqueueSeq == 0 || (cand.ForceRetryFailed && hasRec && rec.ConsumedForceEnqueueSeq >= upgradedItem.EnqueueSeq)
+			var err error
+			persistedUp, _, err = m.store.UpsertQueueItemWithOptions(upgradedItem, QueueUpsertOptions{
 				AllocateEnqueueSeq: allocSeq,
 			})
 			if err != nil {
@@ -5686,44 +5784,35 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				}
 				return SubmitStoreError, "", false
 			}
-			persistedUpgradeSeq = persistedUp.EnqueueSeq
+			hasStoredUp = true
+			effStoredUpForceRt = effectiveStoredQueueForceRetry(persistedUp, rec, hasRec)
 		}
 
 		m.mu.Lock()
-		delete(m.indeterminateQueueIDs, recID)
-		if persistedUpgradeSeq > m.enqueueSeq {
-			m.enqueueSeq = persistedUpgradeSeq
-		}
 		retainedCand := prevCand
 		retainedCand.Force = retainedCand.Force || cand.Force
 		retainedCand.ForceRetryFailed = retainedCand.ForceRetryFailed || cand.ForceRetryFailed
-		if cur := m.findPendingEntryPtrLocked(recID); cur != nil {
-			cur.cand.Force = cur.cand.Force || cand.Force
-			cur.cand.ForceRetryFailed = cur.cand.ForceRetryFailed || cand.ForceRetryFailed
-			retainedCand = cur.cand
-			if persistedUpgradeSeq > 0 && persistedUpgradeSeq != cur.seq {
-				pinnedTop := cur.pinnedTop
-				prio := cur.priority
-				cur.seq = persistedUpgradeSeq
-				if pinnedTop {
-					sortPinnedCandidates(m.pendingPinned)
-				} else {
-					switch prio {
-					case ReviewPriorityHigh:
-						sortQueuedTierBySeq(m.pendingHigh)
-					case ReviewPriorityLow:
-						sortQueuedTierBySeq(m.pendingLow)
-					default:
-						sortQueuedTierBySeq(m.pendingNormal)
-					}
+		if hasStoredUp {
+			m.reconcileLiveEntryFromStoredLocked(recID, persistedUp, effStoredUpForceRt)
+			if cur := m.findPendingEntryPtrLocked(recID); cur != nil {
+				retainedCand = cur.cand
+			} else {
+				retainedCand.Force = retainedCand.Force || persistedUp.Force
+				retainedCand.ForceRetryFailed = retainedCand.ForceRetryFailed || effStoredUpForceRt
+			}
+		} else {
+			if cur := m.findPendingEntryPtrLocked(recID); cur != nil {
+				cur.cand.Force = cur.cand.Force || cand.Force
+				cur.cand.ForceRetryFailed = cur.cand.ForceRetryFailed || cand.ForceRetryFailed
+				retainedCand = cur.cand
+			}
+			if cand.ForceRetryFailed {
+				if _, stillInQ := m.inQueued[recID]; stillInQ {
+					m.inQueuedForce[recID] = true
 				}
 			}
 		}
-		if cand.ForceRetryFailed {
-			if _, stillInQ := m.inQueued[recID]; stillInQ {
-				m.inQueuedForce[recID] = true
-			}
-		}
+		delete(m.indeterminateQueueIDs, recID)
 		forceRetry := retainedCand.ForceRetryFailed || m.inQueuedForce[recID]
 		cfgMode := m.cfg.EffectiveMode()
 		m.mu.Unlock()
@@ -5754,6 +5843,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			m.mu.Unlock()
 			return SubmitDuplicate, m.resolveDuplicateDisplayMode(recID, retainedCand, forceRetry, cfgMode, existingMode), false
 		}
+		nowUnix := m.now().Unix()
 		prevItem, _, _ := m.findLiveQueuedItemLocked(recID)
 		upgradedItem := prevItem
 		upgradedItem.Force = upgradedItem.Force || cand.Force
@@ -5765,15 +5855,30 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		m.mu.Unlock()
 		defer m.releaseMutatingQueueID(recID)
 
-		var persistedDefSeq uint64
+		var (
+			persistedDef        QueueItem
+			hasStoredDef        bool
+			effStoredDefForceRt bool
+		)
 		if m.store != nil {
-			allocSeq := upgradedItem.EnqueueSeq == 0
-			if !allocSeq && upgradedItem.ForceRetryFailed {
-				if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.ConsumedForceEnqueueSeq >= upgradedItem.EnqueueSeq {
-					allocSeq = true
+			rec, hasRec, _ := m.store.Get(recID)
+			if curStored, ok, gErr := m.store.GetQueueItem(recID); gErr != nil {
+				if errors.Is(gErr, ErrStoreClosed) {
+					return SubmitClosed, "", false
 				}
+				m.log("autoreview: failed to read stored queue row for quota-deferred upgrade %s: %v", recID, gErr)
+				return SubmitStoreError, "", false
+			} else if ok {
+				upgradedItem = curStored
+				upgradedItem.IsPersistedRetry = false
+				upgradedItem.DeferredUntil = 0
+				upgradedItem.Force = upgradedItem.Force || cand.Force
+				upgradedItem.ForceRetryFailed = effectiveStoredQueueForceRetry(curStored, rec, hasRec) || cand.ForceRetryFailed
+				upgradedItem.UpdatedAt = nowUnix
 			}
-			persistedUp, _, err := m.store.UpsertQueueItemWithOptions(upgradedItem, QueueUpsertOptions{
+			allocSeq := upgradedItem.EnqueueSeq == 0 || (cand.ForceRetryFailed && hasRec && rec.ConsumedForceEnqueueSeq >= upgradedItem.EnqueueSeq)
+			var err error
+			persistedDef, _, err = m.store.UpsertQueueItemWithOptions(upgradedItem, QueueUpsertOptions{
 				AllocateEnqueueSeq: allocSeq,
 			})
 			if err != nil {
@@ -5787,50 +5892,36 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				}
 				return SubmitStoreError, "", false
 			}
-			persistedDefSeq = persistedUp.EnqueueSeq
+			hasStoredDef = true
+			effStoredDefForceRt = effectiveStoredQueueForceRetry(persistedDef, rec, hasRec)
 		}
 
 		m.mu.Lock()
-		delete(m.indeterminateQueueIDs, recID)
-		if persistedDefSeq > m.enqueueSeq {
-			m.enqueueSeq = persistedDefSeq
-		}
-		var defSeqChanged bool
-		if persistedDefSeq > 0 {
-			if meta, ok := m.quotaDeferredMeta[recID]; ok {
-				if meta.enqueueSeq != persistedDefSeq {
-					meta.enqueueSeq = persistedDefSeq
-					m.quotaDeferredMeta[recID] = meta
-					defSeqChanged = true
-				}
-			}
-		}
 		retainedCand := cand
-		for i := range m.quotaDeferred {
-			if candidateRecordID(m.quotaDeferred[i]) == recID {
-				m.quotaDeferred[i].Force = m.quotaDeferred[i].Force || cand.Force
-				m.quotaDeferred[i].ForceRetryFailed = m.quotaDeferred[i].ForceRetryFailed || cand.ForceRetryFailed
-				retainedCand = m.quotaDeferred[i]
-				break
-			}
-		}
-		if defSeqChanged && len(m.quotaDeferred) > 1 {
-			sort.SliceStable(m.quotaDeferred, func(i, j int) bool {
-				idI := candidateRecordID(m.quotaDeferred[i])
-				idJ := candidateRecordID(m.quotaDeferred[j])
-				seqI := m.quotaDeferredMeta[idI].enqueueSeq
-				seqJ := m.quotaDeferredMeta[idJ].enqueueSeq
-				if seqI != seqJ {
-					return seqI < seqJ
+		if hasStoredDef {
+			m.reconcileLiveEntryFromStoredLocked(recID, persistedDef, effStoredDefForceRt)
+			for i := range m.quotaDeferred {
+				if candidateRecordID(m.quotaDeferred[i]) == recID {
+					retainedCand = m.quotaDeferred[i]
+					break
 				}
-				return idI < idJ
-			})
-		}
-		if cand.ForceRetryFailed {
-			if _, stillDef := m.quotaDeferredModes[recID]; stillDef {
-				m.inQueuedForce[recID] = true
+			}
+		} else {
+			for i := range m.quotaDeferred {
+				if candidateRecordID(m.quotaDeferred[i]) == recID {
+					m.quotaDeferred[i].Force = m.quotaDeferred[i].Force || cand.Force
+					m.quotaDeferred[i].ForceRetryFailed = m.quotaDeferred[i].ForceRetryFailed || cand.ForceRetryFailed
+					retainedCand = m.quotaDeferred[i]
+					break
+				}
+			}
+			if cand.ForceRetryFailed {
+				if _, stillDef := m.quotaDeferredModes[recID]; stillDef {
+					m.inQueuedForce[recID] = true
+				}
 			}
 		}
+		delete(m.indeterminateQueueIDs, recID)
 		forceRetry := retainedCand.ForceRetryFailed || m.inQueuedForce[recID]
 		cfgMode := m.cfg.EffectiveMode()
 		m.mu.Unlock()
@@ -6205,6 +6296,7 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	}
 
 	// Resolve final effective mode, priority, pin, and force flags BEFORE checking tier capacity.
+	explicitForce := cand.Force
 	explicitForceRetry := cand.ForceRetryFailed
 	effPrio := prio
 	effPrioOverride := false
@@ -6272,8 +6364,13 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			cand.metadataFailureStreak = existingItem.MetadataFailureStreak
 		}
 	}
-	if existedBefore && !cand.Force && !cand.ForceRetryFailed && existingItem.PreClaimRetries > cand.preClaimRetries {
-		cand.preClaimRetries = existingItem.PreClaimRetries
+	if existedBefore && (normSource == "retry" || (!explicitForce && !explicitForceRetry)) {
+		if existingItem.PreClaimRetries > cand.preClaimRetries {
+			cand.preClaimRetries = existingItem.PreClaimRetries
+		}
+		if existingItem.MetadataFailureStreak > cand.metadataFailureStreak {
+			cand.metadataFailureStreak = existingItem.MetadataFailureStreak
+		}
 	}
 	if !effPinnedTop && cand.retryMeta.pinnedTop {
 		effPinnedTop = true

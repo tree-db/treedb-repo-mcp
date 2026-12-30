@@ -20651,4 +20651,315 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 				IsRetryableInfraError(err), isCredentialBlockedAPIError(err))
 		}
 	})
+
+	// (26) PRRT_kwDOV7_xSs7KmeDK + PRRT_kwDOV7_xSs7KmeDV: Reconcile live queue entries from
+	// authoritative stored rows across MoveToTop, SetQueuePriority, and duplicate force-upgrades
+	// (both pending and quota-deferred) after an earlier flush failure (ErrQueueSyncIndeterminate).
+	t.Run("reconcile_stored_fields_after_flush_failure_on_mutations_and_force_upgrades", func(t *testing.T) {
+		// Part A: Failed duplicate force-retry flush leaves ForceRetryFailed+new EnqueueSeq in store;
+		// subsequent MoveToTop / SetQueuePriority must reconcile both into live memory before clearing warning.
+		stA, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stA): %v", err)
+		}
+		defer func() { _ = stA.Close() }()
+		stA.nowFn = clock.Now
+		if err := stA.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(stA): %v", err)
+		}
+		origSyncA := stA.syncDurable
+		var curSyncA atomic.Pointer[func() error]
+		stA.syncDurable = func() error {
+			if fn := curSyncA.Load(); fn != nil && *fn != nil {
+				return (*fn)()
+			}
+			if origSyncA != nil {
+				return origSyncA()
+			}
+			return nil
+		}
+		setSyncA := func(fn func() error) {
+			if fn == nil {
+				curSyncA.Store(nil)
+				return
+			}
+			curSyncA.Store(&fn)
+		}
+		mgrA, err := NewManager(ManagerConfig{
+			Store: stA,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(mgrA): %v", err)
+		}
+		ctxA, cancelA := context.WithCancel(context.Background())
+		defer cancelA()
+		mgrA.Start(ctxA)
+		defer mgrA.Close()
+
+		c0, c1 := fx.Cands[0], fx.Cands[1]
+		c0.Repo, c1.Repo = "tree-db/demo", "tree-db/demo"
+		id0 := ReviewRecordID(c0.Repo, c0.PRNumber, c0.HeadSHA)
+		id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+		// Seed consumed force seq matching the initial EnqueueSeq (1 for c0, 2 for c1)
+		// so duplicate ForceRetryFailed allocates a fresh EnqueueSeq > ConsumedForceEnqueueSeq!
+		for idx, c := range []PRCandidate{c0, c1} {
+			cl, cErr := stA.TryClaim(c.Repo, c.PRNumber, c.HeadSHA, ClaimOptions{
+				BaseSHA: c.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+			})
+			if cErr != nil || !cl.Claimed {
+				t.Fatalf("TryClaim(%d): claimed=%v err=%v", c.PRNumber, cl.Claimed, cErr)
+			}
+			if _, mErr := stA.MarkResult(cl.Record.ID, ResultUpdate{
+				ExpectedClaimToken: cl.Record.ClaimToken, Status: StatusFailed,
+				Mode: config.AutoReviewModeShadow, RetryCount: maxInfraRetries + 1,
+				ConsumedForceEnqueueSeq: uint64(idx + 1), Error: "terminal",
+			}); mErr != nil {
+				t.Fatalf("MarkResult(%d): %v", c.PRNumber, mErr)
+			}
+		}
+		if res, _ := mgrA.TrySubmitWithSource(c0, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("submit c0: %s", res)
+		}
+		if res, _ := mgrA.TrySubmitWithSource(c1, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("submit c1: %s", res)
+		}
+		// Force flush failure on duplicate force-retry upgrade for c0 and c1.
+		setSyncA(func() error { return errors.New("injected flush failure") })
+		c0Force := c0
+		c0Force.ForceRetryFailed = true
+		if res, _ := mgrA.TrySubmitWithSource(c0Force, config.AutoReviewModeShadow, "manual"); res != SubmitSyncIndeterminate {
+			t.Fatalf("c0 duplicate upgrade flush fail: got %s, want sync_indeterminate", res)
+		}
+		c1Force := c1
+		c1Force.ForceRetryFailed = true
+		if res, _ := mgrA.TrySubmitWithSource(c1Force, config.AutoReviewModeShadow, "manual"); res != SubmitSyncIndeterminate {
+			t.Fatalf("c1 duplicate upgrade flush fail: got %s, want sync_indeterminate", res)
+		}
+		setSyncA(origSyncA)
+
+		// Verify store has ForceRetryFailed=true and fresh EnqueueSeq > old live seq.
+		stored0, ok0, _ := stA.GetQueueItem(id0)
+		stored1, ok1, _ := stA.GetQueueItem(id1)
+		if !ok0 || !stored0.ForceRetryFailed || !ok1 || !stored1.ForceRetryFailed {
+			t.Fatalf("expected stored ForceRetryFailed=true: ok0=%v %+v ok1=%v %+v", ok0, stored0, ok1, stored1)
+		}
+		// MoveToTop on c0 and SetQueuePriority on c1 MUST reconcile ForceRetryFailed + EnqueueSeq into live memory!
+		ent0, err := mgrA.MoveToTop(id0)
+		if err != nil {
+			t.Fatalf("MoveToTop(id0): %v", err)
+		}
+		if !ent0.ForceRetry || ent0.EnqueueSeq != stored0.EnqueueSeq || ent0.SyncIndeterminate {
+			t.Fatalf("MoveToTop did not reconcile stored ForceRetry/EnqueueSeq: got %+v want seq=%d", ent0, stored0.EnqueueSeq)
+		}
+		ent1, err := mgrA.SetQueuePriority(id1, ReviewPriorityHigh)
+		if err != nil {
+			t.Fatalf("SetQueuePriority(id1): %v", err)
+		}
+		if !ent1.ForceRetry || ent1.EnqueueSeq != stored1.EnqueueSeq || ent1.SyncIndeterminate {
+			t.Fatalf("SetQueuePriority did not reconcile stored ForceRetry/EnqueueSeq: got %+v want seq=%d", ent1, stored1.EnqueueSeq)
+		}
+
+		// Part B: Failed MoveToTop/SetQueuePriority flush leaves PinnedTop/Priority in store;
+		// subsequent duplicate force-upgrade (both pending and quota-deferred) must preserve stored
+		// pin/priority and reconcile them into live memory!
+		c2 := fx.Cands[2]
+		c2.Repo = "tree-db/demo"
+		id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+		if res, _ := mgrA.TrySubmitWithSource(c2, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("submit c2: %s", res)
+		}
+		setSyncA(func() error { return errors.New("injected flush failure") })
+		if _, err := mgrA.MoveToTop(id2); !errors.Is(err, ErrQueueSyncIndeterminate) {
+			t.Fatalf("MoveToTop(id2) flush fail: got %v, want ErrQueueSyncIndeterminate", err)
+		}
+		if _, err := mgrA.SetQueuePriority(id2, ReviewPriorityHigh); !errors.Is(err, ErrQueueSyncIndeterminate) {
+			t.Fatalf("SetQueuePriority(id2) flush fail: got %v, want ErrQueueSyncIndeterminate", err)
+		}
+		setSyncA(origSyncA)
+
+		c2Force := c2
+		c2Force.Force = true
+		if res, _ := mgrA.TrySubmitWithSource(c2Force, config.AutoReviewModeShadow, "manual"); res != SubmitDuplicate {
+			t.Fatalf("c2 duplicate force upgrade: got %s, want duplicate", res)
+		}
+		stored2, ok2, _ := stA.GetQueueItem(id2)
+		if !ok2 || !stored2.PinnedTop || stored2.Priority != ReviewPriorityHigh || !stored2.PriorityOverride || !stored2.Force {
+			t.Fatalf("duplicate upgrade clobbered stored pin/priority: ok=%v item=%+v", ok2, stored2)
+		}
+		snapA := mgrA.QueueSnapshot()
+		found2 := false
+		for _, q := range snapA.Queued {
+			if q.ID == id2 {
+				found2 = true
+				if !q.PinnedTop || q.Priority != ReviewPriorityHigh || !q.Force || q.SyncIndeterminate {
+					t.Fatalf("live entry not reconciled after duplicate upgrade: %+v", q)
+				}
+			}
+		}
+		if !found2 {
+			t.Fatalf("id2 missing from snapshot after duplicate upgrade")
+		}
+
+		// Quota-deferred duplicate upgrade preserves stored pin/priority too.
+		mgrA.mu.Lock()
+		mgrA.quotaTripped = true
+		mgrA.quotaCooldownUntil = clock.Now().Add(time.Hour)
+		// Move c2 from pending into quotaDeferred to exercise the quotaDeferred duplicate upgrade branch.
+		var movedCand PRCandidate
+		for _, tier := range []*[]queuedCandidate{&mgrA.pendingPinned, &mgrA.pendingHigh, &mgrA.pendingNormal, &mgrA.pendingLow} {
+			if qc, ok := removeQueuedByID(tier, id2); ok {
+				movedCand = qc.cand
+				delete(mgrA.inQueued, id2)
+				mgrA.quotaDeferred = append(mgrA.quotaDeferred, movedCand)
+				if mgrA.quotaDeferredModes == nil {
+					mgrA.quotaDeferredModes = make(map[string]string)
+				}
+				mgrA.quotaDeferredModes[id2] = config.AutoReviewModeShadow
+				if mgrA.quotaDeferredMeta == nil {
+					mgrA.quotaDeferredMeta = make(map[string]queuedMeta)
+				}
+				// Deliberately stale live meta (unpinned, normal) while store has PinnedTop=true, Priority=high!
+				mgrA.quotaDeferredMeta[id2] = queuedMeta{priority: ReviewPriorityNormal, enqueueSeq: qc.seq}
+				break
+			}
+		}
+		mgrA.mu.Unlock()
+		c2ForceRetry := c2
+		c2ForceRetry.ForceRetryFailed = true
+		if res, _ := mgrA.TrySubmitWithSource(c2ForceRetry, config.AutoReviewModeShadow, "manual"); res != SubmitDuplicate {
+			t.Fatalf("quota-deferred duplicate upgrade: got %s, want duplicate", res)
+		}
+		stored2Def, ok2Def, _ := stA.GetQueueItem(id2)
+		if !ok2Def || !stored2Def.PinnedTop || stored2Def.Priority != ReviewPriorityHigh || !stored2Def.ForceRetryFailed {
+			t.Fatalf("quota-deferred duplicate upgrade clobbered stored pin/priority: ok=%v item=%+v", ok2Def, stored2Def)
+		}
+		mgrA.mu.Lock()
+		meta2Def := mgrA.quotaDeferredMeta[id2]
+		mgrA.mu.Unlock()
+		if !meta2Def.pinnedTop || meta2Def.priority != ReviewPriorityHigh || !meta2Def.priorityOverride {
+			t.Fatalf("quota-deferred live meta not reconciled from store: %+v", meta2Def)
+		}
+	})
+
+	// (27) PRRT_kwDOV7_xSs7KmeDQ: Background poll/webhook submission taking over a due
+	// persisted pre-claim retry preserves MetadataFailureStreak (even when existingItem.Force
+	// was true), while an explicit manual force retry intentionally resets it.
+	t.Run("background_takeover_of_due_retry_preserves_metadata_failure_streak", func(t *testing.T) {
+		localClock := m8NewManualClock(time.Date(2026, 12, 30, 18, 0, 0, 0, time.UTC))
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = localClock.Now
+		if err := st.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused: %v", err)
+		}
+
+		c0, c1 := fx.Cands[0], fx.Cands[1]
+		c0.Repo, c1.Repo = "tree-db/demo", "tree-db/demo"
+		id0 := ReviewRecordID(c0.Repo, c0.PRNumber, c0.HeadSHA)
+		id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+		// Seed future persisted pre-claim retries with MetadataFailureStreak=2 (c0 also has Force=true!)
+		// before Start so startup hydration arms timers cleanly, then advance localClock past DeferredUntil
+		// to simulate a poll/webhook taking over the due retry before the wall-clock timer fires.
+		for _, tc := range []struct {
+			id    string
+			cand  PRCandidate
+			force bool
+		}{
+			{id: id0, cand: c0, force: true},
+			{id: id1, cand: c1, force: false},
+		} {
+			if _, err := st.UpsertQueueItem(QueueItem{
+				ID: tc.id, Repo: tc.cand.Repo, PRNumber: tc.cand.PRNumber,
+				BaseSHA: tc.cand.BaseSHA, HeadSHA: tc.cand.HeadSHA,
+				Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: localClock.Now().Add(-time.Minute).Unix(),
+				IsPersistedRetry: true, DeferredUntil: localClock.Now().Add(time.Hour).Unix(),
+				PreClaimRetries: 2, MetadataFailureStreak: 2, Force: tc.force, Source: "retry",
+			}); err != nil {
+				t.Fatalf("UpsertQueueItem(%s): %v", tc.id, err)
+			}
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           localClock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		// Wait for startup refill to arm both 1-hour retry timers.
+		dlArm := time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			_, armed0 := mgr.retryTimers[id0]
+			_, armed1 := mgr.retryTimers[id1]
+			mgr.mu.Unlock()
+			if armed0 && armed1 {
+				break
+			}
+			if time.Now().After(dlArm) {
+				t.Fatalf("timed out waiting for startup retry timers to arm")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Advance clock past DeferredUntil so both persisted retries are now due.
+		localClock.Advance(2 * time.Hour)
+
+		// Background poll takeover of id0 MUST preserve MetadataFailureStreak=2 and PreClaimRetries=2!
+		if res, _ := mgr.TrySubmitWithSource(c0, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("poll takeover of due retry id0: got %s, want queued", res)
+		}
+		q0, ok0, _ := st.GetQueueItem(id0)
+		if !ok0 || q0.MetadataFailureStreak != 2 || q0.PreClaimRetries != 2 {
+			t.Fatalf("poll takeover reset streak/retries on id0: ok=%v streak=%d retries=%d", ok0, q0.MetadataFailureStreak, q0.PreClaimRetries)
+		}
+		mgr.mu.Lock()
+		ptr0 := mgr.findPendingEntryPtrLocked(id0)
+		var memStreak0 int
+		if ptr0 != nil {
+			memStreak0 = ptr0.cand.metadataFailureStreak
+		}
+		mgr.mu.Unlock()
+		if memStreak0 != 2 {
+			t.Fatalf("poll takeover live candidate streak = %d, want 2", memStreak0)
+		}
+
+		// Explicit manual ForceRetryFailed takeover of id1 MUST intentionally reset MetadataFailureStreak to 0!
+		c1Manual := c1
+		c1Manual.ForceRetryFailed = true
+		if res, _ := mgr.TrySubmitWithSource(c1Manual, config.AutoReviewModeShadow, "manual"); res != SubmitQueued {
+			t.Fatalf("manual force takeover of due retry id1: got %s, want queued", res)
+		}
+		q1, ok1, _ := st.GetQueueItem(id1)
+		if !ok1 || q1.MetadataFailureStreak != 0 || q1.PreClaimRetries != 0 {
+			t.Fatalf("manual force takeover should reset streak/retries on id1: ok=%v streak=%d retries=%d", ok1, q1.MetadataFailureStreak, q1.PreClaimRetries)
+		}
+	})
 }
