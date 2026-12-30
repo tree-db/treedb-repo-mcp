@@ -21520,4 +21520,283 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 			t.Fatalf("expected credential-blocked record and queue row preserved after post-claim marker 404 probe 401: ok=%v rec=%+v okQ=%v", okB, recB, okQB)
 		}
 	})
+
+	// (35) PRRT_kwDOV7_xSs7Knfzz: Recreating a missing parked queue row leaves Mode empty
+	// unless the candidate carried an explicit override, so restarting in dry_run does not post.
+	t.Run("recreated_parked_row_omits_default_mode_so_dry_run_restart_does_not_post", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		// Seed a credential-blocked comment-mode ReviewRecord (with no queue row yet).
+		cl, err := st.TryClaim(c.Repo, c.PRNumber, c.HeadSHA, ClaimOptions{
+			BaseSHA: c.BaseSHA, Mode: config.AutoReviewModeComment, Timeout: time.Minute,
+		})
+		if err != nil || !cl.Claimed {
+			t.Fatalf("TryClaim: claimed=%v err=%v", cl.Claimed, err)
+		}
+		if _, err := st.MarkResult(id, ResultUpdate{
+			ExpectedClaimToken: cl.Record.ClaimToken, Status: StatusFailed,
+			Mode: config.AutoReviewModeComment, Error: CredentialBlockedPausedRetryError + " (HTTP 401)",
+		}); err != nil {
+			t.Fatalf("MarkResult: %v", err)
+		}
+
+		mgr1, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{Summary: "ok"}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(mgr1): %v", err)
+		}
+		// Recreate missing queue row while parking under effective mode "comment" with cand.Mode == "".
+		mgr1.parkCredentialBlockedQueueRow(c, c.Repo, c.BaseSHA, c.HeadSHA, id, config.AutoReviewModeComment, 0, true)
+		qItem, okQ, err := st.GetQueueItem(id)
+		if err != nil || !okQ {
+			t.Fatalf("expected recreated parked queue row: ok=%v err=%v", okQ, err)
+		}
+		if qItem.Mode != "" {
+			t.Fatalf("recreated parked queue row persisted default mode %q, want empty", qItem.Mode)
+		}
+
+		// Restart Manager in dry_run mode; hydrated review must run in dry_run (NEVER post comment!).
+		var postedMode atomic.Value
+		doneRun := make(chan struct{}, 1)
+		mgr2, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeDryRun,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{Summary: "ok"}, nil }),
+			Poster: preflightErrPoster{
+				postFn: func(_ context.Context, req PostRequest) (PostResult, error) {
+					postedMode.Store(req.Mode)
+					select {
+					case doneRun <- struct{}{}:
+					default:
+					}
+					return PostResult{ShadowOrDryRun: req.Mode == config.AutoReviewModeDryRun}, nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(mgr2): %v", err)
+		}
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		mgr2.Start(ctx2)
+		defer mgr2.Close()
+
+		select {
+		case <-doneRun:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for restarted manager to resume parked review")
+		}
+		if got, _ := postedMode.Load().(string); got != config.AutoReviewModeDryRun {
+			t.Fatalf("restarted dry_run manager resumed parked row with mode=%q, want dry_run", got)
+		}
+	})
+
+	// (36) PRRT_kwDOV7_xSs7Knfz7: With queueCap=1, when an in-flight review hits a credential
+	// failure after a second submission filled the 1-slot pending queue, parking enforces queueCap
+	// on the existing-row path too so parked count never exceeds queueCap and explicit retry succeeds.
+	t.Run("in_flight_parking_enforces_queue_cap_on_existing_row", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var firstOnce sync.Once
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "/pulls/10501") {
+				firstOnce.Do(func() { close(firstStarted) })
+				<-releaseFirst
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"message":"Bad credentials"}`)
+		}))
+		defer gh.Close()
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    gh.URL,
+			GitHubHTTPClient: gh.Client(),
+			GitHubToken:      "tok-cap1",
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:           fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{Summary: "ok"}, nil }),
+			Poster:           nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.queueCap = 1
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		c0, c1 := fx.Cands[0], fx.Cands[1]
+		c0.Repo, c1.Repo = "tree-db/demo", "tree-db/demo"
+		c0.fromPersistedQueue = true
+		c1.fromPersistedQueue = true
+		id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+
+		if res, _ := mgr.TrySubmitWithSource(c0, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("submit c0: %s", res)
+		}
+		<-firstStarted
+		// c0 is in-flight; c1 fills the 1-slot pending queue.
+		if res, _ := mgr.TrySubmitWithSource(c1, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("submit c1 while c0 in-flight: %s", res)
+		}
+		close(releaseFirst)
+
+		// Wait until c1 finishes and parks, with total parked count strictly <= queueCap (1)!
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			_, c1Parked := mgr.parkedCredQueueIDs[id1]
+			inFlight := len(mgr.inFlightPermits)
+			parkedTotal := mgr.parkedUnqueuedCountLocked("")
+			mgr.mu.Unlock()
+			if c1Parked && inFlight == 0 {
+				if parkedTotal != 1 {
+					t.Fatalf("parked total = %d, want capped at queueCap=1", parkedTotal)
+				}
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("timed out waiting for c1 to park cleanly: snap=%+v", mgr.QueueSnapshot())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		// Explicit retry of parked c1 MUST succeed without SubmitQueueFull!
+		if err := mgr.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused: %v", err)
+		}
+		c1Retry := c1
+		c1Retry.ForceRetryFailed = true
+		if res, _ := mgr.TrySubmitWithSource(c1Retry, config.AutoReviewModeShadow, "manual"); res != SubmitQueued {
+			t.Fatalf("explicit retry of parked c1 at queueCap=1: got %s, want queued", res)
+		}
+	})
+
+	// (37) PRRT_kwDOV7_xSs7Knf0E: ErrQueueSyncIndeterminate on parking UpsertQueueItem
+	// (both existing-row and recreated-row paths) marks the row indeterminate so it stays
+	// visible in QueueSnapshot and counted against queueCap.
+	t.Run("parking_flush_failure_tracks_indeterminate_row_in_snapshot_and_capacity", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		origSync := st.syncDurable
+		var curSync atomic.Pointer[func() error]
+		st.syncDurable = func() error {
+			if fn := curSync.Load(); fn != nil && *fn != nil {
+				return (*fn)()
+			}
+			if origSync != nil {
+				return origSync()
+			}
+			return nil
+		}
+		setSync := func(fn func() error) {
+			if fn == nil {
+				curSync.Store(nil)
+				return
+			}
+			curSync.Store(&fn)
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{Summary: "ok"}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.queueCap = 1
+
+		// Part A: Recreated missing row hits flush failure -> marked indeterminate and blocks cap=1.
+		c0, c1 := fx.Cands[0], fx.Cands[1]
+		c0.Repo, c1.Repo = "tree-db/demo", "tree-db/demo"
+		id0 := ReviewRecordID(c0.Repo, c0.PRNumber, c0.HeadSHA)
+		id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+
+		setSync(func() error { return errors.New("injected park flush failure") })
+		mgr.parkCredentialBlockedQueueRow(c0, c0.Repo, c0.BaseSHA, c0.HeadSHA, id0, config.AutoReviewModeShadow, 0, true)
+		setSync(origSync)
+
+		snap0 := mgr.QueueSnapshot()
+		if snap0.Counts.IndeterminateCount != 1 || len(snap0.Indeterminate) != 1 || snap0.Indeterminate[0].ID != id0 {
+			t.Fatalf("recreated-row park flush failure not visible in Indeterminate: snap=%+v", snap0)
+		}
+		if res, _ := mgr.TrySubmitWithSource(c1, config.AutoReviewModeShadow, "poll"); res != SubmitQueueFull {
+			t.Fatalf("submit c1 while indeterminate parked row fills cap=1: got %s, want queue_full", res)
+		}
+
+		// Part B: Existing persisted-retry row hits flush failure while parking -> also marked indeterminate!
+		if err := mgr.CancelQueued(id0); err != nil {
+			t.Fatalf("CancelQueued(id0): %v", err)
+		}
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id1, Repo: c1.Repo, PRNumber: c1.PRNumber, BaseSHA: c1.BaseSHA, HeadSHA: c1.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 10, EnqueuedAt: clock.Now().Unix(),
+			IsPersistedRetry: true, DeferredUntil: clock.Now().Add(time.Minute).Unix(),
+			PreClaimRetries: 1, Source: "retry",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(id1): %v", err)
+		}
+		setSync(func() error { return errors.New("injected existing-row park flush failure") })
+		mgr.parkCredentialBlockedQueueRow(c1, c1.Repo, c1.BaseSHA, c1.HeadSHA, id1, config.AutoReviewModeShadow, 10, false)
+		setSync(origSync)
+
+		snap1 := mgr.QueueSnapshot()
+		if snap1.Counts.IndeterminateCount != 1 || len(snap1.Indeterminate) != 1 || snap1.Indeterminate[0].ID != id1 {
+			t.Fatalf("existing-row park flush failure not visible in Indeterminate: snap=%+v", snap1)
+		}
+	})
 }

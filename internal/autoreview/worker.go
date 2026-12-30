@@ -8447,6 +8447,14 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 		m.mu.Unlock()
 		return
 	}
+	if _, inRetry := m.inFlightRetryCands[recKey]; inRetry {
+		m.mu.Unlock()
+		return
+	}
+	if _, inOrphan := m.orphanedDeferrals[recKey]; inOrphan {
+		m.mu.Unlock()
+		return
+	}
 	for _, p := range m.inFlightPermits[recKey] {
 		if p != nil && (p.hasFallbackResubmit || p.enqueueSeq > expectedEnqueueSeq) {
 			m.mu.Unlock()
@@ -8457,9 +8465,12 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 	nowUnix := m.now().Unix()
 	m.mu.Unlock()
 
-	markParked := func(prio ReviewPriority, prioOverride bool) {
+	markParked := func(prio ReviewPriority, prioOverride bool, flushed bool) {
 		m.mu.Lock()
 		if !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil) {
+			if flushed {
+				m.clearIndeterminateQueueIDLocked(recKey)
+			}
 			if _, inQ := m.inQueued[recKey]; !inQ {
 				if _, inDef := m.quotaDeferredModes[recKey]; !inDef {
 					if m.parkedCredQueueIDs == nil {
@@ -8473,6 +8484,16 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 				}
 			}
 		}
+		m.mu.Unlock()
+	}
+
+	markParkIndeterminate := func() {
+		m.mu.Lock()
+		delete(m.parkedCredQueueIDs, recKey)
+		if m.indeterminateQueueIDs == nil {
+			m.indeterminateQueueIDs = make(map[string]struct{})
+		}
+		m.indeterminateQueueIDs[recKey] = struct{}{}
 		m.mu.Unlock()
 	}
 
@@ -8509,31 +8530,31 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 		if parkedAtCap {
 			return
 		}
-		seq, sErr := m.store.NextEnqueueSeq()
-		if sErr != nil {
-			return
-		}
 		parkCand := cand
 		parkCand.Repo = normRepo
 		parkCand.BaseSHA = baseNorm
 		parkCand.HeadSHA = headNorm
-		if strings.TrimSpace(parkCand.Mode) == "" {
-			parkCand.Mode = mode
-		}
+		// Preserve empty Mode unless the candidate already carried an explicit
+		// override so restart/resume continues to apply MoreRestrictiveReviewMode
+		// against the current configured mode (e.g. comment -> dry_run).
+		parkCand.Mode = strings.ToLower(strings.TrimSpace(cand.Mode))
 		parkCand.preClaimRetries = 0
 		parkCand.metadataFailureStreak = 0
 		parkCand.ForceRetryFailed = false
-		item = buildQueueItemFromCandidate(parkCand, recKey, effPrio, effPrioOverride, effPinnedTop, effPinSeq, seq, "retry", nowUnix, nowUnix)
-		if _, uErr := m.store.UpsertQueueItem(item); uErr != nil {
+		item = buildQueueItemFromCandidate(parkCand, recKey, effPrio, effPrioOverride, effPinnedTop, effPinSeq, 0, "retry", nowUnix, nowUnix)
+		if _, _, uErr := m.store.UpsertQueueItemWithOptions(item, QueueUpsertOptions{AllocateEnqueueSeq: true}); uErr != nil {
+			if errors.Is(uErr, ErrQueueSyncIndeterminate) {
+				markParkIndeterminate()
+			}
 			if !errors.Is(uErr, ErrStoreClosed) {
 				m.log("autoreview: warning: persist parked credential-blocked queue item %s failed: %v", recKey, uErr)
 			}
 			return
 		}
-		markParked(effPrio, effPrioOverride)
+		markParked(effPrio, effPrioOverride, true)
 		return
 	}
-	if expectedEnqueueSeq > 0 && item.EnqueueSeq != expectedEnqueueSeq {
+	if item.EnqueueSeq != expectedEnqueueSeq {
 		return
 	}
 	effPrio := defaultPrio
@@ -8544,8 +8565,29 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 			effPrioOverride = true
 		}
 	}
+	m.mu.Lock()
+	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		m.mu.Unlock()
+		return
+	}
+	isLow := effPrio == ReviewPriorityLow
+	parkedAtCap := m.tierOccupiedCountLocked(isLow, recKey) >= m.queueCap
+	m.mu.Unlock()
+	if parkedAtCap {
+		if _, dErr := m.store.DeleteQueueItem(recKey); dErr != nil {
+			if !errors.Is(dErr, ErrStoreClosed) {
+				m.log("autoreview: warning: delete over-cap credential-blocked queue item %s failed: %v", recKey, dErr)
+			}
+			return
+		}
+		m.mu.Lock()
+		m.clearIndeterminateQueueIDLocked(recKey)
+		delete(m.parkedCredQueueIDs, recKey)
+		m.mu.Unlock()
+		return
+	}
 	if !item.IsPersistedRetry && item.DeferredUntil == 0 && item.PreClaimRetries == 0 && item.MetadataFailureStreak == 0 {
-		markParked(effPrio, effPrioOverride)
+		markParked(effPrio, effPrioOverride, false)
 		return
 	}
 	item.IsPersistedRetry = false
@@ -8554,12 +8596,15 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 	item.MetadataFailureStreak = 0
 	item.UpdatedAt = nowUnix
 	if _, uErr := m.store.UpsertQueueItem(item); uErr != nil {
+		if errors.Is(uErr, ErrQueueSyncIndeterminate) {
+			markParkIndeterminate()
+		}
 		if !errors.Is(uErr, ErrStoreClosed) {
 			m.log("autoreview: warning: park credential-blocked queue item %s failed: %v", recKey, uErr)
 		}
 		return
 	}
-	markParked(effPrio, effPrioOverride)
+	markParked(effPrio, effPrioOverride, true)
 }
 
 func (m *Manager) recordPreClaimRetryFallback(recKey string, retryCand PRCandidate, fireAt time.Time, expectedEnqueueSeq uint64) {
