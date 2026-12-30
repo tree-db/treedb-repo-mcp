@@ -7559,10 +7559,11 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			retryAt    time.Time
 		)
 		credBlocked := allowCredentialBlock && isCredentialBlockedAPIError(stepErr)
+		retryableErr := IsRetryableInfraError(stepErr) || (allowCredentialBlock && isPosterMarkerLookupError(stepErr) && isRetryableMarkerLookupError(stepErr))
 		errText := stepErr.Error()
 		if credBlocked {
 			errText = fmt.Sprintf("%s (%v)", CredentialBlockedPausedRetryError, stepErr)
-		} else if IsRetryableInfraError(stepErr) && retryCount < maxInfraRetries {
+		} else if retryableErr && retryCount < maxInfraRetries {
 			retryCount++
 			retryAt, retryAfter = m.computeNextRetryDeadline(retryCount, stepErr)
 		}
@@ -7955,6 +7956,45 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		return handleStepErr(verifyErr, out, filtered, "", false)
 	}
 	if postErr != nil {
+		if ctx.Err() == nil && isPosterMarkerLookupError(postErr) && isGitHubNotFoundAPIError(postErr) {
+			allowRevalidate := cand.ForceRetryFailed || (cand.Force && !cand.fromPersistedQueue && !cand.fromRetryTimer)
+			if probeRes, probed := m.probePRAccessForMarker404(ctx, normRepo, allowRevalidate); probed {
+				if ctx.Err() != nil {
+					return handleStepErr(ctx.Err(), out, filtered, postRes.ReportMarkdown, true)
+				}
+				if probeRes.credentialBlocked {
+					if probeRes.err != nil && isCredentialBlockedAPIError(probeRes.err) {
+						postErr = &posterMarkerLookupError{err: probeRes.err}
+					} else {
+						msg := "PR access probe failed after marker lookup 404"
+						if probeRes.err != nil {
+							msg = probeRes.err.Error()
+						}
+						postErr = &posterMarkerLookupError{err: &GitHubAPIError{StatusCode: http.StatusForbidden, Message: msg}}
+					}
+				} else if !probeRes.quotaUntil.IsZero() {
+					msg := "github REST rate limit backoff active"
+					if probeRes.err != nil {
+						msg = probeRes.err.Error()
+					}
+					postErr = &posterMarkerLookupError{err: &GitHubAPIError{StatusCode: http.StatusTooManyRequests, IsRateLimited: true, RateLimitReset: probeRes.quotaUntil, Message: msg}}
+				} else if probeRes.transient {
+					err := probeRes.err
+					if err == nil {
+						err = io.ErrUnexpectedEOF
+					} else if !IsRetryableInfraError(err) && !isRetryableMarkerLookupError(err) {
+						err = &GitHubAPIError{Method: http.MethodGet, StatusCode: http.StatusServiceUnavailable, Message: err.Error()}
+					}
+					postErr = &posterMarkerLookupError{err: err}
+				} else if !probeRes.accessConfirmed {
+					msg := "unconfirmed repository access after marker lookup 404"
+					if probeRes.err != nil {
+						msg = probeRes.err.Error()
+					}
+					postErr = &posterMarkerLookupError{err: &GitHubAPIError{StatusCode: http.StatusForbidden, Message: msg}}
+				}
+			}
+		}
 		return handleStepErr(postErr, out, filtered, postRes.ReportMarkdown, true)
 	}
 	if markErr != nil {

@@ -21220,4 +21220,304 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 			t.Fatalf("expected AlreadyPosted=true and 0 POSTs after refresh identity restart, got res=%+v posts=%d", resB, postCountB.Load())
 		}
 	})
+
+	// (31) PRRT_kwDOV7_xSs7KnME_: Explicit POST HTTP 401 invalidates rejected token via
+	// TokenInvalidator and retries the full dedup+POST sequence once under the fresh token.
+	t.Run("poster_post_401_invalidates_and_rechecks_dedup_before_retrying_post", func(t *testing.T) {
+		var curTok atomic.Value
+		curTok.Store("tok-post-old")
+		var userCalls, postCalls atomic.Int32
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			auth := r.Header.Get("Authorization")
+			switch {
+			case r.URL.Path == "/user":
+				userCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				if auth == "Bearer tok-post-old" {
+					_, _ = io.WriteString(w, `{"login":"bot-old"}`)
+				} else {
+					_, _ = io.WriteString(w, `{"login":"bot-fresh"}`)
+				}
+			case r.Method == http.MethodGet:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[]`)
+			case r.Method == http.MethodPost:
+				postCalls.Add(1)
+				if auth == "Bearer tok-post-old" {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(w, `{"message":"Bad credentials"}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":777,"html_url":"https://github.com/tree-db/demo/pull/1#issuecomment-777"}`)
+			}
+		}))
+		defer gh.Close()
+
+		p := &GitHubPoster{
+			APIBase:       gh.URL,
+			HTTPClient:    gh.Client(),
+			TokenProvider: func(context.Context) (string, error) { return curTok.Load().(string), nil },
+			TokenInvalidator: func(rejected string) {
+				if rejected == "tok-post-old" {
+					curTok.Store("tok-post-fresh")
+				}
+			},
+			nowFn: clock.Now,
+		}
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		res, err := p.PostReview(context.Background(), PostRequest{
+			Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
+			Mode: config.AutoReviewModeComment, Summary: "clean",
+		})
+		if err != nil {
+			t.Fatalf("PostReview(post-401-refresh): %v", err)
+		}
+		if res.GitHubCommentID != 777 || userCalls.Load() != 2 || postCalls.Load() != 2 {
+			t.Fatalf("expected comment id 777 with 2 /user calls and 2 POSTs, got res=%+v userCalls=%d postCalls=%d",
+				res, userCalls.Load(), postCalls.Load())
+		}
+	})
+
+	// (32) PRRT_kwDOV7_xSs7KnMFG: Non-rate-limited GET /user HTTP 403 wraps BOTH
+	// ErrUntrustedPosterIdentity AND the original *GitHubAPIError so callers fail closed
+	// while worker preflight recognizes the 403 and parks instead of deleting the queue row.
+	t.Run("poster_get_user_403_wraps_both_untrusted_and_api_error", func(t *testing.T) {
+		gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"message":"Resource not accessible by integration"}`)
+		}))
+		defer gh.Close()
+		p := &GitHubPoster{
+			APIBase:    gh.URL,
+			HTTPClient: gh.Client(),
+			Token:      "tok-forbidden",
+			nowFn:      clock.Now,
+		}
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		_, err := p.HasPostedReview(context.Background(), c.Repo, c.PRNumber, c.HeadSHA)
+		if !errors.Is(err, ErrUntrustedPosterIdentity) {
+			t.Fatalf("expected ErrUntrustedPosterIdentity, got %v", err)
+		}
+		if !isCredentialBlockedAPIError(err) {
+			t.Fatalf("expected isCredentialBlockedAPIError=true for wrapped GET /user 403, got err=%v", err)
+		}
+	})
+
+	// (33) PRRT_kwDOV7_xSs7KnMFM: 401 refresh on the LAST allowed pagination page (MaxPages=1)
+	// with Link: rel="next" immediately aborts before ErrDedupPaginationExhausted, resolves /user
+	// for the refreshed token, and restarts from page 1 finding the refreshed identity's marker.
+	t.Run("poster_last_page_401_refresh_restarts_before_pagination_exhausted", func(t *testing.T) {
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		markerBody := fmt.Sprintf("<!-- treedb-code-review:v1 {\"commit_sha\":\"%s\",\"status\":\"completed\",\"findings\":0} -->", c.HeadSHA)
+		var curTok atomic.Value
+		curTok.Store("tok-page-old")
+		var gh *httptest.Server
+		gh = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			auth := r.Header.Get("Authorization")
+			switch {
+			case r.URL.Path == "/user":
+				w.Header().Set("Content-Type", "application/json")
+				if auth == "Bearer tok-page-old" {
+					_, _ = io.WriteString(w, `{"login":"acct-old"}`)
+				} else {
+					_, _ = io.WriteString(w, `{"login":"acct-new"}`)
+				}
+			case strings.Contains(r.URL.Path, "/issues/") && strings.HasSuffix(r.URL.Path, "/comments"):
+				if auth == "Bearer tok-page-old" {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(w, `{"message":"Bad credentials"}`)
+					return
+				}
+				// Include Link: rel="next" on page 1 with MaxPages=1; must restart under acct-new
+				// instead of returning ErrDedupPaginationExhausted while checking against acct-old!
+				w.Header().Set("Link", fmt.Sprintf("<%s%s?page=2>; rel=\"next\"", gh.URL, r.URL.Path))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `[{"user":{"login":"acct-new"},"body":%q}]`, markerBody)
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[]`)
+			}
+		}))
+		defer gh.Close()
+
+		p := &GitHubPoster{
+			APIBase:       gh.URL,
+			HTTPClient:    gh.Client(),
+			MaxPages:      1,
+			TokenProvider: func(context.Context) (string, error) { return curTok.Load().(string), nil },
+			TokenInvalidator: func(rejected string) {
+				if rejected == "tok-page-old" {
+					curTok.Store("tok-page-new")
+				}
+			},
+			nowFn: clock.Now,
+		}
+		found, err := p.HasPostedReview(context.Background(), c.Repo, c.PRNumber, c.HeadSHA)
+		if err != nil {
+			t.Fatalf("HasPostedReview(last-page-refresh): %v", err)
+		}
+		if !found {
+			t.Fatalf("expected found=true after immediate last-page identity restart, got false")
+		}
+	})
+
+	// (34) PRRT_kwDOV7_xSs7KnMFQ + cross-file worker.go:7947: PostReview's post-claim marker
+	// lookup preserves stage so HTTP 408 / io.EOF schedules a retry (not terminal!) and HTTP 404
+	// probes repository access and parks as credential-blocked when probe returns 401/403.
+	t.Run("post_review_marker_stage_408_retries_and_404_probes_access", func(t *testing.T) {
+		// Part A: PostReview marker lookup 408 schedules a retry instead of terminal failure.
+		stA, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stA): %v", err)
+		}
+		defer func() { _ = stA.Close() }()
+		stA.nowFn = clock.Now
+
+		var firstCommentsCall atomic.Int32
+		ghA := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "/issues/") && strings.HasSuffix(r.URL.Path, "/comments") {
+				if firstCommentsCall.Add(1) == 1 {
+					// Preflight HasPostedReview succeeds (no existing marker).
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `[]`)
+					return
+				}
+				// Post-claim PostReview marker lookup returns HTTP 408!
+				w.WriteHeader(http.StatusRequestTimeout)
+				_, _ = io.WriteString(w, `{"message":"Request Timeout"}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[]`)
+		}))
+		defer ghA.Close()
+
+		posterA := &GitHubPoster{
+			APIBase:        ghA.URL,
+			HTTPClient:     ghA.Client(),
+			Token:          "tok-408",
+			TrustedAuthors: []string{"treedb-autoreview[bot]"},
+			nowFn:          clock.Now,
+		}
+		mgrA, err := NewManager(ManagerConfig{
+			Store: stA,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{Summary: "ok"}, nil }),
+			Poster:          posterA,
+		})
+		if err != nil {
+			t.Fatalf("NewManager(mgrA): %v", err)
+		}
+		cA := fx.Cands[0]
+		cA.Repo = "tree-db/demo"
+		idA := ReviewRecordID(cA.Repo, cA.PRNumber, cA.HeadSHA)
+		recA, runErrA := mgrA.RunOnce(context.Background(), cA)
+		if runErrA == nil {
+			t.Fatalf("expected HTTP 408 error from PostReview marker lookup")
+		}
+		if recA.RetryAfter <= 0 || recA.RetryCount != 1 {
+			t.Fatalf("post-claim marker lookup HTTP 408 must schedule retry (not terminal): rec=%+v", recA)
+		}
+		if got, ok, _ := stA.Get(idA); !ok || got.RetryAfter <= 0 {
+			t.Fatalf("persisted record missing RetryAfter after marker 408: ok=%v rec=%+v", ok, got)
+		}
+
+		// Part B: PostReview marker lookup 404 probes repo access; probe HTTP 401 parks instead of deleting!
+		stB, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open(stB): %v", err)
+		}
+		defer func() { _ = stB.Close() }()
+		stB.nowFn = clock.Now
+
+		var firstCommentsB atomic.Int32
+		ghB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/repos/tree-db/demo/pulls":
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"message":"Bad credentials"}`)
+			case strings.Contains(r.URL.Path, "/issues/") && strings.HasSuffix(r.URL.Path, "/comments"):
+				if firstCommentsB.Add(1) == 1 {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `[]`)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"message":"Not Found"}`)
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[]`)
+			}
+		}))
+		defer ghB.Close()
+
+		posterB := &GitHubPoster{
+			APIBase:        ghB.URL,
+			HTTPClient:     ghB.Client(),
+			Token:          "tok-404-probe",
+			TrustedAuthors: []string{"treedb-autoreview[bot]"},
+			nowFn:          clock.Now,
+		}
+		mgrB, err := NewManager(ManagerConfig{
+			Store: stB,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    ghB.URL,
+			GitHubHTTPClient: ghB.Client(),
+			GitHubToken:      "tok-404-probe",
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:           fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{Summary: "ok"}, nil }),
+			Poster:           posterB,
+		})
+		if err != nil {
+			t.Fatalf("NewManager(mgrB): %v", err)
+		}
+		ctxB, cancelB := context.WithCancel(context.Background())
+		defer cancelB()
+		mgrB.Start(ctxB)
+		defer mgrB.Close()
+
+		cB := fx.Cands[1]
+		cB.Repo = "tree-db/demo"
+		idB := ReviewRecordID(cB.Repo, cB.PRNumber, cB.HeadSHA)
+		if res, _ := mgrB.TrySubmitWithSource(cB, config.AutoReviewModeComment, "poll"); res != SubmitQueued {
+			t.Fatalf("submit cB: %s", res)
+		}
+		dlB := time.Now().Add(5 * time.Second)
+		for {
+			mgrB.mu.Lock()
+			_, parked := mgrB.parkedCredQueueIDs[idB]
+			mgrB.mu.Unlock()
+			if parked {
+				break
+			}
+			if time.Now().After(dlB) {
+				rec, ok, _ := stB.Get(idB)
+				q, okQ, _ := stB.GetQueueItem(idB)
+				t.Fatalf("post-claim marker 404 with probe 401 did not park review: ok=%v rec=%+v okQ=%v q=%+v", ok, rec, okQ, q)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		recB, okB, _ := stB.Get(idB)
+		_, okQB, _ := stB.GetQueueItem(idB)
+		if !okB || !IsCredentialBlockedFailedRecord(recB) || !okQB {
+			t.Fatalf("expected credential-blocked record and queue row preserved after post-claim marker 404 probe 401: ok=%v rec=%+v okQ=%v", okB, recB, okQB)
+		}
+	})
 }

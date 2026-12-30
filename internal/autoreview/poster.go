@@ -41,6 +41,32 @@ const (
 // no review exists or trusting arbitrary commenters.
 var ErrUntrustedPosterIdentity = errors.New("autoreview: cannot verify trusted GitHub poster identity (configure TrustedAuthors)")
 
+// posterMarkerLookupError marks an error returned during PostReview's
+// pre-write marker deduplication lookup (before any GitHub POST write) so the
+// worker applies marker-lookup retry and 404-access-probe handling cleanly.
+type posterMarkerLookupError struct {
+	err error
+}
+
+func (e *posterMarkerLookupError) Error() string {
+	if e == nil || e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e *posterMarkerLookupError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func isPosterMarkerLookupError(err error) bool {
+	var me *posterMarkerLookupError
+	return errors.As(err, &me)
+}
+
 // ErrDedupPaginationExhausted is returned by HasPostedReview when the bounded
 // MaxPages budget is reached while GitHub still advertises a next page.
 // Callers must fail closed rather than treating an incomplete scan as proof
@@ -1187,7 +1213,7 @@ func (p *GitHubPoster) resolveTrustedAuthorsWithToken(ctx context.Context, baseO
 		// discarding the queued review; fail closed in all cases.
 		var apiErr *GitHubAPIError
 		if statusCode == http.StatusForbidden && errors.As(err, &apiErr) && !apiErr.IsRateLimited {
-			return nil, "", true, fmt.Errorf("%w: GET /user returned HTTP 403", ErrUntrustedPosterIdentity)
+			return nil, "", true, fmt.Errorf("%w: %w", ErrUntrustedPosterIdentity, err)
 		}
 		return nil, "", true, err
 	}
@@ -1260,18 +1286,17 @@ func (p *GitHubPoster) hasPostedReviewWithToken(ctx context.Context, repo string
 		pinnedTok = authTok
 		restarted := false
 		for _, startURL := range endpoints {
-			found, scanTok, err := p.scanPaginatedEndpointForMarkerWithToken(ctx, startURL, base, headNorm, trustedAuthors, pinnedTok)
+			found, scanTok, tokenChanged, err := p.scanPaginatedEndpointForMarkerWithToken(ctx, startURL, base, headNorm, trustedAuthors, pinnedTok, usesTokenIdentity)
 			if err != nil {
 				return false, "", err
 			}
-			if scanTok != "" && scanTok != pinnedTok {
+			if tokenChanged {
 				pinnedTok = scanTok
-				if usesTokenIdentity {
-					// A 401 refresh switched credentials mid-scan; re-resolve /user
-					// and re-check both endpoints under the refreshed identity.
-					restarted = true
-					break
-				}
+				restarted = true
+				break
+			}
+			if scanTok != "" {
+				pinnedTok = scanTok
 			}
 			if found {
 				return true, pinnedTok, nil
@@ -1288,16 +1313,23 @@ func (p *GitHubPoster) hasPostedReviewWithToken(ctx context.Context, repo string
 	}
 }
 
-func (p *GitHubPoster) scanPaginatedEndpointForMarkerWithToken(ctx context.Context, startURL, baseOrigin, headNorm string, trustedAuthors map[string]struct{}, initialTok string) (bool, string, error) {
+func (p *GitHubPoster) scanPaginatedEndpointForMarkerWithToken(ctx context.Context, startURL, baseOrigin, headNorm string, trustedAuthors map[string]struct{}, initialTok string, stopOnTokenChange bool) (bool, string, bool, error) {
 	nextURL := startURL
 	maxPages := p.maxPages()
 	curTok := strings.TrimSpace(initialTok)
 	for page := 0; page < maxPages && nextURL != ""; page++ {
 		raw, hdr, _, usedTok, err := p.doJSONWithToken(ctx, http.MethodGet, nextURL, nil, curTok)
 		if err != nil {
-			return false, usedTok, err
+			return false, usedTok, false, err
 		}
-		if usedTok != "" {
+		if usedTok != "" && curTok != "" && usedTok != curTok {
+			curTok = usedTok
+			if stopOnTokenChange {
+				// Stop BEFORE interpreting body or Link header so caller resolves
+				// the refreshed token's /user login and restarts from page 1.
+				return false, curTok, true, nil
+			}
+		} else if usedTok != "" {
 			curTok = usedTok
 		}
 		matched := false
@@ -1331,17 +1363,17 @@ func (p *GitHubPoster) scanPaginatedEndpointForMarkerWithToken(ctx context.Conte
 			}
 			return nil
 		}); dErr != nil {
-			return false, curTok, fmt.Errorf("autoreview: decode github list response: %w", dErr)
+			return false, curTok, false, fmt.Errorf("autoreview: decode github list response: %w", dErr)
 		}
 		if matched {
-			return true, curTok, nil
+			return true, curTok, false, nil
 		}
 		nextURL = parseLinkNext(hdr.Get("Link"), baseOrigin)
 	}
 	if nextURL != "" {
-		return false, curTok, fmt.Errorf("%w: %s (max_pages=%d)", ErrDedupPaginationExhausted, sanitizeURLForErr(startURL), maxPages)
+		return false, curTok, false, fmt.Errorf("%w: %s (max_pages=%d)", ErrDedupPaginationExhausted, sanitizeURLForErr(startURL), maxPages)
 	}
-	return false, curTok, nil
+	return false, curTok, false, nil
 }
 
 type githubIssueCommentRequest struct {
@@ -1412,89 +1444,155 @@ func (p *GitHubPoster) PostReview(ctx context.Context, req PostRequest) (PostRes
 		return baseRes, err
 	}
 
-	alreadyPosted, postTok, err := p.hasPostedReviewWithToken(ctx, slug, req.PRNumber, headNorm, "")
-	if err != nil {
-		return baseRes, err
-	}
-	if alreadyPosted {
-		baseRes.AlreadyPosted = true
-		return baseRes, nil
-	}
-
 	base := p.apiBase()
-
-	// 0 findings -> single concise clean-review issue comment with 0 inline threads.
-	if len(filtered) == 0 {
-		payload, mErr := jsoncodec.Marshal(githubIssueCommentRequest{Body: reportBody})
-		if mErr != nil {
-			return baseRes, fmt.Errorf("autoreview: marshal issue comment: %w", mErr)
+	var (
+		retriedPostAuth     bool
+		prevRejectedPostTok string
+		initialDedupTok     string
+	)
+	for {
+		alreadyPosted, postTok, err := p.hasPostedReviewWithToken(ctx, slug, req.PRNumber, headNorm, initialDedupTok)
+		if err != nil {
+			return baseRes, &posterMarkerLookupError{err: err}
 		}
-		endpoint := fmt.Sprintf("%s/repos/%s/issues/%d/comments", base, slug, req.PRNumber)
-		raw, _, _, _, postErr := p.doJSONWithToken(ctx, http.MethodPost, endpoint, payload, postTok)
-		if postErr != nil {
-			return baseRes, postErr
-		}
-		id, htmlURL := decodeGitHubPostedResponse(raw)
-		if id <= 0 {
-			return baseRes, fmt.Errorf("autoreview: github issue comment POST %s returned zero id", sanitizeURLForErr(endpoint))
-		}
-		baseRes.GitHubCommentID = id
-		baseRes.PostedURL = htmlURL
-		baseRes.InlineCount = 0
-		return baseRes, nil
-	}
-
-	// >= 1 findings -> POST /pulls/{pr}/reviews with event: "COMMENT".
-	reviewURL := fmt.Sprintf("%s/repos/%s/pulls/%d/reviews", base, slug, req.PRNumber)
-	reviewReq := githubCreateReviewRequest{
-		CommitID: headNorm,
-		Body:     reportBody,
-		Event:    "COMMENT",
-		Comments: inlineComments,
-	}
-	payload, mErr := jsoncodec.Marshal(reviewReq)
-	if mErr != nil {
-		return baseRes, fmt.Errorf("autoreview: marshal pull review: %w", mErr)
-	}
-
-	raw, _, statusCode, _, postErr := p.doJSONWithToken(ctx, http.MethodPost, reviewURL, payload, postTok)
-	if postErr != nil {
-		// On HTTP 422 when inline comments were supplied, do a single retry
-		// posting all findings cleanly in the review body.
-		if statusCode == http.StatusUnprocessableEntity && len(inlineComments) > 0 {
-			fallbackBody := formatAllFindingsInBody(req, filtered)
-			fallbackPayload, fmErr := jsoncodec.Marshal(githubCreateReviewRequest{
-				CommitID: headNorm,
-				Body:     fallbackBody,
-				Event:    "COMMENT",
-			})
-			if fmErr != nil {
-				return baseRes, fmt.Errorf("autoreview: marshal 422 fallback review: %w", fmErr)
-			}
-			fbRaw, _, _, _, fbErr := p.doJSONWithToken(ctx, http.MethodPost, reviewURL, fallbackPayload, postTok)
-			if fbErr != nil {
-				return baseRes, fbErr
-			}
-			id, htmlURL := decodeGitHubPostedResponse(fbRaw)
-			if id <= 0 {
-				return baseRes, fmt.Errorf("autoreview: github fallback review POST %s returned zero id", sanitizeURLForErr(reviewURL))
-			}
-			baseRes.GitHubReviewID = id
-			baseRes.PostedURL = htmlURL
-			baseRes.InlineCount = 0
-			baseRes.ReportMarkdown = fallbackBody
+		if alreadyPosted {
+			baseRes.AlreadyPosted = true
 			return baseRes, nil
 		}
-		return baseRes, postErr
-	}
+		if retriedPostAuth && (postTok == "" || postTok == prevRejectedPostTok) {
+			return baseRes, &GitHubAPIError{
+				Method:     http.MethodPost,
+				URL:        sanitizeURLForErr(base),
+				StatusCode: http.StatusUnauthorized,
+				Message:    "refreshed GitHub token unavailable or unchanged",
+			}
+		}
 
-	id, htmlURL := decodeGitHubPostedResponse(raw)
-	if id <= 0 {
-		return baseRes, fmt.Errorf("autoreview: github review POST %s returned zero id", sanitizeURLForErr(reviewURL))
+		tryRefreshOnPost401 := func(statusCode int, postErr error) (string, bool, error) {
+			var apiErr *GitHubAPIError
+			if retriedPostAuth || statusCode != http.StatusUnauthorized || !errors.As(postErr, &apiErr) ||
+				postTok == "" || p.TokenProvider == nil || p.TokenInvalidator == nil {
+				return "", false, nil
+			}
+			p.TokenInvalidator(postTok)
+			if until, limited := p.activeRateLimitUntil(); limited {
+				return "", false, &GitHubAPIError{
+					Method:         http.MethodPost,
+					URL:            sanitizeURLForErr(base),
+					StatusCode:     http.StatusTooManyRequests,
+					IsRateLimited:  true,
+					RateLimitReset: until,
+					Message:        fmt.Sprintf("github REST rate limit backoff active until %s", until.UTC().Format(time.RFC3339)),
+				}
+			}
+			freshTok, tokErr := p.resolveToken(ctx)
+			if tokErr != nil {
+				p.observeTokenExchangeBackoff(tokErr)
+				return "", false, &posterMarkerLookupError{err: fmt.Errorf("autoreview: resolve github token: %w", tokErr)}
+			}
+			if freshTok == "" || freshTok == postTok {
+				return "", false, postErr
+			}
+			return freshTok, true, nil
+		}
+
+		// 0 findings -> single concise clean-review issue comment with 0 inline threads.
+		if len(filtered) == 0 {
+			payload, mErr := jsoncodec.Marshal(githubIssueCommentRequest{Body: reportBody})
+			if mErr != nil {
+				return baseRes, fmt.Errorf("autoreview: marshal issue comment: %w", mErr)
+			}
+			endpoint := fmt.Sprintf("%s/repos/%s/issues/%d/comments", base, slug, req.PRNumber)
+			raw, _, statusCode, _, postErr := p.doJSONWithToken(ctx, http.MethodPost, endpoint, payload, postTok)
+			if postErr != nil {
+				if freshTok, ok, refreshErr := tryRefreshOnPost401(statusCode, postErr); refreshErr != nil {
+					return baseRes, refreshErr
+				} else if ok {
+					prevRejectedPostTok = postTok
+					initialDedupTok = freshTok
+					retriedPostAuth = true
+					continue
+				}
+				return baseRes, postErr
+			}
+			id, htmlURL := decodeGitHubPostedResponse(raw)
+			if id <= 0 {
+				return baseRes, fmt.Errorf("autoreview: github issue comment POST %s returned zero id", sanitizeURLForErr(endpoint))
+			}
+			baseRes.GitHubCommentID = id
+			baseRes.PostedURL = htmlURL
+			baseRes.InlineCount = 0
+			return baseRes, nil
+		}
+
+		// >= 1 findings -> POST /pulls/{pr}/reviews with event: "COMMENT".
+		reviewURL := fmt.Sprintf("%s/repos/%s/pulls/%d/reviews", base, slug, req.PRNumber)
+		reviewReq := githubCreateReviewRequest{
+			CommitID: headNorm,
+			Body:     reportBody,
+			Event:    "COMMENT",
+			Comments: inlineComments,
+		}
+		payload, mErr := jsoncodec.Marshal(reviewReq)
+		if mErr != nil {
+			return baseRes, fmt.Errorf("autoreview: marshal pull review: %w", mErr)
+		}
+
+		raw, _, statusCode, _, postErr := p.doJSONWithToken(ctx, http.MethodPost, reviewURL, payload, postTok)
+		if postErr != nil {
+			if freshTok, ok, refreshErr := tryRefreshOnPost401(statusCode, postErr); refreshErr != nil {
+				return baseRes, refreshErr
+			} else if ok {
+				prevRejectedPostTok = postTok
+				initialDedupTok = freshTok
+				retriedPostAuth = true
+				continue
+			}
+			// On HTTP 422 when inline comments were supplied, do a single retry
+			// posting all findings cleanly in the review body.
+			if statusCode == http.StatusUnprocessableEntity && len(inlineComments) > 0 {
+				fallbackBody := formatAllFindingsInBody(req, filtered)
+				fallbackPayload, fmErr := jsoncodec.Marshal(githubCreateReviewRequest{
+					CommitID: headNorm,
+					Body:     fallbackBody,
+					Event:    "COMMENT",
+				})
+				if fmErr != nil {
+					return baseRes, fmt.Errorf("autoreview: marshal 422 fallback review: %w", fmErr)
+				}
+				fbRaw, _, fbStatus, _, fbErr := p.doJSONWithToken(ctx, http.MethodPost, reviewURL, fallbackPayload, postTok)
+				if fbErr != nil {
+					if freshTok, ok, refreshErr := tryRefreshOnPost401(fbStatus, fbErr); refreshErr != nil {
+						return baseRes, refreshErr
+					} else if ok {
+						prevRejectedPostTok = postTok
+						initialDedupTok = freshTok
+						retriedPostAuth = true
+						continue
+					}
+					return baseRes, fbErr
+				}
+				id, htmlURL := decodeGitHubPostedResponse(fbRaw)
+				if id <= 0 {
+					return baseRes, fmt.Errorf("autoreview: github fallback review POST %s returned zero id", sanitizeURLForErr(reviewURL))
+				}
+				baseRes.GitHubReviewID = id
+				baseRes.PostedURL = htmlURL
+				baseRes.InlineCount = 0
+				baseRes.ReportMarkdown = fallbackBody
+				return baseRes, nil
+			}
+			return baseRes, postErr
+		}
+
+		id, htmlURL := decodeGitHubPostedResponse(raw)
+		if id <= 0 {
+			return baseRes, fmt.Errorf("autoreview: github review POST %s returned zero id", sanitizeURLForErr(reviewURL))
+		}
+		baseRes.GitHubReviewID = id
+		baseRes.PostedURL = htmlURL
+		return baseRes, nil
 	}
-	baseRes.GitHubReviewID = id
-	baseRes.PostedURL = htmlURL
-	return baseRes, nil
 }
 
 // IsAuthOrRateLimitError reports whether err is a GitHub 401, 403, or 429 API error.
