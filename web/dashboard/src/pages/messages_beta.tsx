@@ -925,7 +925,7 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   };
   const [draftsByKey, setDraftsByKey] = useState<Record<string, DraftState>>({});
   const [composerExpanded, setComposerExpanded] = useState(false);
-  const [composerStatusByKey, setComposerStatusByKey] = useState<Map<string, { text: string; tone: string }>>(() => new Map());
+  const [composerStatusByKey, setComposerStatusByKey] = useState<Map<string, { text: string; tone: string; owner?: string }>>(() => new Map());
   const [composerSending, setComposerSending] = useState(false);
 
   const composerBusy = useRef(false);
@@ -933,6 +933,8 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   const prevRepoRef = useRef((state.repo || '').trim());
   const activeThreadScopeRef = useRef(activeThreadScope);
   activeThreadScopeRef.current = activeThreadScope;
+  const draftsByKeyRef = useRef<Record<string, DraftState>>(draftsByKey);
+  draftsByKeyRef.current = draftsByKey;
   const composerBodyRef = useRef<HTMLTextAreaElement>(null);
   const seededLockedCacheRef = useRef('');
   const discoveryCompletedTokenRef = useRef<Map<string, string>>(new Map());
@@ -2097,9 +2099,19 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
   };
 
   const target = composerTargetFor(activeChannel, dmAgent, state.repo || '');
-  const draftKey = draftKeyFor(activeChannel, dmAgent, target.repo);
-  const activeComposerOwner = hasOverview && target.repo
-    ? threadKeyOf(resolveRepo(target.repo))
+  const canonicalTargetRepo = target.repo && hasOverview
+    ? displayRepoForChannel(target.repo, resolveRepo)
+    : target.repo;
+  const activeComposerChannel = (() => {
+    if (!hasOverview || dmAgent) return activeChannel;
+    const sel = parseChannelSelection(activeChannel);
+    if (sel.kind !== 'repo') return activeChannel;
+    const canon = displayRepoForChannel(sel.repo, resolveRepo);
+    return canon ? repoChannelId(canon) : activeChannel;
+  })();
+  const draftKey = draftKeyFor(activeComposerChannel, dmAgent, canonicalTargetRepo);
+  const activeComposerOwner = hasOverview && canonicalTargetRepo
+    ? threadKeyOf(canonicalTargetRepo)
     : '';
   const rawComposerDraft = draftsByKey[draftKey];
   const isForeignComposerDraft = Boolean(
@@ -2108,8 +2120,15 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     && rawComposerDraft.confirmedOwner !== activeComposerOwner,
   );
   const draft = isForeignComposerDraft ? EMPTY_DRAFT : (rawComposerDraft || EMPTY_DRAFT);
-  const composerStatus = composerStatusByKey.get(draftKey) || { text: '', tone: 'neutral' };
-  const setStatusFor = (key: string, next: { text: string; tone: string }) => {
+  const rawComposerStatus = composerStatusByKey.get(draftKey);
+  const composerStatus = rawComposerStatus && (
+    !rawComposerStatus.owner
+    || !activeComposerOwner
+    || rawComposerStatus.owner === activeComposerOwner
+  )
+    ? rawComposerStatus
+    : { text: '', tone: 'neutral' };
+  const setStatusFor = (key: string, next: { text: string; tone: string; owner?: string }) => {
     setComposerStatusByKey((prev) => {
       const map = new Map(prev);
       map.set(key, next);
@@ -2140,20 +2159,35 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
     ev?.preventDefault();
     if (composerBusy.current) return;
     const submittedKey = draftKey;
+    const submittedOwner = activeComposerOwner;
     const submittedDraft = draft;
     const submittedDraftId = submittedDraft.draftId || 0;
     const submittedDraftRev = submittedDraft.rev || 0;
     const submittedBeforeOverview = !composerHydratedRef.current;
+    const submittedRepo = canonicalTargetRepo;
     const body = submittedDraft.body.trim();
     if (!body) {
-      setStatusFor(submittedKey, { text: 'Message body is required.', tone: 'danger' });
+      setStatusFor(submittedKey, { text: 'Message body is required.', tone: 'danger', owner: submittedOwner });
       composerBodyRef.current?.focus();
       return;
     }
     const to = submittedDraft.toOverride.trim() || target.to;
+    const resolveSubmittedStatusTarget = (): { key: string; owner: string } => {
+      const migrated = submittedBeforeOverview ? composerDraftKeyMapRef.current.get(submittedKey) : undefined;
+      if (submittedBeforeOverview) composerDraftKeyMapRef.current.delete(submittedKey);
+      const key = migrated || submittedKey;
+      if (submittedOwner) return { key, owner: submittedOwner };
+      const byId = submittedDraftId > 0
+        ? Object.values(draftsByKeyRef.current).find((d) => d?.draftId === submittedDraftId)
+        : undefined;
+      return {
+        key,
+        owner: byId?.confirmedOwner || draftsByKeyRef.current[key]?.confirmedOwner || '',
+      };
+    };
     composerBusy.current = true;
     setComposerSending(true);
-    setStatusFor(submittedKey, { text: 'Sending…', tone: 'neutral' });
+    setStatusFor(submittedKey, { text: 'Sending…', tone: 'neutral', owner: submittedOwner });
     try {
       const payload: Record<string, unknown> = {
         from_agent_id: submittedDraft.from.trim() || 'owner',
@@ -2162,14 +2196,12 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
         body,
       };
       if (submittedDraft.subject.trim()) payload.subject = submittedDraft.subject.trim();
-      if (target.repo) payload.repo = target.repo;
+      if (submittedRepo) payload.repo = submittedRepo;
       if (submittedDraft.taskRef.trim()) payload.task_ref = submittedDraft.taskRef.trim();
       const receipt = formatSendReceipt(await api.post('/api/messages', payload));
       if (!here.current) return;
-      const clearKey = (submittedBeforeOverview ? composerDraftKeyMapRef.current.get(submittedKey) : undefined) || submittedKey;
-      if (submittedBeforeOverview) {
-        composerDraftKeyMapRef.current.delete(submittedKey);
-      }
+      const statusTarget = resolveSubmittedStatusTarget();
+      const clearKey = statusTarget.key;
       setDraftsByKey((prev) => {
         // Prefer matching by stable draftId so reassigning an alias to a new owner
         // while a send is pending never clears the new owner's draft at the same key.
@@ -2199,11 +2231,18 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
           [targetKey]: updated,
         };
       });
-      setStatusFor(clearKey, { text: receipt, tone: 'ok' });
+      setStatusFor(clearKey, { text: receipt, tone: 'ok', owner: statusTarget.owner });
       ui.emitToast(receipt, 'ok');
       await everything();
     } catch (err) {
-      if (here.current) setStatusFor(submittedKey, { text: (err as Error)?.message || 'Failed to send message', tone: 'danger' });
+      if (here.current) {
+        const statusTarget = resolveSubmittedStatusTarget();
+        setStatusFor(statusTarget.key, {
+          text: (err as Error)?.message || 'Failed to send message',
+          tone: 'danger',
+          owner: statusTarget.owner,
+        });
+      }
     } finally {
       composerBusy.current = false;
       setComposerSending(false);
@@ -2585,24 +2624,46 @@ function MessagesBetaPage({ loaded, failure }: PageProps<FeedData>) {
             </datalist>
 
             {(() => {
-              if (!hasOverview || dmAgent) return null;
-              const curSel = parseChannelSelection(activeChannel);
-              if (curSel.kind !== 'repo') return null;
-              const curCanon = threadKeyOf(resolveRepo(curSel.repo));
+              if (!hasOverview) return null;
+              const curCanon = activeComposerOwner;
+              if (!curCanon) return null;
+              const curChanParts = dmAgent ? null : parseChannelDraftKey(draftKey);
+              const curSel = dmAgent ? null : parseChannelSelection(activeComposerChannel);
+              const curDmPrefix = dmAgent ? `dm:${dmAgent}\0` : '';
+              if (!dmAgent && (!curSel || !curChanParts)) return null;
               let found: { key: string; label: string; draft: DraftState } | null = null;
               for (const [k, d] of Object.entries(draftsByKey)) {
                 if (k === draftKey) continue;
                 if (!d || !(d.body || d.subject || d.taskRef)) continue;
-                const parts = parseChannelDraftKey(k);
-                if (!parts) continue;
-                const sel = parseChannelSelection(parts.rawChan);
-                if (sel.kind !== 'repo') continue;
                 // Strictly require the draft's recorded canonical owner to match so
                 // reassigning an alias from repo A to repo B never leaks A's draft.
-                if (d.confirmedOwner === curCanon) {
-                  found = { key: k, label: sel.repo, draft: d };
-                  break;
+                if (d.confirmedOwner !== curCanon) continue;
+                let label = '';
+                if (dmAgent) {
+                  const stripped = k.startsWith('collision:')
+                    ? (() => {
+                        const sep = k.indexOf('\0');
+                        return sep > 'collision:'.length ? k.slice(sep + 1) : '';
+                      })()
+                    : k;
+                  if (!stripped.startsWith(curDmPrefix)) continue;
+                  const rawScope = stripped.slice(curDmPrefix.length);
+                  if (!rawScope) continue;
+                  label = rawScope;
+                } else {
+                  const parts = parseChannelDraftKey(k);
+                  if (!parts) continue;
+                  const sel = parseChannelSelection(parts.rawChan);
+                  if (curSel!.kind === 'repo') {
+                    if (sel.kind !== 'repo') continue;
+                    label = sel.repo;
+                  } else {
+                    if (parts.rawChan !== curChanParts!.rawChan || !parts.rawScope) continue;
+                    label = parts.rawScope;
+                  }
                 }
+                found = { key: k, label, draft: d };
+                break;
               }
               if (!found) return null;
               const hit = found;

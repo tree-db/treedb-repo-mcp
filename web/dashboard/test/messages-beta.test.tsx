@@ -2909,8 +2909,8 @@ test('quarantines colliding reply drafts from new alias owners and ties composer
   await vi.waitFor(() => expect(api.post).toHaveBeenCalledTimes(1));
   expect(api.post.mock.calls[0][1].repo).toBe('org/reply-canon');
 
-  // 10. Repeated alias reassignment (A -> B -> A -> B) preserves distinct quarantined
-  // composer drafts for A instead of overwriting A's first quarantined draft.
+  // 10. Repeated alias reassignment (A -> B -> A -> B) isolates composer drafts under
+  // each owner's canonical channel key so neither owner ever clobbers or leaks into the other.
   page.unmount();
   at({ overview: undefined, repo: '', params: {} });
   page.mount(t.frame);
@@ -2921,14 +2921,17 @@ test('quarantines colliding reply drafts from new alias owners and ties composer
   await tick();
   await setVal('msgBetaBody', 'First draft for A');
   await show(answer([message('c-1', { repo: 'org/cyc-a', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]), { overview: ovCycleB1, repo: '', params: {} });
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('');
   await setVal('msgBetaBody', 'First draft for B');
   await show(answer([message('c-1', { repo: 'org/cyc-a', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]), { overview: ovCycleA1, repo: '', params: {} });
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('First draft for A');
   await setVal('msgBetaBody', 'Second draft for A');
   await show(answer([message('c-1', { repo: 'org/cyc-a', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]), { overview: ovCycleB1, repo: '', params: {} });
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('First draft for B');
   await setVal('msgBetaBody', 'Second draft for B');
-  // Return to A: A's first quarantined draft must still exist alongside B's isolated drafts.
+  // Return to A: A's draft is preserved intact alongside B's isolated draft.
   await show(answer([message('c-1', { repo: 'org/cyc-a', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]), { overview: ovCycleA1, repo: '', params: {} });
-  expect($('[data-conflicting-composer-draft]')?.textContent).toContain('First draft for A');
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Second draft for A');
 
   // 11. Pending reply send remains guarded across panel close/reopen so the same draft
   // revision cannot be submitted twice while the first POST is still in flight.
@@ -2963,8 +2966,9 @@ test('quarantines colliding reply drafts from new alias owners and ties composer
   resolveDup({ delivery_mode: 'queued' });
   await vi.waitFor(() => expect($<HTMLTextAreaElement>('#msgBetaReplyBody').value).toBe(''));
 
-  // 12. Pre-overview #all draft scoped to an alias repository is stamped with its initial
-  // canonical owner at hydration so later alias reassignment cannot expose it under repo B.
+  // 12. Pre-overview #all draft scoped to an alias repository stays visible after hydration
+  // while shell scope remains the alias, sends canonical repo name, routes a rejected send error
+  // to the migrated canonical key, and hides both draft and error after reassignment to repo B.
   page.unmount();
   at({ overview: undefined, repo: 'legacy/all-alias', params: {} });
   page.mount(t.frame);
@@ -2973,6 +2977,13 @@ test('quarantines colliding reply drafts from new alias owners and ties composer
     { overview: undefined, repo: 'legacy/all-alias', params: {} },
   );
   await setVal('msgBetaBody', 'Draft for owner A in #all');
+  let rejectAllSend!: (err: Error) => void;
+  api.post.mockReset();
+  api.post.mockImplementationOnce(() => new Promise((_res, rej) => { rejectAllSend = rej; }));
+  $('#msgBetaComposer').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  expect(api.post).toHaveBeenCalledTimes(1);
+  expect((api.post.mock.calls[0][1] as any).repo).toBe('legacy/all-alias');
   const ovAllA = {
     repos_list: [
       { name: 'org/all-a', github_repo: 'org/all-a', aliases: ['legacy/all-alias'], lookup_keys: ['org/all-a', 'legacy/all-alias'] },
@@ -2982,6 +2993,17 @@ test('quarantines colliding reply drafts from new alias owners and ties composer
     answer([message('aa-1', { repo: 'legacy/all-alias', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]),
     { overview: ovAllA, repo: 'legacy/all-alias', params: {} },
   );
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Draft for owner A in #all');
+  rejectAllSend(new Error('send exploded after hydration'));
+  await vi.waitFor(() => expect($('#msgBetaComposeStatus').textContent).toContain('send exploded after hydration'));
+  // Sending again once overview is loaded uses the confirmed canonical repository name.
+  api.post.mockImplementationOnce(() => Promise.resolve({ delivery_mode: 'queued' }));
+  $('#msgBetaComposer').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  expect((api.post.mock.calls[1][1] as any).repo).toBe('org/all-a');
+  await vi.waitFor(() => expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe(''));
+  // Reassigning legacy/all-alias to org/all-b hides owner A's draft and status.
+  await setVal('msgBetaBody', 'Second draft for A');
   const ovAllB = {
     repos_list: [
       { name: 'org/all-b', github_repo: 'org/all-b', aliases: ['legacy/all-alias'], lookup_keys: ['org/all-b', 'legacy/all-alias'] },
@@ -2992,4 +3014,33 @@ test('quarantines colliding reply drafts from new alias owners and ties composer
     { overview: ovAllB, repo: 'legacy/all-alias', params: {} },
   );
   expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('');
+  expect($('#msgBetaComposeStatus').textContent).toBe('');
+
+  // 13. Quarantined #all alias draft is recoverable and preserves both drafts when toggled.
+  page.unmount();
+  at({ overview: undefined, repo: 'legacy/all-alias', params: {} });
+  page.mount(t.frame);
+  await show(
+    answer([message('aa-1', { repo: 'legacy/all-alias', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]),
+    { overview: undefined, repo: 'legacy/all-alias', params: {} },
+  );
+  await setVal('msgBetaBody', 'Alias #all draft');
+  await show(
+    answer([message('aa-1', { repo: 'org/all-a', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]),
+    { overview: undefined, repo: 'org/all-a', params: {} },
+  );
+  await setVal('msgBetaBody', 'Canonical #all draft');
+  await show(
+    answer([message('aa-1', { repo: 'org/all-a', from_agent_id: 'a', body: 'hi', created_at: NOW - 10 })]),
+    { overview: ovAllA, repo: 'org/all-a', params: {} },
+  );
+  expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Canonical #all draft');
+  const recover = $('[data-conflicting-composer-draft]');
+  expect(recover?.textContent).toContain('legacy/all-alias');
+  recover!.querySelector('button')!.click();
+  await vi.waitFor(() => expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Alias #all draft'));
+  const recoverBack = $('[data-conflicting-composer-draft]');
+  expect(recoverBack?.textContent).toContain('Canonical #all draft');
+  recoverBack!.querySelector('button')!.click();
+  await vi.waitFor(() => expect($<HTMLTextAreaElement>('#msgBetaBody').value).toBe('Canonical #all draft'));
 });
