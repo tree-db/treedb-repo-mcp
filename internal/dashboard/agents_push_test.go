@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -2857,22 +2858,26 @@ func TestHandleMessageStream_BacklogWakeAfterSnapshotOverflow(t *testing.T) {
 	}
 	got33 := seenMsg33()
 	cancel()
+	progress := func() string {
+		mu.Lock()
+		raw := buf.String()
+		gotSent32, gotSent33, gotMsg33ID := sent32, sent33, msg33.ID
+		mu.Unlock()
+		return fmt.Sprintf("elapsed=%s connected=%v sent32=%v sent33=%v msg33=%s msgEvents=%d",
+			time.Since(start), strings.Contains(raw, "event: connected"), gotSent32, gotSent33, gotMsg33ID, strings.Count(raw, "event: message"))
+	}
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for SSE exit")
+		t.Fatalf("timed out waiting for SSE exit (%s)", progress())
 	}
 	if sendErr != nil {
 		t.Fatalf("SendMessage failed: %v", sendErr)
 	}
 	if !got33 {
-		mu.Lock()
-		raw := buf.String()
-		gotSent32, gotSent33, gotMsg33ID := sent32, sent33, msg33.ID
-		mu.Unlock()
 		t.Fatalf(
-			"expected 33rd overflow message %s to arrive via BacklogWakeCh without further traffic (elapsed=%s connected=%v sent32=%v sent33=%v msgEvents=%d)",
-			gotMsg33ID, time.Since(start), strings.Contains(raw, "event: connected"), gotSent32, gotSent33, strings.Count(raw, "event: message"),
+			"expected 33rd overflow message %s to arrive via BacklogWakeCh without further traffic (%s)",
+			msg33.ID, progress(),
 		)
 	}
 }
