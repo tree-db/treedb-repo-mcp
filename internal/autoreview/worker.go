@@ -4452,15 +4452,12 @@ func (m *Manager) resolveDuplicateDisplayMode(recID string, retainedCand PRCandi
 	if explicit := strings.ToLower(strings.TrimSpace(retainedCand.Mode)); explicit != "" {
 		return explicit
 	}
-	if m == nil || m.store == nil {
-		if fallback != "" {
-			return fallback
-		}
-		return cfgMode
-	}
-	mode := cfgMode
+	mode := strings.ToLower(strings.TrimSpace(fallback))
 	if mode == "" {
-		mode = fallback
+		mode = cfgMode
+	}
+	if m == nil || m.store == nil {
+		return mode
 	}
 	if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok {
 		if recordAppliesRestrictiveMode(rec, retainedCand.IsDraft, forceRetry, m.now()) {
@@ -6167,7 +6164,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			}
 			preMarkSeq := m.currentRetryTimerSeq()
 			disarmForceRetryOnTerminal(recID)
-			rec, mErr := m.store.MarkResult(recID, ResultUpdate{
+			update := ResultUpdate{
 				ExpectedClaimToken: claimToken,
 				Status:             StatusSkipped,
 				Mode:               mode,
@@ -6175,7 +6172,14 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				Model:              modelName,
 				DurationMs:         time.Since(start).Milliseconds(),
 				Error:              fmt.Sprintf("superseded: %v", err),
-			})
+			}
+			if errors.Is(err, errHeadSHASuperseded) && (isDueRetryableExisting || resumeDraftPaused || outcome.Record.RetryCount > 0) && outcome.Record.RetryCount <= maxInfraRetries {
+				update.Status = StatusFailed
+				update.Error = SupersededPausedRetryError
+				update.RetryCount = outcome.Record.RetryCount
+				update.RetryAfter = 0
+			}
+			rec, mErr := m.store.MarkResult(recID, update)
 			if mErr != nil {
 				if errors.Is(mErr, ErrClaimSuperseded) {
 					return m.handleSupersededClaim(recID, outcome.Record, mErr)

@@ -16109,5 +16109,103 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		if got := tokenCalls.Load(); got != 0 {
 			t.Fatalf("GitHubTokenProvider called %d times during active quota backoff, want 0", got)
 		}
+
+		// (d) PRRT_kwDOV7_xSs7Kec1G: Store-backed duplicate submit with empty cand.Mode and
+		// retained displayMode different from config default returns retained displayMode.
+		c4 := fx.Cands[2]
+		c4.Repo = "tree-db/demo"
+		c4.Mode = ""
+		if res, enqMode := mgr2.TrySubmitWithDisplayMode(c4, config.AutoReviewModeShadow); res != SubmitQueued || enqMode != config.AutoReviewModeShadow {
+			t.Fatalf("initial submit c4 = (%q, %q), want (queued, shadow)", res, enqMode)
+		}
+		if res, dupMode := mgr2.TrySubmitWithDisplayMode(c4, config.AutoReviewModeComment); res != SubmitDuplicate || dupMode != config.AutoReviewModeShadow {
+			t.Fatalf("duplicate submit c4 = (%q, %q), want (duplicate, shadow)", res, dupMode)
+		}
+
+		// (e) Review 6561203384 cross-file finding: Claimed retry hitting errHeadSHASuperseded
+		// during Git fetch persists reopenable StatusFailed(SupersededPausedRetryError)
+		// preserving RetryCount, and resumes once the PR ref returns to the original SHA.
+		fxGit := m8NewMultiPRGitFixture(t, 10199)
+		cSup := fxGit.Cands[0]
+		cSup.Repo = "tree-db/demo"
+		idSup := ReviewRecordID(cSup.Repo, cSup.PRNumber, cSup.HeadSHA)
+		clSup, err := st.TryClaim(cSup.Repo, cSup.PRNumber, cSup.HeadSHA, ClaimOptions{
+			BaseSHA: cSup.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !clSup.Claimed {
+			t.Fatalf("TryClaim(cSup): claimed=%v err=%v", clSup.Claimed, err)
+		}
+		if _, err := st.MarkResult(idSup, ResultUpdate{
+			ExpectedClaimToken: clSup.Record.ClaimToken,
+			Status:             StatusFailed, Mode: config.AutoReviewModeShadow,
+			RetryCount: 2, RetryAfter: clock.Now().Add(-time.Second).Unix(), Error: "transient timeout",
+		}); err != nil {
+			t.Fatalf("MarkResult(cSup): %v", err)
+		}
+		// Advance remote PR ref to a strictly descendant commit so FetchPRHeadWithRetry returns errHeadSHASuperseded.
+		runGitCmd := func(dir string, args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, out)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		work := t.TempDir()
+		runGitCmd(work, "clone", fxGit.OriginDir, ".")
+		runGitCmd(work, "checkout", cSup.HeadSHA)
+		if err := os.WriteFile(filepath.Join(work, "superseded_followup.txt"), []byte("newer commit\n"), 0o644); err != nil {
+			t.Fatalf("write followup: %v", err)
+		}
+		runGitCmd(work, "add", "superseded_followup.txt")
+		runGitCmd(work, "commit", "-m", "newer commit superseding retry")
+		newerSHA := runGitCmd(work, "rev-parse", "HEAD")
+		runGitCmd(work, "push", "origin", fmt.Sprintf("%s:refs/pull/%d/head", newerSHA, cSup.PRNumber))
+
+		var supRan, supClaimedRetryCount atomic.Int32
+		mgrSup, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fxGit.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				if runningRec, ok, gErr := st.Get(idSup); gErr == nil && ok {
+					supClaimedRetryCount.Store(int32(runningRec.RetryCount))
+				}
+				supRan.Add(1)
+				return ReviewOutput{Summary: "resumed after git superseded"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(sup): %v", err)
+		}
+		defer mgrSup.Close()
+
+		recGitSup, errGitSup := mgrSup.RunOnce(context.Background(), cSup)
+		if !errors.Is(errGitSup, ErrHeadSHAMismatch) || supRan.Load() != 0 {
+			t.Fatalf("expected ErrHeadSHAMismatch on git superseded retry: rec=%+v err=%v ran=%d", recGitSup, errGitSup, supRan.Load())
+		}
+		curSup, okSup, gErrSup := st.Get(idSup)
+		if gErrSup != nil || !okSup || !IsReopenablePausedFailedRecord(curSup) || curSup.Error != SupersededPausedRetryError || curSup.RetryCount != 2 {
+			t.Fatalf("git superseded claimed retry should be reopenable paused preserving RetryCount=2: ok=%v rec=%+v err=%v", okSup, curSup, gErrSup)
+		}
+		// Force-push PR ref back to original cSup.HeadSHA -> non-forced resume succeeds preserving RetryCount=2.
+		runGitCmd(work, "push", "--force", "origin", fmt.Sprintf("%s:refs/pull/%d/head", cSup.HeadSHA, cSup.PRNumber))
+		recGitResumed, errGitResumed := mgrSup.RunOnce(context.Background(), cSup)
+		if errGitResumed != nil || recGitResumed.Status != StatusShadow || supRan.Load() != 1 || supClaimedRetryCount.Load() != 2 {
+			t.Fatalf("expected resumed review after PR ref returned to original SHA: rec=%+v err=%v ran=%d claimedRetryCount=%d", recGitResumed, errGitResumed, supRan.Load(), supClaimedRetryCount.Load())
+		}
 	})
 }
