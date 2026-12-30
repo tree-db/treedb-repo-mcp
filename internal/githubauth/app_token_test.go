@@ -10,6 +10,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -161,5 +163,80 @@ func TestAppTokenProvider_BotLogin(t *testing.T) {
 	got2, err := prov.BotLogin(context.Background())
 	if err != nil || got2 != got || calls != 1 {
 		t.Fatalf("expected cached BotLogin with 1 call, got (%q, %v, calls=%d)", got2, err, calls)
+	}
+}
+
+func TestAppTokenProvider_InvalidateTokenAndTypedExchangeError(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(priv),
+	})
+
+	var (
+		mode  int // 0=ok mint, 1=404 permanent, 2=503 transient
+		calls int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		switch mode {
+		case 1:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Installation not found"}`))
+		case 2:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"message":"Service unavailable"}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"token":"tok-%d","expires_at":"2099-01-01T00:00:00Z"}`, calls)))
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("TEST_GH_APP_KEY_INV", string(pemBytes))
+	prov, err := NewAppTokenProvider(AppTokenConfig{
+		AppID:          12345,
+		InstallationID: 67890,
+		PrivateKeyEnv:  "TEST_GH_APP_KEY_INV",
+		APIBase:        srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewAppTokenProvider: %v", err)
+	}
+	tok1, err := prov.Token(context.Background())
+	if err != nil || tok1 != "tok-1" {
+		t.Fatalf("Token(1) = (%q, %v), want (tok-1, nil)", tok1, err)
+	}
+	// Invalidating a different token must NOT evict tok-1.
+	prov.InvalidateToken("tok-other")
+	tok1b, err := prov.Token(context.Background())
+	if err != nil || tok1b != "tok-1" || calls != 1 {
+		t.Fatalf("Token(cached) = (%q, %v, calls=%d), want tok-1/1", tok1b, err, calls)
+	}
+	// Invalidating tok-1 forces a fresh mint.
+	prov.InvalidateToken("tok-1")
+	tok2, err := prov.Token(context.Background())
+	if err != nil || tok2 != "tok-2" || calls != 2 {
+		t.Fatalf("Token(refreshed) = (%q, %v, calls=%d), want tok-2/2", tok2, err, calls)
+	}
+
+	// Permanent 404 token exchange error -> TokenExchangeError with IsTransient() == false.
+	prov.InvalidateToken("tok-2")
+	mode = 1
+	_, err404 := prov.Token(context.Background())
+	var tex404 *TokenExchangeError
+	if !errors.As(err404, &tex404) || tex404.StatusCode != http.StatusNotFound || tex404.IsTransient() {
+		t.Fatalf("expected non-transient 404 TokenExchangeError, got %T %v", err404, err404)
+	}
+
+	// Transient 503 token exchange error -> TokenExchangeError with IsTransient() == true.
+	mode = 2
+	_, err503 := prov.Token(context.Background())
+	var tex503 *TokenExchangeError
+	if !errors.As(err503, &tex503) || tex503.StatusCode != http.StatusServiceUnavailable || !tex503.IsTransient() {
+		t.Fatalf("expected transient 503 TokenExchangeError, got %T %v", err503, err503)
 	}
 }

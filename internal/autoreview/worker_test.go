@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/githubauth"
 )
 
 type testGitFixture struct {
@@ -17218,17 +17219,42 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		cancelP()
 		mgrPause.Close()
 
-		// (2) PRRT_kwDOV7_xSs7KhRCK: Authenticated HTTP 401/403 metadata failures defer without
-		// exhausting RetryCount or writing terminal StatusFailed, and run once credentials recover.
-		var authCode atomic.Int32
-		authCode.Store(http.StatusUnauthorized)
+		// (2) PRRT_kwDOV7_xSs7KjTZw + PRRT_kwDOV7_xSs7KjTZp + PRRT_kwDOV7_xSs7KjTZs:
+		// - Rate-limited 403 and transient TokenExchangeError(503) defer without consuming RetryCount.
+		// - Revoked App token on 401 invalidates ONLY the rejected token and succeeds on single refresh;
+		//   a second 401 after refresh parks in CredentialBlockedPausedRetryError instead of looping.
+		// - Authenticated non-rate-limit 403 permission denial and permanent TokenExchangeError(404)
+		//   park in CredentialBlockedPausedRetryError without automatic retry loops.
+		var (
+			authMode     atomic.Int32 // 0=rate-limit 403, 1=ok only for tok-fresh, 2=perm 403, 3=always 401
+			tokenVer     atomic.Int32
+			tokenErrMode atomic.Int32 // 0=ok, 1=transient 503, 2=permanent 404
+			prAuthHits   atomic.Int32
+			invCalls     atomic.Int32
+		)
+		tokenVer.Store(1)
 		cAuth := fxR.Cands[0]
 		cAuth.Repo = "tree-db/demo"
 		idAuth := ReviewRecordID(cAuth.Repo, cAuth.PRNumber, cAuth.HeadSHA)
-		ghAuth := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			code := int(authCode.Load())
-			if code != http.StatusOK {
-				w.WriteHeader(code)
+		ghAuth := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			prAuthHits.Add(1)
+			switch authMode.Load() {
+			case 0:
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, `{"message":"API rate limit exceeded"}`)
+				return
+			case 1:
+				if r.Header.Get("Authorization") != "Bearer tok-2" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+			case 2:
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, `{"message":"Resource not accessible by integration"}`)
+				return
+			case 3:
+				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -17243,6 +17269,8 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		defer func() { _ = stAuth.Close() }()
 		stAuth.nowFn = clock.Now
 		var authRuns atomic.Int32
+		var cachedTokMu sync.Mutex
+		cachedTok := "tok-1"
 		mgrAuth, err := NewManager(ManagerConfig{
 			Store: stAuth,
 			Config: config.AutoReviewConfig{
@@ -17254,7 +17282,27 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			NowFn:         clock.Now,
 			GitHubAPIBase: ghAuth.URL,
 			GitHubTokenProvider: func(context.Context) (string, error) {
-				return "refreshable-installation-token", nil
+				switch tokenErrMode.Load() {
+				case 1:
+					return "", &githubauth.TokenExchangeError{StatusCode: http.StatusServiceUnavailable, Body: "temporary outage"}
+				case 2:
+					return "", &githubauth.TokenExchangeError{StatusCode: http.StatusNotFound, Body: "installation removed"}
+				}
+				cachedTokMu.Lock()
+				defer cachedTokMu.Unlock()
+				if cachedTok == "" {
+					v := tokenVer.Add(1)
+					cachedTok = fmt.Sprintf("tok-%d", v)
+				}
+				return cachedTok, nil
+			},
+			GitHubTokenInvalidator: func(rejected string) {
+				invCalls.Add(1)
+				cachedTokMu.Lock()
+				if cachedTok == rejected {
+					cachedTok = ""
+				}
+				cachedTokMu.Unlock()
 			},
 			GitHubHTTPClient: ghAuth.Client(),
 			RepoDirResolver:  func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
@@ -17269,28 +17317,52 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}
 		ctxA, cancelA := context.WithCancel(context.Background())
 		mgrAuth.Start(ctxA)
-		// Run enough 401/403 attempts to exceed maxInfraRetries if they were misclassified as permanent.
 		cAuthPersisted := cAuth
 		cAuthPersisted.fromPersistedQueue = true
+		// (2a) Rate-limited 403 & transient 503 token exchange defer without writing terminal StatusFailed.
 		for i := 0; i < maxInfraRetries+2; i++ {
-			if i%2 == 1 {
-				authCode.Store(http.StatusForbidden)
+			if i%2 == 0 {
+				tokenErrMode.Store(0)
+				authMode.Store(0)
 			} else {
-				authCode.Store(http.StatusUnauthorized)
+				tokenErrMode.Store(1)
 			}
 			if _, _, rErr := mgrAuth.runOnceInternal(ctxA, cAuthPersisted, workerRunContext{fromWorker: true, deleteQueueOnClaim: true}); rErr == nil {
-				t.Fatalf("attempt %d: expected auth error, got nil", i)
+				t.Fatalf("attempt %d: expected transient error, got nil", i)
 			}
 		}
 		if recA, okA, _ := stAuth.Get(idAuth); okA {
-			t.Fatalf("recoverable 401/403 must not write terminal failed record: %+v", recA)
+			t.Fatalf("rate-limited 403 / transient 503 must not write terminal failed record: %+v", recA)
 		}
-		authCode.Store(http.StatusOK)
+		// (2b) Permanent 404 TokenExchangeError -> credentialBlocked (not transient).
+		tokenErrMode.Store(2)
+		res404Ex := mgrAuth.rehydratePersistedPRMetadata(ctxA, cAuth.Repo, &cAuthPersisted, true)
+		if res404Ex.transient || !res404Ex.credentialBlocked {
+			t.Fatalf("permanent 404 token exchange = (transient=%v credBlocked=%v), want (false, true)", res404Ex.transient, res404Ex.credentialBlocked)
+		}
+		// (2c) Authenticated App non-rate-limit 403 -> credentialBlocked (not transient).
+		tokenErrMode.Store(0)
+		authMode.Store(2)
+		resApp403 := mgrAuth.rehydratePersistedPRMetadata(ctxA, cAuth.Repo, &cAuthPersisted, true)
+		if resApp403.transient || !resApp403.credentialBlocked {
+			t.Fatalf("App non-rate-limit 403 = (transient=%v credBlocked=%v), want (false, true)", resApp403.transient, resApp403.credentialBlocked)
+		}
+		// (2d) Revoked App token on 401 -> invalidates tok-1, refreshes to tok-2 once, and succeeds immediately!
+		authMode.Store(1)
 		if recOK, _, rErr := mgrAuth.runOnceInternal(ctxA, cAuthPersisted, workerRunContext{fromWorker: true, deleteQueueOnClaim: true}); rErr != nil || recOK.Status != StatusShadow {
-			t.Fatalf("expected review to succeed after credential recovery: status=%q err=%v", recOK.Status, rErr)
+			t.Fatalf("expected single refresh-and-retry on 401 to succeed: status=%q err=%v", recOK.Status, rErr)
 		}
-		if authRuns.Load() != 1 {
-			t.Fatalf("expected runner called once after auth recovery, got %d", authRuns.Load())
+		if invCalls.Load() != 1 || authRuns.Load() != 1 {
+			t.Fatalf("expected 1 invalidation and 1 run, got inv=%d runs=%d", invCalls.Load(), authRuns.Load())
+		}
+		// (2e) If refreshed token ALSO gets 401 -> refreshes once (2 PR hits) then surfaces credentialBlocked!
+		authMode.Store(3)
+		hitsBefore := prAuthHits.Load()
+		invBefore := invCalls.Load()
+		resStill401 := mgrAuth.rehydratePersistedPRMetadata(ctxA, cAuth.Repo, &cAuthPersisted, true)
+		if resStill401.transient || !resStill401.credentialBlocked || prAuthHits.Load()-hitsBefore != 2 || invCalls.Load()-invBefore != 1 {
+			t.Fatalf("persistent 401 after refresh = (transient=%v credBlocked=%v hits=%d inv=%d), want (false, true, 2, 1)",
+				resStill401.transient, resStill401.credentialBlocked, prAuthHits.Load()-hitsBefore, invCalls.Load()-invBefore)
 		}
 		cancelA()
 		mgrAuth.Close()
@@ -17674,12 +17746,22 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}
 		mgrMut.Close()
 
-		// (9) PRRT_kwDOV7_xSs7KiQuD: Static GitHubToken rejected with HTTP 401 suspends
-		// further metadata HTTP requests until the credential changes (never loops indefinitely).
+		// (9) PRRT_kwDOV7_xSs7KiQuD + PRRT_kwDOV7_xSs7KjTZf: Static GitHubToken rejected with HTTP 401
+		// suspends further HTTP requests, parks the queued review in CredentialBlockedPausedRetryError
+		// WITHOUT consuming retry budget or deleting the persisted queue row, and automatically
+		// resumes & completes after restart with a replacement valid token!
 		var staticHTTPReqs atomic.Int32
-		ghStatic401 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cStat := fxR.Cands[0]
+		cStat.Repo = "tree-db/demo"
+		idStat := ReviewRecordID(cStat.Repo, cStat.PRNumber, cStat.HeadSHA)
+		ghStatic401 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			staticHTTPReqs.Add(1)
-			w.WriteHeader(http.StatusUnauthorized)
+			if r.Header.Get("Authorization") != "Bearer good-replacement-pat" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"state":"open","draft":false,"body":"restored with new pat","base":{"ref":"main","sha":%q},"head":{"sha":%q}}`, cStat.BaseSHA, cStat.HeadSHA)
 		}))
 		defer ghStatic401.Close()
 		stStat, err := Open(t.TempDir())
@@ -17688,6 +17770,12 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		}
 		defer func() { _ = stStat.Close() }()
 		stStat.nowFn = clock.Now
+		if _, err := stStat.UpsertQueueItem(QueueItem{
+			ID: idStat, Repo: cStat.Repo, PRNumber: cStat.PRNumber, BaseSHA: cStat.BaseSHA, HeadSHA: cStat.HeadSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: clock.Now().Unix(), Source: "poll",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(stat): %v", err)
+		}
 		mgrStat, err := NewManager(ManagerConfig{
 			Store: stStat,
 			Config: config.AutoReviewConfig{
@@ -17707,20 +17795,77 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 		if err != nil {
 			t.Fatalf("NewManager(stat): %v", err)
 		}
-		cStat := fxR.Cands[0]
-		cStat.Repo = "tree-db/demo"
-		cStat.fromPersistedQueue = true
-		res1 := mgrStat.rehydratePersistedPRMetadata(context.Background(), cStat.Repo, &cStat, true)
-		if res1.transient || res1.err == nil {
-			t.Fatalf("first static 401 = (transient=%v err=%v), want non-transient error", res1.transient, res1.err)
+		ctxStat1, cancelStat1 := context.WithCancel(context.Background())
+		mgrStat.Start(ctxStat1)
+		dlStat1 := time.Now().Add(5 * time.Second)
+		for {
+			if rS, okS, _ := stStat.Get(idStat); okS && IsCredentialBlockedFailedRecord(rS) {
+				if rS.RetryCount != 0 {
+					t.Fatalf("credential-blocked park consumed retry budget: retry_count=%d", rS.RetryCount)
+				}
+				break
+			}
+			if time.Now().After(dlStat1) {
+				t.Fatal("timed out waiting for static-401 queued review to park as credential-blocked")
+			}
+			time.Sleep(15 * time.Millisecond)
 		}
-		res2 := mgrStat.rehydratePersistedPRMetadata(context.Background(), cStat.Repo, &cStat, true)
-		if res2.transient || res2.err == nil {
-			t.Fatalf("second static 401 = (transient=%v err=%v), want non-transient error", res2.transient, res2.err)
+		// Second check MUST short-circuit HTTP (still 1 total request) and queue row MUST remain retained!
+		cStatProbe := cStat
+		cStatProbe.fromPersistedQueue = true
+		res2 := mgrStat.rehydratePersistedPRMetadata(ctxStat1, cStat.Repo, &cStatProbe, true)
+		if res2.transient || !res2.credentialBlocked || staticHTTPReqs.Load() != 1 {
+			t.Fatalf("rejected static token should short-circuit without HTTP: res=%+v reqs=%d", res2, staticHTTPReqs.Load())
 		}
-		if got := staticHTTPReqs.Load(); got != 1 {
-			t.Fatalf("rejected static token kept hitting GitHub HTTP: requests=%d, want 1", got)
+		if _, okQ, _ := stStat.GetQueueItem(idStat); !okQ {
+			t.Fatal("credential-blocked review must retain its persisted queue row for credential recovery")
 		}
+		cancelStat1()
+		mgrStat.Close()
+
+		// Restart with replacement valid static token -> retained queue row resumes and completes!
+		var statRecoveredRuns atomic.Int32
+		mgrStat2, err := NewManager(ManagerConfig{
+			Store: stStat,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:            clock.Now,
+			GitHubAPIBase:    ghStatic401.URL,
+			GitHubToken:      "good-replacement-pat",
+			GitHubHTTPClient: ghStatic401.Client(),
+			RepoDirResolver:  func(context.Context, string) (string, error) { return fxR.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				statRecoveredRuns.Add(1)
+				return ReviewOutput{Summary: "resumed after token replacement"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(stat2): %v", err)
+		}
+		ctxStat2, cancelStat2 := context.WithCancel(context.Background())
+		mgrStat2.Start(ctxStat2)
+		dlStat2 := time.Now().Add(5 * time.Second)
+		for {
+			if rS2, okS2, _ := stStat.Get(idStat); okS2 && rS2.Status == StatusShadow {
+				if _, okQ2, _ := stStat.GetQueueItem(idStat); !okQ2 {
+					break
+				}
+			}
+			if time.Now().After(dlStat2) {
+				t.Fatalf("timed out waiting for replacement static token to resume parked review (runs=%d)", statRecoveredRuns.Load())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if statRecoveredRuns.Load() != 1 {
+			t.Fatalf("expected parked review to run once after token replacement, got %d", statRecoveredRuns.Load())
+		}
+		cancelStat2()
+		mgrStat2.Close()
 
 		// (10) PRRT_kwDOV7_xSs7Kipxr + PRRT_kwDOV7_xSs7Kipxp: Follow-up MoveToTop/SetQueuePriority
 		// applies the full stored row (both pin and priority) before clearing SyncIndeterminate,

@@ -736,7 +736,8 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 		}
 		effectiveForceRetryFailed := opts.ForceRetryFailed &&
 			!(opts.ConsumedForceEnqueueSeq > 0 && existing.ConsumedForceEnqueueSeq >= opts.ConsumedForceEnqueueSeq)
-		canResumePaused := existing.Status == StatusFailed && opts.AllowResumePausedFailed && IsReopenablePausedFailedRecord(existing) &&
+		canResumePaused := existing.Status == StatusFailed && opts.AllowResumePausedFailed &&
+			(IsReopenablePausedFailedRecord(existing) || IsCredentialBlockedFailedRecord(existing)) &&
 			(opts.ExpectedUpdatedAtISO == "" || existing.UpdatedAtISO == opts.ExpectedUpdatedAtISO) &&
 			(opts.ExpectedClaimToken == "" || existing.ClaimToken == opts.ExpectedClaimToken)
 		canRetryFailed := existing.Status == StatusFailed && (effectiveForceRetryFailed || canResumePaused || (!opts.AllowResumePausedFailed && !existing.StaleReclaimed && opts.AllowRetryFailed && IsRetryableFailedRecord(existing, now)))

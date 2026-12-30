@@ -258,6 +258,7 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 	apiBase = m.effectiveGitHubAPIBase()
 	var token string
 	var tokenProvider func(context.Context) (string, error)
+	var tokenInvalidator func(string)
 	var trustedAuthorsProvider func(context.Context) ([]string, error)
 	appProv, isAppMode, appErr := m.resolveGitHubAppProvider()
 	if isAppMode {
@@ -266,6 +267,7 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 			return appErr
 		}
 		tokenProvider = appProv.Token
+		tokenInvalidator = appProv.InvalidateToken
 		trustedAuthorsProvider = func(ctx context.Context) ([]string, error) {
 			login, err := appProv.BotLogin(ctx)
 			if err != nil {
@@ -368,6 +370,7 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 		MCPBaseURL:             mcpURL,
 		GitHubToken:            token,
 		GitHubTokenProvider:    tokenProvider,
+		GitHubTokenInvalidator: tokenInvalidator,
 		TrustedAuthorsProvider: trustedAuthorsProvider,
 		GitHubAPIBase:          apiBase,
 		GitHubHTTPClient:       httpClient,
