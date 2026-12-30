@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -159,7 +160,9 @@ func shouldCopySeedConfigKey(lowerKey string) bool {
 // includeIf entries evaluated in srcRepoDir's context) and writes a 0600 bare
 // config into seedDir without placing any credentials on command-line argv.
 func copyGitConfigForBareSeed(ctx context.Context, srcRepoDir, seedDir string) error {
-	out, err := runGitCommand(ctx, srcRepoDir, "config", "--list", "--includes", "--null")
+	// Unset GIT_CONFIG because `git config --list` honors it as an alternate
+	// config file while `git fetch` ignores it.
+	out, err := runGitCommand(withUnsetGitConfigEnv(ctx), srcRepoDir, "config", "--list", "--includes", "--null")
 	if err != nil {
 		return err
 	}
@@ -209,12 +212,34 @@ func copyGitConfigForBareSeed(ctx context.Context, srcRepoDir, seedDir string) e
 
 type gitIsolatedSeedConfigCtxKey struct{}
 
-func withIsolatedSeedGitConfig(ctx context.Context) context.Context {
-	return context.WithValue(ctx, gitIsolatedSeedConfigCtxKey{}, true)
+type gitIsolatedSeedDirCtxKey struct{}
+
+type gitUnsetConfigEnvCtxKey struct{}
+
+func withIsolatedSeedGitConfig(ctx context.Context, seedDir string) context.Context {
+	ctx = context.WithValue(ctx, gitIsolatedSeedConfigCtxKey{}, true)
+	if seedDir != "" {
+		ctx = context.WithValue(ctx, gitIsolatedSeedDirCtxKey{}, seedDir)
+	}
+	return ctx
 }
 
 func isIsolatedSeedGitConfig(ctx context.Context) bool {
 	v, _ := ctx.Value(gitIsolatedSeedConfigCtxKey{}).(bool)
+	return v
+}
+
+func isolatedSeedGitDir(ctx context.Context) string {
+	v, _ := ctx.Value(gitIsolatedSeedDirCtxKey{}).(string)
+	return v
+}
+
+func withUnsetGitConfigEnv(ctx context.Context) context.Context {
+	return context.WithValue(ctx, gitUnsetConfigEnvCtxKey{}, true)
+}
+
+func shouldUnsetGitConfigEnv(ctx context.Context) bool {
+	v, _ := ctx.Value(gitUnsetConfigEnvCtxKey{}).(bool)
 	return v
 }
 
@@ -226,60 +251,257 @@ func seedBoundedTargetBranchIntoShallowRepo(ctx context.Context, repoDir, target
 // --depth=<depth> bound into a fresh bare temp repo using a flattened 0600
 // snapshot of repoDir's effective Git config (with system/global/command-scope
 // config suppressed so multi-valued auth settings like http.extraHeader and
-// credential.helper are applied only once), then imports the fetched commits
-// into repoDir via --update-shallow without shortening repoDir's existing history.
+// credential.helper are applied only once), then imports the fetched objects
+// and reconciles shallow boundaries directly via pack-objects | index-pack so
+// local import works even when protocol.file.allow=never.
 var errSeedImportFailed = errors.New("seed import failed")
 
-func seedMissingCommitsInRepo(ctx context.Context, seedDir, repoDir, tip string) (bool, error) {
-	revsOut, err := runGitCommand(ctx, seedDir, "rev-list", "--parents", tip)
-	if err != nil {
-		return true, err
+func readShallowSetFile(shallowPath string) (map[string]struct{}, bool, error) {
+	set := make(map[string]struct{})
+	if shallowPath == "" {
+		return set, false, nil
 	}
-	shallowSet := make(map[string]struct{})
-	if shallowPath := resolveGitShallowFilePath(ctx, repoDir); shallowPath != "" {
-		if data, sErr := os.ReadFile(shallowPath); sErr == nil {
-			for _, line := range strings.Split(string(data), "\n") {
-				if sha := strings.TrimSpace(line); sha != "" {
-					shallowSet[sha] = struct{}{}
-				}
-			}
-		} else if !os.IsNotExist(sErr) {
-			return true, sErr
+	data, err := os.ReadFile(shallowPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return set, false, nil
+		}
+		return nil, false, err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if sha := strings.TrimSpace(line); sha != "" {
+			set[sha] = struct{}{}
 		}
 	}
-	var commits []string
+	return set, true, nil
+}
+
+func readCommitParentsRaw(ctx context.Context, repoDir, sha string) ([]string, error) {
+	out, err := runGitCommand(ctx, repoDir, "cat-file", "-p", sha)
+	if err != nil {
+		return nil, err
+	}
+	var parents []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" {
+			break
+		}
+		if p, ok := strings.CutPrefix(line, "parent "); ok {
+			p = strings.TrimSpace(p)
+			if IsValidCommitSHA(p) {
+				parents = append(parents, p)
+			}
+		}
+	}
+	return parents, nil
+}
+
+func batchCheckCommitsExist(ctx context.Context, repoDir string, shas []string) (map[string]bool, error) {
+	exists := make(map[string]bool, len(shas))
+	if len(shas) == 0 {
+		return exists, nil
+	}
+	var in strings.Builder
+	seen := make(map[string]struct{}, len(shas))
+	for _, sha := range shas {
+		if _, ok := seen[sha]; ok {
+			continue
+		}
+		seen[sha] = struct{}{}
+		in.WriteString(sha)
+		in.WriteByte('\n')
+	}
+	runCtx, cancel := withDefaultTimeout(ctx, defaultGitCommandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "git", "cat-file", "--batch-check")
+	cmd.Dir = repoDir
+	cmd.Env = gitEnvNonInteractive()
+	configureProcessGroup(cmd)
+	cmd.Stdin = strings.NewReader(in.String())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("git cat-file --batch-check: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		sha := fields[0]
+		exists[sha] = fields[1] == "commit"
+	}
+	return exists, nil
+}
+
+func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, seedRefs []string) error {
+	if len(seedRefs) == 0 {
+		return nil
+	}
+	seedShallowSet, _, err := readShallowSetFile(resolveGitShallowFilePath(ctx, seedDir))
+	if err != nil {
+		return err
+	}
+	repoShallowPath := resolveGitShallowFilePath(ctx, repoDir)
+	repoShallowSet, repoShallowExisted, err := readShallowSetFile(repoShallowPath)
+	if err != nil {
+		return err
+	}
+
+	// Stream objects directly from seedDir into repoDir via pack-objects |
+	// index-pack so no Git file:// transport is required.
+	runCtx, cancel := withDefaultTimeout(ctx, defaultGitCommandTimeout)
+	defer cancel()
+	packArgs := []string{"-C", seedDir, "pack-objects", "--revs", "--stdout", "-q"}
+	packCmd := exec.CommandContext(runCtx, "git", packArgs...)
+	packCmd.Env = gitEnvNonInteractive()
+	configureProcessGroup(packCmd)
+	packCmd.Stdin = strings.NewReader(strings.Join(seedRefs, "\n") + "\n")
+	var packStderr limitedBuffer
+	packStderr.limit = maxGitStderrBytes
+	packCmd.Stderr = &packStderr
+	packStdout, err := packCmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+
+	idxCmd := exec.CommandContext(runCtx, "git", "-C", repoDir, "index-pack", "--stdin")
+	idxCmd.Env = gitEnvNonInteractive()
+	configureProcessGroup(idxCmd)
+	idxCmd.Stdin = packStdout
+	var idxStdout bytes.Buffer
+	var idxStderr limitedBuffer
+	idxStderr.limit = maxGitStderrBytes
+	idxCmd.Stdout = &idxStdout
+	idxCmd.Stderr = &idxStderr
+
+	if err := packCmd.Start(); err != nil {
+		return err
+	}
+	if err := idxCmd.Start(); err != nil {
+		_ = packCmd.Process.Kill()
+		_ = packCmd.Wait()
+		return err
+	}
+	idxErr := idxCmd.Wait()
+	packErr := packCmd.Wait()
+	if packErr != nil {
+		return fmt.Errorf("git pack-objects: %w: %s", packErr, strings.TrimSpace(packStderr.String()))
+	}
+	if idxErr != nil {
+		return fmt.Errorf("git index-pack: %w: %s", idxErr, strings.TrimSpace(idxStderr.String()))
+	}
+
+	// Reconcile repoDir's shallow boundaries without shortening existing history.
+	if repoShallowPath == "" || (!repoShallowExisted && len(seedShallowSet) == 0) {
+		return nil
+	}
+	revArgs := append([]string{"rev-list", "--parents"}, seedRefs...)
+	revsOut, err := runGitCommand(ctx, seedDir, revArgs...)
+	if err != nil {
+		return err
+	}
+	seedParents := make(map[string][]string)
+	var parentCheckList []string
 	for _, line := range strings.Split(strings.TrimSpace(string(revsOut)), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
 			continue
 		}
 		sha := fields[0]
-		// If the seed has parents for this commit but repoDir still marks it
-		// shallow, repoDir is missing reachable ancestry even when the commit
-		// objects themselves already exist from another branch.
-		if len(fields) > 1 {
-			if _, isShallow := shallowSet[sha]; isShallow {
-				return true, nil
+		if _, isSeedShallow := seedShallowSet[sha]; isSeedShallow {
+			rawParents, pErr := readCommitParentsRaw(ctx, seedDir, sha)
+			if pErr != nil {
+				return pErr
+			}
+			seedParents[sha] = rawParents
+			parentCheckList = append(parentCheckList, rawParents...)
+		} else if _, wasRepoShallow := repoShallowSet[sha]; wasRepoShallow {
+			seedParents[sha] = fields[1:]
+			parentCheckList = append(parentCheckList, fields[1:]...)
+		}
+	}
+	parentExists, err := batchCheckCommitsExist(ctx, repoDir, parentCheckList)
+	if err != nil {
+		return err
+	}
+	nextShallow := make(map[string]struct{}, len(repoShallowSet)+len(seedShallowSet))
+	for sha := range repoShallowSet {
+		nextShallow[sha] = struct{}{}
+	}
+	for sha, parents := range seedParents {
+		if _, isSeedShallow := seedShallowSet[sha]; isSeedShallow {
+			missingParent := false
+			for _, p := range parents {
+				if !parentExists[p] {
+					missingParent = true
+					break
+				}
+			}
+			if missingParent {
+				nextShallow[sha] = struct{}{}
+			}
+			continue
+		}
+		if _, wasRepoShallow := repoShallowSet[sha]; wasRepoShallow {
+			allPresent := true
+			for _, p := range parents {
+				if !parentExists[p] {
+					allPresent = false
+					break
+				}
+			}
+			if allPresent {
+				delete(nextShallow, sha)
 			}
 		}
-		commits = append(commits, sha)
 	}
-	if len(commits) == 0 {
-		return false, nil
-	}
-	cmd := exec.CommandContext(ctx, "git", "cat-file", "--batch-check")
-	cmd.Dir = repoDir
-	cmd.Stdin = strings.NewReader(strings.Join(commits, "\n") + "\n")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return true, err
-	}
-	for _, line := range strings.Split(string(out), "\n") {
-		if strings.HasSuffix(line, " missing") {
-			return true, nil
+
+	changed := len(nextShallow) != len(repoShallowSet)
+	if !changed {
+		for sha := range nextShallow {
+			if _, ok := repoShallowSet[sha]; !ok {
+				changed = true
+				break
+			}
 		}
 	}
-	return false, nil
+	if !changed {
+		return nil
+	}
+	if len(nextShallow) == 0 {
+		if err := os.Remove(repoShallowPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	sorted := make([]string, 0, len(nextShallow))
+	for sha := range nextShallow {
+		sorted = append(sorted, sha)
+	}
+	sort.Strings(sorted)
+	tmpFile, err := os.CreateTemp(filepath.Dir(repoShallowPath), "shallow-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	success := false
+	defer func() {
+		if !success {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.WriteString(strings.Join(sorted, "\n") + "\n"); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, repoShallowPath); err != nil {
+		return err
+	}
+	success = true
+	return nil
 }
 
 func seedBoundedRefsIntoShallowRepo(ctx context.Context, repoDir string, depth int, refs ...string) error {
@@ -307,46 +529,15 @@ func seedBoundedRefsIntoShallowRepo(ctx context.Context, repoDir string, depth i
 		seedRefs = append(seedRefs, seedRef)
 		fetchArgs = append(fetchArgs, ref+":"+seedRef)
 	}
-	seedCtx := withIsolatedSeedGitConfig(ctx)
-	if _, err := runGitFetchFn(seedCtx, seedDir, fetchArgs...); err != nil {
+	// Run the origin fetch with repoDir as working directory while selecting
+	// seedDir via --git-dir so relative transport paths (e.g. core.sshCommand
+	// referencing ./deploy_key) still resolve against repoDir.
+	seedCtx := withIsolatedSeedGitConfig(ctx, seedDir)
+	if _, err := runGitFetchFn(seedCtx, repoDir, fetchArgs...); err != nil {
 		return err
 	}
-	seedURL := "file://" + filepath.ToSlash(seedDir)
-	importArgs := make([]string, 0, 4+len(seedRefs))
-	importArgs = append(importArgs, "fetch", "--no-tags", "--update-shallow", seedURL)
-	importArgs = append(importArgs, seedRefs...)
-	if _, err := runGitCommand(ctx, repoDir, importArgs...); err != nil {
+	if err := importSeedObjectsIntoRepo(ctx, seedDir, repoDir, seedRefs); err != nil {
 		return fmt.Errorf("%w: %w", errSeedImportFailed, err)
-	}
-	// If repoDir already held a fetched tip at a shallower boundary (including a
-	// merge tip where one parent has more history than the seed and the other has
-	// less), plain --update-shallow treats the tip as already present without
-	// importing missing ancestors from seedDir. Check exact commit coverage for
-	// each fetched tip in seedDir vs repoDir and deepen from the bounded local
-	// seedDir when any commit is missing (never touching origin).
-	needsDeepen := false
-	for _, sr := range seedRefs {
-		tipOut, tErr := runGitCommand(ctx, seedDir, "rev-parse", "--verify", sr+"^{commit}")
-		if tErr != nil {
-			continue
-		}
-		tip := strings.TrimSpace(string(tipOut))
-		if !IsValidCommitSHA(tip) {
-			continue
-		}
-		missing, mErr := seedMissingCommitsInRepo(ctx, seedDir, repoDir, tip)
-		if mErr != nil || missing {
-			needsDeepen = true
-			break
-		}
-	}
-	if needsDeepen {
-		deepenImportArgs := make([]string, 0, 5+len(seedRefs))
-		deepenImportArgs = append(deepenImportArgs, "fetch", "--no-tags", "--update-shallow", fmt.Sprintf("--deepen=%d", depth), seedURL)
-		deepenImportArgs = append(deepenImportArgs, seedRefs...)
-		if _, err := runGitCommand(ctx, repoDir, deepenImportArgs...); err != nil {
-			return fmt.Errorf("%w: %w", errSeedImportFailed, err)
-		}
 	}
 	return nil
 }
@@ -529,17 +720,43 @@ func gitEnvForIsolatedSeedConfig() []string {
 	return append(out, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
 }
 
+func gitEnvWithoutKey(base []string, dropKey string) []string {
+	dropUpper := strings.ToUpper(dropKey)
+	out := make([]string, 0, len(base))
+	for _, kv := range base {
+		key, _, hasEq := strings.Cut(kv, "=")
+		if !hasEq {
+			continue
+		}
+		if strings.ToUpper(strings.TrimSpace(key)) == dropUpper {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func runGitCommand(ctx context.Context, repoDir string, args ...string) ([]byte, error) {
 	runCtx, cancel := withDefaultTimeout(ctx, defaultGitCommandTimeout)
 	defer cancel()
 
-	fullArgs := make([]string, 0, len(args)+2)
-	fullArgs = append(fullArgs, "-C", repoDir)
-	fullArgs = append(fullArgs, args...)
-
-	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
+	var cmd *exec.Cmd
+	if gitDir := isolatedSeedGitDir(ctx); gitDir != "" {
+		fullArgs := make([]string, 0, len(args)+1)
+		fullArgs = append(fullArgs, "--git-dir="+gitDir)
+		fullArgs = append(fullArgs, args...)
+		cmd = exec.CommandContext(runCtx, "git", fullArgs...)
+		cmd.Dir = repoDir
+	} else {
+		fullArgs := make([]string, 0, len(args)+2)
+		fullArgs = append(fullArgs, "-C", repoDir)
+		fullArgs = append(fullArgs, args...)
+		cmd = exec.CommandContext(runCtx, "git", fullArgs...)
+	}
 	if isIsolatedSeedGitConfig(ctx) {
 		cmd.Env = gitEnvForIsolatedSeedConfig()
+	} else if shouldUnsetGitConfigEnv(ctx) {
+		cmd.Env = gitEnvWithoutKey(gitEnvNonInteractive(), "GIT_CONFIG")
 	} else {
 		cmd.Env = gitEnvNonInteractive()
 	}

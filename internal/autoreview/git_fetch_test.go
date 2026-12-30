@@ -1281,3 +1281,78 @@ func TestDeepenManagedMirrorForMergeBase_FallbackFetchesExplicitBaseRef(t *testi
 	}
 	runGitFetchFn = origFetchFn
 }
+
+func TestSeedBoundedRefs_GitConfigUnsetFileProtocolAndRelativeCWD(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	originDir := filepath.Join(tmp, "origin.git")
+	workDir := filepath.Join(tmp, "work")
+	runGitTest(t, tmp, "init", "--bare", originDir)
+	runGitTest(t, tmp, "init", "-b", "main", workDir)
+	runGitTest(t, workDir, "config", "user.name", "Test")
+	runGitTest(t, workDir, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(workDir, "f.txt"), []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, workDir, "add", "f.txt")
+	runGitTest(t, workDir, "commit", "-m", "c1")
+	c1 := strings.TrimSpace(runGitTest(t, workDir, "rev-parse", "HEAD"))
+	if err := os.WriteFile(filepath.Join(workDir, "f.txt"), []byte("2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, workDir, "commit", "-am", "c2")
+	if err := os.WriteFile(filepath.Join(workDir, "f.txt"), []byte("3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, workDir, "commit", "-am", "c3")
+	runGitTest(t, workDir, "push", originDir, "refs/heads/main:refs/heads/main")
+
+	// 1. GIT_CONFIG pointing to a separate file must NOT override origin URL
+	//    in copyGitConfigForBareSeed (git fetch ignores GIT_CONFIG).
+	t.Run("git_config_unset", func(t *testing.T) {
+		altCfg := filepath.Join(tmp, "alt.gitconfig")
+		if err := os.WriteFile(altCfg, []byte("[remote \"origin\"]\n\turl = https://wrong.invalid/repo.git\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG", altCfg)
+		mirrorDir := filepath.Join(tmp, "mirror")
+		runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", "file://"+filepath.ToSlash(originDir), mirrorDir)
+		if err := seedBoundedRefsIntoShallowRepo(ctx, mirrorDir, 10, "refs/heads/main"); err != nil {
+			t.Fatalf("seedBoundedRefsIntoShallowRepo failed with GIT_CONFIG set: %v", err)
+		}
+		if _, err := runGitCommand(ctx, mirrorDir, "cat-file", "-e", c1+"^{commit}"); err != nil {
+			t.Fatalf("expected c1=%s imported after seed with GIT_CONFIG set: %v", c1, err)
+		}
+	})
+
+	// 2. Local seed import succeeds even when protocol.file.allow=never is set
+	//    on the destination mirror.
+	noFileDir := filepath.Join(tmp, "mirror-no-file")
+	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", "file://"+filepath.ToSlash(originDir), noFileDir)
+	runGitTest(t, noFileDir, "config", "--local", "protocol.file.allow", "never")
+	seedDir := filepath.Join(tmp, "seed-src.git")
+	runGitTest(t, tmp, "init", "--bare", seedDir)
+	runGitTest(t, seedDir, "fetch", "--no-tags", "--depth=10", "file://"+filepath.ToSlash(originDir), "refs/heads/main:refs/heads/seed-0")
+	if err := importSeedObjectsIntoRepo(ctx, seedDir, noFileDir, []string{"refs/heads/seed-0"}); err != nil {
+		t.Fatalf("importSeedObjectsIntoRepo must succeed when protocol.file.allow=never: %v", err)
+	}
+	if _, err := runGitCommand(ctx, noFileDir, "cat-file", "-e", c1+"^{commit}"); err != nil {
+		t.Fatalf("expected c1=%s imported with protocol.file.allow=never: %v", c1, err)
+	}
+	runGitTest(t, noFileDir, "fsck", "--connectivity-only")
+
+	// 3. Relative working-directory context is preserved for the real git
+	//    origin seed fetch subprocess (e.g. core.sshCommand reading ./key).
+	cwdDir := filepath.Join(tmp, "mirror-rel-cwd")
+	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", "file://"+filepath.ToSlash(originDir), cwdDir)
+	if err := os.WriteFile(filepath.Join(cwdDir, "rel_marker"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, cwdDir, "remote", "set-url", "origin", "ssh://example.invalid/repo.git")
+	runGitTest(t, cwdDir, "config", "--local", "core.sshCommand", "sh -c 'if [ -f ./rel_marker ]; then echo REL_MARKER_FOUND >&2; else echo REL_MARKER_MISSING >&2; fi; exit 1'")
+	err := seedBoundedRefsIntoShallowRepo(ctx, cwdDir, 10, "refs/heads/main")
+	if err == nil || !strings.Contains(err.Error(), "REL_MARKER_FOUND") {
+		t.Fatalf("expected seed origin fetch subprocess to run with mirror CWD (REL_MARKER_FOUND), got: %v", err)
+	}
+}
