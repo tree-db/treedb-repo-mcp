@@ -747,7 +747,7 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	if (len(cfg.Allowlist) > 0 || len(cfg.Denylist) > 0) && !autoreview.MatchAllowlist(normRepo, cfg.Allowlist, cfg.Denylist) {
 		return autoreview.ReviewRecord{}, http.StatusForbidden, fmt.Errorf("repo %q is not permitted by auto_review allowlist/denylist", normRepo)
 	}
-	cand, statusCode, err := m.hydrateGitHubPR(ctx, normRepo, prNumber)
+	cand, prState, statusCode, err := m.hydrateGitHubPRWithState(ctx, normRepo, prNumber)
 	if err != nil {
 		if statusCode == http.StatusNotFound {
 			return autoreview.ReviewRecord{}, http.StatusNotFound, fmt.Errorf("%w: %s#%d", ErrAutoReviewPRNotFound, normRepo, prNumber)
@@ -763,11 +763,17 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	if st := m.AutoReviewStore(); st != nil && recID != "" {
 		if existing, ok, gErr := st.Get(recID); gErr == nil && ok {
 			canForceExisting := force && ((existing.Status == autoreview.StatusFailed && !existing.StaleReclaimed) || existing.Status == autoreview.StatusSkipped)
-			if !canForceExisting && m.autoReviewShouldSkipPoll(cand, cfg) {
-				return existing, http.StatusOK, nil
+			isReopenablePaused := autoreview.IsReopenablePausedFailedRecord(existing)
+			if !canForceExisting {
+				if isReopenablePaused && (!strings.EqualFold(strings.TrimSpace(prState), "open") || cand.IsDraft) {
+					return existing, http.StatusOK, nil
+				}
+				if m.autoReviewShouldSkipPoll(cand, cfg) {
+					return existing, http.StatusOK, nil
+				}
 			}
 			if explicitMode == "" && strings.TrimSpace(existing.Mode) != "" &&
-				(canForceExisting || autoreview.IsRetryableFailedRecord(existing, time.Now().UTC())) {
+				(canForceExisting || autoreview.IsRetryableFailedRecord(existing, time.Now().UTC()) || (isReopenablePaused && !cand.IsDraft)) {
 				mode = autoreview.MoreRestrictiveReviewMode(mode, existing.Mode)
 			}
 		}
@@ -1158,7 +1164,8 @@ func (m *MultiDaemon) resolveBackgroundDisplayMode(cand autoreview.PRCandidate, 
 	if st := m.AutoReviewStore(); st != nil {
 		recID := autoreview.ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
 		if existing, ok, err := st.Get(recID); err == nil && ok &&
-			autoreview.IsRetryableFailedRecord(existing, time.Now().UTC()) &&
+			(autoreview.IsRetryableFailedRecord(existing, time.Now().UTC()) ||
+				(!cand.IsDraft && autoreview.IsReopenablePausedFailedRecord(existing))) &&
 			strings.TrimSpace(existing.Mode) != "" {
 			return autoreview.MoreRestrictiveReviewMode(mode, existing.Mode)
 		}
@@ -1215,22 +1222,32 @@ func (m *MultiDaemon) autoReviewShouldSkipPoll(cand autoreview.PRCandidate, cfg 
 }
 
 func (m *MultiDaemon) hydrateGitHubPR(ctx context.Context, normRepo string, prNumber int) (autoreview.PRCandidate, int, error) {
+	cand, _, status, err := m.hydrateGitHubPRWithState(ctx, normRepo, prNumber)
+	return cand, status, err
+}
+
+func (m *MultiDaemon) hydrateGitHubPRWithState(ctx context.Context, normRepo string, prNumber int) (autoreview.PRCandidate, string, int, error) {
 	owner, name, ok := strings.Cut(normRepo, "/")
 	if !ok || owner == "" || name == "" {
-		return autoreview.PRCandidate{}, http.StatusBadRequest, fmt.Errorf("invalid repo %q", normRepo)
+		return autoreview.PRCandidate{}, "", http.StatusBadRequest, fmt.Errorf("invalid repo %q", normRepo)
 	}
 	apiBase, _, _ := m.autoReviewAPIClient()
 	prURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", apiBase, url.PathEscape(owner), url.PathEscape(name), prNumber)
 	body, status, err := m.doGitHubGET(ctx, prURL)
 	if err != nil {
-		return autoreview.PRCandidate{}, status, err
+		return autoreview.PRCandidate{}, "", status, err
 	}
-	var cand autoreview.PRCandidate
+	var (
+		cand    autoreview.PRCandidate
+		prState string
+	)
 	cand.Repo = normRepo
 	cand.PRNumber = prNumber
 	var scratch []byte
 	_ = jsoncodec.DecodeObject(body, func(key, val []byte, dt jsonparser.ValueType) error {
 		switch string(key) {
+		case "state":
+			prState, _ = jsoncodec.String(val, dt, &scratch)
 		case "title":
 			cand.PRTitle, _ = jsoncodec.String(val, dt, &scratch)
 		case "body":
@@ -1276,9 +1293,9 @@ func (m *MultiDaemon) hydrateGitHubPR(ctx context.Context, normRepo string, prNu
 		cand.IsBot = true
 	}
 	if cand.HeadSHA == "" {
-		return autoreview.PRCandidate{}, http.StatusBadGateway, fmt.Errorf("github PR %s#%d missing head.sha", normRepo, prNumber)
+		return autoreview.PRCandidate{}, "", http.StatusBadGateway, fmt.Errorf("github PR %s#%d missing head.sha", normRepo, prNumber)
 	}
-	return cand, http.StatusOK, nil
+	return cand, strings.ToLower(strings.TrimSpace(prState)), http.StatusOK, nil
 }
 
 func repoSlugFromAPIURL(raw string) string {

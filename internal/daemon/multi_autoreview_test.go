@@ -757,3 +757,88 @@ func TestMultiDaemon_IsManagedAutoReviewMirror(t *testing.T) {
 		t.Fatalf("expected path outside explicit managed_mirrors_dir to return false")
 	}
 }
+
+func TestMultiDaemon_TriggerAutoReviewPausedRetryClosedAndModeRetention(t *testing.T) {
+	t.Parallel()
+	st, err := autoreview.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("autoreview.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	var liveState atomic.Value
+	liveState.Store("closed")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/tree-db/demo/pulls/42" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		stVal, _ := liveState.Load().(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"title":"closed retry","body":"b","html_url":"https://github.com/tree-db/demo/pull/42","state":%q,"draft":false,"user":{"login":"dev","type":"User"},"base":{"sha":%q},"head":{"sha":%q}}`, stVal, baseSHA, headSHA)
+	}))
+	defer srv.Close()
+
+	cfg := config.AutoReviewConfig{
+		Enabled:   true,
+		Mode:      config.AutoReviewModeComment,
+		Allowlist: []string{"tree-db/*"},
+	}
+	mgr, err := autoreview.NewManager(autoreview.ManagerConfig{
+		Store:           st,
+		Config:          cfg,
+		RepoDirResolver: func(context.Context, string) (string, error) { return "", nil },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	md := &MultiDaemon{
+		regConfig:            config.RegistryConfig{AutoReview: &cfg},
+		autoReviewStore:      st,
+		autoReviewMgr:        mgr,
+		autoReviewAPIBase:    srv.URL,
+		autoReviewHTTPClient: srv.Client(),
+	}
+
+	out, err := st.TryClaim("tree-db/demo", 42, headSHA, autoreview.ClaimOptions{
+		BaseSHA: baseSHA,
+		Mode:    config.AutoReviewModeShadow,
+	})
+	if err != nil || !out.Claimed {
+		t.Fatalf("TryClaim #42: claimed=%v err=%v", out.Claimed, err)
+	}
+	if _, err := st.MarkResult(out.Record.ID, autoreview.ResultUpdate{
+		ExpectedClaimToken: out.Record.ClaimToken,
+		Status:             autoreview.StatusFailed,
+		Mode:               config.AutoReviewModeShadow,
+		Error:              autoreview.ClosedPausedRetryError,
+		RetryCount:         1,
+		RetryAfter:         0,
+	}); err != nil {
+		t.Fatalf("MarkResult #42: %v", err)
+	}
+
+	// 1. Non-force manual run while PR is still closed MUST keep the retry paused (200 OK, not queued).
+	recClosed, stClosed, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 42, "", false)
+	if err != nil || stClosed != http.StatusOK || recClosed.Status != autoreview.StatusFailed {
+		t.Fatalf("non-force manual run on still-closed paused retry = (status=%d rec=%+v err=%v), want 200 failed", stClosed, recClosed, err)
+	}
+	if snap := mgr.QueueSnapshot(); len(snap.Queued) != 0 {
+		t.Fatalf("still-closed paused retry should not be queued: queued=%+v", snap.Queued)
+	}
+
+	// 2. Once PR reopens, non-force manual run queues AND reports retained restrictive mode (shadow < comment).
+	liveState.Store("open")
+	recOpen, stOpen, err := md.TriggerAutoReview(context.Background(), "tree-db/demo", 42, "", false)
+	if err != nil || stOpen != http.StatusAccepted || recOpen.Status != "queued" || recOpen.Mode != config.AutoReviewModeShadow {
+		t.Fatalf("non-force manual run on reopened paused retry = (status=%d rec=%+v err=%v), want 202 queued shadow", stOpen, recOpen, err)
+	}
+	if qItem, found, gErr := st.GetQueueItem(out.Record.ID); gErr != nil || !found || qItem.Mode != "" {
+		t.Fatalf("persisted QueueItem.Mode should remain unset (no explicit override): found=%v item=%+v err=%v", found, qItem, gErr)
+	}
+}

@@ -48,6 +48,7 @@ type PRCandidate struct {
 	preClaimRetries    int        // bounded in-memory counter for unclaimed preflight retries
 	fromPersistedQueue bool       // true only when hydrated from durable auto_review_queue (PRBody omitted)
 	waitedWhilePaused  bool       // true when candidate waited while operator queue was paused
+	waitedOnQuota      bool       // true when candidate waited through a provider quota cooldown
 	fromRetryTimer     bool       // true when resubmitted by an in-process retry timer
 	persistedRetrySeq  uint64     // durable QueueItem.EnqueueSeq fence for persisted retry timers/refill
 	storedRetryMode    string     // persisted ReviewRecord.Mode for restrictive armed-retry display
@@ -2576,6 +2577,15 @@ func (m *Manager) tripQuotaCircuitBreakerForPermit(quotaErr error, inFlight *inF
 	m.quotaProbeInFlight = false
 	m.quotaEpoch++
 	m.quotaCooldownUntil = until
+	for _, tier := range []*[]queuedCandidate{&m.pendingPinned, &m.pendingHigh, &m.pendingNormal, &m.pendingLow} {
+		s := *tier
+		for i := range s {
+			s[i].cand.waitedOnQuota = true
+		}
+	}
+	for i := range m.quotaDeferred {
+		m.quotaDeferred[i].waitedOnQuota = true
+	}
 	if quotaErr != nil {
 		m.lastQuotaError = strings.TrimSpace(quotaErr.Error())
 	}
@@ -2799,6 +2809,7 @@ func (m *Manager) deferQuotaCandidateWithMetaLocked(cand PRCandidate, recID, eff
 	if m.queuePaused {
 		cand.waitedWhilePaused = true
 	}
+	cand.waitedOnQuota = true
 	m.quotaDeferred = append(m.quotaDeferred, cand)
 	m.quotaDeferredModes[recID] = effMode
 	if meta.priority != "" || meta.pinnedTop || meta.priorityOverride || meta.enqueueSeq > 0 || meta.source != "" || meta.enqueuedAt > 0 || meta.enqueuedAtMs > 0 {
@@ -4695,6 +4706,9 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 				if m.queuePaused {
 					fallback.waitedWhilePaused = true
 				}
+				if m.quotaTripped {
+					fallback.waitedOnQuota = true
+				}
 				qc := queuedCandidate{
 					cand:             fallback,
 					recID:            recID,
@@ -4754,6 +4768,9 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		cand.persistedRetrySeq = 0
 		if m.queuePaused {
 			cand.waitedWhilePaused = true
+		}
+		if m.quotaTripped {
+			cand.waitedOnQuota = true
 		}
 		m.enqueueSeq++
 		m.enqueuePendingLocked(queuedCandidate{
@@ -5041,6 +5058,9 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 	if m.queuePaused {
 		cand.waitedWhilePaused = true
 	}
+	if m.quotaTripped {
+		cand.waitedOnQuota = true
+	}
 	qcEnqueuedAtMs := enqueuedAtMs
 	if persisted.EnqueuedAt > 0 && persisted.EnqueuedAt != enqueuedAt {
 		qcEnqueuedAtMs = persisted.EnqueuedAt * 1000
@@ -5205,7 +5225,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	}
 
 	// Non-persistent pre-claim skips (so a draft PR can still be reviewed once marked ready).
-	needsLiveRefresh := cand.fromPersistedQueue || cand.waitedWhilePaused || cand.fromRetryTimer
+	needsLiveRefresh := cand.fromPersistedQueue || cand.waitedWhilePaused || cand.waitedOnQuota || cand.fromRetryTimer
 	rehydratedMetadata := false
 	if !cand.Force {
 		if !needsLiveRefresh && cand.IsDraft && arCfg.EffectiveSkipDrafts() {

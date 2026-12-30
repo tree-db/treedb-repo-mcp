@@ -15093,4 +15093,79 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			time.Sleep(15 * time.Millisecond)
 		}
 	})
+
+	// 13. Review 6560206032 (PRRT_kwDOV7_xSs7KcvDQ): Fresh in-memory candidate held across a provider
+	// quota cooldown rechecks live PR state before claiming and skips if the PR closed/converted to draft.
+	t.Run("ProviderQuotaCooldownTriggersLivePRRefresh", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		c2 := fx.Cands[1]
+		c2.Repo = "tree-db/demo"
+		id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+
+		var ghRefetches atomic.Int32
+		ghClosed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ghRefetches.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"state":"closed","draft":false,"body":"closed during quota","base":{"ref":"main","sha":%q}}`, c2.BaseSHA))
+		}))
+		defer ghClosed.Close()
+
+		var c2Ran atomic.Bool
+		mgrQ, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			GitHubAPIBase:   ghClosed.URL,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+				if req.PRNumber == c2.PRNumber {
+					c2Ran.Store(true)
+				}
+				return ReviewOutput{Summary: "ok"}, nil
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(quota refresh): %v", err)
+		}
+		mgrQ.quotaCooldown = 10 * time.Second
+		ctxQ, cancelQ := context.WithCancel(context.Background())
+		defer cancelQ()
+		mgrQ.Start(ctxQ)
+		defer mgrQ.Close()
+
+		// Trip provider quota cooldown BEFORE submitting fresh in-memory c2, then clear cooldown.
+		mgrQ.tripQuotaCircuitBreaker(errors.New("429 insufficient_quota"))
+		if res, _ := mgrQ.TrySubmitWithSource(c2, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(c2 during quota) = %q, want queued", res)
+		}
+		mgrQ.ResetQuotaCircuitBreaker()
+
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			_, found, gErr := st.GetQueueItem(id2)
+			if gErr == nil && !found && ghRefetches.Load() >= 1 {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("candidate held through provider quota cooldown did not recheck live PR state: found=%v refetches=%d c2Ran=%v", found, ghRefetches.Load(), c2Ran.Load())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if c2Ran.Load() {
+			t.Fatal("runner executed for PR that closed during provider quota cooldown")
+		}
+		if _, found, err := st.Get(id2); err != nil || found {
+			t.Fatalf("closed PR skipped after quota cooldown should not be claimed: found=%v err=%v", found, err)
+		}
+	})
 }
