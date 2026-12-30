@@ -452,6 +452,71 @@ func (s *Store) DeleteQueueItem(id string) (bool, error) {
 	return deleted, nil
 }
 
+// DeletePersistedRetryQueueItemIfMatch atomically deletes a persisted retry
+// queue row only when IsPersistedRetry is true and (if expectedSeq > 0)
+// EnqueueSeq matches expectedSeq under the store write lock.
+func (s *Store) DeletePersistedRetryQueueItemIfMatch(id string, expectedSeq uint64) (bool, error) {
+	if s == nil {
+		return false, ErrStoreClosed
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false, nil
+	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+
+	var (
+		deleted bool
+		err     error
+	)
+	nowUnix := s.now().Unix()
+	func() {
+		unlock := s.lockWriteHoldingClose()
+		defer unlock()
+		if s.closed {
+			err = ErrStoreClosed
+			return
+		}
+		existing, gErr := doccodec.GetJSON(s.queueCol, []byte(id))
+		if gErr != nil {
+			err = fmt.Errorf("autoreview: read queue item %q before conditional retry delete: %w", id, gErr)
+			return
+		}
+		if len(existing) == 0 {
+			return
+		}
+		var prev QueueItem
+		if dErr := decodeQueueItemJSON(existing, &prev); dErr != nil {
+			err = fmt.Errorf("autoreview: decode queue item %q before conditional retry delete: %w", id, dErr)
+			return
+		}
+		if !prev.IsPersistedRetry || (expectedSeq > 0 && prev.EnqueueSeq != expectedSeq) {
+			return
+		}
+		if bErr := s.bumpQueueMetaSeqsLocked(prev.EnqueueSeq, prev.PinSeq, nowUnix); bErr != nil {
+			err = bErr
+			return
+		}
+		if dErr := deleteDocumentWithRetry(s.queueCol, []byte(id)); dErr != nil {
+			err = fmt.Errorf("autoreview: conditional delete retry queue item %q: %w", id, dErr)
+			return
+		}
+		deleted = true
+	}()
+	if err != nil {
+		return false, err
+	}
+	if !deleted {
+		return false, nil
+	}
+	if fErr := s.flushHoldingCloseRLock(); fErr != nil {
+		s.resetQueueSeqReconciled()
+		return false, fmt.Errorf("autoreview: flush conditional delete retry queue item %q: %w", id, fErr)
+	}
+	return true, nil
+}
+
 // ListQueueItems returns all persisted queue items sorted via SortQueueItems.
 func (s *Store) ListQueueItems() ([]QueueItem, error) {
 	if s == nil {

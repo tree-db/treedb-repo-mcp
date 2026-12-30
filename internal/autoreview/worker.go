@@ -1391,7 +1391,19 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 	queued := make([]QueueEntrySnapshot, 0, len(ordered)+len(m.retryTimers))
 	nowMs := now.UnixMilli()
 	maxConc := max(m.maxConcurrency, 1)
-	for i, qc := range ordered {
+	var readyOrdered, blockedOrdered []queuedCandidate
+	for _, qc := range ordered {
+		recID := qc.recID
+		if recID == "" {
+			recID = candidateRecordID(qc.cand)
+		}
+		if m.isDispatchBlockedLocked(recID) {
+			blockedOrdered = append(blockedOrdered, qc)
+		} else {
+			readyOrdered = append(readyOrdered, qc)
+		}
+	}
+	for i, qc := range readyOrdered {
 		pos := i + 1
 		recID := qc.recID
 		if recID == "" {
@@ -1429,6 +1441,35 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 			PRTitle: strings.TrimSpace(qc.cand.PRTitle), PRAuthor: strings.TrimSpace(qc.cand.PRAuthor),
 			PRURL: strings.TrimSpace(qc.cand.PRURL), Position: pos,
 			WaitMs: waitMsFrom(qc.enqueuedAt, qc.enqueuedAtMs, nowMs), EtaMs: etaMs,
+			WaitReason: waitReason, Source: qc.source, Priority: qc.priority,
+			PriorityOverride: qc.priorityOverride, PinnedTop: qc.pinnedTop, PinSeq: qc.pinSeq,
+			EnqueueSeq: qc.seq, Mode: mode, Force: qc.cand.Force,
+			ForceRetry: qc.cand.ForceRetryFailed || m.inQueuedForce[recID], EnqueuedAt: qc.enqueuedAt,
+		})
+	}
+	for _, qc := range blockedOrdered {
+		recID := qc.recID
+		if recID == "" {
+			recID = candidateRecordID(qc.cand)
+		}
+		mode := m.effectiveDisplayModeLocked(recID, qc.cand, m.inQueued)
+		if _, inQ := m.inQueued[recID]; !inQ {
+			mode = m.effectiveDisplayModeLocked(recID, qc.cand, m.quotaDeferredModes)
+		}
+		waitReason := "queue_mutation_in_progress"
+		if len(m.inFlightPermits[recID]) > 0 {
+			waitReason = "active_run_in_flight"
+		}
+		normRepo := NormalizeRepoPattern(qc.cand.Repo)
+		if normRepo == "" {
+			normRepo = qc.cand.Repo
+		}
+		queued = append(queued, QueueEntrySnapshot{
+			ID: recID, Repo: normRepo, PRNumber: qc.cand.PRNumber,
+			HeadSHA: strings.ToLower(strings.TrimSpace(qc.cand.HeadSHA)),
+			PRTitle: strings.TrimSpace(qc.cand.PRTitle), PRAuthor: strings.TrimSpace(qc.cand.PRAuthor),
+			PRURL: strings.TrimSpace(qc.cand.PRURL), Position: len(queued) + 1,
+			WaitMs: waitMsFrom(qc.enqueuedAt, qc.enqueuedAtMs, nowMs), EtaMs: 0,
 			WaitReason: waitReason, Source: qc.source, Priority: qc.priority,
 			PriorityOverride: qc.priorityOverride, PinnedTop: qc.pinnedTop, PinSeq: qc.pinSeq,
 			EnqueueSeq: qc.seq, Mode: mode, Force: qc.cand.Force,
@@ -1794,6 +1835,7 @@ func (m *Manager) MoveToTop(recID string) (QueueEntrySnapshot, error) {
 	if !updatedMem {
 		return QueueEntrySnapshot{}, ErrQueueItemNotFound
 	}
+	delete(m.mutatingQueueIDs, recID)
 	m.notifyQuotaWaitersLocked()
 	entry, ok := m.queueEntrySnapshotLocked(recID, m.now())
 	if !ok {
@@ -1895,6 +1937,7 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 	if !updatedMem {
 		return QueueEntrySnapshot{}, ErrQueueItemNotFound
 	}
+	delete(m.mutatingQueueIDs, recID)
 	m.notifyQuotaWaitersLocked()
 	entry, ok := m.queueEntrySnapshotLocked(recID, m.now())
 	if !ok {
@@ -7238,6 +7281,26 @@ func (m *Manager) scheduleRefillBackoffTimerLocked() {
 	})
 }
 
+func (m *Manager) deleteStalePersistedRetryRow(recID string, expectedSeq uint64) {
+	if m == nil || m.store == nil || recID == "" || expectedSeq == 0 {
+		return
+	}
+	m.queueOpMu.Lock()
+	defer m.queueOpMu.Unlock()
+
+	m.mu.Lock()
+	closing := m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
+	_, queued := m.inQueued[recID]
+	_, deferred := m.quotaDeferredModes[recID]
+	m.mu.Unlock()
+	if closing || queued || deferred {
+		return
+	}
+	if _, err := m.store.DeletePersistedRetryQueueItemIfMatch(recID, expectedSeq); err != nil && !errors.Is(err, ErrStoreClosed) {
+		m.log("autoreview: failed to delete terminal persisted retry row %s: %v", recID, err)
+	}
+}
+
 func (m *Manager) scheduleRetryFromCallback(seq uint64, cand PRCandidate, recID, expectedHeadSHA string, fireAt time.Time, queueFullAttempt int, allowUnclaimed bool) (bool, bool) {
 	if m == nil || recID == "" || expectedHeadSHA == "" {
 		return false, false
@@ -7401,6 +7464,9 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 		!strings.EqualFold(strings.TrimSpace(cur.HeadSHA), strings.TrimSpace(expectedHeadSHA)) ||
 		cur.RetryAfter <= 0 ||
 		cur.RetryCount > maxInfraRetries {
+		if allowUnclaimed && cand.persistedRetrySeq > 0 {
+			m.deleteStalePersistedRetryRow(recID, cand.persistedRetrySeq)
+		}
 		releaseInFlight()
 		m.refillRetryTimersFromStore()
 		return

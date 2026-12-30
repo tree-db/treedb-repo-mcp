@@ -13734,4 +13734,161 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			t.Fatalf("expected Running snapshot to reflect downgraded mode=dry_run, got %+v", snap.Running)
 		}
 	})
+
+	// 4. KZ1pL: Blocked queued successors (in-flight permit for same recID) report active_run_in_flight
+	// and do not shift ready entries' positions/ETAs; MoveToTop/SetQueuePriority clear mutatingQueueIDs before snapshot.
+	t.Run("BlockedSuccessorExcludedFromReadyPositionsAndMoveToTopClearsMutation", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		cBlocked := fx.Cands[0]
+		cBlocked.Repo = "tree-db/demo"
+		idBlocked := ReviewRecordID(cBlocked.Repo, cBlocked.PRNumber, cBlocked.HeadSHA)
+		cReady := fx.Cands[1]
+		cReady.Repo = "tree-db/demo"
+		idReady := ReviewRecordID(cReady.Repo, cReady.PRNumber, cReady.HeadSHA)
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		if err := mgr.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused: %v", err)
+		}
+		if res, _ := mgr.TrySubmitWithSource(cReady, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(cReady) = %q", res)
+		}
+		// MoveToTop on ready entry must NOT report queue_mutation_in_progress!
+		moved, err := mgr.MoveToTop(idReady)
+		if err != nil {
+			t.Fatalf("MoveToTop(idReady): %v", err)
+		}
+		if moved.WaitReason == "queue_mutation_in_progress" || moved.Position != 1 {
+			t.Fatalf("MoveToTop returned blocked/wrong snapshot: %+v", moved)
+		}
+		prioUpdated, err := mgr.SetQueuePriority(idReady, ReviewPriorityHigh)
+		if err != nil {
+			t.Fatalf("SetQueuePriority(idReady): %v", err)
+		}
+		if prioUpdated.WaitReason == "queue_mutation_in_progress" || prioUpdated.Position != 1 {
+			t.Fatalf("SetQueuePriority returned blocked/wrong snapshot: %+v", prioUpdated)
+		}
+
+		// Simulate an in-flight permit for cBlocked AND a queued pinned successor for cBlocked.
+		mgr.mu.Lock()
+		pBlocked := mgr.newWorkerPermitLocked(cBlocked, idBlocked, config.AutoReviewModeShadow, ReviewPriorityHigh, queuedMeta{enqueueSeq: 1}, false, 1, clock.Now())
+		mgr.enqueuePendingLocked(queuedCandidate{
+			cand: cBlocked, recID: idBlocked, seq: 2, priority: ReviewPriorityHigh, pinnedTop: true, pinSeq: 99, source: "manual", enqueuedAt: clock.Now().Unix(),
+		}, ReviewPriorityHigh)
+		mgr.inQueued[idBlocked] = config.AutoReviewModeShadow
+		mgr.mu.Unlock()
+		defer mgr.releaseWorkerPermit(pBlocked, false, false)
+
+		snap := mgr.QueueSnapshot()
+		if len(snap.Queued) != 2 {
+			t.Fatalf("expected 2 queued entries (1 ready + 1 blocked), got %+v", snap.Queued)
+		}
+		if snap.Queued[0].ID != idReady || snap.Queued[0].Position != 1 {
+			t.Fatalf("expected ready entry first at position 1, got %+v", snap.Queued[0])
+		}
+		if snap.Queued[1].ID != idBlocked || snap.Queued[1].WaitReason != "active_run_in_flight" || snap.Queued[1].Position != 2 {
+			t.Fatalf("expected blocked successor second with active_run_in_flight, got %+v", snap.Queued[1])
+		}
+	})
+
+	// 5. Cross-file: Persisted pre-claim retry timer firing after its review is already terminal
+	// atomically deletes the matching persisted retry row without touching a newer row.
+	t.Run("TerminalPersistedRetryTimerDeletesStaleDurableRow", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		c := fx.Cands[2]
+		c.Repo = "tree-db/demo"
+		recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		cl, err := st.TryClaim(c.Repo, c.PRNumber, c.HeadSHA, ClaimOptions{
+			BaseSHA: c.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !cl.Claimed {
+			t.Fatalf("TryClaim: claimed=%v err=%v", cl.Claimed, err)
+		}
+		if _, err := st.MarkResult(recID, ResultUpdate{
+			ExpectedClaimToken: cl.Record.ClaimToken,
+			Status:             StatusCompleted,
+			Mode:               config.AutoReviewModeShadow,
+			Summary:            "already done",
+		}); err != nil {
+			t.Fatalf("MarkResult: %v", err)
+		}
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: recID, Repo: c.Repo, PRNumber: c.PRNumber, BaseSHA: c.BaseSHA, HeadSHA: c.HeadSHA,
+			Mode: config.AutoReviewModeShadow, Priority: ReviewPriorityNormal, EnqueueSeq: 55, EnqueuedAt: clock.Now().Unix(),
+			IsPersistedRetry: true, DeferredUntil: clock.Now().Add(time.Hour).Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem: %v", err)
+		}
+
+		// Conditional delete with wrong sequence must NOT delete the row.
+		if deleted, dErr := st.DeletePersistedRetryQueueItemIfMatch(recID, 54); dErr != nil || deleted {
+			t.Fatalf("conditional delete with mismatched seq = (%v, %v), want (false, nil)", deleted, dErr)
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+		waitStartupRefill(t, mgr)
+
+		retryCand := c
+		retryCand.persistedRetrySeq = 55
+		if _, _, armed := mgr.scheduleRetryAt(retryCand, recID, c.HeadSHA, clock.Now().Add(20*time.Millisecond), 0, true, true, false); !armed {
+			t.Fatal("expected persisted retry timer to arm")
+		}
+
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			if _, found, gErr := st.GetQueueItem(recID); gErr == nil && !found {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatal("timed out waiting for terminal persisted retry row deletion")
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
 }
