@@ -732,7 +732,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 		canResumePaused := existing.Status == StatusFailed && opts.AllowResumePausedFailed && IsReopenablePausedFailedRecord(existing) &&
 			(opts.ExpectedUpdatedAtISO == "" || existing.UpdatedAtISO == opts.ExpectedUpdatedAtISO) &&
 			(opts.ExpectedClaimToken == "" || existing.ClaimToken == opts.ExpectedClaimToken)
-		canRetryFailed := existing.Status == StatusFailed && (opts.ForceRetryFailed || canResumePaused || (!existing.StaleReclaimed && opts.AllowRetryFailed && IsRetryableFailedRecord(existing, now)))
+		canRetryFailed := existing.Status == StatusFailed && (opts.ForceRetryFailed || canResumePaused || (!opts.AllowResumePausedFailed && !existing.StaleReclaimed && opts.AllowRetryFailed && IsRetryableFailedRecord(existing, now)))
 		canRetrySkipped := existing.Status == StatusSkipped && opts.ForceRetryFailed
 		if canRetryFailed || canRetrySkipped {
 			prevCopy := existing

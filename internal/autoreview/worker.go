@@ -5534,6 +5534,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		ForceRetryFailed: cand.ForceRetryFailed,
 	}
 	if resumeDraftPaused && !cand.ForceRetryFailed {
+		claimOpts.AllowRetryFailed = false
 		claimOpts.AllowResumePausedFailed = true
 		claimOpts.ExpectedClaimToken = dueExisting.ClaimToken
 		claimOpts.ExpectedUpdatedAtISO = dueExisting.UpdatedAtISO
@@ -5587,6 +5588,9 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				deleteQueueOnTerminal(recKey)
 				return cur, false, nil
 			}
+		}
+		if outcome.Record.Status == StatusFailed && !outcome.Record.StaleReclaimed && outcome.Record.RetryAfter > 0 && outcome.Record.RetryCount <= maxInfraRetries {
+			m.ensureRetryTimerForRecord(cand, normRepo, baseNorm, headNorm, outcome.Record)
 		}
 		deleteQueueOnTerminal(recKey)
 		return outcome.Record, false, nil
@@ -6486,23 +6490,34 @@ func (m *Manager) persistPreClaimRetryProgressWithGuard(cand PRCandidate, recKey
 }
 
 func (m *Manager) recordPreClaimRetryFallback(recKey string, retryCand PRCandidate, fireAt time.Time, expectedEnqueueSeq uint64) {
+	m.recordPreClaimRetryFallbackGuarded(0, recKey, retryCand, fireAt, expectedEnqueueSeq)
+}
+
+func (m *Manager) recordPreClaimRetryFallbackFromCallback(callbackSeq uint64, recKey string, retryCand PRCandidate, fireAt time.Time) bool {
+	return m.recordPreClaimRetryFallbackGuarded(callbackSeq, recKey, retryCand, fireAt, retryCand.retryMeta.enqueueSeq)
+}
+
+func (m *Manager) recordPreClaimRetryFallbackGuarded(callbackSeq uint64, recKey string, retryCand PRCandidate, fireAt time.Time, expectedEnqueueSeq uint64) bool {
 	if m == nil || recKey == "" {
-		return
+		return false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.started || m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
-		return
+		return false
+	}
+	if callbackSeq > 0 && m.canceledRetrySeq[recKey] >= callbackSeq {
+		return false
 	}
 	if _, inQ := m.inQueued[recKey]; inQ {
-		return
+		return false
 	}
 	if _, inDef := m.quotaDeferredModes[recKey]; inDef {
-		return
+		return false
 	}
 	for _, p := range m.inFlightPermits[recKey] {
 		if p != nil && (p.hasFallbackResubmit || p.enqueueSeq > expectedEnqueueSeq) {
-			return
+			return false
 		}
 	}
 	if m.orphanedDeferrals == nil {
@@ -6517,6 +6532,7 @@ func (m *Manager) recordPreClaimRetryFallback(recKey string, retryCand PRCandida
 	m.retryOverflowPending = true
 	m.retryOverflowGen++
 	m.scheduleRefillBackoffTimerLocked()
+	return true
 }
 
 func (m *Manager) rearmPreClaimRetry(
@@ -7684,6 +7700,20 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 	if err != nil {
 		if !errors.Is(err, ErrStoreClosed) {
 			m.log("autoreview: retry timer store lookup failed for %s: %v", recID, err)
+			if allowUnclaimed && cand.persistedRetrySeq == 0 {
+				wait := m.effectiveRetryQueueFullWait(queueFullAttempt)
+				nextAttempt := min(queueFullAttempt+1, 32)
+				nextAt := m.now().Add(wait)
+				armed, cbCanceled := m.scheduleRetryFromCallback(seq, cand, recID, expectedHeadSHA, nextAt, nextAttempt, true)
+				if !cbCanceled && !armed {
+					m.recordPreClaimRetryFallbackFromCallback(seq, recID, cand, nextAt)
+				}
+				releaseInFlight()
+				if cbCanceled {
+					m.refillRetryTimersFromStore()
+				}
+				return
+			}
 			m.mu.Lock()
 			m.retryOverflowPending = true
 			m.retryOverflowGen++
@@ -7715,14 +7745,19 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 		if subRes == SubmitQueueFull || subRes == SubmitStoreError {
 			wait := m.effectiveRetryQueueFullWait(queueFullAttempt)
 			nextAttempt := min(queueFullAttempt+1, 32)
-			armed, cbCanceled := m.scheduleRetryFromCallback(seq, cand, recID, expectedHeadSHA, m.now().Add(wait), nextAttempt, true)
+			nextAt := m.now().Add(wait)
+			armed, cbCanceled := m.scheduleRetryFromCallback(seq, cand, recID, expectedHeadSHA, nextAt, nextAttempt, true)
 			if cbCanceled {
 				releaseInFlight()
 				m.refillRetryTimersFromStore()
 				return
 			}
 			if !armed {
-				m.markRetryOverflow()
+				if cand.persistedRetrySeq == 0 {
+					m.recordPreClaimRetryFallbackFromCallback(seq, recID, cand, nextAt)
+				} else {
+					m.markRetryOverflow()
+				}
 			}
 			releaseInFlight()
 			return
@@ -7751,14 +7786,19 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 		if subRes == SubmitQueueFull || subRes == SubmitStoreError {
 			wait := m.effectiveRetryQueueFullWait(queueFullAttempt)
 			nextAttempt := min(queueFullAttempt+1, 32)
-			armed, cbCanceled := m.scheduleRetryFromCallback(seq, cand, recID, expectedHeadSHA, m.now().Add(wait), nextAttempt, true)
+			nextAt := m.now().Add(wait)
+			armed, cbCanceled := m.scheduleRetryFromCallback(seq, cand, recID, expectedHeadSHA, nextAt, nextAttempt, true)
 			if cbCanceled {
 				releaseInFlight()
 				m.refillRetryTimersFromStore()
 				return
 			}
 			if !armed {
-				m.markRetryOverflow()
+				if cand.persistedRetrySeq == 0 {
+					m.recordPreClaimRetryFallbackFromCallback(seq, recID, cand, nextAt)
+				} else {
+					m.markRetryOverflow()
+				}
 			}
 			releaseInFlight()
 			return

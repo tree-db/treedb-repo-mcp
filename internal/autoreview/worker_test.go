@@ -14566,4 +14566,135 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 			t.Fatal("timed out waiting for RunOnce to complete")
 		}
 	})
+
+	// 10. Review 6559613961: Guarded paused-resume does NOT bypass into ordinary retry when replaced
+	// by a newer retryable failure, and unpersisted pre-claim retries survive timer rearm failure.
+	t.Run("PausedResumeGuardBlocksOrdinaryRetryAndUnpersistedRetryFallbackSurvivesRearmFailure", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		// (a) PRRT_kwDOV7_xSs7KbofH: AllowResumePausedFailed + AllowRetryFailed must NOT claim a newer
+		// due retryable failure whose ClaimToken/UpdatedAtISO does not match the paused record.
+		cP := fx.Cands[0]
+		cP.Repo = "tree-db/demo"
+		idP := ReviewRecordID(cP.Repo, cP.PRNumber, cP.HeadSHA)
+		cl1, err := st.TryClaim(cP.Repo, cP.PRNumber, cP.HeadSHA, ClaimOptions{
+			BaseSHA: cP.BaseSHA, Mode: config.AutoReviewModeComment, Timeout: time.Minute,
+		})
+		if err != nil || !cl1.Claimed {
+			t.Fatalf("TryClaim(1): claimed=%v err=%v", cl1.Claimed, err)
+		}
+		pausedRec, err := st.MarkResult(idP, ResultUpdate{
+			ExpectedClaimToken: cl1.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeComment,
+			Error:              DraftPausedRetryError,
+		})
+		if err != nil {
+			t.Fatalf("MarkResult(paused): %v", err)
+		}
+		// Another worker replaces it with a newer dry_run failure whose backoff already elapsed.
+		clock.Advance(time.Second)
+		cl2, err := st.TryClaim(cP.Repo, cP.PRNumber, cP.HeadSHA, ClaimOptions{
+			BaseSHA: cP.BaseSHA, Mode: config.AutoReviewModeDryRun, Timeout: time.Minute, ForceRetryFailed: true,
+		})
+		if err != nil || !cl2.Claimed {
+			t.Fatalf("TryClaim(2): claimed=%v err=%v", cl2.Claimed, err)
+		}
+		if _, err := st.MarkResult(idP, ResultUpdate{
+			ExpectedClaimToken: cl2.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeDryRun,
+			Error:              "502 dry_run",
+			RetryCount:         1,
+			RetryAfter:         clock.Now().Unix() - 1,
+		}); err != nil {
+			t.Fatalf("MarkResult(dry_run failed): %v", err)
+		}
+		guardRes, gErr := st.TryClaim(cP.Repo, cP.PRNumber, cP.HeadSHA, ClaimOptions{
+			BaseSHA:                 cP.BaseSHA,
+			Mode:                    config.AutoReviewModeComment,
+			Timeout:                 time.Minute,
+			AllowRetryFailed:        true,
+			AllowResumePausedFailed: true,
+			ExpectedClaimToken:      pausedRec.ClaimToken,
+			ExpectedUpdatedAtISO:    pausedRec.UpdatedAtISO,
+		})
+		if gErr != nil || guardRes.Claimed || guardRes.Record.Mode != config.AutoReviewModeDryRun {
+			t.Fatalf("paused-resume guard bypassed into ordinary retry: outcome=%+v err=%v", guardRes, gErr)
+		}
+
+		// (b) PRRT_kwDOV7_xSs7KbofA: Unpersisted pre-claim retry hitting SubmitQueueFull while timer pool
+		// is occupied by another unclaimed timer is retained in orphanedDeferrals (not dropped).
+		cA := fx.Cands[1]
+		cA.Repo = "tree-db/demo"
+		idA := ReviewRecordID(cA.Repo, cA.PRNumber, cA.HeadSHA)
+		cB := fx.Cands[2]
+		cB.Repo = "tree-db/demo"
+		idB := ReviewRecordID(cB.Repo, cB.PRNumber, cB.HeadSHA)
+
+		mgrU, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(u): %v", err)
+		}
+		mgrU.queueCap = 1
+		mgrU.maxRetryTimers = 1
+		mgrU.retryQueueFullWait = 50 * time.Millisecond
+		mgrU.retryRefillRetryDelay = 10 * time.Hour
+		if err := mgrU.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused(true): %v", err)
+		}
+		// Fill the single queue slot with cP so cA's retry receives SubmitQueueFull.
+		if res, _ := mgrU.TrySubmitWithSource(cP, config.AutoReviewModeShadow, "poll"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(cP) = %q", res)
+		}
+		// When cA pops its timer slot, immediately occupy the single unclaimed timer slot with cB.
+		mgrU.retryTimerAfterPopHook = func(id string) {
+			if id == idA {
+				_, _, _ = mgrU.scheduleRetryAt(cB, idB, cB.HeadSHA, clock.Now().Add(time.Hour), 0, true, true, false)
+			}
+		}
+		ctxU, cancelU := context.WithCancel(context.Background())
+		defer cancelU()
+		mgrU.Start(ctxU)
+		defer mgrU.Close()
+		waitStartupRefill(t, mgrU)
+
+		cAUnpersisted := cA
+		cAUnpersisted.preClaimRetries = 1
+		cAUnpersisted.persistedRetrySeq = 0
+		if _, _, armed := mgrU.scheduleRetryAt(cAUnpersisted, idA, cA.HeadSHA, clock.Now().Add(20*time.Millisecond), 0, true, true, false); !armed {
+			t.Fatal("expected cA timer to arm")
+		}
+		dlU := time.Now().Add(5 * time.Second)
+		for {
+			mgrU.mu.Lock()
+			od, inOrphan := mgrU.orphanedDeferrals[idA]
+			inFlight := mgrU.inFlightRetryCallbacks[idA]
+			mgrU.mu.Unlock()
+			if inOrphan && od.preClaimRetry && inFlight == 0 {
+				break
+			}
+			if time.Now().After(dlU) {
+				t.Fatalf("unpersisted pre-claim retry was dropped instead of retained in orphanedDeferrals: inOrphan=%v inFlight=%d", inOrphan, inFlight)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
 }
