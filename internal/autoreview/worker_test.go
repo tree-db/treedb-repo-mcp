@@ -9113,13 +9113,20 @@ func TestManager_CancelQueuedSuppressesInFlightPreClaimRetryTimer(t *testing.T) 
 
 type preflightErrPoster struct {
 	hasPostedFn func(context.Context, string, int, string) (bool, error)
+	postFn      func(context.Context, PostRequest) (PostResult, error)
 }
 
 func (p preflightErrPoster) HasPostedReview(ctx context.Context, repo string, pr int, sha string) (bool, error) {
-	return p.hasPostedFn(ctx, repo, pr, sha)
+	if p.hasPostedFn != nil {
+		return p.hasPostedFn(ctx, repo, pr, sha)
+	}
+	return false, nil
 }
 
-func (p preflightErrPoster) PostReview(context.Context, PostRequest) (PostResult, error) {
+func (p preflightErrPoster) PostReview(ctx context.Context, req PostRequest) (PostResult, error) {
+	if p.postFn != nil {
+		return p.postFn(ctx, req)
+	}
 	return PostResult{}, nil
 }
 
@@ -14476,6 +14483,87 @@ func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *
 				t.Fatalf("due retry quota deferral lost durable pin/priority: rec=(%v %+v) q=(%v %+v)", ok, rec, qOk, q)
 			}
 			time.Sleep(15 * time.Millisecond)
+		}
+	})
+
+	// 9. Review 6559473282 (PRRT_kwDOV7_xSs7KbbSQ): CancelQueued immediately returns ErrQueueItemRunning
+	// without waiting on lockRecord while a synchronous RunOnce call is blocked inside Poster.PostReview.
+	t.Run("CancelQueuedFastRejectsWhileSynchronousRunOnceIsPosting", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		cPost := fx.Cands[2]
+		cPost.Repo = "tree-db/demo"
+		idPost := ReviewRecordID(cPost.Repo, cPost.PRNumber, cPost.HeadSHA)
+		postingStarted := make(chan struct{})
+		releasePost := make(chan struct{})
+		var startOnce sync.Once
+
+		mgrPost, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				return ReviewOutput{Summary: "ready to post"}, nil
+			}),
+			Poster: preflightErrPoster{
+				postFn: func(context.Context, PostRequest) (PostResult, error) {
+					startOnce.Do(func() { close(postingStarted) })
+					<-releasePost
+					return PostResult{PostedURL: "https://github.com/tree-db/demo/pull/1#review-1"}, nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(post): %v", err)
+		}
+		ctxPost, cancelPost := context.WithCancel(context.Background())
+		defer cancelPost()
+		mgrPost.Start(ctxPost)
+		defer mgrPost.Close()
+
+		runDone := make(chan error, 1)
+		go func() {
+			_, rErr := mgrPost.RunOnce(ctxPost, cPost)
+			runDone <- rErr
+		}()
+
+		select {
+		case <-postingStarted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for synchronous RunOnce to enter Poster.PostReview")
+		}
+
+		cancelErrCh := make(chan error, 1)
+		go func() {
+			cancelErrCh <- mgrPost.CancelQueued(idPost)
+		}()
+		select {
+		case cErr := <-cancelErrCh:
+			if !errors.Is(cErr, ErrQueueItemRunning) {
+				t.Fatalf("CancelQueued while posting = %v, want ErrQueueItemRunning", cErr)
+			}
+		case <-time.After(2 * time.Second):
+			close(releasePost)
+			t.Fatal("CancelQueued blocked waiting on record mutex while synchronous RunOnce was posting")
+		}
+
+		close(releasePost)
+		select {
+		case rErr := <-runDone:
+			if rErr != nil {
+				t.Fatalf("RunOnce after releasePost: %v", rErr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for RunOnce to complete")
 		}
 	})
 }

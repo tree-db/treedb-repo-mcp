@@ -423,6 +423,7 @@ type Manager struct {
 	inFlightRetryCallbacks map[string]int
 	inFlightRetryCands     map[string]inFlightRetryEntry
 	inFlightPermits        map[string][]*inFlightWorkerPermit
+	postingRuns            map[string]int
 	runningEntries         map[*inFlightWorkerPermit]*runningEntry
 	waitSamples            [64]int64
 	waitSamplePos          int
@@ -1121,7 +1122,7 @@ func (m *Manager) isRunningLocked(recID string) bool {
 	if recID == "" {
 		return false
 	}
-	if len(m.inFlightPermits[recID]) > 0 {
+	if len(m.inFlightPermits[recID]) > 0 || m.postingRuns[recID] > 0 {
 		return true
 	}
 	for _, e := range m.runningEntries {
@@ -2114,6 +2115,16 @@ func (m *Manager) CancelQueued(recID string) error {
 			m.refillRetryTimersFromStore()
 		}
 	}()
+	m.mu.Lock()
+	closedBeforeLock := m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil)
+	runningBeforeLock := m.isRunningLocked(recID)
+	m.mu.Unlock()
+	if closedBeforeLock {
+		return ErrStoreClosed
+	}
+	if runningBeforeLock {
+		return ErrQueueItemRunning
+	}
 	unlockRecord := m.lockRecord(recID)
 	defer unlockRecord()
 	m.queueOpMu.Lock()
@@ -5959,6 +5970,22 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		preMarkSeq uint64
 	)
 	func() {
+		m.mu.Lock()
+		if m.postingRuns == nil {
+			m.postingRuns = make(map[string]int)
+		}
+		m.postingRuns[recID]++
+		m.mu.Unlock()
+		defer func() {
+			m.mu.Lock()
+			if n := m.postingRuns[recID]; n <= 1 {
+				delete(m.postingRuns, recID)
+			} else {
+				m.postingRuns[recID] = n - 1
+			}
+			m.mu.Unlock()
+		}()
+
 		unlockPost := m.lockRecord(recID)
 		defer unlockPost()
 
