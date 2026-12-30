@@ -7534,14 +7534,14 @@ func TestManager_QueueShutdownSkipsPersistedDeleteOnDispatch(t *testing.T) {
 	// 1. Canceled dispatch context must not delete the persisted queue item.
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	mgr.deletePersistedQueueItemOnDispatch(canceledCtx, recID)
+	mgr.deletePersistedQueueItemOnDispatch(canceledCtx, recID, 1)
 	if _, found, err := st.GetQueueItem(recID); err != nil || !found {
 		t.Fatalf("canceled ctx deleted persisted queue item: found=%v err=%v", found, err)
 	}
 
 	// 2. Closed manager must not delete the persisted queue item even with live ctx.
 	mgr.Close()
-	mgr.deletePersistedQueueItemOnDispatch(context.Background(), recID)
+	mgr.deletePersistedQueueItemOnDispatch(context.Background(), recID, 1)
 	if _, found, err := st.GetQueueItem(recID); err != nil || !found {
 		t.Fatalf("closed manager deleted persisted queue item: found=%v err=%v", found, err)
 	}
@@ -10121,19 +10121,22 @@ func TestManager_QueueRefillBackoffTimerCancelAndDeferralHardening(t *testing.T)
 		t.Fatalf("re-armed timer lost shadow mode: %+v", shadowTimer)
 	}
 
-	// 3. Promoting cShadow manually cancels its stale retryTimer (no duplicate in QueueSnapshot) and bumps canceledRetrySeq.
-	oldShadowSeq := shadowTimer.seq
+	// 3. Promoting cShadow manually cancels its stale retryTimer (no duplicate in QueueSnapshot),
+	// preserves explicit shadow mode (KUtSg), and keeps canceledRetrySeq empty when no callback is in flight (KUuzq).
 	cShadowManual := cShadow
 	cShadowManual.Force = true
-	if res, _ := mgr.TrySubmitWithSource(cShadowManual, "", "manual"); res != SubmitQueued {
-		t.Fatalf("manual promote cShadow = %q, want queued", res)
+	if res, mode := mgr.TrySubmitWithSource(cShadowManual, "", "manual"); res != SubmitQueued || mode != config.AutoReviewModeShadow {
+		t.Fatalf("manual promote cShadow = (%q, %q), want (queued, shadow)", res, mode)
+	}
+	if storedShadow, found, err := st.GetQueueItem(idShadow); err != nil || !found || storedShadow.Mode != config.AutoReviewModeShadow {
+		t.Fatalf("promoted durable row lost explicit shadow mode: found=%v item=%+v err=%v", found, storedShadow, err)
 	}
 	mgr.mu.Lock()
 	_, timerStillPresent := mgr.retryTimers[idShadow]
-	cancelGen := mgr.canceledRetrySeq[idShadow]
+	canceledMapLen := len(mgr.canceledRetrySeq)
 	mgr.mu.Unlock()
-	if timerStillPresent || cancelGen < oldShadowSeq {
-		t.Fatalf("manual promote did not cancel/suppress retry timer: present=%v cancelGen=%d oldSeq=%d", timerStillPresent, cancelGen, oldShadowSeq)
+	if timerStillPresent || canceledMapLen != 0 {
+		t.Fatalf("manual promote timer/canceledRetrySeq mismatch: present=%v canceledLen=%d", timerStillPresent, canceledMapLen)
 	}
 	snap := mgr.QueueSnapshot()
 	seenShadow := 0
@@ -10146,7 +10149,8 @@ func TestManager_QueueRefillBackoffTimerCancelAndDeferralHardening(t *testing.T)
 		t.Fatalf("QueueSnapshot had %d entries for %s, want 1", seenShadow, idShadow)
 	}
 
-	// 4. Priority-override to low tier enforces low tier cap before upserting.
+	// 4. Priority-override to low tier enforces low tier cap before upserting, AND
+	// priority-override from low -> high admits into non-low tier even when low tier is full!
 	cLowFill := fx.Cands[0]
 	cLowFill.Repo = "tree-db/low"
 	if res, _ := mgr.TrySubmitWithSource(cLowFill, "", "poll"); res != SubmitQueued {
@@ -10169,13 +10173,30 @@ func TestManager_QueueRefillBackoffTimerCancelAndDeferralHardening(t *testing.T)
 	if res, _ := mgr.TrySubmitWithSource(cLowOverride, "", "retry"); res != SubmitQueueFull {
 		t.Fatalf("TrySubmit(cLowOverride when low tier full) = %q, want queue_full", res)
 	}
+	// Now override a low-repo persisted retry to high: low tier is full, non-low has room -> must admit!
+	cHighOverride := fx.Cands[2]
+	cHighOverride.Repo = "tree-db/low" // default low, overridden to high
+	idHighOverride := ReviewRecordID(cHighOverride.Repo, cHighOverride.PRNumber, cHighOverride.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: idHighOverride, Repo: cHighOverride.Repo, PRNumber: cHighOverride.PRNumber, HeadSHA: cHighOverride.HeadSHA, BaseSHA: cHighOverride.BaseSHA,
+		Priority: ReviewPriorityHigh, PriorityOverride: true, EnqueueSeq: 5, EnqueuedAt: nowUnix,
+		PreClaimRetries: 1, IsPersistedRetry: true, DeferredUntil: nowUnix - 1,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(cHighOverride): %v", err)
+	}
+	if res, _ := mgr.TrySubmitWithSource(cHighOverride, "", "retry"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(cHighOverride when low tier full, non-low open) = %q, want queued", res)
+	}
+	if err := mgr.CancelQueued(idHighOverride); err != nil {
+		t.Fatalf("CancelQueued(cHighOverride): %v", err)
+	}
 
 	// 5. deferOrphanedFreshRunning persists IsPersistedRetry=true + DeferredUntil>0 for timer overflow recovery.
 	idOrphan := ReviewRecordID(cShadow.Repo, cShadow.PRNumber, cShadow.HeadSHA)
 	if _, err := st.UpsertQueueItem(QueueItem{
 		ID: idOrphan, Repo: cShadow.Repo, PRNumber: cShadow.PRNumber, HeadSHA: cShadow.HeadSHA, BaseSHA: cShadow.BaseSHA,
 		Priority: ReviewPriorityHigh, PriorityOverride: true, PinnedTop: true, PinSeq: 9,
-		EnqueueSeq: 5, EnqueuedAt: nowUnix,
+		EnqueueSeq: 6, EnqueuedAt: nowUnix,
 	}); err != nil {
 		t.Fatalf("UpsertQueueItem(orphan): %v", err)
 	}
@@ -10185,5 +10206,111 @@ func TestManager_QueueRefillBackoffTimerCancelAndDeferralHardening(t *testing.T)
 	storedOrphan, found, err := st.GetQueueItem(idOrphan)
 	if err != nil || !found || !storedOrphan.IsPersistedRetry || storedOrphan.DeferredUntil <= nowUnix || !storedOrphan.PinnedTop || storedOrphan.PinSeq != 9 {
 		t.Fatalf("deferOrphanedFreshRunning did not persist deferral metadata: found=%v item=%+v err=%v", found, storedOrphan, err)
+	}
+
+	// 6. KUuzo: deletePersistedQueueItemOnDispatch fences by expectedEnqueueSeq so an older worker never deletes a newer row.
+	mgr.deletePersistedQueueItemOnDispatch(ctx, idOrphan, 5) // stale seq 5 != current 6
+	if _, found, err := st.GetQueueItem(idOrphan); err != nil || !found {
+		t.Fatalf("stale deletePersistedQueueItemOnDispatch deleted newer row: found=%v err=%v", found, err)
+	}
+	mgr.deletePersistedQueueItemOnDispatch(ctx, idOrphan, 6) // matching seq 6 -> deletes
+	if _, found, err := st.GetQueueItem(idOrphan); err != nil || found {
+		t.Fatalf("matching deletePersistedQueueItemOnDispatch did not delete row: found=%v err=%v", found, err)
+	}
+
+	// 7. KUuzs: requirePersistedRetrySeq does not resurrect a deleted persisted retry row.
+	if res, _, _ := mgr.trySubmitWithSource(cShadow, "", "retry", 0, 6); res != SubmitDuplicate {
+		t.Fatalf("stale requirePersistedRetrySeq resurrected deleted retry: res=%q, want duplicate", res)
+	}
+	if _, found, err := st.GetQueueItem(idOrphan); err != nil || found {
+		t.Fatalf("stale requirePersistedRetrySeq wrote resurrected row: found=%v err=%v", found, err)
+	}
+
+	// 8. KUuzu: refillRetryTimersFromStore recovers forced bot/draft persisted retries while skipping unforced ones.
+	cForcedBot := fx.Cands[2]
+	cForcedBot.Repo = "tree-db/demo"
+	cForcedBot.IsBot = true
+	cForcedBot.IsDraft = true
+	cForcedBot.Force = true
+	idForcedBot := ReviewRecordID(cForcedBot.Repo, cForcedBot.PRNumber, cForcedBot.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: idForcedBot, Repo: cForcedBot.Repo, PRNumber: cForcedBot.PRNumber, HeadSHA: cForcedBot.HeadSHA, BaseSHA: cForcedBot.BaseSHA,
+		PRAuthor: "dependabot[bot]", IsBot: true, IsDraft: true, Force: true,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 7, EnqueuedAt: nowUnix,
+		PreClaimRetries: 1, IsPersistedRetry: true, DeferredUntil: nowUnix + 90,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem(forcedBot): %v", err)
+	}
+	mgr.markRetryOverflow()
+	mgr.refillRetryTimersFromStore()
+	mgr.mu.Lock()
+	_, botArmed := mgr.retryTimers[idForcedBot]
+	mgr.mu.Unlock()
+	if !botArmed {
+		t.Fatalf("refillRetryTimersFromStore skipped forced bot/draft persisted retry %s", idForcedBot)
+	}
+}
+
+func TestManager_QueueRehydratesBaseRefBeforeTryClaim(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10024)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"body":"recovered body","title":"recovered title","base":{"ref":"release/v2"}}`)
+	}))
+	defer ghSrv.Close()
+
+	c := fx.Cands[0]
+	c.Repo = "tree-db/demo"
+	recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: recID, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem: %v", err)
+	}
+
+	var gotBaseRefInClaim atomic.Value
+	doneCh := make(chan struct{})
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		GitHubAPIBase:   ghSrv.URL,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+			defer close(doneCh)
+			if rec, ok, gErr := st.Get(recID); gErr == nil && ok {
+				gotBaseRefInClaim.Store(rec.BaseRef)
+			}
+			return ReviewOutput{Summary: "ok", Findings: nil}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	select {
+	case <-doneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for hydrated candidate review")
+	}
+	if got, _ := gotBaseRefInClaim.Load().(string); got != "release/v2" {
+		t.Fatalf("ReviewRecord.BaseRef persisted at TryClaim = %q, want %q", got, "release/v2")
 	}
 }
