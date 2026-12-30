@@ -13436,3 +13436,203 @@ func TestManager_QueueStaleReclaimRetryPausedResumeGuardRefillBackoffAndPreClaim
 		}
 	})
 }
+
+func TestManager_QueueClaimRetryExhaustionCleanupAndOverflowSnapshotExposure(t *testing.T) {
+	fx := m8NewMultiPRGitFixture(t, 10077, 10078, 10079)
+	baseNow := time.Date(2026, 12, 30, 11, 0, 0, 0, time.UTC)
+
+	waitStartupRefill := func(t *testing.T, mgr *Manager) {
+		t.Helper()
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			mgr.mu.Lock()
+			settled := !mgr.retryOverflowPending && !mgr.retryRefilling
+			mgr.mu.Unlock()
+			if settled {
+				return
+			}
+			if time.Now().After(dl) {
+				t.Fatal("timed out waiting for startup refill")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	// 1. KY_sd: When TryClaim fails at preClaimRetries == maxInfraRetries (exhausted),
+	// the exhausted durable queue row is deleted via enqueue-sequence-guarded cleanup.
+	t.Run("ExhaustedClaimRetryDeletesDurableRow", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		var failClaimFlush atomic.Bool
+		origSync := st.syncDurable
+		st.syncDurable = func() error {
+			if failClaimFlush.CompareAndSwap(true, false) {
+				return errors.New("injected claim flush error at exhaustion")
+			}
+			return origSync()
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+		waitStartupRefill(t, mgr)
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		c.preClaimRetries = maxInfraRetries
+		recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: recID, Repo: c.Repo, PRNumber: c.PRNumber, BaseSHA: c.BaseSHA, HeadSHA: c.HeadSHA,
+			Mode: config.AutoReviewModeShadow, Priority: ReviewPriorityNormal, EnqueueSeq: 7, EnqueuedAt: clock.Now().Unix(),
+			PreClaimRetries: maxInfraRetries, IsPersistedRetry: true, DeferredUntil: clock.Now().Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem: %v", err)
+		}
+
+		failClaimFlush.Store(true)
+		_, _, claimErr := mgr.runOnceInternal(ctx, c, workerRunContext{fromWorker: true, deleteQueueOnClaim: true, queueEnqueueSeq: 7})
+		if claimErr == nil {
+			t.Fatal("expected TryClaim flush error")
+		}
+		if item, found, gErr := st.GetQueueItem(recID); gErr != nil || found {
+			t.Fatalf("expected exhausted claim-retry durable row deleted, got found=%v item=%+v err=%v", found, item, gErr)
+		}
+	})
+
+	// 2. KY_sm: Overflowed persisted retries waiting for a timer slot appear in QueueSnapshot
+	// with WaitReason="retry_timer_capacity", increment DeferredCount, and deduplicate against armed timers.
+	t.Run("OverflowedPersistedRetryExposedInSnapshot", func(t *testing.T) {
+		clock := m8NewManualClock(baseNow)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.maxRetryTimers = 1
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+		waitStartupRefill(t, mgr)
+
+		cArmed := fx.Cands[1]
+		cArmed.Repo = "tree-db/demo"
+		idArmed := ReviewRecordID(cArmed.Repo, cArmed.PRNumber, cArmed.HeadSHA)
+		cOverflow := fx.Cands[2]
+		cOverflow.Repo = "tree-db/demo"
+		idOverflow := ReviewRecordID(cOverflow.Repo, cOverflow.PRNumber, cOverflow.HeadSHA)
+
+		// Arm cArmed in the single retry timer slot AND persist a matching row (must be deduplicated).
+		if _, _, armed := mgr.scheduleRetryAt(cArmed, idArmed, cArmed.HeadSHA, clock.Now().Add(time.Hour), 0, true, true, false); !armed {
+			t.Fatal("expected armed timer slot to fill")
+		}
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: idArmed, Repo: cArmed.Repo, PRNumber: cArmed.PRNumber, BaseSHA: cArmed.BaseSHA, HeadSHA: cArmed.HeadSHA,
+			Mode: config.AutoReviewModeShadow, Priority: ReviewPriorityNormal, EnqueueSeq: 10, EnqueuedAt: clock.Now().Unix(),
+			IsPersistedRetry: true, DeferredUntil: clock.Now().Add(time.Hour).Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(idArmed): %v", err)
+		}
+		// Persist cOverflow without a timer slot (waiting for retry timer capacity).
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: idOverflow, Repo: cOverflow.Repo, PRNumber: cOverflow.PRNumber, BaseSHA: cOverflow.BaseSHA, HeadSHA: cOverflow.HeadSHA,
+			Mode: config.AutoReviewModeShadow, Priority: ReviewPriorityHigh, PriorityOverride: true, EnqueueSeq: 11, EnqueuedAt: clock.Now().Unix(),
+			IsPersistedRetry: true, DeferredUntil: clock.Now().Add(2 * time.Hour).Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem(idOverflow): %v", err)
+		}
+
+		// Also persist an evicted/overflowed failed ReviewRecord retry when timer pool is full.
+		cFailedOverflow := fx.Cands[0]
+		cFailedOverflow.Repo = "tree-db/demo"
+		idFailedOverflow := ReviewRecordID(cFailedOverflow.Repo, cFailedOverflow.PRNumber, cFailedOverflow.HeadSHA)
+		clF, err := st.TryClaim(cFailedOverflow.Repo, cFailedOverflow.PRNumber, cFailedOverflow.HeadSHA, ClaimOptions{
+			BaseSHA: cFailedOverflow.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: time.Minute,
+		})
+		if err != nil || !clF.Claimed {
+			t.Fatalf("TryClaim(cFailedOverflow): claimed=%v err=%v", clF.Claimed, err)
+		}
+		if _, err := st.MarkResult(idFailedOverflow, ResultUpdate{
+			ExpectedClaimToken: clF.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeShadow,
+			Error:              "transient infra failure",
+			RetryCount:         1,
+			RetryAfter:         clock.Now().Add(3 * time.Hour).Unix(),
+		}); err != nil {
+			t.Fatalf("MarkResult(cFailedOverflow): %v", err)
+		}
+		// Attempting to schedule cFailedOverflow while pool is full sets retryOverflowPending=true.
+		if _, _, armed := mgr.scheduleRetryAt(cFailedOverflow, idFailedOverflow, cFailedOverflow.HeadSHA, clock.Now().Add(3*time.Hour), 0, false, false, false); armed {
+			t.Fatal("expected failed retry to overflow full timer pool")
+		}
+
+		snap := mgr.QueueSnapshot()
+		statusSnap := mgr.StatusSnapshot()
+		if snap.Counts.DeferredCount != 3 || statusSnap.DeferredCount != 3 {
+			t.Fatalf("expected DeferredCount=3 (1 armed + 1 persisted overflow + 1 failed overflow), got queue=%d status=%d (queued=%+v)", snap.Counts.DeferredCount, statusSnap.DeferredCount, snap.Queued)
+		}
+		var armedCount, overflowCount, failedOverflowCount int
+		for _, entry := range snap.Queued {
+			switch entry.ID {
+			case idArmed:
+				armedCount++
+				if entry.WaitReason != "retry_backoff" {
+					t.Fatalf("armed retry WaitReason = %q, want retry_backoff", entry.WaitReason)
+				}
+			case idOverflow:
+				overflowCount++
+				if entry.WaitReason != "retry_timer_capacity" || entry.Priority != ReviewPriorityHigh || !entry.PriorityOverride {
+					t.Fatalf("overflow retry snapshot mismatch: %+v", entry)
+				}
+			case idFailedOverflow:
+				failedOverflowCount++
+				if entry.WaitReason != "retry_timer_capacity" || entry.Source != "retry" {
+					t.Fatalf("failed overflow retry snapshot mismatch: %+v", entry)
+				}
+			}
+		}
+		if armedCount != 1 || overflowCount != 1 || failedOverflowCount != 1 {
+			t.Fatalf("expected 1 armed, 1 persisted overflow, 1 failed overflow (deduplicated), got armed=%d overflow=%d failedOverflow=%d", armedCount, overflowCount, failedOverflowCount)
+		}
+	})
+}

@@ -774,10 +774,14 @@ func (m *Manager) StatusSnapshot() ManagerStatusSnapshot {
 	if m == nil {
 		return ManagerStatusSnapshot{}
 	}
+	persistedItems, overflowFailedRecs := m.loadSnapshotOverflowInputs()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
 	counts := m.queueCountsLocked()
+	if overflow := m.overflowRetryEntriesLocked(now, persistedItems, overflowFailedRecs); len(overflow) > 0 {
+		counts.DeferredCount += len(overflow)
+	}
 	snap := ManagerStatusSnapshot{
 		Paused:            m.queuePaused,
 		QueuedHigh:        counts.QueuedHigh,
@@ -1103,7 +1107,227 @@ func (m *Manager) effectiveDisplayModeLocked(recID string, cand PRCandidate, mod
 	return m.cfg.EffectiveMode()
 }
 
-func (m *Manager) buildQueueSnapshotLocked(now time.Time) QueueSnapshotResult {
+func (m *Manager) loadSnapshotOverflowInputs() ([]QueueItem, []ReviewRecord) {
+	if m == nil || m.store == nil {
+		return nil, nil
+	}
+	m.mu.Lock()
+	canScan := m.started && !m.closed
+	scanFailed := canScan && m.retryOverflowPending
+	m.mu.Unlock()
+	if !canScan {
+		return nil, nil
+	}
+	var (
+		persistedItems     []QueueItem
+		overflowFailedRecs []ReviewRecord
+	)
+	if items, err := m.store.ListQueueItems(); err == nil {
+		persistedItems = items
+	}
+	if scanFailed {
+		if recs, err := m.listFailedRecordsForRefill(); err == nil {
+			overflowFailedRecs = recs
+		}
+	}
+	return persistedItems, overflowFailedRecs
+}
+
+func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems []QueueItem, overflowFailedRecs []ReviewRecord) []QueueEntrySnapshot {
+	if m == nil || m.closed || (len(m.orphanedDeferrals) == 0 && len(persistedQueueItems) == 0 && len(overflowFailedRecs) == 0) {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(m.runningEntries)+len(m.inFlightPermits)+len(m.inFlightRetries)+len(m.inFlightRetryCands)+len(m.inQueued)+len(m.quotaDeferredModes)+len(m.retryTimers))
+	for _, e := range m.runningEntries {
+		if e != nil && e.id != "" {
+			seen[e.id] = struct{}{}
+		}
+	}
+	for id, permits := range m.inFlightPermits {
+		if len(permits) > 0 {
+			seen[id] = struct{}{}
+		}
+	}
+	for id, n := range m.inFlightRetries {
+		if n > 0 {
+			seen[id] = struct{}{}
+		}
+	}
+	for id := range m.inFlightRetryCands {
+		seen[id] = struct{}{}
+	}
+	for id := range m.inQueued {
+		seen[id] = struct{}{}
+	}
+	for id := range m.quotaDeferredModes {
+		seen[id] = struct{}{}
+	}
+	for id, e := range m.retryTimers {
+		if e != nil {
+			seen[id] = struct{}{}
+		}
+	}
+
+	nowMs := now.UnixMilli()
+	overflow := make([]QueueEntrySnapshot, 0, len(m.orphanedDeferrals)+len(persistedQueueItems)+len(overflowFailedRecs))
+	for id, od := range m.orphanedDeferrals {
+		if id == "" {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		normRepo := NormalizeRepoPattern(od.cand.Repo)
+		if normRepo == "" || od.cand.PRNumber <= 0 || !IsValidCommitSHA(od.cand.HeadSHA) || !IsValidCommitSHA(od.cand.BaseSHA) {
+			continue
+		}
+		if (len(m.cfg.Allowlist) > 0 || len(m.cfg.Denylist) > 0) &&
+			!MatchAllowlist(normRepo, m.cfg.Allowlist, m.cfg.Denylist) {
+			continue
+		}
+		if !od.cand.Force && m.cfg.EffectiveSkipBots() && (od.cand.IsBot || strings.HasSuffix(strings.ToLower(strings.TrimSpace(od.cand.PRAuthor)), "[bot]")) {
+			continue
+		}
+		seen[id] = struct{}{}
+		deferredUntil := od.fireAt.Unix()
+		if od.fireAt.Nanosecond() > 0 {
+			deferredUntil++
+		}
+		overflow = append(overflow, QueueEntrySnapshot{
+			ID:            id,
+			Repo:          normRepo,
+			PRNumber:      od.cand.PRNumber,
+			HeadSHA:       strings.ToLower(strings.TrimSpace(od.cand.HeadSHA)),
+			PRTitle:       strings.TrimSpace(od.cand.PRTitle),
+			PRAuthor:      strings.TrimSpace(od.cand.PRAuthor),
+			PRURL:         strings.TrimSpace(od.cand.PRURL),
+			EtaMs:         max(int64(0), od.fireAt.Sub(now).Milliseconds()),
+			WaitReason:    "retry_timer_capacity",
+			Source:        "retry",
+			Priority:      m.repoPriorityLocked(normRepo),
+			EnqueueSeq:    od.enqueueSeq,
+			Mode:          m.effectiveDisplayModeLocked(id, od.cand, nil),
+			Force:         od.cand.Force,
+			ForceRetry:    od.cand.ForceRetryFailed,
+			DeferredUntil: deferredUntil,
+		})
+	}
+	for _, item := range persistedQueueItems {
+		if !item.IsPersistedRetry || item.DeferredUntil <= 0 {
+			continue
+		}
+		normRepo := NormalizeRepoPattern(item.Repo)
+		if normRepo == "" || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+			continue
+		}
+		if (len(m.cfg.Allowlist) > 0 || len(m.cfg.Denylist) > 0) &&
+			!MatchAllowlist(normRepo, m.cfg.Allowlist, m.cfg.Denylist) {
+			continue
+		}
+		if !item.Force && m.cfg.EffectiveSkipBots() && (item.IsBot || strings.HasSuffix(strings.ToLower(strings.TrimSpace(item.PRAuthor)), "[bot]")) {
+			continue
+		}
+		recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
+		if _, exists := seen[recID]; exists {
+			continue
+		}
+		seen[recID] = struct{}{}
+		prio := m.repoPriorityLocked(normRepo)
+		if item.PriorityOverride {
+			if normPrio, pErr := normalizeReviewPriority(item.Priority); pErr == nil {
+				prio = normPrio
+			}
+		}
+		mode := strings.ToLower(strings.TrimSpace(item.Mode))
+		if mode == "" {
+			mode = m.cfg.EffectiveMode()
+		}
+		fireAt := time.Unix(item.DeferredUntil, 0).UTC()
+		overflow = append(overflow, QueueEntrySnapshot{
+			ID:               recID,
+			Repo:             normRepo,
+			PRNumber:         item.PRNumber,
+			HeadSHA:          strings.ToLower(strings.TrimSpace(item.HeadSHA)),
+			PRTitle:          strings.TrimSpace(item.PRTitle),
+			PRAuthor:         strings.TrimSpace(item.PRAuthor),
+			PRURL:            strings.TrimSpace(item.PRURL),
+			WaitMs:           waitMsFrom(item.EnqueuedAt, 0, nowMs),
+			EtaMs:            max(int64(0), fireAt.Sub(now).Milliseconds()),
+			WaitReason:       "retry_timer_capacity",
+			Source:           "retry",
+			Priority:         prio,
+			PriorityOverride: item.PriorityOverride,
+			PinnedTop:        item.PinnedTop,
+			PinSeq:           item.PinSeq,
+			EnqueueSeq:       item.EnqueueSeq,
+			Mode:             mode,
+			Force:            item.Force,
+			ForceRetry:       item.ForceRetryFailed,
+			DeferredUntil:    item.DeferredUntil,
+			EnqueuedAt:       item.EnqueuedAt,
+		})
+	}
+	for _, rec := range overflowFailedRecs {
+		if rec.Status != StatusFailed || rec.StaleReclaimed || rec.RetryAfter <= 0 || rec.RetryCount > maxInfraRetries {
+			continue
+		}
+		normRepo := NormalizeRepoPattern(rec.Repo)
+		if strings.TrimSpace(rec.ID) == "" || normRepo == "" || rec.PRNumber <= 0 || !IsValidCommitSHA(rec.HeadSHA) || !IsValidCommitSHA(rec.BaseSHA) {
+			continue
+		}
+		if (len(m.cfg.Allowlist) > 0 || len(m.cfg.Denylist) > 0) &&
+			!MatchAllowlist(normRepo, m.cfg.Allowlist, m.cfg.Denylist) {
+			continue
+		}
+		if m.cfg.EffectiveSkipBots() && strings.HasSuffix(strings.ToLower(strings.TrimSpace(rec.PRAuthor)), "[bot]") {
+			continue
+		}
+		if _, exists := seen[rec.ID]; exists {
+			continue
+		}
+		seen[rec.ID] = struct{}{}
+		mode := m.cfg.EffectiveMode()
+		if strings.TrimSpace(rec.Mode) != "" {
+			mode = MoreRestrictiveReviewMode(mode, rec.Mode)
+		}
+		fireAt := time.Unix(rec.RetryAfter, 0).UTC()
+		enqAt := rec.UpdatedAt
+		if enqAt <= 0 {
+			enqAt = rec.CreatedAt
+		}
+		overflow = append(overflow, QueueEntrySnapshot{
+			ID:            rec.ID,
+			Repo:          normRepo,
+			PRNumber:      rec.PRNumber,
+			HeadSHA:       strings.ToLower(strings.TrimSpace(rec.HeadSHA)),
+			PRTitle:       strings.TrimSpace(rec.PRTitle),
+			PRAuthor:      strings.TrimSpace(rec.PRAuthor),
+			PRURL:         strings.TrimSpace(rec.PRURL),
+			WaitMs:        waitMsFrom(enqAt, 0, nowMs),
+			EtaMs:         max(int64(0), fireAt.Sub(now).Milliseconds()),
+			WaitReason:    "retry_timer_capacity",
+			Source:        "retry",
+			Priority:      m.repoPriorityLocked(normRepo),
+			Mode:          mode,
+			DeferredUntil: rec.RetryAfter,
+			EnqueuedAt:    enqAt,
+		})
+	}
+	if len(overflow) > 1 {
+		sort.Slice(overflow, func(i, j int) bool {
+			if overflow[i].DeferredUntil != overflow[j].DeferredUntil {
+				return overflow[i].DeferredUntil < overflow[j].DeferredUntil
+			}
+			if overflow[i].EnqueueSeq != overflow[j].EnqueueSeq {
+				return overflow[i].EnqueueSeq < overflow[j].EnqueueSeq
+			}
+			return overflow[i].ID < overflow[j].ID
+		})
+	}
+	return overflow
+}
+
+func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []QueueItem, overflowFailedRecs []ReviewRecord) QueueSnapshotResult {
 	counts := m.queueCountsLocked()
 	p50, p95, sampleCount := m.waitPercentilesLocked()
 
@@ -1264,6 +1488,14 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time) QueueSnapshotResult {
 		}
 	}
 
+	if overflow := m.overflowRetryEntriesLocked(now, persistedQueueItems, overflowFailedRecs); len(overflow) > 0 {
+		for i := range overflow {
+			overflow[i].Position = len(queued) + 1
+			queued = append(queued, overflow[i])
+		}
+		counts.DeferredCount += len(overflow)
+	}
+
 	return QueueSnapshotResult{
 		Paused: m.queuePaused, QuotaPaused: quotaPaused, QuotaCooldownUntil: quotaUntilISO,
 		LastQuotaError: m.lastQuotaError, MaxConcurrency: m.maxConcurrency,
@@ -1275,7 +1507,7 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time) QueueSnapshotResult {
 }
 
 func (m *Manager) queueEntrySnapshotLocked(recID string, now time.Time) (QueueEntrySnapshot, bool) {
-	for _, e := range m.buildQueueSnapshotLocked(now).Queued {
+	for _, e := range m.buildQueueSnapshotLocked(now, nil, nil).Queued {
 		if e.ID == recID {
 			return e, true
 		}
@@ -1284,14 +1516,16 @@ func (m *Manager) queueEntrySnapshotLocked(recID string, now time.Time) (QueueEn
 }
 
 // QueueSnapshot returns the full live queue snapshot (running reviews,
-// prioritized queued items, retry-backoff items, wait percentiles, and counts).
+// prioritized queued items, retry-backoff items, overflowed persisted retries,
+// wait percentiles, and counts).
 func (m *Manager) QueueSnapshot() QueueSnapshotResult {
 	if m == nil {
 		return QueueSnapshotResult{Running: []RunningEntrySnapshot{}, Queued: []QueueEntrySnapshot{}}
 	}
+	persistedItems, overflowFailedRecs := m.loadSnapshotOverflowInputs()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.buildQueueSnapshotLocked(m.now())
+	return m.buildQueueSnapshotLocked(m.now(), persistedItems, overflowFailedRecs)
 }
 
 // QueueMatchesForPR returns all queued entries matching prNumber (and normalized
@@ -5016,8 +5250,8 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	unlockClaim()
 	if err != nil {
 		if ctx.Err() == nil && !errors.Is(err, ErrStoreClosed) {
-			_, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, err, wctx.queueEnqueueSeq)
-			if persistErr == nil && isDueRetryableExisting {
+			rearmed, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, err, wctx.queueEnqueueSeq)
+			if persistErr == nil && (isDueRetryableExisting || (!rearmed && cand.preClaimRetries >= maxInfraRetries)) {
 				deleteQueueOnTerminal(recKey)
 			}
 		}
