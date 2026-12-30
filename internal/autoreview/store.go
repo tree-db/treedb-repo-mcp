@@ -151,7 +151,10 @@ type ClaimOptions struct {
 	ExpectedClaimToken      string
 	ExpectedUpdatedAtISO    string
 	ForceRetryFailed        bool // manually re-claim StatusFailed (including exhausted/future-backoff/stale-reclaimed) or StatusSkipped; never steals active StatusRunning or overwrites completed/shadow/dry_run/skipped_already_posted
+	OnlyReclaimStaleRunning bool // do not insert a new StatusRunning claim if no record exists
 	ConsumedForceEnqueueSeq uint64
+	RequireQueueItemSeq     bool
+	ExpectedQueueItemSeq    uint64
 }
 
 // ClaimOutcome reports the result of an atomic TryClaim call.
@@ -195,6 +198,8 @@ type ResultUpdate struct {
 	RetryAfter              int64
 	MetadataFailureStreak   int
 	ConsumedForceEnqueueSeq uint64
+	RequireQueueItemSeq     bool
+	ExpectedQueueItemSeq    uint64
 	Now                     time.Time
 }
 
@@ -829,6 +834,12 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 			err = ErrStoreClosed
 			return
 		}
+		if opts.RequireQueueItemSeq {
+			if vErr := s.verifyQueueItemSeqLocked(id, opts.ExpectedQueueItemSeq); vErr != nil {
+				err = vErr
+				return
+			}
+		}
 
 		for attempt := 0; attempt < 4; attempt++ {
 			raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(id))
@@ -840,7 +851,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 				err = handleExisting(raw)
 				return
 			}
-			if opts.AllowResumePausedFailed && !opts.ForceRetryFailed {
+			if (opts.AllowResumePausedFailed && !opts.ForceRetryFailed) || opts.OnlyReclaimStaleRunning {
 				outcome = ClaimOutcome{Claimed: false}
 				return
 			}
@@ -1001,6 +1012,12 @@ func (s *Store) RecordCanceledIfAbsent(repo string, prNumber int, headSHA string
 			err = ErrStoreClosed
 			return
 		}
+		if opts.RequireQueueItemSeq {
+			if vErr := s.verifyQueueItemSeqLocked(id, opts.ExpectedQueueItemSeq); vErr != nil {
+				err = vErr
+				return
+			}
+		}
 		for attempt := 0; attempt < 4; attempt++ {
 			raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(id))
 			if gErr != nil {
@@ -1108,6 +1125,12 @@ func (s *Store) RecordFailedIfAbsent(repo string, prNumber int, headSHA string, 
 		if s.closed {
 			err = ErrStoreClosed
 			return
+		}
+		if opts.RequireQueueItemSeq {
+			if vErr := s.verifyQueueItemSeqLocked(id, opts.ExpectedQueueItemSeq); vErr != nil {
+				err = vErr
+				return
+			}
 		}
 		for attempt := 0; attempt < 4; attempt++ {
 			raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(id))
@@ -1245,6 +1268,12 @@ func (s *Store) MarkResult(id string, update ResultUpdate) (ReviewRecord, error)
 		if s.closed {
 			err = ErrStoreClosed
 			return
+		}
+		if update.RequireQueueItemSeq {
+			if vErr := s.verifyQueueItemSeqLocked(id, update.ExpectedQueueItemSeq); vErr != nil {
+				err = vErr
+				return
+			}
 		}
 		raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(id))
 		if gErr != nil {

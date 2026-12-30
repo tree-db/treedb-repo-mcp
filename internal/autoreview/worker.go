@@ -1287,7 +1287,7 @@ func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, []ReviewRecord, bool, 
 					continue
 				}
 				normRepo := NormalizeRepoPattern(item.Repo)
-				if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+				if isMalformedPersistedQueueItem(item) {
 					continue
 				}
 				recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
@@ -1312,7 +1312,7 @@ func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, []ReviewRecord, bool, 
 			indeterminateItems = append(indeterminateItems, item)
 			if strings.TrimSpace(item.Mode) == "" || (item.ForceRetryFailed && item.EnqueueSeq > 0) {
 				normRepo := NormalizeRepoPattern(item.Repo)
-				if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr == nil && item.PRNumber > 0 && IsValidCommitSHA(item.HeadSHA) && IsValidCommitSHA(item.BaseSHA) {
+				if !isMalformedPersistedQueueItem(item) {
 					if recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA); recID != "" {
 						needRecIDs[recID] = struct{}{}
 					}
@@ -1330,7 +1330,7 @@ func (m *Manager) loadSnapshotStoreInputs() ([]QueueItem, []ReviewRecord, bool, 
 			parkedItems = append(parkedItems, item)
 			if strings.TrimSpace(item.Mode) == "" || (item.ForceRetryFailed && item.EnqueueSeq > 0) {
 				normRepo := NormalizeRepoPattern(item.Repo)
-				if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr == nil && item.PRNumber > 0 && IsValidCommitSHA(item.HeadSHA) && IsValidCommitSHA(item.BaseSHA) {
+				if !isMalformedPersistedQueueItem(item) {
 					if recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA); recID != "" {
 						needRecIDs[recID] = struct{}{}
 					}
@@ -1401,7 +1401,7 @@ func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems 
 			continue
 		}
 		normRepo := NormalizeRepoPattern(od.cand.Repo)
-		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || od.cand.PRNumber <= 0 || !IsValidCommitSHA(od.cand.HeadSHA) || !IsValidCommitSHA(od.cand.BaseSHA) {
+		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || od.cand.PRNumber <= 0 || !IsValidCommitSHA(od.cand.HeadSHA) || !isValidOptionalCommitSHA(od.cand.BaseSHA) {
 			continue
 		}
 		if (len(m.cfg.Allowlist) > 0 || len(m.cfg.Denylist) > 0) &&
@@ -1447,7 +1447,7 @@ func (m *Manager) overflowRetryEntriesLocked(now time.Time, persistedQueueItems 
 			continue
 		}
 		normRepo := NormalizeRepoPattern(item.Repo)
-		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+		if isMalformedPersistedQueueItem(item) {
 			continue
 		}
 		if (len(m.cfg.Allowlist) > 0 || len(m.cfg.Denylist) > 0) &&
@@ -1881,7 +1881,7 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 		indetSeen := make(map[string]struct{}, len(indeterminateQueueItems))
 		for _, item := range indeterminateQueueItems {
 			normRepo := NormalizeRepoPattern(item.Repo)
-			if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+			if isMalformedPersistedQueueItem(item) {
 				continue
 			}
 			recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
@@ -1964,7 +1964,7 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 				continue
 			}
 			normRepo := NormalizeRepoPattern(item.Repo)
-			if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+			if isMalformedPersistedQueueItem(item) {
 				continue
 			}
 			recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
@@ -2910,7 +2910,11 @@ func (m *Manager) CancelQueued(recID string) error {
 			timerOnly = true
 			prio := m.repoPriorityLocked(rt.cand.Repo)
 			nowUnix := m.now().Unix()
-			qItem = buildQueueItemFromCandidate(rt.cand, recID, prio, false, false, 0, rt.cand.persistedRetrySeq, "retry", rt.enqueuedAt, nowUnix)
+			seq := rt.cand.persistedRetrySeq
+			if seq == 0 {
+				seq = rt.cand.retryMeta.enqueueSeq
+			}
+			qItem = buildQueueItemFromCandidate(rt.cand, recID, prio, false, false, 0, seq, "retry", rt.enqueuedAt, nowUnix)
 			if m.mutatingQueueIDs == nil {
 				m.mutatingQueueIDs = make(map[string]struct{})
 			}
@@ -2920,7 +2924,14 @@ func (m *Manager) CancelQueued(recID string) error {
 			timerOnly = true
 			prio := m.repoPriorityLocked(od.cand.Repo)
 			nowUnix := m.now().Unix()
-			qItem = buildQueueItemFromCandidate(od.cand, recID, prio, false, false, 0, od.enqueueSeq, "retry", nowUnix, nowUnix)
+			seq := od.enqueueSeq
+			if seq == 0 {
+				seq = od.cand.persistedRetrySeq
+			}
+			if seq == 0 {
+				seq = od.cand.retryMeta.enqueueSeq
+			}
+			qItem = buildQueueItemFromCandidate(od.cand, recID, prio, false, false, 0, seq, "retry", nowUnix, nowUnix)
 			if m.mutatingQueueIDs == nil {
 				m.mutatingQueueIDs = make(map[string]struct{})
 			}
@@ -2930,7 +2941,11 @@ func (m *Manager) CancelQueued(recID string) error {
 			timerOnly = true
 			prio := m.repoPriorityLocked(ir.cand.Repo)
 			nowUnix := m.now().Unix()
-			qItem = buildQueueItemFromCandidate(ir.cand, recID, prio, false, false, 0, ir.cand.persistedRetrySeq, "retry", ir.enqueuedAt, nowUnix)
+			seq := ir.cand.persistedRetrySeq
+			if seq == 0 {
+				seq = ir.cand.retryMeta.enqueueSeq
+			}
+			qItem = buildQueueItemFromCandidate(ir.cand, recID, prio, false, false, 0, seq, "retry", ir.enqueuedAt, nowUnix)
 			if m.mutatingQueueIDs == nil {
 				m.mutatingQueueIDs = make(map[string]struct{})
 			}
@@ -2999,6 +3014,12 @@ func (m *Manager) CancelQueued(recID string) error {
 		hadPersistedRow := !timerOnly
 		if !persistedRetryOnly {
 			if cur, ok, gErr := m.store.GetQueueItem(recID); gErr == nil && ok {
+				if failedRecordRetryOnly || (timerOnly && qItem.EnqueueSeq == 0 && !cur.IsPersistedRetry) {
+					return fmt.Errorf("%w: id=%s unexpected concurrent queue row seq=%d", ErrQueueOwnershipMismatch, recID, cur.EnqueueSeq)
+				}
+				if qItem.EnqueueSeq > 0 && cur.EnqueueSeq != qItem.EnqueueSeq {
+					return fmt.Errorf("%w: id=%s got_seq=%d want_seq=%d", ErrQueueOwnershipMismatch, recID, cur.EnqueueSeq, qItem.EnqueueSeq)
+				}
 				prevItem = cur
 				hadPersistedRow = true
 			} else if gErr != nil {
@@ -3033,20 +3054,21 @@ func (m *Manager) CancelQueued(recID string) error {
 		// If a persisted queue row carries ForceRetryFailed, durably clear it
 		// BEFORE writing the OperatorCanceledError tombstone so a crash or
 		// failed DeleteQueueItem cannot replay ForceRetryFailed and reopen the
-		// canceled review on restart. Atomic multi-collection rollback belongs
-		// upstream in tree-db/treedb (#1093).
+		// canceled review on restart. Fence every store mutation to the observed
+		// EnqueueSeq under the shared store write lock so a concurrent enqueue
+		// through another Store handle is never disarmed, tombstoned, or deleted.
 		if hadPersistedRow && prevItem.ForceRetryFailed {
-			prevItem.ForceRetryFailed = false
-			if _, err := m.store.UpsertQueueItem(prevItem); err != nil {
+			if _, err := m.store.DisarmQueueItemForceRetryOwned(recID, prevItem.EnqueueSeq); err != nil {
 				return err
 			}
+			prevItem.ForceRetryFailed = false
 		}
 		// Write the cancellation tombstone in auto_reviews BEFORE deleting the
 		// queue row so a failed cancellation never strands the head without its
 		// queue item, and a subsequent queue-delete failure cannot execute the PR.
 		// Atomic multi-collection rollback belongs upstream in tree-db/treedb (#1093).
 		if isOrphanedStaleRunning {
-			curRec, matched, cErr := cancelStaleRunningViaStore(m.store, existing, leaseTimeout, m.now())
+			curRec, matched, cErr := cancelStaleRunningViaStoreOwned(m.store, existing, leaseTimeout, m.now(), hadPersistedRow, prevItem.EnqueueSeq)
 			if cErr != nil {
 				return cErr
 			}
@@ -3070,8 +3092,12 @@ func (m *Manager) CancelQueued(recID string) error {
 		}
 		if !isOrphanedStaleRunning && isCancelableFailed {
 			upd := resultUpdateFromRecord(existing, StatusSkipped, 0, OperatorCanceledError, false)
-			if hadPersistedRow && prevItem.EnqueueSeq > upd.ConsumedForceEnqueueSeq {
-				upd.ConsumedForceEnqueueSeq = prevItem.EnqueueSeq
+			if hadPersistedRow {
+				if prevItem.EnqueueSeq > upd.ConsumedForceEnqueueSeq {
+					upd.ConsumedForceEnqueueSeq = prevItem.EnqueueSeq
+				}
+				upd.RequireQueueItemSeq = true
+				upd.ExpectedQueueItemSeq = prevItem.EnqueueSeq
 			}
 			if _, mErr := m.store.MarkResult(recID, upd); mErr != nil {
 				if errors.Is(mErr, ErrClaimSuperseded) {
@@ -3094,6 +3120,8 @@ func (m *Manager) CancelQueued(recID string) error {
 				PRURL:                   prevItem.PRURL,
 				Mode:                    cancelMode,
 				ConsumedForceEnqueueSeq: prevItem.EnqueueSeq,
+				RequireQueueItemSeq:     hadPersistedRow,
+				ExpectedQueueItemSeq:    prevItem.EnqueueSeq,
 			})
 			if cErr != nil {
 				return cErr
@@ -3105,8 +3133,12 @@ func (m *Manager) CancelQueued(recID string) error {
 				if existingRec.Status == StatusFailed &&
 					(existingRec.RetryAfter > 0 || IsReopenablePausedFailedRecord(existingRec) || IsCredentialBlockedFailedRecord(existingRec) || existingRec.StaleReclaimed) {
 					upd := resultUpdateFromRecord(existingRec, StatusSkipped, 0, OperatorCanceledError, false)
-					if hadPersistedRow && prevItem.EnqueueSeq > upd.ConsumedForceEnqueueSeq {
-						upd.ConsumedForceEnqueueSeq = prevItem.EnqueueSeq
+					if hadPersistedRow {
+						if prevItem.EnqueueSeq > upd.ConsumedForceEnqueueSeq {
+							upd.ConsumedForceEnqueueSeq = prevItem.EnqueueSeq
+						}
+						upd.RequireQueueItemSeq = true
+						upd.ExpectedQueueItemSeq = prevItem.EnqueueSeq
 					}
 					if _, mErr := m.store.MarkResult(recID, upd); mErr != nil {
 						if errors.Is(mErr, ErrClaimSuperseded) {
@@ -3117,6 +3149,11 @@ func (m *Manager) CancelQueued(recID string) error {
 				}
 			}
 		} else if !isOrphanedStaleRunning && ok {
+			if hadPersistedRow {
+				if vErr := m.store.VerifyQueueItemSeq(recID, prevItem.EnqueueSeq); vErr != nil {
+					return vErr
+				}
+			}
 			// A prior CancelQueued attempt may have written the tombstone in memory
 			// and failed its durability flush. Confirm durability before deleting the
 			// queue row or evicting the live entry on a subsequent delete failure.
@@ -3125,10 +3162,13 @@ func (m *Manager) CancelQueued(recID string) error {
 			}
 		}
 		if hadPersistedRow {
-			if _, err := m.store.DeleteQueueItem(recID); err != nil {
-				// The cancellation tombstone is already durable: still evict the
-				// live in-memory entry below so unpausing/resuming before restart
-				// cannot dispatch it, then surface the delete error to the caller.
+			if _, err := m.store.DeleteQueueItemIfSeqExact(recID, prevItem.EnqueueSeq); err != nil {
+				// The cancellation tombstone is already durable (and if another
+				// handle replaced the queue row in the window after tombstone
+				// persistence, DeleteQueueItemIfSeqExact leaves the replacement
+				// intact): still evict the stale live in-memory entry below so
+				// unpausing/resuming cannot dispatch the canceled enqueue, then
+				// surface the delete error to the caller.
 				deleteErr = err
 			}
 		}
@@ -4220,6 +4260,19 @@ func detectDistinctCodeLanguages(files []string) []string {
 	return langs
 }
 
+func isValidOptionalCommitSHA(sha string) bool {
+	trimmed := strings.TrimSpace(sha)
+	return trimmed == "" || IsValidCommitSHA(trimmed)
+}
+
+func isMalformedPersistedQueueItem(item QueueItem) bool {
+	normRepo := NormalizeRepoPattern(item.Repo)
+	if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil {
+		return true
+	}
+	return item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !isValidOptionalCommitSHA(item.BaseSHA)
+}
+
 func (m *Manager) discardMalformedPersistedQueueItems(ids []string) {
 	if m == nil || m.store == nil || len(ids) == 0 {
 		return
@@ -4229,7 +4282,7 @@ func (m *Manager) discardMalformedPersistedQueueItems(ids []string) {
 		if id == "" {
 			continue
 		}
-		if _, err := m.store.DeleteQueueItem(id); err != nil && !errors.Is(err, ErrStoreClosed) {
+		if _, err := m.store.DeleteQueueItemIfInvalid(id, isMalformedPersistedQueueItem); err != nil && !errors.Is(err, ErrStoreClosed) {
 			m.log("autoreview: failed to discard malformed persisted queue item %s: %v", id, err)
 		}
 	}
@@ -4245,7 +4298,7 @@ func (m *Manager) loadHydrationExistingRecords(items []QueueItem) map[string]Rev
 			continue
 		}
 		normRepo := NormalizeRepoPattern(item.Repo)
-		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+		if isMalformedPersistedQueueItem(item) {
 			continue
 		}
 		recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
@@ -4297,7 +4350,7 @@ func (m *Manager) hydrateQueueItemsLocked(items []QueueItem, existingRecs map[st
 			m.pinSeq = item.PinSeq
 		}
 		normRepo := NormalizeRepoPattern(item.Repo)
-		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+		if isMalformedPersistedQueueItem(item) {
 			if strings.TrimSpace(item.ID) != "" {
 				invalidIDs = append(invalidIDs, item.ID)
 			}
@@ -4392,7 +4445,7 @@ func (m *Manager) armHydratedDeferredRetries(items []QueueItem) {
 	})
 	for _, item := range ordered {
 		normRepo := NormalizeRepoPattern(item.Repo)
-		if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+		if isMalformedPersistedQueueItem(item) {
 			continue
 		}
 		recID := ReviewRecordID(normRepo, item.PRNumber, item.HeadSHA)
@@ -4544,8 +4597,14 @@ func (m *Manager) persistOrphanedRunningDeferral(recKey string, deferredUntil in
 	item.IsPersistedRetry = true
 	item.DeferredUntil = deferredUntil
 	item.UpdatedAt = nowUnix
-	persisted, uErr := m.store.UpsertQueueItem(item)
+	persisted, _, uErr := m.store.UpsertQueueItemWithOptions(item, QueueUpsertOptions{
+		RequireExpectedSeq: true,
+		ExpectedSeq:        item.EnqueueSeq,
+	})
 	if uErr != nil {
+		if errors.Is(uErr, ErrQueueOwnershipMismatch) {
+			return 0, true
+		}
 		if !errors.Is(uErr, ErrStoreClosed) {
 			m.log("autoreview: failed to persist orphaned running deferral for %s: %v", recKey, uErr)
 		}
@@ -5222,14 +5281,22 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 	if IsValidCommitSHA(liveBaseSHA) {
 		res.baseKnown = true
 	}
-	if !res.headMismatch && res.baseKnown && strings.TrimSpace(cand.BaseSHA) != "" && !strings.EqualFold(liveBaseSHA, strings.TrimSpace(cand.BaseSHA)) {
-		res.baseMismatch = true
-		res.liveBaseSHA = liveBaseSHA
-		res.liveBaseRef = liveBaseRef
-	} else if !res.headMismatch && liveBaseRef != "" {
-		if strings.TrimSpace(cand.BaseSHA) == "" || (res.baseKnown && strings.EqualFold(liveBaseSHA, strings.TrimSpace(cand.BaseSHA))) {
+	if !res.headMismatch && res.baseKnown {
+		if strings.TrimSpace(cand.BaseSHA) == "" {
+			res.liveBaseSHA = liveBaseSHA
+			res.liveBaseRef = liveBaseRef
+			if liveBaseRef != "" {
+				cand.BaseRef = liveBaseRef
+			}
+		} else if !strings.EqualFold(liveBaseSHA, strings.TrimSpace(cand.BaseSHA)) {
+			res.baseMismatch = true
+			res.liveBaseSHA = liveBaseSHA
+			res.liveBaseRef = liveBaseRef
+		} else if liveBaseRef != "" {
 			cand.BaseRef = liveBaseRef
 		}
+	} else if !res.headMismatch && liveBaseRef != "" && strings.TrimSpace(cand.BaseSHA) == "" {
+		cand.BaseRef = liveBaseRef
 	}
 	return res
 }
@@ -5706,7 +5773,8 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		return SubmitClosed, "", false
 	}
 	normRepo := NormalizeRepoPattern(cand.Repo)
-	if _, err := config.ValidateGitHubRepoSlug(normRepo); err != nil || cand.PRNumber <= 0 || !IsValidCommitSHA(cand.HeadSHA) || !IsValidCommitSHA(cand.BaseSHA) {
+	allowEmptyBase := cand.fromPersistedQueue && strings.TrimSpace(cand.BaseSHA) == ""
+	if _, err := config.ValidateGitHubRepoSlug(normRepo); err != nil || cand.PRNumber <= 0 || !IsValidCommitSHA(cand.HeadSHA) || (!allowEmptyBase && !IsValidCommitSHA(cand.BaseSHA)) {
 		return SubmitInvalid, "", false
 	}
 	recID := ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
@@ -6523,12 +6591,20 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		allocateSeq = true
 	}
 	qItem := buildQueueItemFromCandidate(cand, recID, effPrio, effPrioOverride, effPinnedTop, effPinSeq, seq, normSource, effEnqueuedAt, enqueuedAt)
-	persisted, _, uErr := m.store.UpsertQueueItemWithOptions(qItem, QueueUpsertOptions{
+	upsertOpts := QueueUpsertOptions{
 		AllocateEnqueueSeq: allocateSeq,
-	})
+	}
+	if requirePersistedRetrySeq > 0 {
+		upsertOpts.RequireExpectedSeq = true
+		upsertOpts.ExpectedSeq = requirePersistedRetrySeq
+	}
+	persisted, _, uErr := m.store.UpsertQueueItemWithOptions(qItem, upsertOpts)
 	if uErr != nil {
 		if errors.Is(uErr, ErrStoreClosed) {
 			return SubmitClosed, "", false
+		}
+		if errors.Is(uErr, ErrQueueOwnershipMismatch) {
+			return SubmitDuplicate, "", false
 		}
 		m.log("autoreview: failed to persist queue item %s: %v", recID, uErr)
 		if errors.Is(uErr, ErrQueueSyncIndeterminate) {
@@ -6767,9 +6843,15 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	if cand.PRNumber <= 0 {
 		return ReviewRecord{}, false, fmt.Errorf("autoreview: pr_number must be > 0, got %d", cand.PRNumber)
 	}
-	baseNorm, err := normalizeCommitSHA("base_sha", cand.BaseSHA)
-	if err != nil {
-		return ReviewRecord{}, false, err
+	var baseNorm string
+	if cand.fromPersistedQueue && strings.TrimSpace(cand.BaseSHA) == "" {
+		baseNorm = ""
+	} else {
+		var bErr error
+		baseNorm, bErr = normalizeCommitSHA("base_sha", cand.BaseSHA)
+		if bErr != nil {
+			return ReviewRecord{}, false, bErr
+		}
 	}
 	headNorm, err := normalizeCommitSHA("head_sha", cand.HeadSHA)
 	if err != nil {
@@ -6896,6 +6978,13 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	var dueExisting ReviewRecord
 	if existing, found, gErr := m.store.Get(recKey); gErr == nil && found {
 		hasExistingRecord = true
+		if baseNorm == "" && IsValidCommitSHA(existing.BaseSHA) {
+			baseNorm = strings.ToLower(strings.TrimSpace(existing.BaseSHA))
+			cand.BaseSHA = baseNorm
+			if strings.TrimSpace(cand.BaseRef) == "" && strings.TrimSpace(existing.BaseRef) != "" {
+				cand.BaseRef = strings.TrimSpace(existing.BaseRef)
+			}
+		}
 		if cand.ForceRetryFailed && wctx.queueEnqueueSeq > 0 && existing.ConsumedForceEnqueueSeq >= wctx.queueEnqueueSeq {
 			cand.ForceRetryFailed = false
 		}
@@ -7021,12 +7110,12 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	}
 
 	resumingCredBlocked := resumeDraftPaused && IsCredentialBlockedFailedRecord(dueExisting)
-	if (needsLiveRefresh || resumeDraftPaused) && !isExistingStaleRunning {
+	if (needsLiveRefresh || resumeDraftPaused) && (!isExistingStaleRunning || baseNorm == "") {
 		enforceLivePRState := !cand.Force || (resumeDraftPaused && !cand.ForceRetryFailed)
 		requireLiveNonDraft := resumeDraftPaused && !cand.ForceRetryFailed && !resumingCredBlocked
 		checkLiveDraft := enforceLivePRState && (arCfg.EffectiveSkipDrafts() || requireLiveNonDraft)
-		requireLiveBase := needsLiveRefresh || requireLiveNonDraft
-		requireLiveHead := needsLiveRefresh || (requireLiveNonDraft && dueExisting.Error == SupersededPausedRetryError)
+		requireLiveBase := needsLiveRefresh || requireLiveNonDraft || baseNorm == ""
+		requireLiveHead := needsLiveRefresh || baseNorm == "" || (requireLiveNonDraft && dueExisting.Error == SupersededPausedRetryError)
 		metaRes := m.rehydratePersistedPRMetadata(ctx, normRepo, &cand, true)
 		rehydratedMetadata = true
 		if cErr := ctx.Err(); cErr != nil {
@@ -7313,10 +7402,12 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			return ReviewRecord{}, false, refreshErr
 		}
 		cand.metadataFailureStreak = 0
-		if metaRes.baseMismatch {
+		if metaRes.baseMismatch || (baseNorm == "" && IsValidCommitSHA(metaRes.liveBaseSHA)) {
 			cand.BaseSHA = metaRes.liveBaseSHA
 			baseNorm = metaRes.liveBaseSHA
-			cand.BaseRef = metaRes.liveBaseRef
+			if metaRes.baseMismatch || metaRes.liveBaseRef != "" {
+				cand.BaseRef = metaRes.liveBaseRef
+			}
 		}
 		if checkLiveDraft && cand.IsDraft {
 			if isDueRetryableExisting || (resumeDraftPaused && dueExisting.Error != DraftPausedRetryError) {
@@ -7460,15 +7551,22 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 					Error:    "PR head SHA changed while queued",
 				}, false, nil
 			}
-			if metaRes.baseMismatch {
+			if metaRes.baseMismatch || (baseNorm == "" && IsValidCommitSHA(metaRes.liveBaseSHA)) {
 				cand.BaseSHA = metaRes.liveBaseSHA
 				baseNorm = metaRes.liveBaseSHA
-				cand.BaseRef = metaRes.liveBaseRef
+				if metaRes.baseMismatch || metaRes.liveBaseRef != "" {
+					cand.BaseRef = metaRes.liveBaseRef
+				}
 			}
 			if !m.allowRunnerInvoke(activeProbe, probeEpoch) {
 				return ReviewRecord{}, true, ErrProviderQuotaPaused
 			}
 		}
+	}
+
+	if !IsValidCommitSHA(baseNorm) {
+		deleteQueueOnTerminal(recKey)
+		return ReviewRecord{}, false, fmt.Errorf("autoreview: unable to resolve valid base_sha for %s#%d", normRepo, cand.PRNumber)
 	}
 
 	unlockClaim := m.lockRecord(recKey)
@@ -8431,14 +8529,8 @@ func (m *Manager) persistExecutionRetryMeta(cand PRCandidate, rec ReviewRecord, 
 			prio = normPrio
 		}
 	}
+	var upsertOpts QueueUpsertOptions
 	if !found {
-		seq, sErr := m.store.NextEnqueueSeq()
-		if sErr != nil {
-			if !errors.Is(sErr, ErrStoreClosed) {
-				m.log("autoreview: warning: allocate sequence for execution retry %s failed: %v", rec.ID, sErr)
-			}
-			return 0, false
-		}
 		enqAt := cand.retryMeta.enqueuedAt
 		if enqAt <= 0 {
 			enqAt = nowUnix
@@ -8447,7 +8539,16 @@ func (m *Manager) persistExecutionRetryMeta(cand PRCandidate, rec ReviewRecord, 
 		if strings.TrimSpace(src) == "" {
 			src = "retry"
 		}
-		item = buildQueueItemFromCandidate(cand, rec.ID, prio, cand.retryMeta.priorityOverride, cand.retryMeta.pinnedTop, cand.retryMeta.pinSeq, seq, src, enqAt, nowUnix)
+		item = buildQueueItemFromCandidate(cand, rec.ID, prio, cand.retryMeta.priorityOverride, cand.retryMeta.pinnedTop, cand.retryMeta.pinSeq, 0, src, enqAt, nowUnix)
+		upsertOpts = QueueUpsertOptions{
+			AllocateEnqueueSeq: true,
+			RequireAbsent:      true,
+		}
+	} else {
+		upsertOpts = QueueUpsertOptions{
+			RequireExpectedSeq: true,
+			ExpectedSeq:        item.EnqueueSeq,
+		}
 	}
 	if cand.retryMeta.priorityOverride {
 		item.Priority = prio
@@ -8465,8 +8566,11 @@ func (m *Manager) persistExecutionRetryMeta(cand PRCandidate, rec ReviewRecord, 
 	item.IsPersistedRetry = true
 	item.DeferredUntil = rec.RetryAfter
 	item.UpdatedAt = nowUnix
-	persisted, uErr := m.store.UpsertQueueItem(item)
+	persisted, _, uErr := m.store.UpsertQueueItemWithOptions(item, upsertOpts)
 	if uErr != nil {
+		if errors.Is(uErr, ErrQueueOwnershipMismatch) {
+			return 0, false
+		}
 		if !errors.Is(uErr, ErrStoreClosed) {
 			m.log("autoreview: warning: persist execution retry metadata for %s failed: %v", rec.ID, uErr)
 		}
@@ -8523,15 +8627,21 @@ func (m *Manager) persistPreClaimRetryProgressWithGuard(cand PRCandidate, recKey
 	if gErr != nil {
 		return 0, gErr
 	}
-	if found && expectedEnqueueSeq > 0 && item.EnqueueSeq != expectedEnqueueSeq {
+	if expectedEnqueueSeq > 0 && (!found || item.EnqueueSeq != expectedEnqueueSeq) {
 		return 0, errStaleQueueOwner
 	}
+	var upsertOpts QueueUpsertOptions
 	if !found {
-		seq, sErr := m.store.NextEnqueueSeq()
-		if sErr != nil {
-			return 0, sErr
+		item = buildQueueItemFromCandidate(cand, recKey, prio, false, false, 0, 0, "retry", nowUnix, nowUnix)
+		upsertOpts = QueueUpsertOptions{
+			AllocateEnqueueSeq: true,
+			RequireAbsent:      true,
 		}
-		item = buildQueueItemFromCandidate(cand, recKey, prio, false, false, 0, seq, "retry", nowUnix, nowUnix)
+	} else {
+		upsertOpts = QueueUpsertOptions{
+			RequireExpectedSeq: true,
+			ExpectedSeq:        item.EnqueueSeq,
+		}
 	}
 	item.PreClaimRetries = cand.preClaimRetries
 	item.MetadataFailureStreak = cand.metadataFailureStreak
@@ -8540,8 +8650,11 @@ func (m *Manager) persistPreClaimRetryProgressWithGuard(cand PRCandidate, recKey
 	item.IsPersistedRetry = true
 	item.DeferredUntil = deferredUntil
 	item.UpdatedAt = nowUnix
-	persisted, uErr := m.store.UpsertQueueItem(item)
+	persisted, _, uErr := m.store.UpsertQueueItemWithOptions(item, upsertOpts)
 	if uErr != nil {
+		if errors.Is(uErr, ErrQueueOwnershipMismatch) {
+			return 0, errStaleQueueOwner
+		}
 		return 0, uErr
 	}
 	return persisted.EnqueueSeq, nil
@@ -8661,7 +8774,13 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 		parkCand.metadataFailureStreak = 0
 		parkCand.ForceRetryFailed = false
 		item = buildQueueItemFromCandidate(parkCand, recKey, effPrio, effPrioOverride, effPinnedTop, effPinSeq, 0, "retry", nowUnix, nowUnix)
-		if _, _, uErr := m.store.UpsertQueueItemWithOptions(item, QueueUpsertOptions{AllocateEnqueueSeq: true}); uErr != nil {
+		if _, _, uErr := m.store.UpsertQueueItemWithOptions(item, QueueUpsertOptions{
+			AllocateEnqueueSeq: true,
+			RequireAbsent:      true,
+		}); uErr != nil {
+			if errors.Is(uErr, ErrQueueOwnershipMismatch) {
+				return
+			}
 			if errors.Is(uErr, ErrQueueSyncIndeterminate) {
 				markParkIndeterminate()
 			}
@@ -8693,7 +8812,13 @@ func (m *Manager) parkCredentialBlockedQueueRow(cand PRCandidate, normRepo, base
 	item.PreClaimRetries = 0
 	item.MetadataFailureStreak = 0
 	item.UpdatedAt = nowUnix
-	if _, uErr := m.store.UpsertQueueItem(item); uErr != nil {
+	if _, _, uErr := m.store.UpsertQueueItemWithOptions(item, QueueUpsertOptions{
+		RequireExpectedSeq: true,
+		ExpectedSeq:        item.EnqueueSeq,
+	}); uErr != nil {
+		if errors.Is(uErr, ErrQueueOwnershipMismatch) {
+			return
+		}
 		if errors.Is(uErr, ErrQueueSyncIndeterminate) {
 			markParkIndeterminate()
 		}
@@ -8927,8 +9052,13 @@ func (m *Manager) recordTerminalPreClaimMetadataFailure(
 		Effort:                  effortName,
 		ForceRetryFailed:        cand.ForceRetryFailed,
 		ConsumedForceEnqueueSeq: preClaimConsumedForceSeq,
+		RequireQueueItemSeq:     wctx.queueEnqueueSeq > 0,
+		ExpectedQueueItemSeq:    wctx.queueEnqueueSeq,
 	}, refreshErr.Error(), cand.preClaimRetries)
 	if fErr != nil {
+		if errors.Is(fErr, ErrQueueOwnershipMismatch) {
+			return false, nil
+		}
 		return false, fErr
 	}
 	if !inserted {
@@ -8938,6 +9068,10 @@ func (m *Manager) recordTerminalPreClaimMetadataFailure(
 }
 
 func cancelStaleRunningViaStore(s *Store, existing ReviewRecord, leaseTimeout time.Duration, now time.Time) (ReviewRecord, bool, error) {
+	return cancelStaleRunningViaStoreOwned(s, existing, leaseTimeout, now, false, 0)
+}
+
+func cancelStaleRunningViaStoreOwned(s *Store, existing ReviewRecord, leaseTimeout time.Duration, now time.Time, requireQueueSeq bool, expectedQueueSeq uint64) (ReviewRecord, bool, error) {
 	if s == nil {
 		return ReviewRecord{}, false, ErrStoreClosed
 	}
@@ -8945,32 +9079,47 @@ func cancelStaleRunningViaStore(s *Store, existing ReviewRecord, leaseTimeout ti
 		return ReviewRecord{}, false, nil
 	}
 	reclaim, err := s.TryClaim(existing.Repo, existing.PRNumber, existing.HeadSHA, ClaimOptions{
-		BaseSHA:  existing.BaseSHA,
-		BaseRef:  existing.BaseRef,
-		PRTitle:  existing.PRTitle,
-		PRAuthor: existing.PRAuthor,
-		PRURL:    existing.PRURL,
-		Mode:     existing.Mode,
-		Timeout:  leaseTimeout,
-		Now:      now,
+		BaseSHA:                 existing.BaseSHA,
+		BaseRef:                 existing.BaseRef,
+		PRTitle:                 existing.PRTitle,
+		PRAuthor:                existing.PRAuthor,
+		PRURL:                   existing.PRURL,
+		Mode:                    existing.Mode,
+		Timeout:                 leaseTimeout,
+		Now:                     now,
+		OnlyReclaimStaleRunning: true,
+		RequireQueueItemSeq:     requireQueueSeq,
+		ExpectedQueueItemSeq:    expectedQueueSeq,
 	})
 	if err != nil {
 		return ReviewRecord{}, false, err
 	}
 	if reclaim.StaleReclaimed {
-		canceled, mErr := s.MarkResult(reclaim.Record.ID, resultUpdateFromRecord(reclaim.Record, StatusSkipped, 0, OperatorCanceledError, false))
+		upd := resultUpdateFromRecord(reclaim.Record, StatusSkipped, 0, OperatorCanceledError, false)
+		if requireQueueSeq {
+			if expectedQueueSeq > upd.ConsumedForceEnqueueSeq {
+				upd.ConsumedForceEnqueueSeq = expectedQueueSeq
+			}
+			upd.RequireQueueItemSeq = true
+			upd.ExpectedQueueItemSeq = expectedQueueSeq
+		}
+		canceled, mErr := s.MarkResult(reclaim.Record.ID, upd)
 		if mErr != nil {
 			return reclaim.Record, true, mErr
 		}
 		return canceled, true, nil
 	}
 	if reclaim.Claimed {
-		canceled, mErr := s.MarkResult(reclaim.Record.ID, ResultUpdate{
+		upd := ResultUpdate{
 			ExpectedClaimToken: reclaim.Record.ClaimToken,
 			Status:             StatusSkipped,
 			Mode:               reclaim.Record.Mode,
 			Error:              OperatorCanceledError,
-		})
+		}
+		if requireQueueSeq {
+			upd.ConsumedForceEnqueueSeq = expectedQueueSeq
+		}
+		canceled, mErr := s.MarkResult(reclaim.Record.ID, upd)
 		if mErr != nil {
 			return reclaim.Record, true, mErr
 		}
@@ -9445,7 +9594,7 @@ func (m *Manager) refillRetryTimersFromStore() {
 					continue
 				}
 				normRepo := NormalizeRepoPattern(item.Repo)
-				if _, sErr := config.ValidateGitHubRepoSlug(normRepo); sErr != nil || item.PRNumber <= 0 || !IsValidCommitSHA(item.HeadSHA) || !IsValidCommitSHA(item.BaseSHA) {
+				if isMalformedPersistedQueueItem(item) {
 					continue
 				}
 				if (len(m.cfg.Allowlist) > 0 || len(m.cfg.Denylist) > 0) &&

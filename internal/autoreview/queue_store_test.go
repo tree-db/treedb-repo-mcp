@@ -1088,3 +1088,119 @@ func TestQueueStore_ReconcileNotCachedBeforePersistedAfterExhaustionError(t *tes
 		t.Fatalf("NextEnqueueSeq = (%d, %v), want (51, nil)", enq, err)
 	}
 }
+
+func TestQueueStore_AtomicOwnershipAndInvalidCleanupAcrossHandles(t *testing.T) {
+	cs, err := telemetry.OpenControlStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer cs.Close()
+	st1, err := autoreview.OpenOnManager(cs.CollectionManager(), cs.SyncDurable, cs.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager 1: %v", err)
+	}
+	defer st1.Close()
+	st2, err := autoreview.OpenOnManager(cs.CollectionManager(), cs.SyncDurable, cs.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager 2: %v", err)
+	}
+	defer st2.Close()
+
+	id := autoreview.ReviewRecordID("tree-db/treedb", 42, testSHA('a'))
+	base := makeTestQueueItem("tree-db/treedb", 42, testSHA('a'), autoreview.ReviewPriorityNormal, 0)
+	base.BaseSHA = testSHA('b')
+
+	// 1. RequireAbsent + AllocateEnqueueSeq succeeds once, then rejects concurrent insert from handle 2.
+	p1, written, err := st1.UpsertQueueItemWithOptions(base, autoreview.QueueUpsertOptions{
+		AllocateEnqueueSeq: true,
+		RequireAbsent:      true,
+	})
+	if err != nil || !written || p1.EnqueueSeq == 0 {
+		t.Fatalf("initial RequireAbsent upsert = (%+v, %v, %v), want written with seq > 0", p1, written, err)
+	}
+	conflict := base
+	conflict.Priority = autoreview.ReviewPriorityHigh
+	if _, _, err := st2.UpsertQueueItemWithOptions(conflict, autoreview.QueueUpsertOptions{
+		AllocateEnqueueSeq: true,
+		RequireAbsent:      true,
+	}); !errors.Is(err, autoreview.ErrQueueOwnershipMismatch) {
+		t.Fatalf("second RequireAbsent err = %v, want ErrQueueOwnershipMismatch", err)
+	}
+
+	// 2. RequireExpectedSeq updates matching seq and rejects stale seq after handle 2 replaces it.
+	repl := p1
+	repl.Priority = autoreview.ReviewPriorityHigh
+	repl.PriorityOverride = true
+	repl.ForceRetryFailed = true
+	p2, written, err := st2.UpsertQueueItemWithOptions(repl, autoreview.QueueUpsertOptions{
+		AllocateEnqueueSeq: true,
+		RequireExpectedSeq: true,
+		ExpectedSeq:        p1.EnqueueSeq,
+	})
+	if err != nil || !written || p2.EnqueueSeq <= p1.EnqueueSeq {
+		t.Fatalf("handle 2 seq replacement = (%+v, %v, %v), want newer seq", p2, written, err)
+	}
+	stale := p1
+	stale.DeferredUntil = 999999
+	stale.IsPersistedRetry = true
+	if _, _, err := st1.UpsertQueueItemWithOptions(stale, autoreview.QueueUpsertOptions{
+		RequireExpectedSeq: true,
+		ExpectedSeq:        p1.EnqueueSeq,
+	}); !errors.Is(err, autoreview.ErrQueueOwnershipMismatch) {
+		t.Fatalf("stale RequireExpectedSeq err = %v, want ErrQueueOwnershipMismatch", err)
+	}
+
+	// 3. Owned disarm, fenced RecordCanceledIfAbsent, and exact delete reject stale seq and preserve p2.
+	if _, err := st1.DisarmQueueItemForceRetryOwned(id, p1.EnqueueSeq); !errors.Is(err, autoreview.ErrQueueOwnershipMismatch) {
+		t.Fatalf("DisarmQueueItemForceRetryOwned(stale) err = %v, want ErrQueueOwnershipMismatch", err)
+	}
+	if _, _, err := st1.RecordCanceledIfAbsent("tree-db/treedb", 42, testSHA('a'), autoreview.ClaimOptions{
+		Mode:                 "shadow",
+		RequireQueueItemSeq:  true,
+		ExpectedQueueItemSeq: p1.EnqueueSeq,
+	}); !errors.Is(err, autoreview.ErrQueueOwnershipMismatch) {
+		t.Fatalf("RecordCanceledIfAbsent(stale) err = %v, want ErrQueueOwnershipMismatch", err)
+	}
+	if _, err := st1.DeleteQueueItemIfSeqExact(id, p1.EnqueueSeq); !errors.Is(err, autoreview.ErrQueueOwnershipMismatch) {
+		t.Fatalf("DeleteQueueItemIfSeqExact(stale) err = %v, want ErrQueueOwnershipMismatch", err)
+	}
+	cur, ok, err := st2.GetQueueItem(id)
+	if err != nil || !ok || cur.EnqueueSeq != p2.EnqueueSeq || !cur.ForceRetryFailed || cur.IsPersistedRetry {
+		t.Fatalf("stale handle 1 calls mutated p2: ok=%v err=%v cur=%+v", ok, err, cur)
+	}
+	if _, okRec, err := st2.Get(id); err != nil || okRec {
+		t.Fatalf("fenced RecordCanceledIfAbsent unexpectedly wrote tombstone: ok=%v err=%v", okRec, err)
+	}
+
+	// 4. DeleteQueueItemIfInvalid leaves valid replacement untouched, and deletes genuinely invalid row.
+	if deleted, err := st1.DeleteQueueItemIfInvalid(id, func(it autoreview.QueueItem) bool {
+		return it.BaseSHA == "bad"
+	}); err != nil || deleted {
+		t.Fatalf("DeleteQueueItemIfInvalid(valid replacement) = (%v, %v), want (false, nil)", deleted, err)
+	}
+	qCol, err := cs.CollectionManager().OpenCollection(autoreview.ColAutoReviewQueue)
+	if err != nil {
+		t.Fatalf("OpenCollection queue: %v", err)
+	}
+	badID := autoreview.ReviewRecordID("tree-db/treedb", 99, testSHA('c'))
+	badRaw, err := jsoncodec.Marshal(autoreview.QueueItem{
+		ID: badID, Repo: "tree-db/treedb", PRNumber: 99, HeadSHA: testSHA('c'), BaseSHA: "not-a-sha", Priority: autoreview.ReviewPriorityNormal,
+	})
+	if err != nil {
+		t.Fatalf("Marshal bad item: %v", err)
+	}
+	if _, err := doccodec.UpsertJSON(qCol, []byte(badID), badRaw); err != nil {
+		t.Fatalf("UpsertJSON bad item: %v", err)
+	}
+	if err := cs.SyncDurable(); err != nil {
+		t.Fatalf("SyncDurable bad item: %v", err)
+	}
+	if deleted, err := st1.DeleteQueueItemIfInvalid(badID, func(it autoreview.QueueItem) bool {
+		return !autoreview.IsValidCommitSHA(it.BaseSHA)
+	}); err != nil || !deleted {
+		t.Fatalf("DeleteQueueItemIfInvalid(malformed) = (%v, %v), want (true, nil)", deleted, err)
+	}
+	if _, okBad, err := st2.GetQueueItem(badID); err != nil || okBad {
+		t.Fatalf("malformed row survived DeleteQueueItemIfInvalid: ok=%v err=%v", okBad, err)
+	}
+}

@@ -22256,4 +22256,279 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 			t.Fatalf("row still present after matching DeleteQueueItemIfSeqMatch: ok=%v err=%v", ok3, err)
 		}
 	})
+
+	// (43) PRRT_kwDOV7_xSs7KouGa: Persisted queue rows with empty BaseSHA (accepted by Store)
+	// MUST survive both immediate and deferred hydration, resolve BaseSHA from live PR metadata
+	// after verifying HeadSHA, and refuse to claim/diff when live metadata cannot provide a valid base.
+	t.Run("empty_base_sha_queue_recovery_immediate_deferred_and_unresolvable", func(t *testing.T) {
+		runCase := func(t *testing.T, deferred bool, returnBaseSHA string, wantRun bool) {
+			t.Helper()
+			dir := t.TempDir()
+			localClock := m8NewManualClock(time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC))
+			st, err := Open(dir)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+			st.nowFn = localClock.Now
+
+			c := fx.Cands[0]
+			c.Repo = "tree-db/demo"
+			id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+			item := QueueItem{
+				ID:         id,
+				Repo:       c.Repo,
+				PRNumber:   c.PRNumber,
+				HeadSHA:    c.HeadSHA,
+				BaseSHA:    "",
+				Priority:   ReviewPriorityNormal,
+				EnqueueSeq: 1,
+				EnqueuedAt: localClock.Now().Unix(),
+				Source:     "poll",
+			}
+			if deferred {
+				item.IsPersistedRetry = true
+				item.DeferredUntil = localClock.Now().Add(200 * time.Millisecond).Unix() + 1
+			}
+			if _, err := st.UpsertQueueItem(item); err != nil {
+				t.Fatalf("UpsertQueueItem(empty BaseSHA): %v", err)
+			}
+
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/tree-db/demo/pulls/") {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"state":"open","draft":false,"title":"PR","html_url":"https://github.com/tree-db/demo/pull/%d","head":{"sha":%q},"base":{"sha":%q,"ref":"main"}}`,
+						c.PRNumber, c.HeadSHA, returnBaseSHA)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer srv.Close()
+
+			var (
+				runs       atomic.Int32
+				gotBaseMu  sync.Mutex
+				gotBaseSHA string
+			)
+			mgr, err := NewManager(ManagerConfig{
+				Store: st,
+				Config: config.AutoReviewConfig{
+					Enabled:        true,
+					Mode:           config.AutoReviewModeShadow,
+					Allowlist:      []string{"tree-db/*"},
+					MaxConcurrency: 1,
+				},
+				NowFn:            localClock.Now,
+				GitHubAPIBase:    srv.URL,
+				GitHubToken:      "tok-empty-base",
+				GitHubHTTPClient: srv.Client(),
+				RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+				Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+					runs.Add(1)
+					gotBaseMu.Lock()
+					gotBaseSHA = req.BaseSHA
+					gotBaseMu.Unlock()
+					return ReviewOutput{Summary: "ok"}, nil
+				}),
+				Poster: nopTestPoster{},
+			})
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer func() {
+				cancel()
+				mgr.Close()
+			}()
+			mgr.Start(ctx)
+
+			if deferred {
+				// Confirm row was NOT discarded on hydration before deadline fires.
+				if _, ok, gErr := st.GetQueueItem(id); gErr != nil || !ok {
+					t.Fatalf("deferred empty-BaseSHA row discarded on hydration: ok=%v err=%v", ok, gErr)
+				}
+				localClock.Advance(5 * time.Second)
+			}
+
+			dl := time.Now().Add(4 * time.Second)
+			if wantRun {
+				for {
+					rec, ok, _ := st.Get(id)
+					if ok && rec.Status == StatusShadow {
+						if runs.Load() != 1 {
+							t.Fatalf("runs=%d, want 1", runs.Load())
+						}
+						gotBaseMu.Lock()
+						bs := gotBaseSHA
+						gotBaseMu.Unlock()
+						if bs != returnBaseSHA {
+							t.Fatalf("runner got BaseSHA=%q, want %q", bs, returnBaseSHA)
+						}
+						if rec.BaseSHA != returnBaseSHA || rec.BaseRef != "main" {
+							t.Fatalf("claimed record BaseSHA=%q BaseRef=%q, want (%q, main)", rec.BaseSHA, rec.BaseRef, returnBaseSHA)
+						}
+						break
+					}
+					if time.Now().After(dl) {
+						t.Fatalf("empty-BaseSHA review did not complete (deferred=%v): ok=%v rec=%+v snap=%+v", deferred, ok, rec, mgr.QueueSnapshot())
+					}
+					time.Sleep(15 * time.Millisecond)
+				}
+			} else {
+				// Unresolvable base MUST NOT claim or run; give worker time to process and retry/park/fail.
+				time.Sleep(250 * time.Millisecond)
+				if runs.Load() != 0 {
+					t.Fatalf("runner executed despite missing live base_sha: runs=%d", runs.Load())
+				}
+				if rec, ok, _ := st.Get(id); ok && (rec.Status == StatusRunning || rec.Status == StatusShadow || rec.Status == StatusCompleted) {
+					t.Fatalf("claimed or completed review without valid base_sha: %+v", rec)
+				}
+			}
+		}
+
+		t.Run("immediate", func(t *testing.T) {
+			runCase(t, false, fx.Cands[0].BaseSHA, true)
+		})
+		t.Run("deferred", func(t *testing.T) {
+			runCase(t, true, fx.Cands[0].BaseSHA, true)
+		})
+		t.Run("unresolvable_base_never_claims", func(t *testing.T) {
+			runCase(t, false, "", false)
+		})
+	})
+
+	// (44) PRRT_kwDOV7_xSs7KouGi + PRRT_kwDOV7_xSs7KouGp + PRRT_kwDOV7_xSs7KouGv:
+	// Cross-handle atomic ownership checks in retry persistence, resubmission, orphan deferral,
+	// credential parking, hydration malformed cleanup, and CancelQueued.
+	t.Run("cross_handle_atomic_ownership_and_cancel_fencing", func(t *testing.T) {
+		st1, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open 1: %v", err)
+		}
+		defer func() { _ = st1.Close() }()
+		st2, err := OpenOnManager(st1.manager, st1.syncDurable, st1.writeFence)
+		if err != nil {
+			t.Fatalf("OpenOnManager 2: %v", err)
+		}
+		defer func() { _ = st2.Close() }()
+		st1.nowFn = clock.Now
+		st2.nowFn = clock.Now
+		if err := st1.SetQueuePaused(true); err != nil {
+			t.Fatalf("SetQueuePaused: %v", err)
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st1,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner:          fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) { return ReviewOutput{}, nil }),
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer func() {
+			cancel()
+			mgr.Close()
+		}()
+		mgr.Start(ctx)
+
+		// (a) CancelQueued fenced to observed EnqueueSeq against replacement on handle 2.
+		c0 := fx.Cands[0]
+		c0.Repo = "tree-db/demo"
+		c0.ForceRetryFailed = true
+		id0 := ReviewRecordID(c0.Repo, c0.PRNumber, c0.HeadSHA)
+		if res, _ := mgr.TrySubmitWithSource(c0, config.AutoReviewModeShadow, "manual"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(c0): %q", res)
+		}
+		orig0, ok, err := st1.GetQueueItem(id0)
+		if err != nil || !ok {
+			t.Fatalf("GetQueueItem(id0): ok=%v err=%v", ok, err)
+		}
+		repl0 := orig0
+		repl0.PinnedTop = true
+		repl0.PinSeq = 99
+		repl0.ForceRetryFailed = true
+		pRepl0, _, err := st2.UpsertQueueItemWithOptions(repl0, QueueUpsertOptions{AllocateEnqueueSeq: true})
+		if err != nil || pRepl0.EnqueueSeq <= orig0.EnqueueSeq {
+			t.Fatalf("handle 2 replace id0: item=%+v err=%v", pRepl0, err)
+		}
+		if err := mgr.CancelQueued(id0); !errors.Is(err, ErrQueueOwnershipMismatch) {
+			t.Fatalf("CancelQueued after handle 2 replacement err = %v, want ErrQueueOwnershipMismatch", err)
+		}
+		after0, ok, err := st2.GetQueueItem(id0)
+		if err != nil || !ok || after0.EnqueueSeq != pRepl0.EnqueueSeq || !after0.ForceRetryFailed || !after0.PinnedTop {
+			t.Fatalf("CancelQueued clobbered handle 2 replacement: ok=%v err=%v item=%+v", ok, err, after0)
+		}
+		if _, hasTombstone, err := st2.Get(id0); err != nil || hasTombstone {
+			t.Fatalf("CancelQueued wrote tombstone despite ownership mismatch: ok=%v err=%v", hasTombstone, err)
+		}
+
+		// (b) Hydration malformed cleanup leaves valid replacement inserted by handle 2 untouched.
+		c1 := fx.Cands[1]
+		c1.Repo = "tree-db/demo"
+		id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+		if _, _, err := st2.UpsertQueueItemWithOptions(QueueItem{
+			ID: id1, Repo: c1.Repo, PRNumber: c1.PRNumber, BaseSHA: c1.BaseSHA, HeadSHA: c1.HeadSHA,
+			Priority: ReviewPriorityHigh, PriorityOverride: true, EnqueuedAt: clock.Now().Unix(), Source: "manual",
+		}, QueueUpsertOptions{AllocateEnqueueSeq: true}); err != nil {
+			t.Fatalf("handle 2 insert valid id1: %v", err)
+		}
+		mgr.discardMalformedPersistedQueueItems([]string{id1})
+		if _, ok1, err := st2.GetQueueItem(id1); err != nil || !ok1 {
+			t.Fatalf("discardMalformedPersistedQueueItems deleted valid replacement: ok=%v err=%v", ok1, err)
+		}
+
+		// (c) Retry resubmission with stale requirePersistedRetrySeq is rejected atomically.
+		c2 := fx.Cands[2]
+		c2.Repo = "tree-db/demo"
+		id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+		p2a, _, err := st2.UpsertQueueItemWithOptions(QueueItem{
+			ID: id2, Repo: c2.Repo, PRNumber: c2.PRNumber, BaseSHA: c2.BaseSHA, HeadSHA: c2.HeadSHA,
+			Priority: ReviewPriorityNormal, IsPersistedRetry: true, DeferredUntil: clock.Now().Unix() - 1,
+			EnqueuedAt: clock.Now().Unix(), Source: "retry",
+		}, QueueUpsertOptions{AllocateEnqueueSeq: true})
+		if err != nil {
+			t.Fatalf("insert id2 retry: %v", err)
+		}
+		c2.fromPersistedQueue = true
+		c2.persistedRetrySeq = p2a.EnqueueSeq
+		// Replace id2 on handle 2 so p2a.EnqueueSeq is stale.
+		p2b, _, err := st2.UpsertQueueItemWithOptions(QueueItem{
+			ID: id2, Repo: c2.Repo, PRNumber: c2.PRNumber, BaseSHA: c2.BaseSHA, HeadSHA: c2.HeadSHA,
+			Priority: ReviewPriorityHigh, PriorityOverride: true, EnqueuedAt: clock.Now().Unix(), Source: "manual",
+		}, QueueUpsertOptions{AllocateEnqueueSeq: true})
+		if err != nil {
+			t.Fatalf("replace id2 on handle 2: %v", err)
+		}
+		if res, _, _ := mgr.trySubmitWithSource(c2, config.AutoReviewModeShadow, "retry", 0, p2a.EnqueueSeq); res != SubmitDuplicate {
+			t.Fatalf("stale retry trySubmitWithSource = %q, want SubmitDuplicate", res)
+		}
+		if _, err := mgr.persistPreClaimRetryProgress(c2, id2, clock.Now().Unix()+60, p2a.EnqueueSeq); !errors.Is(err, errStaleQueueOwner) {
+			t.Fatalf("stale persistPreClaimRetryProgress err = %v, want errStaleQueueOwner", err)
+		}
+		cur2, ok2, err := st2.GetQueueItem(id2)
+		if err != nil || !ok2 || cur2.EnqueueSeq != p2b.EnqueueSeq || cur2.IsPersistedRetry || cur2.Priority != ReviewPriorityHigh {
+			t.Fatalf("stale retry operations mutated handle 2 row: ok=%v err=%v item=%+v", ok2, err, cur2)
+		}
+
+		// (d) persistPreClaimRetryProgress MUST NOT resurrect a deleted/canceled row when expectedEnqueueSeq > 0.
+		if _, err := st2.DeleteQueueItem(id2); err != nil {
+			t.Fatalf("DeleteQueueItem(id2): %v", err)
+		}
+		c2.ForceRetryFailed = true
+		if _, err := mgr.persistPreClaimRetryProgress(c2, id2, clock.Now().Unix()+60, p2b.EnqueueSeq); !errors.Is(err, errStaleQueueOwner) {
+			t.Fatalf("persistPreClaimRetryProgress after delete err = %v, want errStaleQueueOwner", err)
+		}
+		if _, okDel, err := st2.GetQueueItem(id2); err != nil || okDel {
+			t.Fatalf("persistPreClaimRetryProgress resurrected deleted row: ok=%v err=%v", okDel, err)
+		}
+	})
 }
