@@ -97,10 +97,11 @@ type AppTokenConfig struct {
 // TokenExchangeError reports a non-2xx HTTP response from GitHub's installation
 // access token exchange endpoint while preserving status and rate-limit metadata.
 type TokenExchangeError struct {
-	StatusCode  int
-	RateLimited bool
-	RetryAfter  string
-	Body        string
+	StatusCode     int
+	RateLimited    bool
+	RetryAfter     string
+	RateLimitReset string
+	Body           string
 }
 
 func (e *TokenExchangeError) Error() string {
@@ -243,11 +244,16 @@ func (p *AppTokenProvider) Token(ctx context.Context) (string, error) {
 				retryAfter != "" ||
 				strings.Contains(lowerBody, "rate limit") ||
 				strings.Contains(lowerBody, "abuse detection")))
+		var rateLimitReset string
+		if rateLimited {
+			rateLimitReset = strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset"))
+		}
 		return "", &TokenExchangeError{
-			StatusCode:  resp.StatusCode,
-			RateLimited: rateLimited,
-			RetryAfter:  retryAfter,
-			Body:        trimmedBody,
+			StatusCode:     resp.StatusCode,
+			RateLimited:    rateLimited,
+			RetryAfter:     retryAfter,
+			RateLimitReset: rateLimitReset,
+			Body:           trimmedBody,
 		}
 	}
 	var parsed struct {

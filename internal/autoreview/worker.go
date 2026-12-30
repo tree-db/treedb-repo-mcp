@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -184,15 +185,15 @@ type ManagerStatusSnapshot struct {
 
 // RunningEntrySnapshot describes one review currently executing on a worker.
 type RunningEntrySnapshot struct {
-	ID          string         `json:"id"`
-	Repo        string         `json:"repo"`
-	PRNumber    int            `json:"pr_number"`
-	HeadSHA     string         `json:"head_sha"`
-	PRTitle     string         `json:"pr_title,omitempty"`
-	PRURL       string         `json:"pr_url,omitempty"`
-	Mode        string         `json:"mode,omitempty"`
-	Priority    ReviewPriority `json:"priority"`
-	PinnedTop   bool           `json:"pinned_top,omitempty"`
+	ID                string         `json:"id"`
+	Repo              string         `json:"repo"`
+	PRNumber          int            `json:"pr_number"`
+	HeadSHA           string         `json:"head_sha"`
+	PRTitle           string         `json:"pr_title,omitempty"`
+	PRURL             string         `json:"pr_url,omitempty"`
+	Mode              string         `json:"mode,omitempty"`
+	Priority          ReviewPriority `json:"priority"`
+	PinnedTop         bool           `json:"pinned_top,omitempty"`
 	RunnerModel       string         `json:"runner_model,omitempty"`
 	StartedAt         int64          `json:"started_at"`
 	ElapsedMs         int64          `json:"elapsed_ms"`
@@ -244,21 +245,21 @@ type QueueSnapshotResult struct {
 	Paused                 bool                   `json:"paused"`
 	PauseSyncIndeterminate bool                   `json:"pause_sync_indeterminate,omitempty"`
 	QuotaPaused            bool                   `json:"quota_paused"`
-	QuotaCooldownUntil string                 `json:"quota_cooldown_until"`
-	LastQuotaError     string                 `json:"last_quota_error,omitempty"`
-	MaxConcurrency     int                    `json:"max_concurrency"`
-	LowMaxConcurrency  int                    `json:"low_max_concurrency"`
-	QueueCap           int                    `json:"queue_cap"`
-	LowPendingCap      int                    `json:"low_pending_cap"`
-	RunningCount       int                    `json:"running_count"`
-	RunningLow         int                    `json:"running_low"`
-	WaitP50Ms          int64                  `json:"wait_p50_ms"`
-	WaitP95Ms          int64                  `json:"wait_p95_ms"`
-	WaitSampleCount    int                    `json:"wait_sample_count"`
-	Running            []RunningEntrySnapshot `json:"running"`
-	Queued             []QueueEntrySnapshot   `json:"queued"`
-	Indeterminate      []QueueEntrySnapshot   `json:"indeterminate,omitempty"`
-	Counts             QueueCountsSnapshot    `json:"counts"`
+	QuotaCooldownUntil     string                 `json:"quota_cooldown_until"`
+	LastQuotaError         string                 `json:"last_quota_error,omitempty"`
+	MaxConcurrency         int                    `json:"max_concurrency"`
+	LowMaxConcurrency      int                    `json:"low_max_concurrency"`
+	QueueCap               int                    `json:"queue_cap"`
+	LowPendingCap          int                    `json:"low_pending_cap"`
+	RunningCount           int                    `json:"running_count"`
+	RunningLow             int                    `json:"running_low"`
+	WaitP50Ms              int64                  `json:"wait_p50_ms"`
+	WaitP95Ms              int64                  `json:"wait_p95_ms"`
+	WaitSampleCount        int                    `json:"wait_sample_count"`
+	Running                []RunningEntrySnapshot `json:"running"`
+	Queued                 []QueueEntrySnapshot   `json:"queued"`
+	Indeterminate          []QueueEntrySnapshot   `json:"indeterminate,omitempty"`
+	Counts                 QueueCountsSnapshot    `json:"counts"`
 }
 
 type queuedMeta struct {
@@ -440,63 +441,63 @@ type Manager struct {
 	// Lock hierarchy: queueOpMu -> mu. NEVER hold mu across m.store calls.
 	queueOpMu sync.Mutex
 
-	mu                      sync.Mutex
-	started                 bool
-	closed                  bool
-	queuePaused             bool
-	hydrationFailed         bool
-	workerCtx               context.Context
-	cancel                  context.CancelFunc
-	stopRetryWatch          func() bool
-	pendingPinned           []queuedCandidate
-	pendingHigh             []queuedCandidate
-	pendingNormal           []queuedCandidate
-	pendingLow              []queuedCandidate
-	enqueueSeq              uint64
-	pinSeq                  uint64
-	lowInFlight             int
-	lowMaxConcurrency       int
-	inQueued                map[string]string
-	inQueuedForce           map[string]bool
-	mutatingQueueIDs        map[string]struct{}
-	inFlightRetries         map[string]int
-	inFlightRetryCallbacks  map[string]int
-	inFlightRetryCands      map[string]inFlightRetryEntry
-	inFlightPermits         map[string][]*inFlightWorkerPermit
-	postingRuns             map[string]int
-	runningEntries          map[*inFlightWorkerPermit]*runningEntry
-	waitSamples             [64]int64
-	waitSamplePos           int
-	waitSampleCount         int
-	pendingReleases         map[string]pendingReleaseEntry
-	retryScheduleCalls      uint64
-	retryTimerSeq           uint64
-	retryTimers             map[string]*retryTimerEntry
-	canceledRetrySeq        map[string]uint64
-	orphanedDeferrals       map[string]orphanedDeferralEntry
+	mu                       sync.Mutex
+	started                  bool
+	closed                   bool
+	queuePaused              bool
+	hydrationFailed          bool
+	workerCtx                context.Context
+	cancel                   context.CancelFunc
+	stopRetryWatch           func() bool
+	pendingPinned            []queuedCandidate
+	pendingHigh              []queuedCandidate
+	pendingNormal            []queuedCandidate
+	pendingLow               []queuedCandidate
+	enqueueSeq               uint64
+	pinSeq                   uint64
+	lowInFlight              int
+	lowMaxConcurrency        int
+	inQueued                 map[string]string
+	inQueuedForce            map[string]bool
+	mutatingQueueIDs         map[string]struct{}
+	inFlightRetries          map[string]int
+	inFlightRetryCallbacks   map[string]int
+	inFlightRetryCands       map[string]inFlightRetryEntry
+	inFlightPermits          map[string][]*inFlightWorkerPermit
+	postingRuns              map[string]int
+	runningEntries           map[*inFlightWorkerPermit]*runningEntry
+	waitSamples              [64]int64
+	waitSamplePos            int
+	waitSampleCount          int
+	pendingReleases          map[string]pendingReleaseEntry
+	retryScheduleCalls       uint64
+	retryTimerSeq            uint64
+	retryTimers              map[string]*retryTimerEntry
+	canceledRetrySeq         map[string]uint64
+	orphanedDeferrals        map[string]orphanedDeferralEntry
 	overflowFailedCache      map[string]overflowFailedSummary
 	overflowFailedOmittedIDs map[string]struct{}
 	overflowFailedOmitted    int
 	overflowFailedTruncated  bool
-	retryOverflowPending    bool
-	retryOverflowGen        uint64
-	retryRefilling          bool
-	retryRefillRequested    bool
-	retryRefillTimerSeq     uint64
-	retryRefillTimer        *time.Timer
-	retryRefillFireAt       time.Time
-	retryRefillFailures     int
-	quotaTripped            bool
-	quotaCooldownUntil      time.Time
-	quotaProbeInFlight      bool
-	quotaEpoch              uint64
-	lastQuotaError          string
-	quotaTimerSeq           uint64
-	quotaTimer              *time.Timer
-	quotaNotifyCh           chan struct{}
-	quotaDeferred           []PRCandidate
-	quotaDeferredModes      map[string]string
-	quotaDeferredMeta       map[string]queuedMeta
+	retryOverflowPending     bool
+	retryOverflowGen         uint64
+	retryRefilling           bool
+	retryRefillRequested     bool
+	retryRefillTimerSeq      uint64
+	retryRefillTimer         *time.Timer
+	retryRefillFireAt        time.Time
+	retryRefillFailures      int
+	quotaTripped             bool
+	quotaCooldownUntil       time.Time
+	quotaProbeInFlight       bool
+	quotaEpoch               uint64
+	lastQuotaError           string
+	quotaTimerSeq            uint64
+	quotaTimer               *time.Timer
+	quotaNotifyCh            chan struct{}
+	quotaDeferred            []PRCandidate
+	quotaDeferredModes       map[string]string
+	quotaDeferredMeta        map[string]queuedMeta
 	indeterminateQueueIDs    map[string]struct{}
 	pauseSyncIndeterminate   bool
 	rejectedStaticToken      string
@@ -1777,16 +1778,16 @@ func (m *Manager) buildQueueSnapshotLocked(now time.Time, persistedQueueItems []
 				HeadSHA: strings.ToLower(strings.TrimSpace(ri.cand.HeadSHA)),
 				PRTitle: strings.TrimSpace(ri.cand.PRTitle), PRAuthor: strings.TrimSpace(ri.cand.PRAuthor),
 				PRURL: strings.TrimSpace(ri.cand.PRURL), Position: len(queued) + 1,
-				WaitMs:           waitMsFrom(ri.enqueuedAt, ri.enqueuedAtMs, nowMs),
-				EtaMs:            etaMs,
-				WaitReason:       "retry_backoff",
-				Source:           "retry",
-				Priority:         prio,
-				PriorityOverride: ri.cand.retryMeta.priorityOverride,
-				PinnedTop:        ri.cand.retryMeta.pinnedTop,
-				PinSeq:           ri.cand.retryMeta.pinSeq,
-				EnqueueSeq:       enqSeq,
-				Mode:             mode,
+				WaitMs:            waitMsFrom(ri.enqueuedAt, ri.enqueuedAtMs, nowMs),
+				EtaMs:             etaMs,
+				WaitReason:        "retry_backoff",
+				Source:            "retry",
+				Priority:          prio,
+				PriorityOverride:  ri.cand.retryMeta.priorityOverride,
+				PinnedTop:         ri.cand.retryMeta.pinnedTop,
+				PinSeq:            ri.cand.retryMeta.pinSeq,
+				EnqueueSeq:        enqSeq,
+				Mode:              mode,
 				Force:             ri.cand.Force,
 				ForceRetry:        ri.cand.ForceRetryFailed,
 				DeferredUntil:     deferredUntil,
@@ -2414,31 +2415,31 @@ func (m *Manager) SetQueuePriority(recID string, p ReviewPriority) (QueueEntrySn
 
 func resultUpdateFromRecord(rec ReviewRecord, status string, retryAfter int64, errMsg string, staleReclaimed bool) ResultUpdate {
 	return ResultUpdate{
-		ExpectedClaimToken: rec.ClaimToken,
-		Status:             status,
-		Mode:               rec.Mode,
-		Runner:             rec.Runner,
-		Provider:           rec.Provider,
-		Model:              rec.Model,
-		Effort:             rec.Effort,
-		FollowupRounds:     rec.FollowupRounds,
-		Turns:              rec.Turns,
-		ToolCalls:          rec.ToolCalls,
-		FindingsCount:      rec.FindingsCount,
-		InlineCount:        rec.InlineCount,
-		RemovedCount:       rec.RemovedCount,
-		Findings:           append([]ReviewFinding(nil), rec.Findings...),
-		Summary:            rec.Summary,
-		ReportMarkdown:     rec.ReportMarkdown,
-		PostedURL:          rec.PostedURL,
-		GitHubReviewID:     rec.GitHubReviewID,
-		GitHubCommentID:    rec.GitHubCommentID,
-		InputTokens:        rec.InputTokens,
-		OutputTokens:       rec.OutputTokens,
-		CacheReadTokens:    rec.CacheReadTokens,
-		ReasoningTokens:    rec.ReasoningTokens,
-		DurationMs:         rec.DurationMs,
-		TraceID:            rec.TraceID,
+		ExpectedClaimToken:      rec.ClaimToken,
+		Status:                  status,
+		Mode:                    rec.Mode,
+		Runner:                  rec.Runner,
+		Provider:                rec.Provider,
+		Model:                   rec.Model,
+		Effort:                  rec.Effort,
+		FollowupRounds:          rec.FollowupRounds,
+		Turns:                   rec.Turns,
+		ToolCalls:               rec.ToolCalls,
+		FindingsCount:           rec.FindingsCount,
+		InlineCount:             rec.InlineCount,
+		RemovedCount:            rec.RemovedCount,
+		Findings:                append([]ReviewFinding(nil), rec.Findings...),
+		Summary:                 rec.Summary,
+		ReportMarkdown:          rec.ReportMarkdown,
+		PostedURL:               rec.PostedURL,
+		GitHubReviewID:          rec.GitHubReviewID,
+		GitHubCommentID:         rec.GitHubCommentID,
+		InputTokens:             rec.InputTokens,
+		OutputTokens:            rec.OutputTokens,
+		CacheReadTokens:         rec.CacheReadTokens,
+		ReasoningTokens:         rec.ReasoningTokens,
+		DurationMs:              rec.DurationMs,
+		TraceID:                 rec.TraceID,
 		Error:                   errMsg,
 		StaleReclaimed:          staleReclaimed,
 		RetryCount:              rec.RetryCount,
@@ -4260,6 +4261,77 @@ func (m *Manager) disarmPersistedForceRetryBeforeResult(recID string, expectedEn
 	}
 }
 
+func isTokenExchangeTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	return IsRetryableInfraError(err)
+}
+
+func isTokenProviderCredentialError(err error) bool {
+	if err == nil || isTokenExchangeTransportError(err) {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	if strings.Contains(low, "rate limit") || strings.Contains(low, "secondary rate") || strings.Contains(low, "abuse detection") {
+		return false
+	}
+	return strings.Contains(low, "nil apptokenprovider") ||
+		strings.Contains(low, "app_id must be > 0") ||
+		strings.Contains(low, "installation_id must be > 0") ||
+		strings.Contains(low, "private key") ||
+		strings.Contains(low, "private_key") ||
+		strings.Contains(low, "sign jwt") ||
+		strings.Contains(low, "no pem block") ||
+		strings.Contains(low, "bad credentials") ||
+		strings.Contains(low, "invalid jwt") ||
+		strings.Contains(low, "http 401") ||
+		strings.Contains(low, "http 403") ||
+		strings.Contains(low, "installation suspended") ||
+		strings.Contains(low, "installation not found")
+}
+
+func tokenExchangeRateLimitHeader(texErr *githubauth.TokenExchangeError) http.Header {
+	if texErr == nil {
+		return nil
+	}
+	ra := strings.TrimSpace(texErr.RetryAfter)
+	isRateLimited := texErr.RateLimited || texErr.StatusCode == http.StatusTooManyRequests
+	var rs string
+	if isRateLimited {
+		rs = strings.TrimSpace(texErr.RateLimitReset)
+	}
+	if ra == "" && rs == "" && !isRateLimited {
+		return nil
+	}
+	hdr := make(http.Header)
+	if ra != "" {
+		hdr.Set("Retry-After", ra)
+	}
+	if rs != "" {
+		hdr.Set("X-RateLimit-Reset", rs)
+	}
+	if texErr.RateLimited && texErr.StatusCode == http.StatusForbidden {
+		hdr.Set("X-RateLimit-Remaining", "0")
+	}
+	return hdr
+}
+
 type prMetadataRefreshResult struct {
 	draftKnown        bool
 	stateKnown        bool
@@ -4318,12 +4390,31 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 				var texErr *githubauth.TokenExchangeError
 				if errors.As(err, &texErr) {
 					if texErr.IsTransient() {
+						hdr := tokenExchangeRateLimitHeader(texErr)
+						if m.quotaGovernor != nil && (texErr.RateLimited || texErr.StatusCode == http.StatusTooManyRequests || (hdr != nil && (hdr.Get("Retry-After") != "" || hdr.Get("X-RateLimit-Reset") != ""))) {
+							m.quotaGovernor.Observe(texErr.StatusCode, hdr, texErr.Body)
+							if until, limited := m.quotaGovernor.BackoffUntil(); limited && until.After(quotaUntil) {
+								quotaUntil = until
+							}
+						}
+						if hdr != nil && (hdr.Get("Retry-After") != "" || hdr.Get("X-RateLimit-Reset") != "") {
+							if parsed := parseGitHubRateLimitReset(m.now(), hdr); parsed.After(quotaUntil) {
+								quotaUntil = parsed
+							}
+						} else if texErr.RateLimited && quotaUntil.IsZero() {
+							quotaUntil = parseGitHubRateLimitReset(m.now(), hdr)
+						}
 						return prMetadataRefreshResult{quotaUntil: quotaUntil, err: err, transient: true}
 					}
+					return prMetadataRefreshResult{quotaUntil: quotaUntil, err: err, transient: false, credentialBlocked: ctx.Err() == nil}
+				}
+				if ctx.Err() != nil {
+					return prMetadataRefreshResult{quotaUntil: quotaUntil, err: err}
+				}
+				if isTokenProviderCredentialError(err) {
 					return prMetadataRefreshResult{quotaUntil: quotaUntil, err: err, transient: false, credentialBlocked: true}
 				}
-				transient := ctx.Err() == nil && IsRetryableInfraError(err)
-				return prMetadataRefreshResult{quotaUntil: quotaUntil, err: err, transient: transient, credentialBlocked: ctx.Err() == nil && !transient}
+				return prMetadataRefreshResult{quotaUntil: quotaUntil, err: err, transient: true}
 			}
 			token = strings.TrimSpace(tok)
 			if retriedAuthRefresh && (token == "" || token == prevRejectedToken) {
@@ -4444,6 +4535,103 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 			if ctx.Err() == nil {
 				m.log("autoreview: warning: refetch PR body for %s#%d returned HTTP %d", normRepo, cand.PRNumber, resp.StatusCode)
 			}
+			if token != "" && resp.StatusCode == http.StatusNotFound {
+				// GitHub returns 404 for private repositories when the token lacks
+				// access. Probe GET /repos/{owner}/{repo} with the same token to
+				// distinguish a confirmed missing PR (repo returns 200) from an
+				// access-masked 404 or inconclusive probe error.
+				if !quotaUntil.IsZero() {
+					return prMetadataRefreshResult{
+						quotaUntil: quotaUntil,
+						transient:  true,
+						err:        fmt.Errorf("HTTP 404 (repository access probe deferred by GitHub quota backoff)"),
+					}
+				}
+				repoProbeURL := fmt.Sprintf("%s/repos/%s/%s", strings.TrimRight(apiBase, "/"), url.PathEscape(owner), url.PathEscape(repoName))
+				probeCtx, probeCancel := context.WithTimeout(ctx, 10*time.Second)
+				probeReq, pErr := http.NewRequestWithContext(probeCtx, http.MethodGet, repoProbeURL, nil)
+				if pErr != nil {
+					probeCancel()
+					return prMetadataRefreshResult{quotaUntil: quotaUntil, transient: true, err: fmt.Errorf("HTTP 404 (build repository access probe: %w)", pErr)}
+				}
+				probeReq.Header.Set("Accept", "application/vnd.github+json")
+				probeReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+				probeReq.Header.Set("User-Agent", "treedb-repo-mcp-autoreview")
+				probeReq.Header.Set("Authorization", "Bearer "+token)
+				probeResp, pErr := client.Do(probeReq)
+				if pErr != nil {
+					probeCancel()
+					if ctx.Err() != nil {
+						return prMetadataRefreshResult{err: ctx.Err()}
+					}
+					return prMetadataRefreshResult{
+						quotaUntil: quotaUntil,
+						transient:  !strings.Contains(pErr.Error(), "autoreview: refusing"),
+						err:        fmt.Errorf("HTTP 404 (repository access probe failed: %w)", pErr),
+					}
+				}
+				probeBody, probeReadErr := io.ReadAll(io.LimitReader(probeResp.Body, 256<<10))
+				_ = probeResp.Body.Close()
+				probeCancel()
+				if probeReadErr != nil {
+					if ctx.Err() != nil {
+						return prMetadataRefreshResult{err: ctx.Err()}
+					}
+					return prMetadataRefreshResult{quotaUntil: quotaUntil, transient: true, err: fmt.Errorf("HTTP 404 (read repository access probe: %w)", probeReadErr)}
+				}
+				if probeResp.StatusCode == http.StatusUnauthorized && m.githubTokenProvider != nil && m.githubTokenInvalidator != nil && !retriedAuthRefresh {
+					m.githubTokenInvalidator(token)
+					prevRejectedToken = token
+					retriedAuthRefresh = true
+					continue
+				}
+				if probeResp.StatusCode >= 200 && probeResp.StatusCode < 300 {
+					if m.quotaGovernor != nil {
+						m.quotaGovernor.Observe(probeResp.StatusCode, probeResp.Header, "")
+					}
+					return prMetadataRefreshResult{
+						quotaUntil: quotaUntil,
+						transient:  false,
+						err:        fmt.Errorf("HTTP 404"),
+					}
+				}
+				if m.quotaGovernor != nil {
+					m.quotaGovernor.Observe(probeResp.StatusCode, probeResp.Header, string(probeBody))
+					if until, limited := m.quotaGovernor.BackoffUntil(); limited && until.After(quotaUntil) {
+						quotaUntil = until
+					}
+				}
+				probeLower := strings.ToLower(string(probeBody))
+				probeRateLimited403 := probeResp.StatusCode == http.StatusForbidden && (!quotaUntil.IsZero() ||
+					strings.TrimSpace(probeResp.Header.Get("X-RateLimit-Remaining")) == "0" ||
+					strings.TrimSpace(probeResp.Header.Get("Retry-After")) != "" ||
+					strings.Contains(probeLower, "rate limit") ||
+					strings.Contains(probeLower, "abuse detection"))
+				if probeResp.StatusCode == http.StatusUnauthorized {
+					if m.githubTokenProvider == nil {
+						m.mu.Lock()
+						m.rejectedStaticToken = token
+						m.mu.Unlock()
+					}
+					return prMetadataRefreshResult{
+						quotaUntil:        quotaUntil,
+						credentialBlocked: true,
+						err:               fmt.Errorf("HTTP 401: GitHub token rejected while verifying repository access for 404 PR"),
+					}
+				}
+				if probeResp.StatusCode == http.StatusNotFound || (probeResp.StatusCode == http.StatusForbidden && !probeRateLimited403) {
+					return prMetadataRefreshResult{
+						quotaUntil:        quotaUntil,
+						credentialBlocked: true,
+						err:               fmt.Errorf("HTTP %d: repository %s inaccessible with current GitHub credentials (PR returned 404)", probeResp.StatusCode, normRepo),
+					}
+				}
+				return prMetadataRefreshResult{
+					quotaUntil: quotaUntil,
+					transient:  true,
+					err:        fmt.Errorf("HTTP 404 (repository access probe returned HTTP %d)", probeResp.StatusCode),
+				}
+			}
 			anonymousAuthError := token == "" && (resp.StatusCode == http.StatusNotFound ||
 				resp.StatusCode == http.StatusUnauthorized ||
 				resp.StatusCode == http.StatusForbidden)
@@ -4454,12 +4642,11 @@ func (m *Manager) rehydratePersistedPRMetadata(ctx context.Context, normRepo str
 				m.mu.Unlock()
 			}
 			lowerBody := strings.ToLower(string(bodyBytes))
-			isRateLimited403 := resp.StatusCode == http.StatusForbidden && (
-				!quotaUntil.IsZero() ||
-					strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0" ||
-					strings.TrimSpace(resp.Header.Get("Retry-After")) != "" ||
-					strings.Contains(lowerBody, "rate limit") ||
-					strings.Contains(lowerBody, "abuse detection"))
+			isRateLimited403 := resp.StatusCode == http.StatusForbidden && (!quotaUntil.IsZero() ||
+				strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0" ||
+				strings.TrimSpace(resp.Header.Get("Retry-After")) != "" ||
+				strings.Contains(lowerBody, "rate limit") ||
+				strings.Contains(lowerBody, "abuse detection"))
 			authUnauthorized := token != "" && resp.StatusCode == http.StatusUnauthorized
 			authPermissionDenied := token != "" && resp.StatusCode == http.StatusForbidden && !isRateLimited403
 			credentialBlocked := authUnauthorized || authPermissionDenied
@@ -6058,8 +6245,8 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 		return ReviewRecord{}, true, ErrProviderQuotaPaused
 	}
 
+	resumingCredBlocked := resumeDraftPaused && IsCredentialBlockedFailedRecord(dueExisting)
 	if (needsLiveRefresh || resumeDraftPaused) && !isExistingStaleRunning {
-		resumingCredBlocked := resumeDraftPaused && IsCredentialBlockedFailedRecord(dueExisting)
 		enforceLivePRState := !cand.Force || (resumeDraftPaused && !cand.ForceRetryFailed && !resumingCredBlocked)
 		requireLiveNonDraft := resumeDraftPaused && !cand.ForceRetryFailed && !resumingCredBlocked
 		checkLiveDraft := enforceLivePRState && (arCfg.EffectiveSkipDrafts() || requireLiveNonDraft)
@@ -6071,7 +6258,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			return ReviewRecord{}, false, cErr
 		}
 		if enforceLivePRState && metaRes.stateKnown && metaRes.isClosed {
-			if isDueRetryableExisting {
+			if isDueRetryableExisting || (resumeDraftPaused && dueExisting.Error != ClosedPausedRetryError) {
 				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, ClosedPausedRetryError); aErr != nil {
 					return ReviewRecord{}, false, aErr
 				}
@@ -6211,10 +6398,11 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 					credCand.ForceRetryFailed = false
 					_, _ = m.recordTerminalPreClaimMetadataFailure(normRepo, baseNorm, headNorm, recKey, mode, runnerName, providerName, modelName, effortName, credCand, errors.New(credErrMsg), wctx)
 				}
+				m.parkCredentialBlockedQueueRow(recKey, wctx.queueEnqueueSeq)
 				return ReviewRecord{}, false, refreshErr
 			}
 			rearmed, retainedRow, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, refreshErr, wctx.queueEnqueueSeq)
-			if persistErr == nil && !retainedRow && (isDueRetryableExisting || !rearmed) {
+			if persistErr == nil && !retainedRow && (isDueRetryableExisting || (!rearmed && !resumingCredBlocked)) {
 				if !isDueRetryableExisting && !rearmed && !hasExistingRecord && m.store != nil && wctx.deleteQueueOnClaim && ctx.Err() == nil {
 					recorded, recErr := m.recordTerminalPreClaimMetadataFailure(normRepo, baseNorm, headNorm, recKey, mode, runnerName, providerName, modelName, effortName, cand, refreshErr, wctx)
 					if recorded {
@@ -6244,6 +6432,8 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 					return ReviewRecord{}, false, refreshErr
 				}
 				deleteQueueOnTerminal(recKey)
+			} else if persistErr == nil && !retainedRow && !rearmed && resumingCredBlocked {
+				m.parkCredentialBlockedQueueRow(recKey, wctx.queueEnqueueSeq)
 			}
 			return ReviewRecord{}, false, refreshErr
 		}
@@ -6254,7 +6444,7 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			cand.BaseRef = metaRes.liveBaseRef
 		}
 		if checkLiveDraft && cand.IsDraft {
-			if isDueRetryableExisting {
+			if isDueRetryableExisting || (resumeDraftPaused && dueExisting.Error != DraftPausedRetryError) {
 				if _, _, aErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, DraftPausedRetryError); aErr != nil {
 					return ReviewRecord{}, false, aErr
 				}
@@ -6285,8 +6475,10 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 			if ctx.Err() == nil {
 				if IsRetryableInfraError(pErr) {
 					rearmed, retainedRow, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, pErr, wctx.queueEnqueueSeq)
-					if persistErr == nil && !retainedRow && (isDueRetryableExisting || !rearmed) {
+					if persistErr == nil && !retainedRow && (isDueRetryableExisting || (!rearmed && !resumingCredBlocked)) {
 						deleteQueueOnTerminal(recKey)
+					} else if persistErr == nil && !retainedRow && !rearmed && resumingCredBlocked {
+						m.parkCredentialBlockedQueueRow(recKey, wctx.queueEnqueueSeq)
 					}
 				} else if isDueRetryableExisting {
 					if _, matched, uErr := advanceDuePreClaimRetry(m.store, dueExisting, mode, dueExisting.RetryCount, 0, pErr.Error()); uErr == nil {
@@ -6295,8 +6487,10 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 						}
 						deleteQueueOnTerminal(recKey)
 					}
-				} else {
+				} else if !resumingCredBlocked {
 					deleteQueueOnTerminal(recKey)
+				} else {
+					m.parkCredentialBlockedQueueRow(recKey, wctx.queueEnqueueSeq)
 				}
 			}
 			return ReviewRecord{}, false, pErr
@@ -6377,8 +6571,10 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 	if err != nil {
 		if ctx.Err() == nil && !errors.Is(err, ErrStoreClosed) {
 			rearmed, retainedRow, persistErr := m.rearmPreClaimRetry(cand, normRepo, baseNorm, headNorm, recKey, mode, dueExisting, isDueRetryableExisting, hasExistingRecord, err, wctx.queueEnqueueSeq)
-			if persistErr == nil && !retainedRow && (isDueRetryableExisting || (!rearmed && cand.preClaimRetries >= maxInfraRetries)) {
+			if persistErr == nil && !retainedRow && (isDueRetryableExisting || (!rearmed && cand.preClaimRetries >= maxInfraRetries && !resumingCredBlocked)) {
 				deleteQueueOnTerminal(recKey)
+			} else if persistErr == nil && !retainedRow && !rearmed && resumingCredBlocked {
+				m.parkCredentialBlockedQueueRow(recKey, wctx.queueEnqueueSeq)
 			}
 		}
 		return ReviewRecord{}, false, err
@@ -7143,6 +7339,18 @@ func (m *Manager) computeNextRetryDeadline(attempt int, stepErr error) (retryAt 
 			retryAt = ghErr.RateLimitReset
 		}
 	}
+	var texErr *githubauth.TokenExchangeError
+	if errors.As(stepErr, &texErr) && texErr.IsTransient() {
+		if hdr := tokenExchangeRateLimitHeader(texErr); hdr != nil {
+			parsed := parseGitHubRateLimitReset(now, hdr)
+			if parsed.Unix() > retryAfter {
+				retryAfter = parsed.Unix()
+			}
+			if parsed.After(retryAt) {
+				retryAt = parsed
+			}
+		}
+	}
 	if minUnixAt := time.Unix(retryAfter, 0); minUnixAt.After(retryAt) {
 		retryAt = minUnixAt
 	}
@@ -7336,6 +7544,59 @@ func (m *Manager) persistPreClaimRetryProgressWithGuard(cand PRCandidate, recKey
 	return persisted.EnqueueSeq, nil
 }
 
+func (m *Manager) parkCredentialBlockedQueueRow(recKey string, expectedEnqueueSeq uint64) {
+	if m == nil || m.store == nil || recKey == "" {
+		return
+	}
+	m.queueOpMu.Lock()
+	defer m.queueOpMu.Unlock()
+
+	m.mu.Lock()
+	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
+		m.mu.Unlock()
+		return
+	}
+	if _, inQ := m.inQueued[recKey]; inQ {
+		m.mu.Unlock()
+		return
+	}
+	if _, inDef := m.quotaDeferredModes[recKey]; inDef {
+		m.mu.Unlock()
+		return
+	}
+	if _, armed := m.retryTimers[recKey]; armed {
+		m.mu.Unlock()
+		return
+	}
+	for _, p := range m.inFlightPermits[recKey] {
+		if p != nil && (p.hasFallbackResubmit || (expectedEnqueueSeq > 0 && p.enqueueSeq > expectedEnqueueSeq)) {
+			m.mu.Unlock()
+			return
+		}
+	}
+	nowUnix := m.now().Unix()
+	m.mu.Unlock()
+
+	item, found, gErr := m.store.GetQueueItem(recKey)
+	if gErr != nil || !found {
+		return
+	}
+	if expectedEnqueueSeq > 0 && item.EnqueueSeq != expectedEnqueueSeq {
+		return
+	}
+	if !item.IsPersistedRetry && item.DeferredUntil == 0 && item.PreClaimRetries == 0 && item.MetadataFailureStreak == 0 {
+		return
+	}
+	item.IsPersistedRetry = false
+	item.DeferredUntil = 0
+	item.PreClaimRetries = 0
+	item.MetadataFailureStreak = 0
+	item.UpdatedAt = nowUnix
+	if _, uErr := m.store.UpsertQueueItem(item); uErr != nil && !errors.Is(uErr, ErrStoreClosed) {
+		m.log("autoreview: warning: park credential-blocked queue item %s failed: %v", recKey, uErr)
+	}
+}
+
 func (m *Manager) recordPreClaimRetryFallback(recKey string, retryCand PRCandidate, fireAt time.Time, expectedEnqueueSeq uint64) {
 	m.recordPreClaimRetryFallbackGuarded(0, recKey, retryCand, fireAt, expectedEnqueueSeq)
 }
@@ -7401,6 +7662,7 @@ func (m *Manager) rearmPreClaimRetry(
 		((dueExisting.Status == StatusFailed && dueExisting.StaleReclaimed) || dueExisting.Status == StatusRunning)
 	preserveForcedRetry := !preserveStaleReconcile && hasExistingRecord && !isDueRetryableExisting && cand.ForceRetryFailed
 	preserveDraftResume := !preserveStaleReconcile && hasExistingRecord && !isDueRetryableExisting && !cand.IsDraft && IsReopenablePausedFailedRecord(dueExisting)
+	preserveCredBlockedResume := !preserveStaleReconcile && hasExistingRecord && !isDueRetryableExisting && cand.fromPersistedQueue && IsCredentialBlockedFailedRecord(dueExisting)
 	if !preserveForcedRetry {
 		retryCand.ForceRetryFailed = false
 	}
@@ -7447,7 +7709,7 @@ func (m *Manager) rearmPreClaimRetry(
 		return false, false, uErr
 	}
 
-	if (!hasExistingRecord || preserveForcedRetry || preserveDraftResume || preserveStaleReconcile) && cand.preClaimRetries < maxInfraRetries {
+	if (!hasExistingRecord || preserveForcedRetry || preserveDraftResume || preserveCredBlockedResume || preserveStaleReconcile) && cand.preClaimRetries < maxInfraRetries {
 		m.mu.Lock()
 		started := m.started && !m.closed && (m.workerCtx == nil || m.workerCtx.Err() == nil)
 		m.mu.Unlock()
@@ -8870,11 +9132,15 @@ func (m *Manager) onRetryTimer(seq uint64, cand PRCandidate, recID, expectedHead
 		(cur.Status == StatusRunning ||
 			(cand.ForceRetryFailed && (cur.Status == StatusFailed || cur.Status == StatusSkipped)) ||
 			(!cand.IsDraft && IsReopenablePausedFailedRecord(cur)) ||
+			((cand.persistedRetrySeq > 0 || cand.fromPersistedQueue) && IsCredentialBlockedFailedRecord(cur)) ||
 			(cur.Status == StatusFailed && cur.StaleReclaimed)) &&
 		strings.EqualFold(strings.TrimSpace(cur.HeadSHA), strings.TrimSpace(expectedHeadSHA)) {
 		displayMode := strings.ToLower(strings.TrimSpace(cand.Mode))
 		if displayMode == "" {
 			displayMode = cfgSnap.EffectiveMode()
+		}
+		if IsCredentialBlockedFailedRecord(cur) {
+			cand.fromPersistedQueue = true
 		}
 		cand.fromRetryTimer = true
 		subRes, _, canceled := m.trySubmitWithSource(cand, displayMode, "retry", seq, cand.persistedRetrySeq)
