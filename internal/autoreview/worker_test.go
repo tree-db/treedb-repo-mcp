@@ -9263,14 +9263,14 @@ func TestManager_QueuePreservesExistingMetadataAndCleansStaleRows(t *testing.T) 
 
 	nowUnix := time.Now().UTC().Unix()
 
-	// 1. Periodic poll must NOT reset persisted PreClaimRetries back to 0.
+	// 1. Periodic poll on a due persisted retry must NOT reset persisted PreClaimRetries back to 0.
 	c1 := fx.Cands[0]
 	c1.Repo = "tree-db/demo"
 	id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
 	if _, err := st.UpsertQueueItem(QueueItem{
 		ID: id1, Repo: c1.Repo, PRNumber: c1.PRNumber, HeadSHA: c1.HeadSHA, BaseSHA: c1.BaseSHA,
 		Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: nowUnix,
-		PreClaimRetries: 2, IsPersistedRetry: true, DeferredUntil: nowUnix + 60,
+		PreClaimRetries: 2, IsPersistedRetry: true, DeferredUntil: nowUnix - 1,
 	}); err != nil {
 		t.Fatalf("UpsertQueueItem(c1): %v", err)
 	}
@@ -9411,5 +9411,617 @@ func TestManager_QueuePreservesExistingMetadataAndCleansStaleRows(t *testing.T) 
 			t.Fatalf("expected stale QueueItems deleted and due retry advanced: foundDue=%v foundBad=%v recDue=%+v", foundDue, foundBad, recDue)
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestManager_QueuePreservesRowOnRunningAndDefersOrphanedFreshClaim(t *testing.T) {
+	t.Parallel()
+
+	t.Run("duplicate_worker_preserves_owners_durable_row", func(t *testing.T) {
+		t.Parallel()
+		fx := m8NewMultiPRGitFixture(t, 10011)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 2,
+			},
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Runner: fakeRunnerFunc(func(ctx context.Context, _ ReviewRequest) (ReviewOutput, error) {
+				close(entered)
+				select {
+				case <-release:
+					return ReviewOutput{Summary: "owner-done"}, nil
+				case <-ctx.Done():
+					return ReviewOutput{}, ctx.Err()
+				}
+			}),
+			Poster: nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		if res, _ := mgr.TrySubmitWithSource(c, "", "manual"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(1) = %q", res)
+		}
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for worker 1 to enter runner")
+		}
+
+		// Submit a second copy so Worker 2 runs, sees Worker 1's fresh StatusRunning, and returns early.
+		if res, _ := mgr.TrySubmitWithSource(c, "", "poll"); res != SubmitQueued {
+			t.Fatalf("TrySubmit(2) = %q", res)
+		}
+		dl := time.Now().Add(5 * time.Second)
+		for mgr.QueueSnapshot().Counts.QueuedTotal > 0 {
+			if time.Now().After(dl) {
+				t.Fatal("timed out waiting for worker 2 to drain duplicate submission")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		// Worker 2 MUST NOT have deleted Worker 1's durable queue row.
+		if _, found, err := st.GetQueueItem(recID); err != nil || !found {
+			t.Fatalf("duplicate worker deleted running owner's durable queue row: found=%v err=%v", found, err)
+		}
+		// Graceful shutdown preserves the row because Worker 1 releases its canceled claim.
+		mgr.Close()
+		close(release)
+		if _, found, err := st.GetQueueItem(recID); err != nil || !found {
+			t.Fatalf("owner's durable queue row missing after Close(): found=%v err=%v", found, err)
+		}
+	})
+
+	t.Run("crash_restart_orphaned_fresh_running_defers_then_reclaims", func(t *testing.T) {
+		t.Parallel()
+		fx := m8NewMultiPRGitFixture(t, 10012)
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		// Seed a fresh orphaned StatusRunning claim (no live worker) + durable QueueItem.
+		if out, err := st.TryClaim(c.Repo, c.PRNumber, c.HeadSHA, ClaimOptions{
+			BaseSHA: c.BaseSHA, Mode: config.AutoReviewModeShadow, Timeout: 150 * time.Millisecond,
+		}); err != nil || !out.Claimed {
+			t.Fatalf("TryClaim: claimed=%v err=%v", out.Claimed, err)
+		}
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: recID, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
+			Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: time.Now().UTC().Unix(),
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem: %v", err)
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeShadow,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+				Timeout:        "150ms", // staleAfter = 300ms
+			},
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+			Poster:          nopTestPoster{},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
+
+		// After staleAfter (300ms) + pad elapses, the deferred retry timer fires,
+		// stale-reclaims the orphaned StatusRunning record, and cleans up the durable queue row.
+		dl := time.Now().Add(5 * time.Second)
+		for {
+			rec, ok, gErr := st.Get(recID)
+			_, qFound, qErr := st.GetQueueItem(recID)
+			if gErr == nil && ok && rec.Status == StatusFailed && rec.StaleReclaimed && qErr == nil && !qFound {
+				break
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("timed out waiting for orphaned fresh running claim to defer and stale-reclaim: rec=%+v qFound=%v", rec, qFound)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+}
+
+func TestManager_QueueHonorsPersistedPreClaimBackoffOnPollAndWebhook(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10013)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	t0 := time.Date(2026, 12, 30, 5, 0, 0, 0, time.UTC)
+	clock := m8NewManualClock(t0)
+	deferUntil := t0.Add(10 * time.Minute).Unix()
+
+	c := fx.Cands[0]
+	c.Repo = "tree-db/demo"
+	recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+	if _, err := st.UpsertQueueItem(QueueItem{
+		ID: recID, Repo: c.Repo, PRNumber: c.PRNumber, HeadSHA: c.HeadSHA, BaseSHA: c.BaseSHA,
+		Priority: ReviewPriorityNormal, EnqueueSeq: 1, EnqueuedAt: t0.Unix(),
+		PreClaimRetries: 2, IsPersistedRetry: true, DeferredUntil: deferUntil,
+	}); err != nil {
+		t.Fatalf("UpsertQueueItem: %v", err)
+	}
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeComment,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		NowFn:           clock.Now,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster:          nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	// Both poll and webhook resubmissions must honor persisted backoff and return SubmitDuplicate.
+	for _, src := range []string{"poll", "webhook"} {
+		if res, _ := mgr.TrySubmitWithSource(c, "", src); res != SubmitDuplicate {
+			t.Fatalf("TrySubmitWithSource(%s) during persisted backoff = %q, want duplicate", src, res)
+		}
+	}
+	snap := mgr.QueueSnapshot()
+	if snap.Counts.QueuedTotal != 0 || snap.Counts.DeferredCount != 1 {
+		t.Fatalf("poll/webhook bypassed persisted backoff into live queue: %+v", snap)
+	}
+	stored, found, err := st.GetQueueItem(recID)
+	if err != nil || !found || !stored.IsPersistedRetry || stored.DeferredUntil != deferUntil || stored.PreClaimRetries != 2 {
+		t.Fatalf("persisted backoff metadata corrupted on disk: found=%v item=%+v err=%v", found, stored, err)
+	}
+}
+
+func TestManager_QueuePersistedPreClaimRetryOverflowRecovery(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10014, 10015)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	t0 := time.Date(2026, 12, 30, 5, 10, 0, 0, time.UTC)
+	clock := m8NewManualClock(t0)
+
+	hit502 := make(chan struct{})
+	var hitOnce sync.Once
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeComment,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		NowFn:           clock.Now,
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster: preflightErrPoster{
+			hasPostedFn: func(context.Context, string, int, string) (bool, error) {
+				hitOnce.Do(func() { close(hit502) })
+				return false, &GitHubAPIError{StatusCode: http.StatusBadGateway, Message: "502 bad gateway"}
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.maxRetryTimers = 1
+	mgr.retryBackoffFn = func(int, error) time.Duration { return 5 * time.Minute }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	// Fill the 1-slot retry timer pool with an allowUnclaimed timer.
+	cFill := fx.Cands[0]
+	cFill.Repo = "tree-db/demo"
+	idFill := ReviewRecordID(cFill.Repo, cFill.PRNumber, cFill.HeadSHA)
+	if _, inserted, _ := mgr.scheduleRetryAt(cFill, idFill, cFill.HeadSHA, t0.Add(10*time.Minute), 0, true, true, false); !inserted {
+		t.Fatal("failed to fill 1-slot retry timer pool")
+	}
+
+	// Submit c2 which hits preflight 502 while timer pool is full -> persists retry & sets overflow.
+	c2 := fx.Cands[1]
+	c2.Repo = "tree-db/demo"
+	id2 := ReviewRecordID(c2.Repo, c2.PRNumber, c2.HeadSHA)
+	if res, _ := mgr.TrySubmitWithSource(c2, "", "webhook"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(c2) = %q", res)
+	}
+	select {
+	case <-hit502:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for c2 preflight 502")
+	}
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		stored, found, gErr := st.GetQueueItem(id2)
+		mgr.mu.Lock()
+		ovf := mgr.retryOverflowPending
+		mgr.mu.Unlock()
+		if gErr == nil && found && stored.IsPersistedRetry && stored.PreClaimRetries == 1 && ovf {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("expected overflowed pre-claim retry preserved with retryOverflowPending=true: found=%v stored=%+v ovf=%v", found, stored, ovf)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Free the timer slot -> refillRetryTimersFromStore recovers c2 into m.retryTimers!
+	mgr.cancelRetryTimer(idFill)
+	dl = time.Now().Add(5 * time.Second)
+	for {
+		mgr.mu.Lock()
+		_, armed2 := mgr.retryTimers[id2]
+		mgr.mu.Unlock()
+		if armed2 {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatal("timed out waiting for refillRetryTimersFromStore to recover overflowed pre-claim retry")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestManager_QueueDisarmsForceRetryBeforeTerminalMarkResult(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10016)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	c := fx.Cands[0]
+	c.Repo = "tree-db/demo"
+	recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+	// Seed an exhausted failed record so ForceRetryFailed is required to re-claim it.
+	claimOut, err := st.TryClaim(c.Repo, c.PRNumber, c.HeadSHA, ClaimOptions{BaseSHA: c.BaseSHA, Mode: config.AutoReviewModeShadow})
+	if err != nil || !claimOut.Claimed {
+		t.Fatalf("TryClaim: claimed=%v err=%v", claimOut.Claimed, err)
+	}
+	if _, err := st.MarkResult(recID, ResultUpdate{
+		ExpectedClaimToken: claimOut.Record.ClaimToken,
+		Status:             StatusFailed,
+		Mode:               config.AutoReviewModeShadow,
+		Error:              "exhausted prior failure",
+		RetryCount:         maxInfraRetries,
+		RetryAfter:         0,
+	}); err != nil {
+		t.Fatalf("MarkResult: %v", err)
+	}
+
+	// Capture the QueueItem snapshot right when MarkResult(StatusFailed) finishes (before DeleteQueueItem).
+	var (
+		capturedOnce    sync.Once
+		capturedLeftRow QueueItem
+		capturedCh      = make(chan struct{})
+		runnerDone      = make(chan struct{})
+	)
+	origSync := st.syncDurable
+	st.syncDurable = func() error {
+		if origSync != nil {
+			if err := origSync(); err != nil {
+				return err
+			}
+		}
+		if rec, ok, gErr := st.Get(recID); gErr == nil && ok && rec.Status == StatusFailed && rec.Error == "502 runner infra error" {
+			capturedOnce.Do(func() {
+				if q, qOk, qErr := st.GetQueueItem(recID); qErr == nil && qOk {
+					capturedLeftRow = q
+					close(capturedCh)
+				}
+			})
+		}
+		return nil
+	}
+
+	mgr1, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			defer close(runnerDone)
+			return ReviewOutput{}, errors.New("502 runner infra error")
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(1): %v", err)
+	}
+	mgr1.retryBackoffFn = func(int, error) time.Duration { return 10 * time.Minute }
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	mgr1.Start(ctx1)
+
+	forced := c
+	forced.Force = true
+	forced.ForceRetryFailed = true
+	if res, _ := mgr1.TrySubmitWithSource(forced, "", "manual"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(forced) = %q", res)
+	}
+	select {
+	case <-runnerDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for forced retry runner")
+	}
+	// Wait for post-MarkResult snapshot, close mgr1 so workers exit cleanly before restoring syncDurable.
+	select {
+	case <-capturedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out capturing pre-delete QueueItem at MarkResult commit")
+	}
+	cancel1()
+	mgr1.Close()
+	st.syncDurable = origSync
+
+	if capturedLeftRow.ForceRetryFailed {
+		t.Fatalf("QueueItem.ForceRetryFailed was still true at MarkResult commit: %+v", capturedLeftRow)
+	}
+	// Simulate crash right after MarkResult committed (before DeleteQueueItem): re-insert capturedLeftRow.
+	if _, err := st.UpsertQueueItem(capturedLeftRow); err != nil {
+		t.Fatalf("UpsertQueueItem(leftover): %v", err)
+	}
+
+	var replayedEarly atomic.Bool
+	mgr2, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, _ ReviewRequest) (ReviewOutput, error) {
+			replayedEarly.Store(true)
+			return ReviewOutput{}, nil
+		}),
+		Poster: nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager(2): %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	mgr2.Start(ctx2)
+	defer mgr2.Close()
+
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		if _, found, gErr := st.GetQueueItem(recID); gErr == nil && !found {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatal("timed out waiting for leftover disarmed QueueItem to be cleaned up on restart")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if replayedEarly.Load() {
+		t.Fatal("completed forced retry re-claimed and replayed before RetryAfter on restart")
+	}
+}
+
+func TestManager_QueuePromotedPersistedRetryPreservesPinAndPriorityOverride(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10017)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	hit502 := make(chan struct{})
+	var hitOnce sync.Once
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeComment,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster: preflightErrPoster{
+			hasPostedFn: func(context.Context, string, int, string) (bool, error) {
+				hitOnce.Do(func() { close(hit502) })
+				return false, &GitHubAPIError{StatusCode: http.StatusBadGateway, Message: "502 bad gateway"}
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.retryBackoffFn = func(int, error) time.Duration { return 60 * time.Millisecond }
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Close()
+
+	c := fx.Cands[0]
+	c.Repo = "tree-db/demo"
+	recID := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+	if res, _ := mgr.TrySubmitWithSource(c, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit = %q", res)
+	}
+	moved, err := mgr.MoveToTop(recID)
+	if err != nil || !moved.PinnedTop || moved.PinSeq == 0 {
+		t.Fatalf("MoveToTop: entry=%+v err=%v", moved, err)
+	}
+	if _, err := mgr.SetQueuePriority(recID, ReviewPriorityLow); err != nil {
+		t.Fatalf("SetQueuePriority: %v", err)
+	}
+
+	// Unpause briefly so worker hits preflight 502 and persists retry, then pause before timer fires.
+	if err := mgr.SetQueuePaused(false); err != nil {
+		t.Fatalf("SetQueuePaused(false): %v", err)
+	}
+	select {
+	case <-hit502:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for preflight 502")
+	}
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+
+	// Wait for retry timer to fire and promote item back into live paused queue.
+	dl := time.Now().Add(5 * time.Second)
+	for {
+		snap := mgr.QueueSnapshot()
+		if snap.Counts.QueuedTotal == 1 && snap.Queued[0].ID == recID {
+			e := snap.Queued[0]
+			if !e.PinnedTop || e.PinSeq != moved.PinSeq || e.Priority != ReviewPriorityLow || !e.PriorityOverride {
+				t.Fatalf("promoted live entry lost pin/priority override: %+v", e)
+			}
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("timed out waiting for retry timer promotion: snap=%+v", mgr.QueueSnapshot())
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	stored, found, err := st.GetQueueItem(recID)
+	if err != nil || !found || !stored.PinnedTop || stored.PinSeq != moved.PinSeq || stored.Priority != ReviewPriorityLow || !stored.PriorityOverride || stored.IsPersistedRetry || stored.DeferredUntil != 0 {
+		t.Fatalf("promoted durable row lost pin/priority override or kept deferral: found=%v item=%+v err=%v", found, stored, err)
+	}
+}
+
+func TestManager_QueueFailedUpgradeAndUnpauseRollbackPreventsGhostPublish(t *testing.T) {
+	t.Parallel()
+	fx := m8NewMultiPRGitFixture(t, 10018, 10019)
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: st,
+		Config: config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"tree-db/*"},
+			MaxConcurrency: 1,
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Poster:          nopTestPoster{},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := mgr.SetQueuePaused(true); err != nil {
+		t.Fatalf("SetQueuePaused(true): %v", err)
+	}
+
+	// 1. KUSM5: Failed duplicate force-upgrade rolls back memtable so a later sync does not publish Force/ForceRetryFailed.
+	c1 := fx.Cands[0]
+	c1.Repo = "tree-db/demo"
+	id1 := ReviewRecordID(c1.Repo, c1.PRNumber, c1.HeadSHA)
+	if res, _ := mgr.TrySubmitWithSource(c1, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(c1) = %q", res)
+	}
+	var failFirst atomic.Bool
+	failFirst.Store(true)
+	origSync := st.syncDurable
+	st.syncDurable = func() error {
+		if failFirst.Swap(false) {
+			return errors.New("injected upgrade flush failure")
+		}
+		if origSync != nil {
+			return origSync()
+		}
+		return nil
+	}
+	dupForce := c1
+	dupForce.Force = true
+	dupForce.ForceRetryFailed = true
+	if res, _ := mgr.TrySubmitWithSource(dupForce, "", "manual"); res != SubmitQueueFull {
+		t.Fatalf("failed force-upgrade = %q, want queue_full", res)
+	}
+	st.syncDurable = origSync
+
+	// Trigger an unrelated durable flush and verify c1 on disk still has Force=false, ForceRetryFailed=false.
+	c2 := fx.Cands[1]
+	c2.Repo = "tree-db/demo"
+	if res, _ := mgr.TrySubmitWithSource(c2, "", "poll"); res != SubmitQueued {
+		t.Fatalf("TrySubmit(c2) = %q", res)
+	}
+	if stored1, found, err := st.GetQueueItem(id1); err != nil || !found || stored1.Force || stored1.ForceRetryFailed {
+		t.Fatalf("failed force-upgrade ghost-published into TreeDB: found=%v item=%+v err=%v", found, stored1, err)
+	}
+
+	// 2. KUSNF: Failed SetQueuePaused(false) restores paused=true so a later flush keeps queue paused across restart.
+	failFirst.Store(true)
+	st.syncDurable = func() error {
+		if failFirst.Swap(false) {
+			return errors.New("injected unpause flush failure")
+		}
+		if origSync != nil {
+			return origSync()
+		}
+		return nil
+	}
+	if err := mgr.SetQueuePaused(false); err == nil {
+		t.Fatal("expected SetQueuePaused(false) to fail on injected flush error")
+	}
+	st.syncDurable = origSync
+	// Perform an unrelated durable write and check persisted paused state.
+	if _, err := mgr.MoveToTop(id1); err != nil {
+		t.Fatalf("MoveToTop(id1): %v", err)
+	}
+	paused, err := st.QueuePaused()
+	if err != nil || !paused {
+		t.Fatalf("failed SetQueuePaused(false) ghost-reopened persisted paused flag: paused=%v err=%v", paused, err)
 	}
 }
