@@ -3,6 +3,8 @@ package autoreview
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -64,12 +66,18 @@ EOF
 		t.Fatalf("write fake npx: %v", err)
 	}
 
+	mcpStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer mcpStub.Close()
+	mcpBaseURL := mcpStub.URL + "/mcp"
+
 	r := &CLIRunner{
 		Runner:        config.AutoReviewRunnerCodexAlpha,
 		Bin:           fakeNpx,
 		Model:         "gpt-6.3-astra",
 		Args:          []string{"--dangerously-bypass-approvals-and-sandbox", "-c", `model_reasoning_effort="medium"`},
-		MCPBaseURL:    "http://127.0.0.1:7337/mcp",
+		MCPBaseURL:    mcpBaseURL,
 		MCPProfile:    "review",
 		MCPAuthHeader: "Bearer codex-alpha-secret",
 		Env: []string{
@@ -119,7 +127,7 @@ EOF
 		"ARG=--dangerously-bypass-approvals-and-sandbox\n",
 		"ARG=--model\nARG=gpt-6.3-astra\n",
 		`ARG=-c` + "\n" + `ARG=model_reasoning_effort="medium"` + "\n",
-		`ARG=mcp_servers.treedb.url="http://127.0.0.1:7337/mcp?profile=review"` + "\n",
+		fmt.Sprintf("ARG=mcp_servers.treedb.url=%q\n", mcpBaseURL+"?profile=review"),
 		`ARG=-c` + "\n" + `ARG=mcp_servers.treedb.bearer_token_env_var="TREEDB_MCP_BEARER_TOKEN"` + "\n",
 		"ARG=--\nARG=-\n",
 	} {

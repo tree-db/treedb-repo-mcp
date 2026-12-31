@@ -716,3 +716,371 @@ func TestGitEnvNonInteractive_ScrubsShallowGraftAndReplaceOverrides(t *testing.T
 		}
 	}
 }
+
+func TestSupportsTurn0Dossier(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []string{
+		config.AutoReviewRunnerPi,
+		config.AutoReviewRunnerCodex,
+		config.AutoReviewRunnerCodexAlpha,
+		" PI ",
+		" CODEX ",
+		" Codex-Alpha ",
+	} {
+		if !supportsTurn0Dossier(kind) {
+			t.Errorf("supportsTurn0Dossier(%q) = false, want true", kind)
+		}
+	}
+	for _, kind := range []string{
+		config.AutoReviewRunnerAgy,
+		config.AutoReviewRunnerClaude,
+		config.AutoReviewRunnerGemini,
+		config.AutoReviewRunnerOpenCode,
+		config.AutoReviewRunnerCommand,
+		"",
+		"unknown",
+	} {
+		if supportsTurn0Dossier(kind) {
+			t.Errorf("supportsTurn0Dossier(%q) = true, want false", kind)
+		}
+	}
+}
+
+func TestCLIRunnerCodex_InjectsTurn0DossierAndEfficiencyGuidance(t *testing.T) {
+	t.Parallel()
+
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("d", 40)
+
+	for _, runnerKind := range []string{config.AutoReviewRunnerCodex, config.AutoReviewRunnerCodexAlpha} {
+		t.Run(runnerKind, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				mu         sync.Mutex
+				viewsSeen  []string
+				gotAuth    string
+				gotTraceID string
+				gotTP      string
+			)
+			mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var rpc struct {
+					Params struct {
+						Name      string `json:"name"`
+						Arguments struct {
+							View string `json:"view"`
+						} `json:"arguments"`
+					} `json:"params"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&rpc); err != nil {
+					t.Errorf("decode rpc: %v", err)
+					http.Error(w, "bad", http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				viewsSeen = append(viewsSeen, rpc.Params.Arguments.View)
+				gotAuth = r.Header.Get("Authorization")
+				gotTraceID = r.Header.Get("X-TreeDB-Trace-ID")
+				gotTP = r.Header.Get("traceparent")
+				mu.Unlock()
+
+				snap := map[string]any{"drift": false, "base_commit": baseSHA, "verified_commit": headSHA}
+				var body map[string]any
+				switch rpc.Params.Arguments.View {
+				case "outline":
+					body = map[string]any{
+						"snapshot":      snap,
+						"changed_files": []map[string]any{{"path": "x.go", "status": "M"}},
+					}
+				case "hunks":
+					body = map[string]any{
+						"snapshot": snap,
+						"files": []map[string]any{{
+							"path":       "x.go",
+							"status":     "indexed",
+							"start_line": 1,
+							"end_line":   10,
+							"content":    "func X() {}",
+						}},
+					}
+				case "evidence":
+					body = map[string]any{
+						"snapshot": snap,
+						"files": []map[string]any{{
+							"path":       "caller.go",
+							"status":     "indexed",
+							"start_line": 1,
+							"end_line":   5,
+							"content":    "X()",
+						}},
+						"relations": []map[string]any{{"symbol": "Caller", "file_index": 0}},
+					}
+				default:
+					body = map[string]any{"snapshot": snap}
+				}
+				inner, _ := json.Marshal(body)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      1,
+					"result":  map[string]any{"isError": false, "content": []map[string]any{{"type": "text", "text": string(inner)}}},
+				})
+			}))
+			defer mcpSrv.Close()
+
+			tmp := t.TempDir()
+			ts, err := traces.OpenTraceStore(filepath.Join(tmp, "traces-db"), traces.TraceStoreOptions{})
+			if err != nil {
+				t.Fatalf("OpenTraceStore: %v", err)
+			}
+			t.Cleanup(func() { _ = ts.Close() })
+
+			stdinDump := filepath.Join(tmp, "stdin.txt")
+			envDump := filepath.Join(tmp, "env.txt")
+			fakeCodex := filepath.Join(tmp, "fake-codex")
+			script := fmt.Sprintf(`#!/bin/sh
+cat > %q
+echo "TREEDB_REVIEW_PREGATHER=${TREEDB_REVIEW_PREGATHER:-<unset>}" > %q
+cat <<'EOF'
+{"type":"thread.started","thread_id":"th_codex_dossier"}
+{"type":"item.completed","item":{"id":"it_1","type":"agent_message","text":"{\"summary\":\"Codex clean.\",\"findings\":[]}"}}
+{"type":"turn.completed","usage":{"input_tokens":800,"cached_input_tokens":200,"output_tokens":40}}
+EOF
+`, stdinDump, envDump)
+			if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			var logs []string
+			r := &CLIRunner{
+				Runner:        runnerKind,
+				Bin:           fakeCodex,
+				MCPBaseURL:    mcpSrv.URL,
+				MCPAuthHeader: "Bearer codex-tok",
+				SkillPrompt:   "# Custom codex skill",
+				TraceStore:    ts,
+				Timeout:       5 * time.Second,
+				Logf:          func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+			}
+			out, err := r.Review(context.Background(), ReviewRequest{
+				Repo:     "tree-db/demo",
+				PRNumber: 1120,
+				BaseSHA:  baseSHA,
+				HeadSHA:  headSHA,
+			})
+			if err != nil {
+				t.Fatalf("%s Review failed: %v", runnerKind, err)
+			}
+			if out.Summary != "Codex clean." {
+				t.Fatalf("unexpected summary: %+v", out)
+			}
+			if out.TraceID != "" {
+				t.Fatalf("expected out.TraceID == \"\" for non-Pi runner %s, got %q", runnerKind, out.TraceID)
+			}
+
+			rawStdin, err := os.ReadFile(stdinDump)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdinText := string(rawStdin)
+			for _, want := range []string{
+				"# Custom codex skill",
+				"## Execution Efficiency (Parallel & Batched Tool Calls)",
+				"<treedb-review-dossier ",
+				"<outline>",
+				"<hunks-page-1>",
+				"<evidence-page-1>",
+				"caller.go",
+			} {
+				if !strings.Contains(stdinText, want) {
+					t.Fatalf("%s stdin missing %q:\n%s", runnerKind, want, stdinText)
+				}
+			}
+
+			rawEnv, err := os.ReadFile(envDump)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(rawEnv), "TREEDB_REVIEW_PREGATHER=<unset>") {
+				t.Fatalf("expected TREEDB_REVIEW_PREGATHER unset for %s (pi-only guard), got:\n%s", runnerKind, rawEnv)
+			}
+
+			mu.Lock()
+			gotViews := append([]string(nil), viewsSeen...)
+			auth := gotAuth
+			tid := gotTraceID
+			tp := gotTP
+			mu.Unlock()
+			if len(gotViews) != 3 {
+				t.Fatalf("expected 3 pre-gather review_context calls (outline,hunks,evidence), got %v", gotViews)
+			}
+			wantTraceID := traces.DeriveTraceID(fmt.Sprintf("autoreview:tree-db/demo#1120@%s", headSHA))
+			if auth != "Bearer codex-tok" || tid != wantTraceID || !strings.HasPrefix(tp, "00-"+wantTraceID+"-") {
+				t.Fatalf("unexpected MCP headers: auth=%q traceID=%q traceparent=%q", auth, tid, tp)
+			}
+			wantLog := fmt.Sprintf("autoreview: injected %s turn-0 dossier", runnerKind)
+			foundLog := false
+			for _, l := range logs {
+				if strings.Contains(l, wantLog) {
+					foundLog = true
+					break
+				}
+			}
+			if !foundLog {
+				t.Fatalf("expected log containing %q, got %v", wantLog, logs)
+			}
+		})
+	}
+}
+
+func TestCLIRunnerCodex_MidSyncErrorFailsClosedWithoutLaunchingCodex(t *testing.T) {
+	t.Parallel()
+
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	const syncMsg = "commit-pinned ref failed closed: base index at aaaaaaaaaaaa is invalidated by an in-progress or interrupted sync (wait for sync to finish or run sync again)"
+
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": syncMsg}}},
+		})
+	}))
+	t.Cleanup(mcpSrv.Close)
+
+	for _, runnerKind := range []string{config.AutoReviewRunnerCodex, config.AutoReviewRunnerCodexAlpha} {
+		t.Run(runnerKind, func(t *testing.T) {
+			t.Parallel()
+
+			tmp := t.TempDir()
+			launchedMarker := filepath.Join(tmp, "launched.txt")
+			fakeCodex := filepath.Join(tmp, "fake-codex")
+			script := fmt.Sprintf(`#!/bin/sh
+echo launched > %q
+printf '%%s\n' '{"summary":"should not run","findings":[]}'
+`, launchedMarker)
+			if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			r := &CLIRunner{
+				Runner:             runnerKind,
+				Bin:                fakeCodex,
+				Model:              "gpt-5-codex",
+				Effort:             "medium",
+				MCPBaseURL:         mcpSrv.URL,
+				Timeout:            5 * time.Second,
+				dossierSyncWaitMax: 25 * time.Millisecond,
+			}
+			out, err := r.Review(context.Background(), ReviewRequest{
+				Repo:     "tree-db/demo",
+				PRNumber: 1120,
+				BaseSHA:  baseSHA,
+				HeadSHA:  headSHA,
+			})
+			if !errors.Is(err, ErrRetryableRunner) || !strings.Contains(err.Error(), "invalidated by an in-progress") {
+				t.Fatalf("expected fail-closed mid-sync ErrRetryableRunner for %s, got out=%+v err=%v", runnerKind, out, err)
+			}
+			if out.Runner != runnerKind || out.Model != "gpt-5-codex" || out.Effort != "medium" || out.TraceID != "" {
+				t.Fatalf("unexpected fail-closed metadata for %s: %+v", runnerKind, out)
+			}
+			if _, statErr := os.Stat(launchedMarker); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("expected %s subprocess NOT to launch on mid-sync error (statErr=%v)", runnerKind, statErr)
+			}
+		})
+	}
+}
+
+func TestCLIRunnerCodex_EmptyMCPBaseURL_ZeroHTTPCallsAndDegradesCleanly(t *testing.T) {
+	t.Parallel()
+
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("c", 40)
+	tmp := t.TempDir()
+
+	stdinDump := filepath.Join(tmp, "stdin.txt")
+	fakeCodex := filepath.Join(tmp, "fake-codex")
+	script := fmt.Sprintf(`#!/bin/sh
+cat > %q
+cat <<'EOF'
+{"type":"thread.started","thread_id":"th_empty_mcp"}
+{"type":"item.completed","item":{"id":"it_1","type":"agent_message","text":"{\"summary\":\"Codex clean without MCP.\",\"findings\":[]}"}}
+{"type":"turn.completed","usage":{"input_tokens":300,"output_tokens":20}}
+EOF
+`, stdinDump)
+	if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs []string
+	r := &CLIRunner{
+		Runner:     config.AutoReviewRunnerCodex,
+		Bin:        fakeCodex,
+		MCPBaseURL: "",
+		Timeout:    5 * time.Second,
+		Logf:       func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+	}
+	out, err := r.Review(context.Background(), ReviewRequest{
+		Repo:     "tree-db/demo",
+		PRNumber: 1120,
+		BaseSHA:  baseSHA,
+		HeadSHA:  headSHA,
+	})
+	if err != nil {
+		t.Fatalf("codex Review with empty MCPBaseURL failed: %v", err)
+	}
+	if out.Summary != "Codex clean without MCP." || out.TraceID != "" {
+		t.Fatalf("unexpected output: %+v", out)
+	}
+	rawStdin, err := os.ReadFile(stdinDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdinText := string(rawStdin)
+	if !strings.Contains(stdinText, "## Execution Efficiency (Parallel & Batched Tool Calls)") {
+		t.Fatalf("expected execution-efficiency guidance even with empty MCPBaseURL:\n%s", stdinText)
+	}
+	if strings.Contains(stdinText, "<treedb-review-dossier ") || strings.Contains(stdinText, "</treedb-review-dossier>") {
+		t.Fatalf("did not expect injected <treedb-review-dossier> when MCPBaseURL is empty:\n%s", stdinText)
+	}
+	if len(logs) != 0 {
+		t.Fatalf("expected zero dossier logs when MCPBaseURL is empty, got %v", logs)
+	}
+
+	// Non-dossier runner (command) must never make pre-gather HTTP calls even when MCPBaseURL is set.
+	var nonDossierCalls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&nonDossierCalls, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	cmdStdinDump := filepath.Join(tmp, "cmd-stdin.txt")
+	fakeCmd := filepath.Join(tmp, "fake-cmd")
+	cmdScript := fmt.Sprintf("#!/bin/sh\ncat > %q\nprintf '%%s\\n' '{\"summary\":\"Command clean.\",\"findings\":[]}'\n", cmdStdinDump)
+	if err := os.WriteFile(fakeCmd, []byte(cmdScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rCmd := &CLIRunner{
+		Runner:     config.AutoReviewRunnerCommand,
+		Bin:        fakeCmd,
+		MCPBaseURL: srv.URL,
+		Timeout:    5 * time.Second,
+	}
+	if _, err := rCmd.Review(context.Background(), ReviewRequest{
+		Repo:     "tree-db/demo",
+		PRNumber: 1120,
+		BaseSHA:  baseSHA,
+		HeadSHA:  headSHA,
+	}); err != nil {
+		t.Fatalf("command Review failed: %v", err)
+	}
+	if got := atomic.LoadInt32(&nonDossierCalls); got != 0 {
+		t.Fatalf("expected zero pre-gather HTTP calls for non-dossier runner, got %d", got)
+	}
+	rawCmdStdin, _ := os.ReadFile(cmdStdinDump)
+	if strings.Contains(string(rawCmdStdin), "<treedb-review-dossier ") || strings.Contains(string(rawCmdStdin), "</treedb-review-dossier>") || strings.Contains(string(rawCmdStdin), "## Execution Efficiency") {
+		t.Fatalf("non-dossier runner stdin must not be augmented with Turn-0 dossier or efficiency prompt:\n%s", rawCmdStdin)
+	}
+}
