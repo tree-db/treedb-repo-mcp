@@ -3,10 +3,13 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 import page from '../src/pages/reviews';
 import { ReviewSetup } from '../src/pages/reviews/components';
 import {
+  type AutoReviewDraft,
   buildAutoReviewsPath,
+  buildAutoReviewTomlSnippet,
   buildCheckHeadPath,
   describeAutoReviewRunResult,
   describeCheckHead,
+  draftFromAutoReviewsResponse,
   extractQueueCounts,
   filterReviews,
   findLongWaitQueueItems,
@@ -30,6 +33,7 @@ import {
   reviewRunnerModelOptions,
   reviewStatusTone,
   safeHttpUrl,
+  validateAutoReviewDraft,
 } from '../src/rules/review-rules';
 import { createStore } from '../src/shell/state';
 import { inFrame, tick } from './tools';
@@ -1384,5 +1388,431 @@ describe('queue helpers and UI (#1082)', () => {
     api.post.mockResolvedValueOnce({ ok: true });
     await press($('[data-action="long-wait-move-top"]'));
     expect(api.post).toHaveBeenCalledWith('/api/auto-reviews/queue/move-top', { id: 'q-slow' });
+  });
+});
+
+describe('Configure & Runner Setup panel (#1122)', () => {
+  const sampleReadiness = [
+    {
+      runner: 'codex',
+      binary: 'codex',
+      binary_found: true,
+      auth_ready: true,
+      auth_source: 'codex_oauth_file',
+      ready: true,
+    },
+    {
+      runner: 'pi',
+      binary: 'pi',
+      binary_found: true,
+      auth_ready: false,
+      auth_source: 'missing',
+      ready: false,
+      hint: "Run 'pi' to sign in (~/.pi/agent/auth.json) or export a provider API key",
+    },
+    {
+      runner: 'claude',
+      binary: 'claude',
+      binary_found: false,
+      auth_ready: false,
+      auth_source: 'missing',
+      ready: false,
+      hint: "Install Claude Code CLI ('claude' on PATH) or set auto_review.runner_bin",
+    },
+    {
+      runner: 'gemini',
+      binary: 'gemini',
+      binary_found: true,
+      auth_ready: true,
+      auth_source: 'env:GEMINI_API_KEY',
+      ready: true,
+    },
+    {
+      runner: 'opencode',
+      binary: 'opencode',
+      binary_found: false,
+      auth_ready: false,
+      auth_source: 'missing',
+      ready: false,
+      hint: "Install OpenCode CLI ('opencode' on PATH)",
+    },
+    {
+      runner: 'agy',
+      binary: 'agy',
+      binary_found: false,
+      auth_ready: false,
+      auth_source: 'missing',
+      ready: false,
+      hint: "Install Antigravity CLI ('agy' on PATH)",
+    },
+    {
+      runner: 'codex-alpha',
+      binary: 'npx',
+      binary_found: true,
+      auth_ready: true,
+      auth_source: 'codex_oauth_file',
+      ready: true,
+    },
+  ];
+
+  test('buildAutoReviewTomlSnippet quotes strings, formats allowlist arrays, and emits runner_provider only for pi', () => {
+    const baseDraft: AutoReviewDraft = {
+      enabled: true,
+      runner: 'codex',
+      runner_provider: 'openai-codex',
+      runner_model: 'gpt-5.4',
+      runner_effort: 'high',
+      mode: 'shadow',
+      max_followup_rounds: 1,
+      min_severity: 'medium',
+      max_concurrency: 2,
+      static_analysis_enabled: false,
+      allowlist: ['tree-db/*', 'org/"quoted"'],
+    };
+    const codexToml = buildAutoReviewTomlSnippet(baseDraft);
+    expect(codexToml).toContain('[auto_review]');
+    expect(codexToml).toContain('enabled = true');
+    expect(codexToml).toContain('mode = "shadow"');
+    expect(codexToml).toContain('allowlist = ["tree-db/*", "org/\\"quoted\\""]');
+    expect(codexToml).toContain('runner = "codex"');
+    expect(codexToml).not.toContain('runner_provider');
+    expect(codexToml).toContain('runner_model = "gpt-5.4"');
+    expect(codexToml).toContain('runner_effort = "high"');
+    expect(codexToml).toContain('max_followup_rounds = 1');
+    expect(codexToml).toContain('min_severity = "medium"');
+    expect(codexToml).toContain('max_concurrency = 2');
+    expect(codexToml).toContain('static_analysis_enabled = false');
+    expect(codexToml).not.toContain('static_analysis_sandbox');
+
+    const piToml = buildAutoReviewTomlSnippet({
+      ...baseDraft,
+      runner: 'pi',
+      runner_provider: 'anthropic',
+      static_analysis_enabled: true,
+      static_analysis_sandbox: 'bwrap',
+    }, 'codex');
+    expect(piToml).toContain('runner = "pi"');
+    expect(piToml).toContain('runner_provider = "anthropic"');
+    expect(piToml).toContain('static_analysis_enabled = true');
+    expect(piToml).toContain('static_analysis_sandbox = "bwrap"');
+    expect(piToml).toContain('remove any old runner_bin');
+
+    const cmdToml = buildAutoReviewTomlSnippet({
+      ...baseDraft,
+      runner: 'command',
+      runner_bin: '/usr/local/bin/my-reviewer',
+    });
+    expect(cmdToml).toContain('runner = "command"');
+    expect(cmdToml).toContain('runner_bin = "/usr/local/bin/my-reviewer"');
+  });
+
+  test('validateAutoReviewDraft flags errors and warnings cleanly', () => {
+    const issues = validateAutoReviewDraft({
+      enabled: true,
+      runner: 'codex',
+      runner_provider: 'anthropic',
+      runner_model: '',
+      runner_effort: 'bogus',
+      mode: 'comment',
+      max_followup_rounds: -1,
+      min_severity: 'medium',
+      max_concurrency: 0,
+      static_analysis_enabled: false,
+      allowlist: [],
+    }, sampleReadiness);
+    expect(issues.some((i) => i.field === 'allowlist' && i.severity === 'error')).toBe(true);
+    expect(issues.some((i) => i.field === 'runner_effort' && i.severity === 'error')).toBe(true);
+    expect(issues.some((i) => i.field === 'max_followup_rounds' && i.severity === 'error')).toBe(true);
+    expect(issues.some((i) => i.field === 'max_concurrency' && i.severity === 'error')).toBe(true);
+    expect(issues.some((i) => i.field === 'runner_provider' && i.severity === 'warn')).toBe(true);
+    expect(issues.some((i) => i.field === 'mode' && i.severity === 'warn')).toBe(true);
+
+    const invalidGlob = validateAutoReviewDraft({
+      enabled: true,
+      runner: 'pi',
+      runner_provider: 'anthropic',
+      runner_model: '',
+      runner_effort: 'high',
+      mode: 'shadow',
+      max_followup_rounds: 0,
+      min_severity: 'high',
+      max_concurrency: 2,
+      static_analysis_enabled: false,
+      allowlist: ['not-a-repo'],
+    }, sampleReadiness);
+    expect(invalidGlob.some((i) => i.field === 'allowlist' && i.severity === 'error')).toBe(true);
+    expect(invalidGlob.some((i) => i.field === 'runner' && i.severity === 'warn')).toBe(true);
+
+    // Malformed path.Match bracket expressions & trailing backslash are rejected; valid globs pass.
+    for (const badPat of ['org/repo[', 'org/repo[]', 'org/repo[^]', 'org/repo[a-]', 'org/repo\\']) {
+      const badIssues = validateAutoReviewDraft({
+        enabled: true,
+        runner: 'codex',
+        runner_provider: '',
+        runner_model: '',
+        runner_effort: 'high',
+        mode: 'shadow',
+        max_followup_rounds: 0,
+        min_severity: 'medium',
+        max_concurrency: 2,
+        static_analysis_enabled: false,
+        allowlist: [badPat],
+      });
+      expect(badIssues.some((i) => i.field === 'allowlist' && i.severity === 'error'), `expected error for ${badPat}`).toBe(true);
+    }
+    const validGlobIssues = validateAutoReviewDraft({
+      enabled: true,
+      runner: 'codex',
+      runner_provider: '',
+      runner_model: '',
+      runner_effort: 'high',
+      mode: 'shadow',
+      max_followup_rounds: 0,
+      min_severity: 'medium',
+      max_concurrency: 2,
+      static_analysis_enabled: false,
+      allowlist: ['org/repo-[a-z]', 'org/repo-\\[1\\]'],
+    });
+    expect(validGlobIssues.filter((i) => i.field === 'allowlist')).toEqual([]);
+
+    // Command runner requires non-empty runner_bin; switching live runner emits override warning.
+    const cmdMissingBin = validateAutoReviewDraft({
+      enabled: true,
+      runner: 'command',
+      runner_bin: '  ',
+      runner_provider: '',
+      runner_model: '',
+      runner_effort: '',
+      mode: 'shadow',
+      max_followup_rounds: 0,
+      min_severity: 'medium',
+      max_concurrency: 2,
+      static_analysis_enabled: false,
+      allowlist: ['tree-db/*'],
+    }, sampleReadiness, 'codex-alpha');
+    expect(cmdMissingBin.some((i) => i.field === 'runner_bin' && i.severity === 'error')).toBe(true);
+    expect(cmdMissingBin.some((i) => i.field === 'runner' && i.severity === 'warn' && i.message.includes('runner_prefix_args'))).toBe(true);
+
+    // draftFromAutoReviewsResponse preserves live enabled=false, command runner_bin, and static_analysis_sandbox.
+    const liveDisabledDraft = draftFromAutoReviewsResponse({
+      enabled: false,
+      runner: 'command',
+      mode: 'comment',
+      allowlist: ['tree-db/*'],
+      runner_readiness: [
+        ...sampleReadiness,
+        { runner: 'command', binary: '/opt/bin/custom-review', binary_found: true, auth_ready: true, auth_source: 'custom', ready: true },
+      ],
+      config_summary: {
+        timeout: '8m0s',
+        poll_interval: '1m0s',
+        min_severity: 'high',
+        max_concurrency: 2,
+        static_analysis_enabled: true,
+        static_analysis_sandbox: 'bwrap',
+        org_discovery: false,
+        github_auth_mode: 'token',
+        webhook_configured: false,
+        mcp_profile: 'review',
+      },
+    });
+    expect(liveDisabledDraft.enabled).toBe(false);
+    expect(liveDisabledDraft.runner).toBe('command');
+    expect(liveDisabledDraft.runner_bin).toBe('/opt/bin/custom-review');
+    expect(liveDisabledDraft.static_analysis_sandbox).toBe('bwrap');
+  });
+
+  test('ReviewSetup preserves default disabled banner and hides it when hideDisabledBanner=true', () => {
+    const defaultHtml = renderToStaticMarkup(<ReviewSetup data={{ enabled: false }} />);
+    expect(defaultHtml).toContain('Auto Reviews disabled.');
+    expect(defaultHtml).toContain('Enable automated PR reviews by setting');
+
+    const hiddenHtml = renderToStaticMarkup(<ReviewSetup data={{ enabled: false }} hideDisabledBanner />);
+    expect(hiddenHtml).not.toContain('Auto Reviews disabled.');
+  });
+
+  test('auto-expands SetupPanel when enabled=false, renders readiness, updates TOML, and copies snippets', async () => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+
+    await show({
+      enabled: false,
+      running_manager: false,
+      mode: 'shadow',
+      runner: 'codex',
+      allowlist: [],
+      runner_readiness: sampleReadiness,
+      preflight_warnings: [],
+      config_summary: {
+        timeout: '8m0s',
+        poll_interval: '1m0s',
+        min_severity: 'medium',
+        max_concurrency: 2,
+        static_analysis_enabled: false,
+        static_analysis_sandbox: '',
+        org_discovery: false,
+        github_auth_mode: 'token',
+        webhook_configured: false,
+        mcp_profile: 'review',
+      },
+      items: [],
+      total: 0,
+    }, { overview: { allow_repo_admin: false }, params: {} });
+
+    // Legacy 1-sentence disabled banner is suppressed in top-level Reviews view.
+    expect(t.root().textContent).not.toContain('Enable automated PR reviews by setting');
+
+    // Setup panel is auto-expanded when enabled=false.
+    const panel = $('#reviewsSetupPanel');
+    expect(panel).toBeTruthy();
+    expect($('[data-action="toggle-setup-panel"]').getAttribute('aria-expanded')).toBe('true');
+
+    // Host runner readiness badges reflect Ready / Needs auth / Missing binary + auth source.
+    expect($('[data-runner-readiness="codex"]').textContent).toContain('Ready');
+    expect($('[data-runner-readiness="codex"]').textContent).toContain('codex_oauth_file');
+    expect($('[data-runner-readiness="pi"]').textContent).toContain('Needs auth');
+    expect($('[data-runner-readiness="claude"]').textContent).toContain('Missing binary');
+
+    // Provider input is hidden for codex, shown when switched to pi.
+    expect(t.root().querySelector('#setupProviderInput')).toBeNull();
+    const runnerSel = $<HTMLSelectElement>('#setupRunnerSelect');
+    runnerSel.value = 'pi';
+    runnerSel.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+
+    const setInputValue = (el: HTMLInputElement, val: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, val);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
+    const providerInput = $<HTMLInputElement>('#setupProviderInput');
+    expect(providerInput).toBeTruthy();
+    setInputValue(providerInput, 'anthropic');
+
+    const allowInput = $<HTMLInputElement>('#setupAllowlistInput');
+    setInputValue(allowInput, 'tree-db/*');
+    await tick();
+
+    // Explicit enabled toggle starts unchecked matching live enabled=false, and can be toggled on.
+    const enabledCheck = $<HTMLInputElement>('#setupEnabledCheckbox');
+    expect(enabledCheck.checked).toBe(false);
+    expect($('[data-setup-toml]').textContent).toContain('enabled = false');
+    enabledCheck.click();
+    await tick();
+    expect(enabledCheck.checked).toBe(true);
+    expect($('[data-setup-toml]').textContent).toContain('enabled = true');
+
+    const tomlPreview = $('[data-setup-toml]').textContent || '';
+    expect(tomlPreview).toContain('runner = "pi"');
+    expect(tomlPreview).toContain('runner_provider = "anthropic"');
+    expect(tomlPreview).toContain('allowlist = ["tree-db/*"]');
+    expect(tomlPreview).toContain('static_analysis_enabled = false');
+    expect(tomlPreview).toContain('remove any old runner_bin');
+
+    // Reset to live config restores enabled = false faithfully.
+    await press($('[data-action="reset-setup-draft"]'));
+    expect($<HTMLInputElement>('#setupEnabledCheckbox').checked).toBe(false);
+    expect($('[data-setup-toml]').textContent).toContain('enabled = false');
+
+    // Shows allow_repo_admin = true guidance when admin is disabled.
+    expect(panel.textContent).toContain('allow_repo_admin = true');
+
+    // Copy TOML and Copy verify command buttons write to clipboard and emit toasts.
+    await press($('[data-action="copy-setup-toml"]'));
+    expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining('[auto_review]'));
+    expect(ui.emitToast).toHaveBeenCalledWith('Copied [auto_review] TOML snippet', 'ok');
+
+    await press($('[data-action="copy-verify-cmd"]'));
+    expect(writeText).toHaveBeenLastCalledWith('treedb-repo-mcp doctor');
+    expect(ui.emitToast).toHaveBeenCalledWith('Copied verify command', 'ok');
+  });
+
+  test('keeps SetupPanel collapsed by default when enabled=true, shows warning badge, and toggles open/closed', async () => {
+    await show({
+      enabled: true,
+      running_manager: true,
+      mode: 'shadow',
+      runner: 'codex',
+      allowlist: ['tree-db/*'],
+      runner_readiness: sampleReadiness,
+      preflight_warnings: ['org_discovery is enabled without allow_repo_admin = true'],
+      config_summary: {
+        timeout: '8m0s',
+        poll_interval: '1m0s',
+        min_severity: 'high',
+        max_concurrency: 3,
+        static_analysis_enabled: true,
+        static_analysis_sandbox: 'bwrap',
+        org_discovery: true,
+        github_auth_mode: 'github_app',
+        webhook_configured: true,
+        mcp_profile: 'review',
+      },
+      items: [review('r1')],
+      total: 1,
+    }, { overview: { allow_repo_admin: true }, params: {} });
+
+    const toggleBtn = $('[data-action="toggle-setup-panel"]');
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect($('[data-preflight-warning-badge]').textContent).toBe('1');
+    expect(t.root().querySelector('#reviewsSetupPanel')).toBeNull();
+
+    // Expand panel via header button.
+    await press(toggleBtn);
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true');
+    const panel = $('#reviewsSetupPanel');
+    expect(panel).toBeTruthy();
+    expect($('[data-preflight-warnings]').textContent).toContain('org_discovery is enabled without allow_repo_admin = true');
+    expect($('[data-setup-toml]').textContent).toContain('min_severity = "high"');
+    expect($('[data-setup-toml]').textContent).toContain('max_concurrency = 3');
+    expect($('[data-setup-toml]').textContent).toContain('static_analysis_enabled = true');
+    expect($('[data-setup-toml]').textContent).toContain('static_analysis_sandbox = "bwrap"');
+    expect($<HTMLSelectElement>('#setupStaticSandboxSelect').value).toBe('bwrap');
+
+    // Unchecking static analysis explicitly emits static_analysis_enabled = false while preserving sandbox choice.
+    $<HTMLInputElement>('#setupStaticAnalysisCheckbox').click();
+    await tick();
+    expect($('[data-setup-toml]').textContent).toContain('static_analysis_enabled = false');
+    expect($('[data-setup-toml]').textContent).toContain('static_analysis_sandbox = "bwrap"');
+
+    // Collapse again.
+    await press(toggleBtn);
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(t.root().querySelector('#reviewsSetupPanel')).toBeNull();
+  });
+
+  test('preserves and validates runner_bin for live command runner in SetupPanel', async () => {
+    await show({
+      enabled: false,
+      running_manager: false,
+      mode: 'shadow',
+      runner: 'command',
+      allowlist: ['tree-db/*'],
+      runner_readiness: [
+        ...sampleReadiness,
+        {
+          runner: 'command',
+          binary: '/usr/local/bin/custom-reviewer',
+          binary_found: true,
+          auth_ready: true,
+          auth_source: 'custom',
+          ready: true,
+        },
+      ],
+      preflight_warnings: [],
+      items: [],
+      total: 0,
+    }, { overview: { allow_repo_admin: true }, params: {} });
+
+    const binInput = $<HTMLInputElement>('#setupRunnerBinInput');
+    expect(binInput.value).toBe('/usr/local/bin/custom-reviewer');
+    expect($('[data-setup-toml]').textContent).toContain('runner = "command"');
+    expect($('[data-setup-toml]').textContent).toContain('runner_bin = "/usr/local/bin/custom-reviewer"');
+
+    // Clearing runner_bin triggers validation error.
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(binInput, '');
+    binInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await tick();
+    expect($('[data-draft-issues]').textContent).toContain('runner_bin is required when runner = "command"');
   });
 });

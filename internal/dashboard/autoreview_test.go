@@ -1729,3 +1729,250 @@ func TestDashboardAutoReviewsCheckHeadAndHealth(t *testing.T) {
 		t.Fatalf("worker_utilization=%v, want 1 (1 running / max_concurrency 1)", got)
 	}
 }
+
+func TestDashboardAutoReviewsPreflightAndConfigSummary(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	fakeBin := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".codex"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexSecret := "codex-oauth-secret-sentinel-xyz987"
+	if err := os.WriteFile(filepath.Join(fakeHome, ".codex", "auth.json"), []byte(`{"access_token":"`+codexSecret+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeCodex := filepath.Join(fakeBin, "codex")
+	if err := os.WriteFile(fakeCodex, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	openAISecret := "sk-openai-sentinel-secret-54321"
+	githubTokenSecret := "ghp_github_token_sentinel_secret_99999"
+	pemSecret := "-----BEGIN RSA PRIVATE KEY-----\nSENTINEL_PEM_BODY_SECRET\n-----END RSA PRIVATE KEY-----"
+	pemPathSecret := "/var/secrets/corp-private-key-sentinel.pem"
+	webhookSecret := "whsec_webhook_sentinel_secret_77777"
+
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("PATH", fakeBin)
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("OPENAI_API_KEY", openAISecret)
+	t.Setenv("CODEX_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("OPENROUTER_API_KEY", "")
+	t.Setenv("MISTRAL_API_KEY", "")
+	t.Setenv("XAI_API_KEY", "")
+	t.Setenv("GITHUB_TOKEN", githubTokenSecret)
+	t.Setenv("TEST_GH_APP_PEM", pemSecret)
+	t.Setenv("TEST_WEBHOOK_SECRET", webhookSecret)
+
+	// 1. Nil MultiDaemon (h.md == nil): non-nil preflight/config_summary when rollups_only=false, omitted when true.
+	hNil := dashboard.New(nil)
+	recNil := httptest.NewRecorder()
+	hNil.ServeHTTP(recNil, httptest.NewRequest(http.MethodGet, "/api/auto-reviews", nil))
+	if recNil.Code != http.StatusOK {
+		t.Fatalf("GET /api/auto-reviews (nil md) status=%d body=%s", recNil.Code, recNil.Body.String())
+	}
+	var nilRaw map[string]any
+	if err := json.Unmarshal(recNil.Body.Bytes(), &nilRaw); err != nil {
+		t.Fatalf("unmarshal nil md response: %v", err)
+	}
+	for _, key := range []string{"runner_readiness", "preflight_warnings", "config_summary"} {
+		v, ok := nilRaw[key]
+		if !ok || v == nil {
+			t.Fatalf("nil md GET /api/auto-reviews missing or null %q: %s", key, recNil.Body.String())
+		}
+	}
+
+	recNilRollups := httptest.NewRecorder()
+	hNil.ServeHTTP(recNilRollups, httptest.NewRequest(http.MethodGet, "/api/auto-reviews?rollups_only=true", nil))
+	if recNilRollups.Code != http.StatusOK {
+		t.Fatalf("GET /api/auto-reviews?rollups_only=true (nil md) status=%d", recNilRollups.Code)
+	}
+	var nilRollupsRaw map[string]any
+	if err := json.Unmarshal(recNilRollups.Body.Bytes(), &nilRollupsRaw); err != nil {
+		t.Fatalf("unmarshal nil md rollups_only: %v", err)
+	}
+	for _, key := range []string{"runner_readiness", "preflight_warnings", "config_summary"} {
+		if _, exists := nilRollupsRaw[key]; exists {
+			t.Fatalf("nil md rollups_only=true must omit %q, got: %s", key, recNilRollups.Body.String())
+		}
+	}
+
+	// 2. Populated MultiDaemon with secrets, GitHub App config, webhook, static analysis, and preflight warnings.
+	rdir := filepath.Join(tmp, "repo")
+	cfg, err := config.DefaultConfig(rdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+
+	orgDisc := true
+	reg := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl"),
+		DisableTracesDB: true,
+		AllowRepoAdmin:  false,
+		HTTPAddr:        "127.0.0.1:7337",
+		GitHubAuth: &config.GitHubAuthConfig{
+			Mode:           config.GitHubAuthModeGitHubApp,
+			AppID:          12345,
+			InstallationID: 67890,
+			PrivateKeyFile: pemPathSecret,
+			PrivateKeyEnv:  "TEST_GH_APP_PEM",
+		},
+		AutoReview: &config.AutoReviewConfig{
+			Enabled:               true,
+			Mode:                  config.AutoReviewModeShadow,
+			Allowlist:             []string{"tree-db/*"},
+			Timeout:               "10m",
+			PollInterval:          "45s",
+			MinSeverity:           config.AutoReviewSeverityHigh,
+			MaxConcurrency:        4,
+			StaticAnalysisEnabled: true,
+			StaticAnalysisSandbox: "bwrap",
+			OrgDiscovery:          &orgDisc,
+			Runner:                config.AutoReviewRunnerCodex,
+			RunnerProvider:        "anthropic", // triggers non-pi runner_provider warning
+			MCPProfile:            "review",
+			WebhookSecretEnv:      "TEST_WEBHOOK_SECRET",
+		},
+	}
+	md, err := daemon.NewMultiWithRegistry("", reg, []config.NamedRepoConfig{{Name: "tree-db/demo", Config: cfg}}, "", "127.0.0.1:7337", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() { _ = md.Close() }()
+	h := dashboard.New(md)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auto-reviews", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/auto-reviews status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	bodyStr := rec.Body.String()
+	for _, secret := range []string{codexSecret, openAISecret, githubTokenSecret, pemSecret, "SENTINEL_PEM_BODY_SECRET", pemPathSecret, "corp-private-key-sentinel.pem", webhookSecret} {
+		if strings.Contains(bodyStr, secret) {
+			t.Fatalf("GET /api/auto-reviews leaked secret %q in response body", secret)
+		}
+	}
+
+	var apiResp struct {
+		RunnerReadiness   []autoreview.RunnerReadiness `json:"runner_readiness"`
+		PreflightWarnings []string                     `json:"preflight_warnings"`
+		ConfigSummary     struct {
+			Timeout               string `json:"timeout"`
+			PollInterval          string `json:"poll_interval"`
+			MinSeverity           string `json:"min_severity"`
+			MaxConcurrency        int    `json:"max_concurrency"`
+			StaticAnalysisEnabled bool   `json:"static_analysis_enabled"`
+			StaticAnalysisSandbox string `json:"static_analysis_sandbox"`
+			OrgDiscovery          bool   `json:"org_discovery"`
+			GitHubAuthMode        string `json:"github_auth_mode"`
+			WebhookConfigured     bool   `json:"webhook_configured"`
+			MCPProfile            string `json:"mcp_profile"`
+		} `json:"config_summary"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &apiResp); err != nil {
+		t.Fatalf("unmarshal /api/auto-reviews: %v", err)
+	}
+	if len(apiResp.RunnerReadiness) < 7 {
+		t.Fatalf("expected >=7 built-in runners in runner_readiness, got %d: %+v", len(apiResp.RunnerReadiness), apiResp.RunnerReadiness)
+	}
+	var codexStatus *autoreview.RunnerReadiness
+	for i := range apiResp.RunnerReadiness {
+		if apiResp.RunnerReadiness[i].Runner == config.AutoReviewRunnerCodex {
+			codexStatus = &apiResp.RunnerReadiness[i]
+			break
+		}
+	}
+	if codexStatus == nil || !codexStatus.Ready || !codexStatus.BinaryFound || !codexStatus.AuthReady || codexStatus.AuthSource != "codex_oauth_file" {
+		t.Fatalf("unexpected codex readiness: %+v", codexStatus)
+	}
+	if len(apiResp.PreflightWarnings) < 2 {
+		t.Fatalf("expected preflight_warnings for runner_provider and org_discovery without allow_repo_admin, got %+v", apiResp.PreflightWarnings)
+	}
+	cs := apiResp.ConfigSummary
+	if cs.Timeout != "10m" || cs.PollInterval != "45s" || cs.MinSeverity != "high" || cs.MaxConcurrency != 4 ||
+		!cs.StaticAnalysisEnabled || cs.StaticAnalysisSandbox != "bwrap" || !cs.OrgDiscovery ||
+		cs.GitHubAuthMode != "github_app" || !cs.WebhookConfigured || cs.MCPProfile != "review" {
+		t.Fatalf("unexpected config_summary: %+v", cs)
+	}
+
+	// 3. rollups_only=true / 1 MUST omit runner_readiness, preflight_warnings, and config_summary.
+	for _, p := range []string{"/api/auto-reviews?rollups_only=true", "/api/auto-reviews?rollups_only=1"} {
+		recRO := httptest.NewRecorder()
+		h.ServeHTTP(recRO, httptest.NewRequest(http.MethodGet, p, nil))
+		if recRO.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d", p, recRO.Code)
+		}
+		var rawRO map[string]any
+		if err := json.Unmarshal(recRO.Body.Bytes(), &rawRO); err != nil {
+			t.Fatalf("unmarshal %s: %v", p, err)
+		}
+		for _, key := range []string{"runner_readiness", "preflight_warnings", "config_summary"} {
+			if _, exists := rawRO[key]; exists {
+				t.Fatalf("GET %s must omit %q, got: %s", p, key, recRO.Body.String())
+			}
+		}
+	}
+
+	// 4. /api/overview (autoReviewSummary) remains untouched and does not include preflight/config_summary keys.
+	recOv := httptest.NewRecorder()
+	h.ServeHTTP(recOv, httptest.NewRequest(http.MethodGet, "/api/overview", nil))
+	if recOv.Code != http.StatusOK {
+		t.Fatalf("GET /api/overview status=%d", recOv.Code)
+	}
+	var ovRaw struct {
+		AutoReview map[string]any `json:"auto_review"`
+	}
+	if err := json.Unmarshal(recOv.Body.Bytes(), &ovRaw); err != nil {
+		t.Fatalf("unmarshal /api/overview: %v", err)
+	}
+	for _, key := range []string{"runner_readiness", "preflight_warnings", "config_summary"} {
+		if _, exists := ovRaw.AutoReview[key]; exists {
+			t.Fatalf("GET /api/overview auto_review must remain untouched (unexpected %q)", key)
+		}
+	}
+
+	// 5. Verify TOML snippet shape emitted by the dashboard Config Builder round-trips through LoadRegistry + Validate.
+	for _, tc := range []struct {
+		name string
+		toml string
+	}{
+		{
+			name: "codex-shadow",
+			toml: "[auto_review]\nenabled = true\nmode = \"shadow\"\nallowlist = [\"tree-db/*\", \"org/repo\"]\nrunner = \"codex\"\nrunner_model = \"gpt-5.4\"\nrunner_effort = \"high\"\nmax_followup_rounds = 1\nmin_severity = \"medium\"\nmax_concurrency = 2\n",
+		},
+		{
+			name: "pi-comment-static-analysis",
+			toml: "[auto_review]\nenabled = true\nmode = \"comment\"\nallowlist = [\"tree-db/*\"]\nrunner = \"pi\"\nrunner_provider = \"anthropic\"\nrunner_model = \"claude-opus-4-6\"\nrunner_effort = \"xhigh\"\nmax_followup_rounds = 2\nmin_severity = \"high\"\nmax_concurrency = 3\nstatic_analysis_enabled = true\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(tmp, tc.name+".toml")
+			if err := os.WriteFile(p, []byte(tc.toml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := config.LoadRegistry(p)
+			if err != nil {
+				t.Fatalf("LoadRegistry(%s): %v", tc.name, err)
+			}
+			if loaded.AutoReview == nil {
+				t.Fatalf("LoadRegistry(%s): nil AutoReview", tc.name)
+			}
+			if err := loaded.AutoReview.Validate(); err != nil {
+				t.Fatalf("AutoReview.Validate(%s): %v", tc.name, err)
+			}
+		})
+	}
+}
