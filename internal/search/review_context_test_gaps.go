@@ -244,7 +244,7 @@ func (e *Engine) collectSymbolTestCallers(
 		seedBareLower: {},
 	}
 	frontier := []string{targetSym}
-	impactedSyms := make(map[string]struct{})
+	impactedSyms := make(map[callerSymKey]struct{})
 	prSet := make(map[string]struct{})
 	existingSet := make(map[string]struct{})
 
@@ -269,7 +269,7 @@ func (e *Engine) collectSymbolTestCallers(
 				if strings.EqualFold(callerQual, seedLower) || (!isQualified && strings.EqualFold(c.CallerName, seedBareLower)) {
 					continue
 				}
-				symKey := callerQual + "@" + c.Path
+				symKey := callerSymKey{qual: callerQual, path: c.Path}
 				if _, seen := impactedSyms[symKey]; seen {
 					continue
 				}

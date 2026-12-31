@@ -338,6 +338,12 @@ func TestComputeSeedReachLocked_ScratchReuseParityAndBounds(t *testing.T) {
 		if s.edgesOut != nil {
 			t.Fatalf("expected oversized edgesOut to be released (nil) on seed exit, got cap=%d", cap(s.edgesOut))
 		}
+		if s.seenCaller != nil {
+			t.Fatalf("expected oversized seenCaller to be released (nil) on seed exit")
+		}
+		if s.visitedSym != nil {
+			t.Fatalf("expected oversized visitedSym to be released (nil) on seed exit")
+		}
 	})
 }
 

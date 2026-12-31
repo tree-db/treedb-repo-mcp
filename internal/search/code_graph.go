@@ -2096,6 +2096,11 @@ func computeBlastRadiusFromReach(
 	}, true, nil
 }
 
+type callerSymKey struct {
+	qual string
+	path string
+}
+
 func (e *Engine) computeBlastRadiusBFS(
 	ctx context.Context,
 	sym string,
@@ -2116,7 +2121,7 @@ func (e *Engine) computeBlastRadiusBFS(
 	impactedFiles := make(map[string]struct{})
 	impactedTests := make(map[string]struct{})
 	exportedEntry := make(map[string]struct{})
-	impactedSyms := make(map[string]struct{})
+	impactedSyms := make(map[callerSymKey]struct{})
 	byDepthCounts := make(map[string]int, maxDepth)
 	for h := 1; h <= maxDepth; h++ {
 		byDepthCounts[strconv.Itoa(h)] = 0
@@ -2145,7 +2150,7 @@ func (e *Engine) computeBlastRadiusBFS(
 				if strings.EqualFold(callerQual, seedLower) || (!isQualified && strings.EqualFold(c.CallerName, seedBareLower)) {
 					continue
 				}
-				symKey := callerQual + "@" + c.Path
+				symKey := callerSymKey{qual: callerQual, path: c.Path}
 				if _, seen := impactedSyms[symKey]; seen {
 					continue
 				}

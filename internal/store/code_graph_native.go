@@ -2150,6 +2150,11 @@ func (h *boundedCallerTopK) sortedEdges() []NativeCodeGraphEdge {
 // seeds within a single streaming rebuild or incremental reachability pass.
 // All retained slice tails are zeroed and maps are cleared/shrunk between
 // seeds so stale strings and oversized buckets are never pinned.
+//
+// This is transient per-rebuild scratch exclusively for treedb-repo-mcp's AST
+// call-graph (NativeCodeGraphEdge ranking and reachability per AGENTS.md's
+// AST/symbol scope), not a generic TreeDB storage/query subsystem or persistent
+// sidecar cache.
 type reachScratch struct {
 	visitedSym   map[string]struct{}
 	seenCaller   map[callerSymKey]struct{}
@@ -2431,6 +2436,16 @@ func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int
 		} else {
 			clear(scratch.edgesOut)
 			scratch.edgesOut = scratch.edgesOut[:0]
+		}
+		if len(scratch.seenCaller) > reachScratchMaxMapEntries {
+			scratch.seenCaller = nil
+		} else {
+			clear(scratch.seenCaller)
+		}
+		if len(scratch.visitedSym) > reachScratchMaxMapEntries {
+			scratch.visitedSym = nil
+		} else {
+			clear(scratch.visitedSym)
 		}
 	}()
 	scratch.resetForSeed(seedLower)

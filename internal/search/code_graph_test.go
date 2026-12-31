@@ -2760,3 +2760,110 @@ func BenchmarkLookupCallers(b *testing.B) {
 		}
 	})
 }
+
+func TestBlastRadius_PrecomputedAndLiveAgreeOnAtDelimiter(t *testing.T) {
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = t.TempDir()
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Two distinct callers whose legacy `qual + "@" + path` keys would collide:
+	// ("pkg@v2.Foo", "a.go") and ("pkg", "v2.Foo@a.go").
+	if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]store.NativeCodeGraphEdge{
+		"file:a.go": {
+			{
+				CallerName:          "Foo",
+				CallerLower:         "foo",
+				CallerQualifiedName: "pkg@v2.Foo",
+				CallerKind:          "func",
+				CalleeName:          "Target",
+				CalleeLower:         "target",
+				CalleeQualifiedName: "core.Target",
+				Lang:                "go",
+				Path:                "a.go",
+				TopDir:              ".",
+				ParentID:            "file:a.go",
+				Line:                10,
+				Snippet:             "core.Target()",
+			},
+		},
+		"file:v2.Foo@a.go": {
+			{
+				CallerName:          "pkg",
+				CallerLower:         "pkg",
+				CallerQualifiedName: "pkg",
+				CallerKind:          "func",
+				CalleeName:          "Target",
+				CalleeLower:         "target",
+				CalleeQualifiedName: "core.Target",
+				Lang:                "go",
+				Path:                "v2.Foo@a.go",
+				TopDir:              ".",
+				ParentID:            "file:v2.Foo@a.go",
+				Line:                20,
+				Snippet:             "core.Target()",
+			},
+		},
+	}, nil, nil); err != nil {
+		t.Fatalf("ReplaceFileCodeGraphEdgesBatch: %v", err)
+	}
+	if err := st.MarkNativeCodeGraphReady(); err != nil {
+		t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatal("expected precomputed code-graph reach index ready")
+	}
+
+	eng := search.NewEngine(st)
+	ctx := context.Background()
+	includeTests := true
+
+	// 1. Bare symbol uses the precomputed reach index (computeBlastRadiusFromReach).
+	preRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol:       "Target",
+		Mode:         "blast_radius",
+		Depth:        2,
+		TopK:         10,
+		IncludeTests: &includeTests,
+	})
+	if err != nil {
+		t.Fatalf("precomputed CodeGraph blast_radius: %v", err)
+	}
+	if len(preRes.BlastRadius) != 2 {
+		t.Fatalf("precomputed blast_radius hits = %d, want 2: %+v", len(preRes.BlastRadius), preRes.BlastRadius)
+	}
+	if preRes.Impact == nil || preRes.Impact.TotalImpactedSymbols != 2 {
+		t.Fatalf("precomputed impact = %+v, want TotalImpactedSymbols=2", preRes.Impact)
+	}
+
+	// 2. Qualified symbol ("core.Target") bypasses precomputed reach and runs
+	//    live BFS (computeBlastRadiusBFS).
+	liveRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol:       "core.Target",
+		Mode:         "blast_radius",
+		Depth:        2,
+		TopK:         10,
+		IncludeTests: &includeTests,
+	})
+	if err != nil {
+		t.Fatalf("live CodeGraph blast_radius: %v", err)
+	}
+	if len(liveRes.BlastRadius) != 2 {
+		t.Fatalf("live blast_radius hits = %d, want 2: %+v", len(liveRes.BlastRadius), liveRes.BlastRadius)
+	}
+	if liveRes.Impact == nil || liveRes.Impact.TotalImpactedSymbols != 2 {
+		t.Fatalf("live impact = %+v, want TotalImpactedSymbols=2", liveRes.Impact)
+	}
+	for i := range preRes.BlastRadius {
+		if preRes.BlastRadius[i].CallerQualifiedName != liveRes.BlastRadius[i].CallerQualifiedName ||
+			preRes.BlastRadius[i].Path != liveRes.BlastRadius[i].Path {
+			t.Fatalf("precomputed vs live mismatch at %d: pre=%+v live=%+v", i, preRes.BlastRadius[i], liveRes.BlastRadius[i])
+		}
+	}
+}
