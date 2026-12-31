@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 	"unsafe"
@@ -49,14 +50,18 @@ const (
 	reachIncrementalMaxAffected   = 8192
 )
 
-// reachNoOpCheckMaxItems, reachIncrementalMaxStagedBytes, and
-// reachIncrementalMaxScannedEdges bound no-op prechecks, transient RAM, and
-// RLock scan work during incremental reach updates before falling back cleanly
-// to the bounded full-rebuild path. Vars for test overrides.
+// reachNoOpCheckMaxItems, reachIncrementalMaxStagedBytes,
+// reachIncrementalMaxScannedEdges, reachIncrementalRLockYieldItems, and
+// reachIncrementalRLockYieldEdges bound no-op prechecks, transient RAM, and
+// chunked RLock scan work during incremental reach updates before falling back
+// cleanly to the bounded full-rebuild path. Vars for test overrides.
 var (
 	reachNoOpCheckMaxItems          = 2048
-	reachIncrementalMaxStagedBytes  = reachBuildFlushBytes
-	reachIncrementalMaxScannedEdges = 32768
+	reachIncrementalMaxStagedBytes  = 16 << 20
+	reachIncrementalMaxScannedEdges = 1 << 20
+	reachIncrementalRLockYieldItems = 64
+	reachIncrementalRLockYieldEdges = 16384
+	reachIncrementalRLockYieldHook  atomic.Pointer[func()]
 )
 
 const nativeCGReachMetaFlagIncrementalSafe byte = 0x01
@@ -4028,20 +4033,64 @@ func (s *Store) verifyStoredForwardKeysIncrementalSafe(ctx context.Context, star
 func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen uint64, dirtySeeds []string, maxEntriesPerSymbol int) (NativeReachStats, bool, string, error) {
 	var stats NativeReachStats
 	stats.Incremental = true
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	type kvDoc struct {
 		id  []byte
 		doc []byte
 	}
 
-	s.codeGraphMu.RLock()
+	rlocked := false
+	lockR := func() {
+		if !rlocked {
+			s.codeGraphMu.RLock()
+			rlocked = true
+		}
+	}
+	unlockR := func() {
+		if rlocked {
+			rlocked = false
+			s.codeGraphMu.RUnlock()
+		}
+	}
+	defer unlockR()
+
+	lockR()
 	if err := ctx.Err(); err != nil {
-		s.codeGraphMu.RUnlock()
 		return stats, false, "", err
 	}
 	if s.nativeReachGen.Load() != startGen {
-		s.codeGraphMu.RUnlock()
 		return NativeReachStats{}, true, "", nil
+	}
+
+	yieldItems := reachIncrementalRLockYieldItems
+	if yieldItems <= 0 {
+		yieldItems = 64
+	}
+	yieldEdges := reachIncrementalRLockYieldEdges
+	if yieldEdges <= 0 {
+		yieldEdges = 16384
+	}
+	lastYieldScanned := 0
+	yieldRLock := func() (aborted bool, err error) {
+		unlockR()
+		if hookPtr := reachIncrementalRLockYieldHook.Load(); hookPtr != nil && *hookPtr != nil {
+			(*hookPtr)()
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		lockR()
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if s.nativeReachGen.Load() != startGen {
+			unlockR()
+			return true, nil
+		}
+		return false, nil
 	}
 
 	affected := make(map[string]struct{}, len(dirtySeeds)*4)
@@ -4056,18 +4105,28 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 		}
 	}
 	if len(affected) > reachIncrementalMaxAffected {
-		s.codeGraphMu.RUnlock()
 		return NativeReachStats{}, false, "cone_overflow", nil
 	}
 
 	view := &NativeGraphView{col: s.CodeGraphAdj}
 	budget := &reachScanBudget{ctx: ctx, max: reachIncrementalMaxScannedEdges}
 	overflowed := false
+	fwdItems := 0
 	for hop := 0; hop < 2 && len(frontier) > 0 && !overflowed && !budget.overflow && budget.ctxErr == nil; hop++ {
 		nextFrontier := make([]string, 0, len(frontier)*2)
 		for _, caller := range frontier {
+			if fwdItems > 0 && (fwdItems%yieldItems == 0 || budget.scanned-lastYieldScanned >= yieldEdges) {
+				aborted, yErr := yieldRLock()
+				lastYieldScanned = budget.scanned
+				if yErr != nil {
+					return stats, false, "", yErr
+				}
+				if aborted {
+					return NativeReachStats{}, true, "", nil
+				}
+			}
+			fwdItems++
 			if err := ctx.Err(); err != nil {
-				s.codeGraphMu.RUnlock()
 				return stats, false, "", err
 			}
 			err := view.ScanCallees(caller, nil, func(e NativeCodeGraphEdge) bool {
@@ -4112,11 +4171,9 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 				return true
 			})
 			if budget.ctxErr != nil {
-				s.codeGraphMu.RUnlock()
 				return stats, false, "", budget.ctxErr
 			}
 			if err != nil {
-				s.codeGraphMu.RUnlock()
 				return stats, false, "", fmt.Errorf("incremental reach forward scan: %w", err)
 			}
 			if overflowed || budget.overflow {
@@ -4126,12 +4183,20 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 		frontier = nextFrontier
 	}
 	if overflowed {
-		s.codeGraphMu.RUnlock()
 		return NativeReachStats{}, false, "cone_overflow", nil
 	}
 	if budget.overflow {
-		s.codeGraphMu.RUnlock()
 		return NativeReachStats{}, false, "scan_budget_fwd", nil
+	}
+	if budget.scanned-lastYieldScanned >= yieldEdges {
+		aborted, yErr := yieldRLock()
+		lastYieldScanned = budget.scanned
+		if yErr != nil {
+			return stats, false, "", yErr
+		}
+		if aborted {
+			return NativeReachStats{}, true, "", nil
+		}
 	}
 
 	affectedList := make([]string, 0, len(affected))
@@ -4148,29 +4213,34 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 	var payloadScratch []byte
 	stagedBytes := 0
 	maxStagedBytes := reachIncrementalMaxStagedBytes
-	for _, seedLower := range affectedList {
+	for i, seedLower := range affectedList {
+		if i > 0 && (i%yieldItems == 0 || budget.scanned-lastYieldScanned >= yieldEdges) {
+			aborted, yErr := yieldRLock()
+			lastYieldScanned = budget.scanned
+			if yErr != nil {
+				return stats, false, "", yErr
+			}
+			if aborted {
+				return NativeReachStats{}, true, "", nil
+			}
+		}
 		if err := ctx.Err(); err != nil {
-			s.codeGraphMu.RUnlock()
 			return stats, false, "", err
 		}
 		rec, err := s.computeSeedReachLocked(seedLower, maxEntriesPerSymbol, edgeCache, budget, &scratch)
 		if budget.ctxErr != nil {
-			s.codeGraphMu.RUnlock()
 			return stats, false, "", budget.ctxErr
 		}
 		if budget.overflow {
-			s.codeGraphMu.RUnlock()
 			return NativeReachStats{}, false, "scan_budget_rev", nil
 		}
 		if err != nil {
-			s.codeGraphMu.RUnlock()
 			return stats, false, "", fmt.Errorf("incremental build native reach record %q: %w", seedLower, err)
 		}
 		id := encodeNativeReachID(seedLower)
 		if len(rec.D1) == 0 && len(rec.D2) == 0 && len(rec.D3) == 0 && !rec.Truncated {
 			stagedBytes += len(id)
 			if maxStagedBytes > 0 && stagedBytes > maxStagedBytes {
-				s.codeGraphMu.RUnlock()
 				return NativeReachStats{}, false, "staged_bytes", nil
 			}
 			deleteIDs = append(deleteIDs, id)
@@ -4187,12 +4257,11 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 		doc := wrapBSONBinary(payloadScratch)
 		stagedBytes += len(id) + len(doc)
 		if maxStagedBytes > 0 && stagedBytes > maxStagedBytes {
-			s.codeGraphMu.RUnlock()
 			return NativeReachStats{}, false, "staged_bytes", nil
 		}
 		upserts = append(upserts, kvDoc{id: id, doc: doc})
 	}
-	s.codeGraphMu.RUnlock()
+	unlockR()
 
 	sort.Slice(deleteIDs, func(i, j int) bool {
 		return bytes.Compare(deleteIDs[i], deleteIDs[j]) < 0

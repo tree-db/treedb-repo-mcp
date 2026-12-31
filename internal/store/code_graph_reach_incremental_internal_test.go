@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
@@ -1380,6 +1381,266 @@ func TestRebuildCodeGraphReachIndex_StreamingFallbackRejectsMalformedRevKey(t *t
 		}
 		if _, incSafe := readReachMetaIncSafe(t, st); incSafe {
 			t.Fatalf("expected incSafe=false when only a malformed r\\x1f key exists (len(seeds) == 0)")
+		}
+	})
+}
+
+func TestIncrementalCodeGraphReach_ExceedsLegacy32KBudgetWithParity(t *testing.T) {
+	if reachIncrementalMaxScannedEdges != 1<<20 {
+		t.Fatalf("reachIncrementalMaxScannedEdges = %d, want %d", reachIncrementalMaxScannedEdges, 1<<20)
+	}
+	if reachIncrementalMaxStagedBytes != 16<<20 {
+		t.Fatalf("reachIncrementalMaxStagedBytes = %d, want %d", reachIncrementalMaxStagedBytes, 16<<20)
+	}
+
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = t.TempDir()
+	st, err := Open(cfg, false)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Construct a compact graph whose incremental update scans > 38,000 reverse
+	// edges (well above the legacy 32,768 ceiling):
+	//   420 callers -> Hub -> 90 targets (T00..T89)
+	// Touching 1 caller of Hub dirties "hub", expands the forward cone to 91
+	// affected symbols, and scans Hub's 421 callers for each target (~38.3K edges).
+	const (
+		hubCallers = 420
+		numTargets = 90
+	)
+	hubCallerEdges := make([]NativeCodeGraphEdge, 0, hubCallers)
+	for i := 0; i < hubCallers; i++ {
+		caller := fmt.Sprintf("HubCaller%03d", i)
+		hubCallerEdges = append(hubCallerEdges, NativeCodeGraphEdge{
+			CallerName: caller, CallerLower: strings.ToLower(caller), CallerQualifiedName: "pkg." + caller, CallerKind: "func",
+			CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "pkg.Hub",
+			Lang: "go", Path: "pkg/callers.go", TopDir: "pkg", ParentID: "file:pkg/callers.go", Line: i + 1,
+		})
+	}
+	targetEdges := make([]NativeCodeGraphEdge, 0, numTargets)
+	symbols := make([]string, 0, numTargets+1)
+	symbols = append(symbols, "hub")
+	for i := 0; i < numTargets; i++ {
+		target := fmt.Sprintf("Target%02d", i)
+		targetLower := strings.ToLower(target)
+		symbols = append(symbols, targetLower)
+		targetEdges = append(targetEdges, NativeCodeGraphEdge{
+			CallerName: "Hub", CallerLower: "hub", CallerQualifiedName: "pkg.Hub", CallerKind: "func",
+			CalleeName: target, CalleeLower: targetLower, CalleeQualifiedName: "pkg." + target,
+			Lang: "go", Path: "pkg/targets.go", TopDir: "pkg", ParentID: "file:pkg/targets.go", Line: i + 1,
+		})
+	}
+	if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+		"file:pkg/callers.go": hubCallerEdges,
+		"file:pkg/targets.go": targetEdges,
+	}, nil, nil); err != nil {
+		t.Fatalf("seed graph: %v", err)
+	}
+	if err := st.MarkNativeCodeGraphReady(); err != nil {
+		t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+	}
+
+	// Track chunked RLock yields during the incremental update.
+	var yieldCount atomic.Int64
+	hook := func() { yieldCount.Add(1) }
+	reachIncrementalRLockYieldHook.Store(&hook)
+	t.Cleanup(func() { reachIncrementalRLockYieldHook.Store(nil) })
+
+	// Add 1 new caller of Hub.
+	if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+		"file:pkg/new_caller.go": {{
+			CallerName: "NewHubCaller", CallerLower: "newhubcaller", CallerQualifiedName: "pkg.NewHubCaller", CallerKind: "func",
+			CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "pkg.Hub",
+			Lang: "go", Path: "pkg/new_caller.go", TopDir: "pkg", ParentID: "file:pkg/new_caller.go", Line: 1,
+		}},
+	}, nil, nil); err != nil {
+		t.Fatalf("add new caller: %v", err)
+	}
+
+	incStats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+	if err != nil {
+		t.Fatalf("incremental rebuild: %v", err)
+	}
+	if !incStats.Incremental || incStats.FallbackReason != "" {
+		t.Fatalf("expected Incremental=true FallbackReason=\"\" above 32K scanned edges, got %+v", incStats)
+	}
+	if yieldCount.Load() == 0 {
+		t.Fatalf("expected chunked RLock yield to trigger during >32K-edge incremental update")
+	}
+
+	readAll := func(label string) map[string]NativeReachRecord {
+		view, err := st.AcquireNativeGraphSnapshot()
+		if err != nil {
+			t.Fatalf("%s AcquireNativeGraphSnapshot: %v", label, err)
+		}
+		defer func() { _ = view.Close() }()
+		out := make(map[string]NativeReachRecord, len(symbols))
+		for _, sym := range symbols {
+			rec, found, err := view.GetCodeGraphReach(sym)
+			if err != nil {
+				t.Fatalf("%s GetCodeGraphReach(%q): %v", label, sym, err)
+			}
+			if found {
+				out[sym] = rec
+			}
+		}
+		return out
+	}
+	gotInc := readAll("incremental")
+	if len(gotInc["target00"].D2) != hubCallers+1 {
+		t.Fatalf("expected target00 D2=%d after incremental update, got %d", hubCallers+1, len(gotInc["target00"].D2))
+	}
+
+	// Force full rebuild and assert exact parity across all affected symbols.
+	reachIncrementalRLockYieldHook.Store(nil)
+	st.codeGraphMu.Lock()
+	st.resetReachDirtyTrackingLocked()
+	st.codeGraphMu.Unlock()
+	if _, err := st.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
+		t.Fatalf("delete meta: %v", err)
+	}
+	fullStats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+	if err != nil {
+		t.Fatalf("forced full rebuild: %v", err)
+	}
+	if fullStats.Incremental {
+		t.Fatalf("expected forced full rebuild, got %+v", fullStats)
+	}
+	gotFull := readAll("full")
+	if !reflect.DeepEqual(gotInc, gotFull) {
+		t.Fatalf("incremental vs full reach parity mismatch above 32K scanned edges")
+	}
+}
+
+func TestIncrementalCodeGraphReach_YieldsRLockAndAbortsOnConcurrentMutation(t *testing.T) {
+	setupStore := func(t *testing.T) *Store {
+		t.Helper()
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		edges := make([]NativeCodeGraphEdge, 0, 12)
+		for i := 0; i < 12; i++ {
+			target := fmt.Sprintf("Sym%02d", i)
+			edges = append(edges, NativeCodeGraphEdge{
+				CallerName: "Root", CallerLower: "root", CallerQualifiedName: "pkg.Root", CallerKind: "func",
+				CalleeName: target, CalleeLower: strings.ToLower(target), CalleeQualifiedName: "pkg." + target,
+				Lang: "go", Path: "pkg/base.go", TopDir: "pkg", ParentID: "file:pkg/base.go", Line: i + 1,
+			})
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:pkg/base.go": edges}, nil, nil); err != nil {
+			t.Fatalf("seed base: %v", err)
+		}
+		if err := st.MarkNativeCodeGraphReady(); err != nil {
+			t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+		}
+		// Dirty multiple callees so incremental update reaches yieldRLock.
+		dirty := make([]NativeCodeGraphEdge, 0, 6)
+		for i := 0; i < 6; i++ {
+			target := fmt.Sprintf("Sym%02d", i)
+			dirty = append(dirty, NativeCodeGraphEdge{
+				CallerName: "Extra", CallerLower: "extra", CallerQualifiedName: "pkg.Extra", CallerKind: "func",
+				CalleeName: target, CalleeLower: strings.ToLower(target), CalleeQualifiedName: "pkg." + target,
+				Lang: "go", Path: "pkg/extra.go", TopDir: "pkg", ParentID: "file:pkg/extra.go", Line: i + 1,
+			})
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:pkg/extra.go": dirty}, nil, nil); err != nil {
+			t.Fatalf("seed dirty: %v", err)
+		}
+		return st
+	}
+
+	t.Run("concurrent_mutation_during_yield_aborts_without_publishing_marker", func(t *testing.T) {
+		prevItems := reachIncrementalRLockYieldItems
+		reachIncrementalRLockYieldItems = 2
+		t.Cleanup(func() {
+			reachIncrementalRLockYieldItems = prevItems
+			reachIncrementalRLockYieldHook.Store(nil)
+		})
+
+		st := setupStore(t)
+		var mutated atomic.Bool
+		var mutateErr error
+		hook := func() {
+			if !mutated.CompareAndSwap(false, true) {
+				return
+			}
+			// Acquires st.codeGraphMu.Lock() directly inside the yield window:
+			// succeeds without deadlock only if yieldRLock truly released RLock,
+			// and bumps nativeReachGen so incremental update must abort cleanly.
+			mutateErr = st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+				"file:pkg/concurrent.go": {{
+					CallerName: "Concurrent", CallerLower: "concurrent", CallerQualifiedName: "pkg.Concurrent", CallerKind: "func",
+					CalleeName: "Sym00", CalleeLower: "sym00", CalleeQualifiedName: "pkg.Sym00",
+					Lang: "go", Path: "pkg/concurrent.go", TopDir: "pkg", ParentID: "file:pkg/concurrent.go", Line: 1,
+				}},
+			}, nil, nil)
+		}
+		reachIncrementalRLockYieldHook.Store(&hook)
+
+		stats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+		if err != nil {
+			t.Fatalf("expected clean abort with err=nil, got err=%v", err)
+		}
+		if mutateErr != nil {
+			t.Fatalf("concurrent ReplaceFileCodeGraphEdgesBatch failed: %v", mutateErr)
+		}
+		if !mutated.Load() {
+			t.Fatalf("expected yield hook to fire during incremental update")
+		}
+		if stats != (NativeReachStats{}) {
+			t.Fatalf("expected empty NativeReachStats on concurrent-mutation abort, got %+v", stats)
+		}
+		if _, found, err := getIntoWithRetry(st.CodeGraphAdj, nativeCGReachMetaDocID); err != nil {
+			t.Fatalf("check readiness marker: %v", err)
+		} else if found {
+			t.Fatalf("aborted incremental rebuild must NOT publish stale readiness marker")
+		}
+	})
+
+	t.Run("context_cancel_during_yield_returns_canceled", func(t *testing.T) {
+		prevItems := reachIncrementalRLockYieldItems
+		reachIncrementalRLockYieldItems = 2
+		t.Cleanup(func() {
+			reachIncrementalRLockYieldItems = prevItems
+			reachIncrementalRLockYieldHook.Store(nil)
+		})
+
+		st := setupStore(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var canceled atomic.Bool
+		hook := func() {
+			if canceled.CompareAndSwap(false, true) {
+				cancel()
+			}
+		}
+		reachIncrementalRLockYieldHook.Store(&hook)
+
+		_, err := st.RebuildCodeGraphReachIndexWithCapContext(ctx, DefaultCodeGraphReachCap)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on cancel during yield, got %v", err)
+		}
+		if !canceled.Load() {
+			t.Fatalf("expected yield hook to trigger cancellation")
+		}
+		if _, found, err := getIntoWithRetry(st.CodeGraphAdj, nativeCGReachMetaDocID); err != nil {
+			t.Fatalf("check readiness marker: %v", err)
+		} else if found {
+			t.Fatalf("canceled incremental rebuild must NOT publish readiness marker")
 		}
 	})
 }
