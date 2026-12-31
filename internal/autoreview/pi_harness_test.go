@@ -1927,6 +1927,90 @@ func TestIsContentPolicyRefusalError(t *testing.T) {
 	}
 }
 
+func TestContentFilterRefusal_ClassificationAndNonRetryable(t *testing.T) {
+	t.Parallel()
+
+	wrapped := fmt.Errorf("autoreview: pi runner failed: %w: blocked by provider", ErrContentFilterRefusal)
+	if !IsContentFilterRefusalError(wrapped) {
+		t.Fatalf("expected IsContentFilterRefusalError(wrapped) == true")
+	}
+	if got := ClassifyReviewError(wrapped); got != ContentFilterRefusalCode {
+		t.Fatalf("expected ClassifyReviewError == %q, got %q", ContentFilterRefusalCode, got)
+	}
+	if IsRetryableInfraError(wrapped) {
+		t.Fatalf("expected ErrContentFilterRefusal NOT to be retryable via IsRetryableInfraError")
+	}
+	bothWrapped := fmt.Errorf("%w: %w: refusal", ErrRetryableRunner, ErrContentFilterRefusal)
+	if IsRetryableInfraError(bothWrapped) {
+		t.Fatalf("expected ErrContentFilterRefusal to take precedence over ErrRetryableRunner in IsRetryableInfraError")
+	}
+
+	falsePositives := []error{
+		errors.New("treedb MCP tool call(s) failed: content_filter symbol lookup failed"),
+		errors.New("pi MCP tool failed: cybersecurity_policy_violation file missing"),
+		errors.New("finding in <untrusted_pr_content>content_filter flagged as potentially</untrusted_pr_content>"),
+		&GitHubAPIError{StatusCode: 403, Message: "content_policy_violation"},
+		errors.New("reviewing security helper and content filter cache"),
+	}
+	for _, err := range falsePositives {
+		if IsContentFilterRefusalError(err) {
+			t.Fatalf("did not expect false positive content_filter_refusal for %v", err)
+		}
+		if got := ClassifyReviewError(err); got != "" {
+			t.Fatalf("expected empty ClassifyReviewError for %v, got %q", err, got)
+		}
+	}
+}
+
+func TestPiHarness_ParsePiJSONStream_ContentFilterRefusal(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "stop_reason_error_cybersecurity",
+			raw:  `{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"This content was flagged for possible cybersecurity risk."}}`,
+		},
+		{
+			name: "stop_reason_content_filter_empty_err",
+			raw:  `{"type":"message_end","message":{"role":"assistant","stopReason":"content_filter"}}`,
+		},
+		{
+			name: "assistant_refusal_field",
+			raw:  `{"type":"message_end","message":{"role":"assistant","stopReason":"stop","refusal":"I cannot assist with this cybersecurity request."}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, isPi, err := parsePiJSONStream([]byte(tc.raw))
+			if !isPi {
+				t.Fatalf("expected isPi=true")
+			}
+			if !errors.Is(err, ErrContentFilterRefusal) {
+				t.Fatalf("expected ErrContentFilterRefusal, got: %v", err)
+			}
+			if IsRetryableInfraError(err) {
+				t.Fatalf("expected refusal error NOT to be retryable: %v", err)
+			}
+			if got := ClassifyReviewError(err); got != ContentFilterRefusalCode {
+				t.Fatalf("expected ClassifyReviewError=%q, got %q", ContentFilterRefusalCode, got)
+			}
+		})
+	}
+
+	// Normal PR review discussing "security" and "content_filter" must succeed cleanly.
+	normalStream := `{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\"summary\":\"Checked security and content_filter code path.\",\"findings\":[{\"path\":\"filter.go\",\"line\":10,\"severity\":\"medium\",\"title\":\"Review security check\",\"body\":\"Handles content_filter header safely.\"}]}"}]}}`
+	out, _, isPi, err := parsePiJSONOutput([]byte(normalStream))
+	if !isPi || err != nil {
+		t.Fatalf("expected normal review mentioning security/content_filter to succeed, got isPi=%v err=%v", isPi, err)
+	}
+	if len(out.Findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(out.Findings))
+	}
+}
+
 func TestPiHarness_FollowUpRetryAndContentPolicyFallback(t *testing.T) {
 	t.Parallel()
 
@@ -2166,8 +2250,8 @@ exit 1
 			Timeout:            5 * time.Second,
 			followUpRetryDelay: -1,
 		}
-		if _, err := rS0.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 1094}); !errors.Is(err, ErrRetryableRunner) {
-			t.Fatalf("expected Stage-0 content refusal to return ErrRetryableRunner, got: %v", err)
+		if _, err := rS0.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 1094}); !errors.Is(err, ErrContentFilterRefusal) || errors.Is(err, ErrRetryableRunner) {
+			t.Fatalf("expected Stage-0 content refusal to return non-retryable ErrContentFilterRefusal, got: %v", err)
 		}
 
 		cntMCP := filepath.Join(sub, "calls-mcp.txt")

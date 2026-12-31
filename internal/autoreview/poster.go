@@ -204,6 +204,7 @@ type reviewMarkerPayload struct {
 	Findings         int                   `json:"findings"`
 	BlockingFindings *int                  `json:"blocking_findings,omitempty"`
 	SeverityCounts   *ReviewSeverityCounts `json:"severity_counts,omitempty"`
+	ErrorClass       string                `json:"error_class,omitempty"`
 	Runner           string                `json:"runner,omitempty"`
 	Model            string                `json:"model,omitempty"`
 }
@@ -271,6 +272,30 @@ func FormatReviewMarkerWithFindings(headSHA, status string, findings []ReviewFin
 	if err != nil {
 		return fmt.Sprintf(`%s{"commit_sha":%q,"status":%q,"findings":%d,"blocking_findings":%d}%s`,
 			ReviewMarkerPrefix, p.CommitSHA, p.Status, p.Findings, blocking, ReviewMarkerSuffix)
+	}
+	return ReviewMarkerPrefix + string(raw) + ReviewMarkerSuffix
+}
+
+// FormatReviewFailureMarker builds the hidden HTML status marker for a failed
+// review attempt, including an explicit machine-readable error_class when known
+// (e.g. "content_filter_refusal").
+func FormatReviewFailureMarker(headSHA, errorClass, runner, model string) string {
+	p := reviewMarkerPayload{
+		CommitSHA:  strings.ToLower(strings.TrimSpace(headSHA)),
+		Status:     StatusFailed,
+		Findings:   0,
+		ErrorClass: strings.ToLower(strings.TrimSpace(errorClass)),
+		Runner:     strings.ToLower(strings.TrimSpace(runner)),
+		Model:      strings.TrimSpace(model),
+	}
+	raw, err := jsoncodec.Marshal(p)
+	if err != nil {
+		if p.ErrorClass != "" {
+			return fmt.Sprintf(`%s{"commit_sha":%q,"status":%q,"findings":0,"error_class":%q}%s`,
+				ReviewMarkerPrefix, p.CommitSHA, p.Status, p.ErrorClass, ReviewMarkerSuffix)
+		}
+		return fmt.Sprintf(`%s{"commit_sha":%q,"status":%q,"findings":0}%s`,
+			ReviewMarkerPrefix, p.CommitSHA, p.Status, ReviewMarkerSuffix)
 	}
 	return ReviewMarkerPrefix + string(raw) + ReviewMarkerSuffix
 }

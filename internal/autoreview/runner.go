@@ -701,10 +701,18 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 
 	if runErr != nil {
 		failOut := ReviewOutput{Runner: kind, Provider: strings.TrimSpace(r.Provider), Model: strings.TrimSpace(r.Model), Effort: strings.ToLower(strings.TrimSpace(r.Effort))}
+		errText := strings.TrimSpace(stderr.String())
 		if kind == config.AutoReviewRunnerPi {
 			tel, isPi, structErr := parsePiJSONStream(stdout.buf.Bytes())
 			applyPiTelemetry(&failOut, tel, isPi, elapsedMs)
 			if isPi && structErr != nil {
+				if !errors.Is(structErr, ErrContentFilterRefusal) &&
+					(tel.StopReason == "error" || tel.StopReason == "aborted") &&
+					strings.TrimSpace(tel.ErrorMessage) == "" &&
+					errText != "" &&
+					isContentFilterRefusalMsg(errText) {
+					return failOut, fmt.Errorf("autoreview: pi runner failed: %w: %s", ErrContentFilterRefusal, truncateErrSnippet(errText, 512))
+				}
 				return failOut, fmt.Errorf("autoreview: pi runner failed: %w", structErr)
 			}
 			if partial, ok := extractGracefulPiPartialOutput(stdout.buf.Bytes(), runCtx.Err()); ok {
@@ -740,16 +748,21 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 				return partial, nil
 			}
 		}
-		errText := strings.TrimSpace(stderr.String())
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			return failOut, fmt.Errorf("autoreview: %s runner timed out after %s: %w", kind, timeout, runCtx.Err())
 		}
 		if kind == config.AutoReviewRunnerCodex || kind == config.AutoReviewRunnerCodexAlpha {
 			if streamMsg := extractCodexStreamError(stdout.buf.Bytes()); streamMsg != "" {
+				if isContentFilterRefusalMsg(streamMsg) {
+					return failOut, fmt.Errorf("autoreview: %s runner failed: %w: %v: %s", kind, ErrContentFilterRefusal, runErr, truncateErrSnippet(streamMsg, 512))
+				}
 				return failOut, fmt.Errorf("autoreview: %s runner failed: %w: %s", kind, runErr, truncateErrSnippet(streamMsg, 512))
 			}
 		}
 		if errText != "" {
+			if isContentFilterRefusalMsg(errText) {
+				return failOut, fmt.Errorf("autoreview: %s runner failed: %w: %v: %s", kind, ErrContentFilterRefusal, runErr, truncateErrSnippet(errText, 512))
+			}
 			return failOut, fmt.Errorf("autoreview: %s runner failed: %w: %s", kind, runErr, truncateErrSnippet(errText, 512))
 		}
 		return failOut, fmt.Errorf("autoreview: %s runner failed: %w", kind, runErr)
@@ -1027,9 +1040,22 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 				msg = strings.TrimSpace(resultEnv.errMsg)
 			}
 			if msg == "" {
+				msg = strings.TrimSpace(resultEnv.refusal)
+			}
+			if msg == "" {
 				msg = "runner reported is_error=true"
 			}
-			return ReviewOutput{}, errors.New(msg)
+			return ReviewOutput{}, formatRunnerError(msg, resultEnv.finishReason, resultEnv.refusal)
+		}
+		if isContentFilterFinishReason(resultEnv.finishReason) || strings.TrimSpace(resultEnv.refusal) != "" {
+			msg := strings.TrimSpace(resultEnv.refusal)
+			if msg == "" {
+				msg = strings.TrimSpace(resultEnv.errMsg)
+			}
+			if msg == "" {
+				msg = fmt.Sprintf("runner stopped with finish_reason %q", strings.ToLower(strings.TrimSpace(resultEnv.finishReason)))
+			}
+			return ReviewOutput{}, fmt.Errorf("%w: %s", ErrContentFilterRefusal, truncateErrSnippet(msg, 512))
 		}
 		payloadBytes := resultEnv.resultRawObj
 		if len(payloadBytes) == 0 {
@@ -1057,10 +1083,10 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 	}
 
 	if anyJSONLine && turnFailedErr != "" {
-		return ReviewOutput{}, errors.New(turnFailedErr)
+		return ReviewOutput{}, formatRunnerError(turnFailedErr, "", "")
 	}
 	if anyJSONLine && streamErr != "" {
-		return ReviewOutput{}, errors.New(streamErr)
+		return ReviewOutput{}, formatRunnerError(streamErr, "", "")
 	}
 	if anyJSONLine && strings.TrimSpace(lastAssistant) != "" {
 		if extracted, ok := extractJSONObjectFromText([]byte(lastAssistant)); ok {
@@ -1169,6 +1195,8 @@ type parsedEnvelope struct {
 	typ             string
 	isError         bool
 	errMsg          string
+	finishReason    string
+	refusal         string
 	resultText      string
 	resultRawObj    []byte
 	assistantText   string
@@ -1183,6 +1211,18 @@ type parsedEnvelope struct {
 	hasSummary      bool
 }
 
+func isContentFilterFinishReason(reason string) bool {
+	return strings.EqualFold(strings.TrimSpace(reason), "content_filter")
+}
+
+func formatRunnerError(msg, finishReason, refusal string) error {
+	trimmed := strings.TrimSpace(msg)
+	if isContentFilterFinishReason(finishReason) || strings.TrimSpace(refusal) != "" || isContentFilterRefusalMsg(trimmed) {
+		return fmt.Errorf("%w: %s", ErrContentFilterRefusal, truncateErrSnippet(trimmed, 512))
+	}
+	return errors.New(trimmed)
+}
+
 func parseEnvelopeOrDirectJSON(data []byte) (ReviewOutput, bool, error) {
 	env, err := decodeEnvelopeMeta(data)
 	if err != nil {
@@ -1194,9 +1234,27 @@ func parseEnvelopeOrDirectJSON(data []byte) (ReviewOutput, bool, error) {
 			msg = strings.TrimSpace(env.errMsg)
 		}
 		if msg == "" {
+			msg = strings.TrimSpace(env.refusal)
+		}
+		if msg == "" {
 			msg = "runner reported is_error=true"
 		}
-		return ReviewOutput{}, true, errors.New(msg)
+		return ReviewOutput{}, true, formatRunnerError(msg, env.finishReason, env.refusal)
+	}
+	if isContentFilterFinishReason(env.finishReason) || strings.TrimSpace(env.refusal) != "" {
+		msg := strings.TrimSpace(env.refusal)
+		if msg == "" {
+			msg = strings.TrimSpace(env.errMsg)
+		}
+		if msg == "" {
+			msg = fmt.Sprintf("runner stopped with finish_reason %q", strings.ToLower(strings.TrimSpace(env.finishReason)))
+		}
+		return ReviewOutput{}, true, fmt.Errorf("%w: %s", ErrContentFilterRefusal, truncateErrSnippet(msg, 512))
+	}
+	if strings.TrimSpace(env.errMsg) != "" && env.event == "" && env.typ == "" &&
+		len(env.resultRawObj) == 0 && env.resultText == "" && !env.hasFindings && !env.hasSummary &&
+		isContentFilterRefusalMsg(env.errMsg) {
+		return ReviewOutput{}, true, fmt.Errorf("%w: %s", ErrContentFilterRefusal, truncateErrSnippet(env.errMsg, 512))
 	}
 
 	// Single envelope (e.g. agy --output-format json or claude --output-format json).
@@ -1267,6 +1325,24 @@ func decodeEnvelopeMeta(data []byte) (parsedEnvelope, error) {
 			case jsonparser.Object:
 				if msg := extractNestedErrorMessage(val); msg != "" {
 					env.errMsg = msg
+				}
+			}
+		case "finish_reason", "finishReason", "stop_reason", "stopReason":
+			if dt == jsonparser.String && env.finishReason == "" {
+				env.finishReason, fErr = jsoncodec.String(val, dt, &scratch)
+			}
+		case "refusal":
+			if dt == jsonparser.String && env.refusal == "" {
+				env.refusal, fErr = jsoncodec.String(val, dt, &scratch)
+			}
+		case "choices":
+			if dt == jsonparser.Array && env.finishReason == "" && env.refusal == "" {
+				fr, ref := extractOpenAIChoicesRefusal(val)
+				if fr != "" {
+					env.finishReason = fr
+				}
+				if ref != "" {
+					env.refusal = ref
 				}
 			}
 		case "model":
@@ -1568,8 +1644,53 @@ func extractOpenCodePart(partObj []byte) (text string, inputTokens, outputTokens
 	return text, inputTokens, outputTokens
 }
 
+func extractOpenAIChoicesRefusal(choicesVal []byte) (finishReason, refusal string) {
+	var scratch []byte
+	_ = jsoncodec.DecodeArray(choicesVal, func(val []byte, dt jsonparser.ValueType) error {
+		if dt != jsonparser.Object || (finishReason != "" && refusal != "") {
+			return nil
+		}
+		var (
+			fr  string
+			ref string
+		)
+		_ = jsoncodec.DecodeObject(val, func(key, fv []byte, fdt jsonparser.ValueType) error {
+			switch string(key) {
+			case "finish_reason", "finishReason":
+				if fdt == jsonparser.String && fr == "" {
+					fr, _ = jsoncodec.String(fv, fdt, &scratch)
+				}
+			case "message":
+				if fdt == jsonparser.Object && ref == "" {
+					_ = jsoncodec.DecodeObject(fv, func(mk, mv []byte, mdt jsonparser.ValueType) error {
+						if string(mk) == "refusal" && mdt == jsonparser.String && ref == "" {
+							ref, _ = jsoncodec.String(mv, mdt, &scratch)
+						}
+						return nil
+					})
+				}
+			}
+			return nil
+		})
+		if isContentFilterFinishReason(fr) || strings.TrimSpace(ref) != "" {
+			if finishReason == "" {
+				finishReason = fr
+			}
+			if refusal == "" {
+				refusal = ref
+			}
+		}
+		return nil
+	})
+	return finishReason, refusal
+}
+
 func extractNestedErrorMessage(errObj []byte) string {
-	var msg string
+	var (
+		msg     string
+		code    string
+		errType string
+	)
 	var scratch []byte
 	_ = jsoncodec.DecodeObject(errObj, func(key, val []byte, dt jsonparser.ValueType) error {
 		switch string(key) {
@@ -1577,11 +1698,33 @@ func extractNestedErrorMessage(errObj []byte) string {
 			if dt == jsonparser.String && msg == "" {
 				msg, _ = jsoncodec.String(val, dt, &scratch)
 			}
+		case "code":
+			if dt == jsonparser.String && code == "" {
+				code, _ = jsoncodec.String(val, dt, &scratch)
+			}
+		case "type":
+			if dt == jsonparser.String && errType == "" {
+				errType, _ = jsoncodec.String(val, dt, &scratch)
+			}
 		case "data":
-			if dt == jsonparser.Object && msg == "" {
+			if dt == jsonparser.Object {
 				_ = jsoncodec.DecodeObject(val, func(dk, dv []byte, ddt jsonparser.ValueType) error {
-					if string(dk) == "message" && ddt == jsonparser.String && msg == "" {
-						msg, _ = jsoncodec.String(dv, ddt, &scratch)
+					if ddt != jsonparser.String {
+						return nil
+					}
+					switch string(dk) {
+					case "message":
+						if msg == "" {
+							msg, _ = jsoncodec.String(dv, ddt, &scratch)
+						}
+					case "code":
+						if code == "" {
+							code, _ = jsoncodec.String(dv, ddt, &scratch)
+						}
+					case "type":
+						if errType == "" {
+							errType, _ = jsoncodec.String(dv, ddt, &scratch)
+						}
 					}
 					return nil
 				})
@@ -1589,6 +1732,21 @@ func extractNestedErrorMessage(errObj []byte) string {
 		}
 		return nil
 	})
+	code = strings.TrimSpace(code)
+	errType = strings.TrimSpace(errType)
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		if code != "" {
+			return code
+		}
+		return errType
+	}
+	if code != "" && isContentFilterRefusalMsg(code) && !isContentFilterRefusalMsg(msg) {
+		return fmt.Sprintf("[%s] %s", code, msg)
+	}
+	if errType != "" && isContentFilterRefusalMsg(errType) && !isContentFilterRefusalMsg(msg) {
+		return fmt.Sprintf("[%s] %s", errType, msg)
+	}
 	return msg
 }
 
