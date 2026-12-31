@@ -103,6 +103,17 @@ func printClaudePluginHint(w io.Writer, httpURL string) {
 `, safeURL)
 }
 
+func printCodexCodeReviewHint(w io.Writer, dryRun, noSkills bool) {
+	if dryRun {
+		return
+	}
+	if noSkills {
+		fmt.Fprintln(w, "Codex PR review: see docs/codex-code-review.md and run `treedb-repo-mcp doctor` to verify.")
+		return
+	}
+	fmt.Fprintln(w, "Codex PR review: installed bundled `treedb-code-review` skill — see docs/codex-code-review.md and run `treedb-repo-mcp doctor` to verify.")
+}
+
 func buildCursorRuleTemplate(httpURL string) string {
 	return buildCursorRuleTemplateProfile(httpURL, "fleet")
 }
@@ -374,6 +385,7 @@ func runSetup(args []string) error {
 			if !*bridge && url != "" && runtime.GOOS == "darwin" {
 				fmt.Println("Optional Codex inbox notifications: rerun setup with --client codex --url <MCP URL> --codex-bridge")
 			}
+			printCodexCodeReviewHint(os.Stdout, *dryRun, *noSkills)
 		case "claude":
 			p := filepath.Join(home, ".claude.json")
 			entry := jsonMCPEntry(url, regArg, true)

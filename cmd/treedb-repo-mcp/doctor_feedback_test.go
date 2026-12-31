@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/skills"
 )
@@ -292,5 +295,149 @@ func TestRemoveJSONMCPServerEntry_PreservesOrderedToolExposure(t *testing.T) {
 	}
 	if !strings.Contains(got, "9007199254740993") {
 		t.Fatalf("large integer corrupted:\n%s", got)
+	}
+}
+
+func findDoctorCheck(rep doctorReport, name string) (doctorCheck, bool) {
+	for _, c := range rep.Checks {
+		if c.Name == name {
+			return c, true
+		}
+	}
+	return doctorCheck{}, false
+}
+
+func TestDoctor_AutoReviewPreflightChecks(t *testing.T) {
+	t.Run("missing_http_is_warn_missing_codex_binary_is_fail_missing_auth_is_warn_config_warn", func(t *testing.T) {
+		home := t.TempDir()
+		cfgPath := filepath.Join(home, "repos.toml")
+		if err := config.SaveRegistry(cfgPath, config.RegistryConfig{
+			HTTPAddr:       "",
+			AllowRepoAdmin: false,
+			AutoReview: &config.AutoReviewConfig{
+				Enabled:        true,
+				Runner:         "codex",
+				RunnerProvider: "openai",
+				Allowlist:      []string{"acme/*"},
+			},
+			Repos: []config.RepoEntry{{Name: "acme/app", Path: home}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		env := autoreview.PreflightEnv{
+			HomeDir: home,
+			LookupEnv: func(string) (string, bool) {
+				return "", false
+			},
+			LookPath: func(string) (string, error) {
+				return "", errors.New("not found")
+			},
+			Stat: os.Stat,
+		}
+		rep := buildDoctorReportWithEnv(home, cfgPath, env)
+		if !rep.HasFailures {
+			t.Fatalf("expected HasFailures=true when codex binary is missing, got %+v", rep)
+		}
+
+		httpChk, ok := findDoctorCheck(rep, "auto_review_http")
+		if !ok || httpChk.Status != "warn" {
+			t.Fatalf("expected auto_review_http status=warn (not fail), got ok=%v check=%+v", ok, httpChk)
+		}
+		if !strings.Contains(httpChk.Remediation, `--http 127.0.0.1:7337`) {
+			t.Fatalf("expected --http CLI remediation on auto_review_http, got %+v", httpChk)
+		}
+
+		runnerChk, ok := findDoctorCheck(rep, "auto_review_runner")
+		if !ok || runnerChk.Status != "fail" {
+			t.Fatalf("expected auto_review_runner status=fail, got ok=%v check=%+v", ok, runnerChk)
+		}
+
+		authChk, ok := findDoctorCheck(rep, "auto_review_auth")
+		if !ok || authChk.Status != "warn" || !strings.Contains(authChk.Remediation, "codex login") {
+			t.Fatalf("expected auto_review_auth status=warn with codex login hint, got ok=%v check=%+v", ok, authChk)
+		}
+
+		cfgChk, ok := findDoctorCheck(rep, "auto_review_config")
+		if !ok || cfgChk.Status != "warn" || !strings.Contains(cfgChk.Summary, "runner_provider") || !strings.Contains(cfgChk.Summary, "org_discovery") {
+			t.Fatalf("expected auto_review_config warn for runner_provider & org_discovery, got ok=%v check=%+v", ok, cfgChk)
+		}
+	})
+
+	t.Run("missing_http_alone_does_not_fail_doctor_when_runner_and_auth_ready", func(t *testing.T) {
+		home := t.TempDir()
+		codexDir := filepath.Join(home, ".codex")
+		if err := os.MkdirAll(codexDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		const secretSentinel = "super-secret-oauth-token-must-not-appear-in-doctor"
+		if err := os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"token":"`+secretSentinel+`"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(home, "repos.toml")
+		if err := config.SaveRegistry(cfgPath, config.RegistryConfig{
+			HTTPAddr:       "",
+			AllowRepoAdmin: true,
+			AutoReview: &config.AutoReviewConfig{
+				Enabled:   true,
+				Runner:    "codex",
+				Allowlist: []string{"acme/*"},
+			},
+			Repos: []config.RepoEntry{{Name: "acme/app", Path: home}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		env := autoreview.PreflightEnv{
+			HomeDir: home,
+			LookupEnv: func(string) (string, bool) {
+				return "", false
+			},
+			LookPath: func(bin string) (string, error) {
+				if bin == "codex" {
+					return "/usr/local/bin/codex", nil
+				}
+				return "", errors.New("not found")
+			},
+			Stat: os.Stat,
+		}
+		rep := buildDoctorReportWithEnv(home, cfgPath, env)
+		if rep.HasFailures {
+			t.Fatalf("expected HasFailures=false when only http_addr is unset (warn only), got %+v", rep)
+		}
+		if httpChk, ok := findDoctorCheck(rep, "auto_review_http"); !ok || httpChk.Status != "warn" {
+			t.Fatalf("expected auto_review_http=warn, got ok=%v check=%+v", ok, httpChk)
+		}
+		if runnerChk, ok := findDoctorCheck(rep, "auto_review_runner"); !ok || runnerChk.Status != "ok" {
+			t.Fatalf("expected auto_review_runner=ok, got ok=%v check=%+v", ok, runnerChk)
+		}
+		if authChk, ok := findDoctorCheck(rep, "auto_review_auth"); !ok || authChk.Status != "ok" || !strings.Contains(authChk.Summary, "codex_oauth_file") {
+			t.Fatalf("expected auto_review_auth=ok with codex_oauth_file, got ok=%v check=%+v", ok, authChk)
+		}
+		if cfgChk, ok := findDoctorCheck(rep, "auto_review_config"); !ok || cfgChk.Status != "ok" {
+			t.Fatalf("expected auto_review_config=ok, got ok=%v check=%+v", ok, cfgChk)
+		}
+		for _, c := range rep.Checks {
+			if strings.Contains(c.Summary, secretSentinel) || strings.Contains(c.Remediation, secretSentinel) {
+				t.Fatalf("doctor check leaked auth.json secret: %+v", c)
+			}
+		}
+	})
+}
+
+func TestSetupCodexCodeReviewHint(t *testing.T) {
+	var dryBuf bytes.Buffer
+	printCodexCodeReviewHint(&dryBuf, true, false)
+	if dryBuf.Len() != 0 {
+		t.Fatalf("expected no hint on --dry-run, got: %q", dryBuf.String())
+	}
+
+	var buf bytes.Buffer
+	printCodexCodeReviewHint(&buf, false, false)
+	got := buf.String()
+	for _, want := range []string{"treedb-code-review", "docs/codex-code-review.md", "treedb-repo-mcp doctor"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected codex hint to contain %q, got: %q", want, got)
+		}
 	}
 }
