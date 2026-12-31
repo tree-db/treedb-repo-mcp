@@ -628,6 +628,118 @@ func TestScanSortedCallersLocked_CacheIntegrityAndFilteredDecodeParity(t *testin
 	if _, cachedAfterProbe := probeCache.get(reachCacheKey{calleeLower: "sharedcallee", testByte: '0'}); cachedAfterProbe {
 		t.Fatalf("checkOnly probe must not populate reachEdgeCache")
 	}
+
+	// 4. Late exact-qualified caller scanned after the 2,048-edge cache cutoff
+	//    must still displace earlier non-exact callers in the bounded top-K
+	//    heap once cacheOK switches from true to false, while leaving the
+	//    oversized partition uncached.
+	t.Run("late_exact_caller_displaces_after_cache_cutoff", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		hubSt, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = hubSt.Close() }()
+
+		const nonExactCallers = reachEdgeCacheMaxEdgesPerPart + 64
+		byParent := make(map[string][]NativeCodeGraphEdge, 32)
+		for i := 0; i < nonExactCallers; i++ {
+			path := fmt.Sprintf("pkg/a/caller_%02d.go", i/100)
+			pid := "file:" + path
+			caller := fmt.Sprintf("NonExactCaller%04d", i)
+			byParent[pid] = append(byParent[pid], NativeCodeGraphEdge{
+				CallerName:          caller,
+				CallerLower:         fmt.Sprintf("nonexactcaller%04d", i),
+				CallerQualifiedName: "pkg/a." + caller,
+				CallerKind:          "func",
+				CalleeName:          "LateExactHub",
+				CalleeLower:         "lateexacthub",
+				CalleeQualifiedName: "pkg/other.LateExactHub",
+				Lang:                "go",
+				Path:                path,
+				TopDir:              "pkg",
+				ParentID:            pid,
+				Line:                10 + (i % 100),
+				Snippet:             "other.LateExactHub()",
+			})
+		}
+		const latePath = "pkg/z/exact_late.go"
+		const latePID = "file:" + latePath
+		byParent[latePID] = []NativeCodeGraphEdge{
+			{
+				CallerName:          "LateExactCaller",
+				CallerLower:         "lateexactcaller",
+				CallerQualifiedName: "pkg/z.LateExactCaller",
+				CallerKind:          "method",
+				CalleeName:          "LateExactHub",
+				CalleeLower:         "lateexacthub",
+				CalleeQualifiedName: "pkg/target.LateExactHub",
+				Lang:                "go",
+				Path:                latePath,
+				TopDir:              "pkg",
+				ParentID:            latePID,
+				Line:                77,
+				Snippet:             "target.LateExactHub(exact)",
+			},
+		}
+		if err := hubSt.ReplaceFileCodeGraphEdgesBatch(byParent, nil, nil); err != nil {
+			t.Fatalf("ReplaceFileCodeGraphEdgesBatch: %v", err)
+		}
+
+		hubSt.codeGraphMu.RLock()
+		defer hubSt.codeGraphMu.RUnlock()
+
+		const smallCap = 8
+		hubCache := newReachEdgeCache(reachEdgeCacheMaxBytes, reachEdgeCacheMaxEntries)
+		var hubScratch reachScratch
+		defer hubScratch.clear()
+
+		gotCached, err := hubSt.scanSortedCallersLocked(
+			"lateexacthub",
+			"pkg/target.LateExactHub",
+			"otherseed",
+			nil,
+			smallCap,
+			hubCache,
+			nil,
+			&hubScratch,
+		)
+		if err != nil {
+			t.Fatalf("scanSortedCallersLocked(cached): %v", err)
+		}
+		gotUncached, err := hubSt.scanSortedCallersLocked(
+			"lateexacthub",
+			"pkg/target.LateExactHub",
+			"otherseed",
+			nil,
+			smallCap,
+			nil,
+			nil,
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("scanSortedCallersLocked(uncached): %v", err)
+		}
+		if len(gotCached) != smallCap+1 {
+			t.Fatalf("len(gotCached) = %d, want %d", len(gotCached), smallCap+1)
+		}
+		if !reflect.DeepEqual(gotCached, gotUncached) {
+			t.Fatalf("cached vs uncached mismatch after cache cutoff:\ncached=%+v\nuncached=%+v", gotCached, gotUncached)
+		}
+		if gotCached[0].CallerName != "LateExactCaller" ||
+			gotCached[0].Path != latePath ||
+			gotCached[0].CalleeQualifiedName != "pkg/target.LateExactHub" ||
+			gotCached[0].Snippet != "target.LateExactHub(exact)" {
+			t.Fatalf("expected late exact-qualified caller to rank first after cache cutoff, got %+v", gotCached[0])
+		}
+		if _, cached := hubCache.get(reachCacheKey{calleeLower: "lateexacthub", testByte: '0'}); cached {
+			t.Fatalf("expected partition exceeding %d edges to remain uncached", reachEdgeCacheMaxEdgesPerPart)
+		}
+	})
 }
 
 func TestCodeGraphDecodeInterningDedupAndUnicodeFold(t *testing.T) {
