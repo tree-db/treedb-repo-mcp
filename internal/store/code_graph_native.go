@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+	"unsafe"
 
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
@@ -358,18 +360,254 @@ func appendUvarintString(dst []byte, s string) []byte {
 	return append(dst, s...)
 }
 
-func readUvarintString(src []byte, pos int) (string, int, error) {
+func readUvarintBytes(src []byte, pos int) ([]byte, int, error) {
 	n, read := binary.Uvarint(src[pos:])
 	if read <= 0 {
-		return "", pos, errors.New("corrupt uvarint string length")
+		return nil, pos, errors.New("corrupt uvarint string length")
 	}
 	pos += read
 	if n > uint64(len(src)-pos) {
-		return "", pos, errors.New("truncated uvarint string")
+		return nil, pos, errors.New("truncated uvarint string")
 	}
 	end := pos + int(n)
-	return string(src[pos:end]), end, nil
+	return src[pos:end], end, nil
 }
+
+// internCodeGraphToken returns a static string literal for common AST language
+// and caller-kind tokens without heap allocation (using Go's zero-alloc
+// switch string(b) optimization), falling back to string(b) for unknown values.
+func internCodeGraphToken(b []byte) string {
+	switch string(b) {
+	case "":
+		return ""
+	// Common CallerKind tokens.
+	case "func":
+		return "func"
+	case "function":
+		return "function"
+	case "method":
+		return "method"
+	case "file":
+		return "file"
+	case "class":
+		return "class"
+	case "struct":
+		return "struct"
+	case "interface":
+		return "interface"
+	case "trait":
+		return "trait"
+	case "impl":
+		return "impl"
+	case "type":
+		return "type"
+	case "enum":
+		return "enum"
+	case "const":
+		return "const"
+	case "var":
+		return "var"
+	case "field":
+		return "field"
+	case "property":
+		return "property"
+	case "constructor":
+		return "constructor"
+	case "module":
+		return "module"
+	case "package":
+		return "package"
+	case "namespace":
+		return "namespace"
+	case "macro":
+		return "macro"
+	case "def":
+		return "def"
+	case "theorem":
+		return "theorem"
+	case "lemma":
+		return "lemma"
+	// Common Lang tokens.
+	case "go":
+		return "go"
+	case "python":
+		return "python"
+	case "py":
+		return "py"
+	case "typescript":
+		return "typescript"
+	case "ts":
+		return "ts"
+	case "tsx":
+		return "tsx"
+	case "javascript":
+		return "javascript"
+	case "js":
+		return "js"
+	case "jsx":
+		return "jsx"
+	case "rust":
+		return "rust"
+	case "rs":
+		return "rs"
+	case "java":
+		return "java"
+	case "c":
+		return "c"
+	case "cpp":
+		return "cpp"
+	case "cc":
+		return "cc"
+	case "cxx":
+		return "cxx"
+	case "h":
+		return "h"
+	case "hpp":
+		return "hpp"
+	case "csharp":
+		return "csharp"
+	case "cs":
+		return "cs"
+	case "ruby":
+		return "ruby"
+	case "rb":
+		return "rb"
+	case "php":
+		return "php"
+	case "swift":
+		return "swift"
+	case "kotlin":
+		return "kotlin"
+	case "kt":
+		return "kt"
+	case "scala":
+		return "scala"
+	case "sql":
+		return "sql"
+	case "bash":
+		return "bash"
+	case "sh":
+		return "sh"
+	case "shell":
+		return "shell"
+	case "markdown":
+		return "markdown"
+	case "md":
+		return "md"
+	case "json":
+		return "json"
+	case "yaml":
+		return "yaml"
+	case "yml":
+		return "yml"
+	case "toml":
+		return "toml"
+	case "proto":
+		return "proto"
+	case "lean":
+		return "lean"
+	case "zig":
+		return "zig"
+	default:
+		return string(b)
+	}
+}
+
+// internPrevString reuses *prev when b has identical bytes (using Go's
+// zero-alloc string(b) == s comparison), avoiding repeated heap allocations
+// for identical consecutive fields inside an edge group or reach record.
+func internPrevString(b []byte, prev *string) string {
+	if len(b) == 0 {
+		return ""
+	}
+	if string(b) == *prev {
+		return *prev
+	}
+	s := string(b)
+	*prev = s
+	return s
+}
+
+func isASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if c >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+// equalFoldBytesString matches strings.EqualFold(string(b), s) without heap
+// allocation when both inputs are pure ASCII, falling back to strings.EqualFold
+// for any non-ASCII UTF-8 input.
+func equalFoldBytesString(b []byte, s string) bool {
+	if len(b) == len(s) {
+		for i := 0; i < len(b); i++ {
+			bc, sc := b[i], s[i]
+			if bc >= utf8.RuneSelf || sc >= utf8.RuneSelf {
+				return strings.EqualFold(string(b), s)
+			}
+			if bc == sc {
+				continue
+			}
+			if bc >= 'A' && bc <= 'Z' {
+				bc += 'a' - 'A'
+			}
+			if sc >= 'A' && sc <= 'Z' {
+				sc += 'a' - 'A'
+			}
+			if bc != sc {
+				return false
+			}
+		}
+		return true
+	}
+	if isASCIIBytes(b) && isASCIIString(s) {
+		return false
+	}
+	return strings.EqualFold(string(b), s)
+}
+
+// transientBytesString creates a non-escaping string header over b for
+// read-only map lookups and comparisons. Callers MUST NOT store or return it.
+func transientBytesString(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
+// seenCallerContains checks seenCaller membership without allocating lookup
+// strings. The transient string headers never escape the map lookup.
+func seenCallerContains(seenCaller map[callerSymKey]struct{}, qualBytes, pathBytes []byte) bool {
+	if len(seenCaller) == 0 {
+		return false
+	}
+	_, ok := seenCaller[callerSymKey{
+		qual: transientBytesString(qualBytes),
+		path: transientBytesString(pathBytes),
+	}]
+	return ok
+}
+
+// nativeEdgeFilterAction controls per-edge decoding when filtered streaming is
+// active (strictly when reachEdgeCache is nil or cacheOK == false).
+type nativeEdgeFilterAction uint8
+
+const (
+	nativeEdgeAccept nativeEdgeFilterAction = iota
+	nativeEdgeSkip
+	nativeEdgeStop
+)
 
 // encodeNativeEdgeGroup encodes a group of call-graph edges belonging to the
 // same file (sharing Lang, Path, TopDir, IsTest) into a single lossless binary
@@ -407,6 +645,24 @@ func encodeNativeEdgeGroup(dst []byte, edges []NativeCodeGraphEdge) []byte {
 }
 
 func decodeNativeEdgeGroup(raw []byte, parentID string, fn func(NativeCodeGraphEdge) bool) (bool, error) {
+	return decodeNativeEdgeGroupFiltered(raw, parentID, nil, nil, nil, func(e NativeCodeGraphEdge, _ bool) bool {
+		return fn(e)
+	})
+}
+
+// decodeNativeEdgeGroupFiltered decodes an encoded edge group. When
+// allowFilter != nil && allowFilter() is true, filter is invoked on raw byte
+// slices before allocating edge strings so rejected edges avoid heap
+// allocations. When allowFilter == nil || !allowFilter(), every edge is
+// decoded completely (required when populating reachEdgeCache).
+func decodeNativeEdgeGroupFiltered(
+	raw []byte,
+	parentID string,
+	parentIDBytes []byte,
+	allowFilter func() bool,
+	filter func(isTest bool, line int, pathBytes, callerNameBytes, callerQualBytes, calleeQualBytes []byte) nativeEdgeFilterAction,
+	fn func(e NativeCodeGraphEdge, filtered bool) bool,
+) (bool, error) {
 	if len(raw) < 2 {
 		return true, errors.New("short native code graph edge group")
 	}
@@ -415,15 +671,15 @@ func decodeNativeEdgeGroup(raw []byte, parentID string, fn func(NativeCodeGraphE
 	}
 	isTest := raw[1]&nativeCGFlagIsTest != 0
 	pos := 2
-	var lang, path, topDir string
+	var langBytes, pathBytes, topDirBytes []byte
 	var err error
-	if lang, pos, err = readUvarintString(raw, pos); err != nil {
+	if langBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 		return true, err
 	}
-	if path, pos, err = readUvarintString(raw, pos); err != nil {
+	if pathBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 		return true, err
 	}
-	if topDir, pos, err = readUvarintString(raw, pos); err != nil {
+	if topDirBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 		return true, err
 	}
 	count, read := binary.Uvarint(raw[pos:])
@@ -431,46 +687,118 @@ func decodeNativeEdgeGroup(raw []byte, parentID string, fn func(NativeCodeGraphE
 		return true, errors.New("corrupt native code graph edge count")
 	}
 	pos += read
+
+	lang := internCodeGraphToken(langBytes)
+	var (
+		path           string
+		topDir         string
+		headerReady    bool
+		prevCallerName string
+		prevCallerQual string
+		prevCalleeName string
+		prevCalleeQual string
+		prevSnippet    string
+	)
 	for i := uint64(0); i < count; i++ {
 		if len(raw)-pos < 12 {
 			return true, errors.New("truncated native code graph edge entry")
 		}
-		e := NativeCodeGraphEdge{
-			Lang:            lang,
-			Path:            path,
-			TopDir:          topDir,
-			ParentID:        parentID,
-			IsTest:          isTest,
-			CallerStartLine: int(int32(binary.LittleEndian.Uint32(raw[pos : pos+4]))),
-			CallerEndLine:   int(int32(binary.LittleEndian.Uint32(raw[pos+4 : pos+8]))),
-			Line:            int(int32(binary.LittleEndian.Uint32(raw[pos+8 : pos+12]))),
-		}
+		callerStartLine := int(int32(binary.LittleEndian.Uint32(raw[pos : pos+4])))
+		callerEndLine := int(int32(binary.LittleEndian.Uint32(raw[pos+4 : pos+8])))
+		line := int(int32(binary.LittleEndian.Uint32(raw[pos+8 : pos+12])))
 		pos += 12
-		if e.CallerName, pos, err = readUvarintString(raw, pos); err != nil {
+
+		var (
+			callerNameBytes []byte
+			callerQualBytes []byte
+			callerKindBytes []byte
+			calleeNameBytes []byte
+			calleeQualBytes []byte
+			snippetBytes    []byte
+		)
+		if callerNameBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 			return true, err
 		}
-		if e.CallerQualifiedName, pos, err = readUvarintString(raw, pos); err != nil {
+		if callerQualBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 			return true, err
 		}
-		if e.CallerKind, pos, err = readUvarintString(raw, pos); err != nil {
+		if callerKindBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 			return true, err
 		}
-		if e.CalleeName, pos, err = readUvarintString(raw, pos); err != nil {
+		if calleeNameBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 			return true, err
 		}
-		if e.CalleeQualifiedName, pos, err = readUvarintString(raw, pos); err != nil {
+		if calleeQualBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 			return true, err
 		}
-		if e.Snippet, pos, err = readUvarintString(raw, pos); err != nil {
+		if snippetBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 			return true, err
 		}
-		if e.CallerQualifiedName == "" {
-			e.CallerQualifiedName = e.CallerName
+
+		filtered := false
+		if allowFilter != nil && filter != nil && allowFilter() {
+			filtered = true
+			effectiveCallerQual := callerQualBytes
+			if len(effectiveCallerQual) == 0 {
+				effectiveCallerQual = callerNameBytes
+			}
+			effectiveCalleeQual := calleeQualBytes
+			if len(effectiveCalleeQual) == 0 {
+				effectiveCalleeQual = calleeNameBytes
+			}
+			switch filter(isTest, line, pathBytes, callerNameBytes, effectiveCallerQual, effectiveCalleeQual) {
+			case nativeEdgeSkip:
+				continue
+			case nativeEdgeStop:
+				return false, nil
+			}
 		}
-		if e.CalleeQualifiedName == "" {
-			e.CalleeQualifiedName = e.CalleeName
+
+		if !headerReady {
+			if len(pathBytes) > 0 {
+				path = string(pathBytes)
+			}
+			if len(topDirBytes) > 0 {
+				topDir = string(topDirBytes)
+			}
+			if parentID == "" && len(parentIDBytes) > 0 {
+				parentID = unescapeKeyToken(string(parentIDBytes))
+			}
+			headerReady = true
 		}
-		if !fn(e) {
+
+		callerName := internPrevString(callerNameBytes, &prevCallerName)
+		var callerQual string
+		if len(callerQualBytes) == 0 || bytes.Equal(callerQualBytes, callerNameBytes) {
+			callerQual = callerName
+		} else {
+			callerQual = internPrevString(callerQualBytes, &prevCallerQual)
+		}
+		calleeName := internPrevString(calleeNameBytes, &prevCalleeName)
+		var calleeQual string
+		if len(calleeQualBytes) == 0 || bytes.Equal(calleeQualBytes, calleeNameBytes) {
+			calleeQual = calleeName
+		} else {
+			calleeQual = internPrevString(calleeQualBytes, &prevCalleeQual)
+		}
+
+		e := NativeCodeGraphEdge{
+			Lang:                lang,
+			Path:                path,
+			TopDir:              topDir,
+			ParentID:            parentID,
+			IsTest:              isTest,
+			CallerStartLine:     callerStartLine,
+			CallerEndLine:       callerEndLine,
+			Line:                line,
+			CallerName:          callerName,
+			CallerQualifiedName: callerQual,
+			CallerKind:          internCodeGraphToken(callerKindBytes),
+			CalleeName:          calleeName,
+			CalleeQualifiedName: calleeQual,
+			Snippet:             internPrevString(snippetBytes, &prevSnippet),
+		}
+		if !fn(e, filtered) {
 			return false, nil
 		}
 	}
@@ -1188,6 +1516,19 @@ func (v *NativeGraphView) scanCallerPartition(
 	maskedParents map[string]struct{},
 	fn func(NativeCodeGraphEdge) bool,
 ) (bool, error) {
+	return v.scanCallerPartitionFiltered(calleeLower, testByte, maskedParents, nil, nil, func(e NativeCodeGraphEdge, _ bool) bool {
+		return fn(e)
+	})
+}
+
+func (v *NativeGraphView) scanCallerPartitionFiltered(
+	calleeLower string,
+	testByte byte,
+	maskedParents map[string]struct{},
+	allowFilter func() bool,
+	filter func(isTest bool, line int, pathBytes, callerNameBytes, callerQualBytes, calleeQualBytes []byte) nativeEdgeFilterAction,
+	fn func(e NativeCodeGraphEdge, filtered bool) bool,
+) (bool, error) {
 	c := sanitizeKeyToken(calleeLower)
 	prefix := make([]byte, 0, 5+len(c))
 	prefix = append(prefix, 'r', nativeCGSep)
@@ -1201,24 +1542,42 @@ func (v *NativeGraphView) scanCallerPartition(
 	for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
 		cont := true
 		yielded := false
+		var wrappedFilter func(isTest bool, line int, pathBytes, callerNameBytes, callerQualBytes, calleeQualBytes []byte) nativeEdgeFilterAction
+		if filter != nil {
+			wrappedFilter = func(isTest bool, line int, pathBytes, callerNameBytes, callerQualBytes, calleeQualBytes []byte) nativeEdgeFilterAction {
+				yielded = true
+				return filter(isTest, line, pathBytes, callerNameBytes, callerQualBytes, calleeQualBytes)
+			}
+		}
 		_, err := v.col.ScanBorrowedDocumentsAfterFunc(afterID, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
 			if !bytes.HasPrefix(rec.ID, prefix) {
 				return false, nil
 			}
-			parentID := unescapeKeyToken(string(rec.ID[len(prefix):]))
+			var parentID string
+			var parentIDBytes []byte
 			if len(maskedParents) > 0 {
+				parentID = unescapeKeyToken(string(rec.ID[len(prefix):]))
 				if _, skip := maskedParents[parentID]; skip {
 					return true, nil
 				}
+			} else {
+				parentIDBytes = rec.ID[len(prefix):]
 			}
 			payload, uErr := unwrapBSONBinary(rec.Document)
 			if uErr != nil {
 				return true, nil
 			}
-			keepGoing, decErr := decodeNativeEdgeGroup(payload, parentID, func(e NativeCodeGraphEdge) bool {
-				yielded = true
-				return fn(e)
-			})
+			keepGoing, decErr := decodeNativeEdgeGroupFiltered(
+				payload,
+				parentID,
+				parentIDBytes,
+				allowFilter,
+				wrappedFilter,
+				func(e NativeCodeGraphEdge, filtered bool) bool {
+					yielded = true
+					return fn(e, filtered)
+				},
+			)
 			if decErr == nil && !keepGoing {
 				cont = false
 				return false, nil
@@ -1475,6 +1834,14 @@ func decodeNativeReachRecord(raw []byte) (NativeReachRecord, error) {
 			continue
 		}
 		entries := make([]NativeReachEntry, 0, min(count, 4096))
+		var (
+			prevCallerName string
+			prevCallerQual string
+			prevCalleeName string
+			prevCalleeQual string
+			prevPath       string
+			prevSnippet    string
+		)
 		for i := uint64(0); i < count; i++ {
 			if pos >= len(raw) {
 				return rec, errors.New("truncated native reach entry flags")
@@ -1501,36 +1868,56 @@ func decodeNativeReachRecord(raw []byte) (NativeReachRecord, error) {
 			}
 			e.Line = int(n)
 			pos += r
-			if e.CallerName, pos, err = readUvarintString(raw, pos); err != nil {
+			var (
+				callerNameBytes []byte
+				callerQualBytes []byte
+				callerKindBytes []byte
+				calleeNameBytes []byte
+				calleeQualBytes []byte
+				langBytes       []byte
+				pathBytes       []byte
+				snippetBytes    []byte
+			)
+			if callerNameBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 				return rec, err
 			}
-			if e.CallerQualifiedName, pos, err = readUvarintString(raw, pos); err != nil {
+			if callerQualBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 				return rec, err
 			}
-			if e.CallerQualifiedName == "" {
+			e.CallerName = internPrevString(callerNameBytes, &prevCallerName)
+			if len(callerQualBytes) == 0 || bytes.Equal(callerQualBytes, callerNameBytes) {
 				e.CallerQualifiedName = e.CallerName
+			} else {
+				e.CallerQualifiedName = internPrevString(callerQualBytes, &prevCallerQual)
 			}
-			if e.CallerKind, pos, err = readUvarintString(raw, pos); err != nil {
+			if callerKindBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 				return rec, err
 			}
-			if e.CalleeName, pos, err = readUvarintString(raw, pos); err != nil {
+			e.CallerKind = internCodeGraphToken(callerKindBytes)
+			if calleeNameBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 				return rec, err
 			}
-			if e.CalleeQualifiedName, pos, err = readUvarintString(raw, pos); err != nil {
+			if calleeQualBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 				return rec, err
 			}
-			if e.CalleeQualifiedName == "" {
+			e.CalleeName = internPrevString(calleeNameBytes, &prevCalleeName)
+			if len(calleeQualBytes) == 0 || bytes.Equal(calleeQualBytes, calleeNameBytes) {
 				e.CalleeQualifiedName = e.CalleeName
+			} else {
+				e.CalleeQualifiedName = internPrevString(calleeQualBytes, &prevCalleeQual)
 			}
-			if e.Lang, pos, err = readUvarintString(raw, pos); err != nil {
+			if langBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 				return rec, err
 			}
-			if e.Path, pos, err = readUvarintString(raw, pos); err != nil {
+			e.Lang = internCodeGraphToken(langBytes)
+			if pathBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 				return rec, err
 			}
-			if e.Snippet, pos, err = readUvarintString(raw, pos); err != nil {
+			e.Path = internPrevString(pathBytes, &prevPath)
+			if snippetBytes, pos, err = readUvarintBytes(raw, pos); err != nil {
 				return rec, err
 			}
+			e.Snippet = internPrevString(snippetBytes, &prevSnippet)
 			entries = append(entries, e)
 		}
 		tiers[t] = entries
@@ -2095,6 +2482,55 @@ func (h *boundedCallerTopK) siftDown(i int) {
 	}
 }
 
+func compareRawToRanked(isTest bool, exact bool, path string, line int, seq uint64, b rankedCallerEdge) int {
+	if isTest != b.edge.IsTest {
+		if !isTest {
+			return -1
+		}
+		return 1
+	}
+	if exact != b.exact {
+		if exact {
+			return -1
+		}
+		return 1
+	}
+	if c := strings.Compare(path, b.edge.Path); c != 0 {
+		return c
+	}
+	if line != b.edge.Line {
+		if line < b.edge.Line {
+			return -1
+		}
+		return 1
+	}
+	if seq < b.seq {
+		return -1
+	}
+	if seq > b.seq {
+		return 1
+	}
+	return 0
+}
+
+// wouldAcceptRaw mirrors offer's acceptance predicate using transient byte
+// views so uncached scans can skip allocating edge strings for candidates that
+// cannot improve the bounded top-K heap. The transient strings never escape.
+func (h *boundedCallerTopK) wouldAcceptRaw(isTest bool, exact bool, pathBytes []byte, line int, callerQualBytes []byte, seq uint64) bool {
+	pathView := transientBytesString(pathBytes)
+	key := callerSymKey{
+		qual: transientBytesString(callerQualBytes),
+		path: pathView,
+	}
+	if idx, ok := h.bySym[key]; ok {
+		return compareRawToRanked(isTest, exact, pathView, line, seq, h.items[idx]) < 0
+	}
+	if len(h.items) < h.limit {
+		return true
+	}
+	return compareRawToRanked(isTest, exact, pathView, line, seq, h.items[0]) < 0
+}
+
 func (h *boundedCallerTopK) offer(cand rankedCallerEdge) {
 	if idx, ok := h.bySym[cand.symKey]; ok {
 		if callerEdgeLess(cand, h.items[idx]) {
@@ -2151,10 +2587,14 @@ func (h *boundedCallerTopK) sortedEdges() []NativeCodeGraphEdge {
 // All retained slice tails are zeroed and maps are cleared/shrunk between
 // seeds so stale strings and oversized buckets are never pinned.
 //
-// This is transient per-rebuild scratch exclusively for treedb-repo-mcp's AST
-// call-graph (NativeCodeGraphEdge ranking and reachability per AGENTS.md's
-// AST/symbol scope), not a generic TreeDB storage/query subsystem or persistent
-// sidecar cache.
+// Returned NativeReachRecord D1/D2/D3 slices alias d1Buf/d2Buf/d3Buf until the
+// next resetForSeed or clear call on the same scratch (standalone scratch == nil
+// callers allocate a local scratch and receive completely independent slices).
+//
+// Thin-consumer note (AGENTS.md): internal/store/code_graph_native.go is
+// treedb-repo-mcp's domain-specific AST/symbol call-graph (not generic TreeDB
+// storage/query machinery), and reachScratch is strictly transient per-rebuild
+// buffer reuse (not a persistent sidecar cache).
 type reachScratch struct {
 	visitedSym   map[string]struct{}
 	seenCaller   map[callerSymKey]struct{}
@@ -2163,6 +2603,17 @@ type reachScratch struct {
 	top          boundedCallerTopK
 	partBuf      []NativeCodeGraphEdge
 	edgesOut     []NativeCodeGraphEdge
+	d1Buf        []NativeReachEntry
+	d2Buf        []NativeReachEntry
+	d3Buf        []NativeReachEntry
+}
+
+func resetReachTierBuf(buf []NativeReachEntry) []NativeReachEntry {
+	clear(buf)
+	if cap(buf) > reachScratchMaxTopKCap {
+		return nil
+	}
+	return buf[:0]
 }
 
 func (rs *reachScratch) resetForSeed(seedLower string) {
@@ -2193,6 +2644,39 @@ func (rs *reachScratch) resetForSeed(seedLower string) {
 	} else {
 		rs.nextFrontier = rs.nextFrontier[:0]
 	}
+
+	rs.d1Buf = resetReachTierBuf(rs.d1Buf)
+	rs.d2Buf = resetReachTierBuf(rs.d2Buf)
+	rs.d3Buf = resetReachTierBuf(rs.d3Buf)
+}
+
+// clear zeroes and releases all retained working buffers when a rebuild pass
+// completes so transient scratch never retains references after exit.
+func (rs *reachScratch) clear() {
+	if rs == nil {
+		return
+	}
+	clear(rs.visitedSym)
+	rs.visitedSym = nil
+	clear(rs.seenCaller)
+	rs.seenCaller = nil
+	clear(rs.frontier)
+	rs.frontier = nil
+	clear(rs.nextFrontier)
+	rs.nextFrontier = nil
+	rs.top.clearAndDropReferences()
+	rs.top.items = nil
+	rs.top.bySym = nil
+	clear(rs.partBuf)
+	rs.partBuf = nil
+	clear(rs.edgesOut)
+	rs.edgesOut = nil
+	clear(rs.d1Buf)
+	rs.d1Buf = nil
+	clear(rs.d2Buf)
+	rs.d2Buf = nil
+	clear(rs.d3Buf)
+	rs.d3Buf = nil
 }
 
 func (rs *reachScratch) resetPartBuf() []NativeCodeGraphEdge {
@@ -2294,8 +2778,10 @@ func (s *Store) scanSortedCallersLocked(
 	keepLimit := max(remainingCap, 0) + 1
 	checkOnly := remainingCap <= 0
 	var (
-		foundAny  bool
-		firstEdge NativeCodeGraphEdge
+		foundAny    bool
+		firstEdge   NativeCodeGraphEdge
+		filterExact bool
+		filterSeq   uint64
 	)
 	if !checkOnly {
 		scratch.top.reset(keepLimit)
@@ -2336,6 +2822,43 @@ func (s *Store) scanSortedCallersLocked(
 		})
 		return true
 	}
+	filterRaw := func(isTest bool, line int, pathBytes, callerNameBytes, callerQualBytes, calleeQualBytes []byte) nativeEdgeFilterAction {
+		if !budget.charge() {
+			return nativeEdgeStop
+		}
+		if equalFoldBytesString(callerQualBytes, seedLower) || equalFoldBytesString(callerNameBytes, seedLower) {
+			return nativeEdgeSkip
+		}
+		if seenCallerContains(seenCaller, callerQualBytes, pathBytes) {
+			return nativeEdgeSkip
+		}
+		if checkOnly {
+			return nativeEdgeAccept
+		}
+		seq++
+		exact := equalFoldBytesString(calleeQualBytes, targetSym)
+		if !scratch.top.wouldAcceptRaw(isTest, exact, pathBytes, line, callerQualBytes, seq) {
+			return nativeEdgeSkip
+		}
+		filterExact = exact
+		filterSeq = seq
+		return nativeEdgeAccept
+	}
+	acceptFiltered := func(e NativeCodeGraphEdge) bool {
+		if checkOnly {
+			foundAny = true
+			firstEdge = e
+			return false
+		}
+		scratch.top.offer(rankedCallerEdge{
+			edge:   e,
+			symKey: callerSymKey{qual: e.CallerQualifiedName, path: e.Path},
+			exact:  filterExact,
+			seq:    filterSeq,
+		})
+		return true
+	}
+	alwaysFilter := func() bool { return true }
 	scanPartition := func(testByte byte) error {
 		key := reachCacheKey{calleeLower: calleeLower, testByte: testByte}
 		if cached, ok := cache.get(key); ok {
@@ -2346,14 +2869,38 @@ func (s *Store) scanSortedCallersLocked(
 			}
 			return nil
 		}
-		if cache == nil {
-			_, err := view.scanCallerPartition(calleeLower, testByte, nil, collect)
+		// Cache-integrity invariant: only enable zero-alloc filtered decode
+		// when cache == nil or cacheOK == false (including checkOnly probes,
+		// where cacheOK is forced false so partial edges can never enter cache).
+		if cache == nil || checkOnly {
+			_, err := view.scanCallerPartitionFiltered(calleeLower, testByte, nil, alwaysFilter, filterRaw, func(e NativeCodeGraphEdge, _ bool) bool {
+				return acceptFiltered(e)
+			})
 			return err
 		}
 		partBuf := scratch.resetPartBuf()
 		cacheOK := true
 		aborted := false
-		_, err := view.scanCallerPartition(calleeLower, testByte, nil, func(e NativeCodeGraphEdge) bool {
+		allowFilter := func() bool {
+			if !cacheOK {
+				return true
+			}
+			if len(partBuf) >= reachEdgeCacheMaxEdgesPerPart {
+				cacheOK = false
+				clear(partBuf)
+				partBuf = partBuf[:0]
+				return true
+			}
+			return false
+		}
+		_, err := view.scanCallerPartitionFiltered(calleeLower, testByte, nil, allowFilter, filterRaw, func(e NativeCodeGraphEdge, filtered bool) bool {
+			if filtered {
+				if !acceptFiltered(e) {
+					aborted = true
+					return false
+				}
+				return true
+			}
 			if cacheOK {
 				if len(partBuf) >= reachEdgeCacheMaxEdgesPerPart {
 					cacheOK = false
@@ -2422,15 +2969,46 @@ func (s *Store) scanSortedCallersLocked(
 // computeSeedReachLocked computes the bounded depth-1/2/3 incoming reachability
 // record for seedLower directly from TreeDB reverse adjacency prefix scans.
 // Callers processing multiple seeds should pass a reusable *reachScratch to
-// avoid per-seed and per-hop map/slice churn; a nil scratch allocates a local
-// one for the call.
+// avoid per-seed and per-hop map/slice churn; when scratch != nil, the returned
+// rec.D1/D2/D3 slices alias scratch's tier buffers until the next
+// computeSeedReachLocked/resetForSeed/clear call on that scratch (empty tiers
+// are always returned as nil). A nil scratch allocates a local one so the
+// returned slices are completely independent.
 // Caller must hold s.codeGraphMu (RLock or Lock).
-func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int, cache *reachEdgeCache, budget *reachScanBudget, scratch *reachScratch) (NativeReachRecord, error) {
+func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int, cache *reachEdgeCache, budget *reachScanBudget, scratch *reachScratch) (rec NativeReachRecord, err error) {
 	if scratch == nil {
 		var local reachScratch
 		scratch = &local
 	}
+	scratch.resetForSeed(seedLower)
+	d1 := scratch.d1Buf
+	d2 := scratch.d2Buf
+	d3 := scratch.d3Buf
 	defer func() {
+		if len(d1) > 0 {
+			rec.D1 = d1
+		}
+		if len(d2) > 0 {
+			rec.D2 = d2
+		}
+		if len(d3) > 0 {
+			rec.D3 = d3
+		}
+		if cap(d1) > reachScratchMaxTopKCap {
+			scratch.d1Buf = nil
+		} else {
+			scratch.d1Buf = d1
+		}
+		if cap(d2) > reachScratchMaxTopKCap {
+			scratch.d2Buf = nil
+		} else {
+			scratch.d2Buf = d2
+		}
+		if cap(d3) > reachScratchMaxTopKCap {
+			scratch.d3Buf = nil
+		} else {
+			scratch.d3Buf = d3
+		}
 		if cap(scratch.edgesOut) > reachScratchMaxTopKCap {
 			scratch.edgesOut = nil
 		} else {
@@ -2448,10 +3026,8 @@ func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int
 			clear(scratch.visitedSym)
 		}
 	}()
-	scratch.resetForSeed(seedLower)
 	visitedSym := scratch.visitedSym
 	seenCaller := scratch.seenCaller
-	var rec NativeReachRecord
 	totalEntries := 0
 	capReached := false
 
@@ -2463,9 +3039,9 @@ func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int
 				return rec, nil
 			}
 			curBareLower := strings.ToLower(nativeBareSymbolName(cur))
-			edges, err := s.scanSortedCallersLocked(curBareLower, cur, seedLower, seenCaller, maxEntriesPerSymbol-totalEntries, cache, budget, scratch)
-			if err != nil {
-				return rec, err
+			edges, scanErr := s.scanSortedCallersLocked(curBareLower, cur, seedLower, seenCaller, maxEntriesPerSymbol-totalEntries, cache, budget, scratch)
+			if scanErr != nil {
+				return rec, scanErr
 			}
 			if budget != nil && (budget.overflow || budget.ctxErr != nil) {
 				return rec, nil
@@ -2473,11 +3049,11 @@ func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int
 			if grow := min(len(edges), max(maxEntriesPerSymbol-totalEntries, 0)); grow > 0 {
 				switch hop {
 				case 1:
-					rec.D1 = slices.Grow(rec.D1, grow)
+					d1 = slices.Grow(d1, grow)
 				case 2:
-					rec.D2 = slices.Grow(rec.D2, grow)
+					d2 = slices.Grow(d2, grow)
 				case 3:
-					rec.D3 = slices.Grow(rec.D3, grow)
+					d3 = slices.Grow(d3, grow)
 				}
 			}
 			for _, ed := range edges {
@@ -2515,11 +3091,11 @@ func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int
 				}
 				switch hop {
 				case 1:
-					rec.D1 = append(rec.D1, entry)
+					d1 = append(d1, entry)
 				case 2:
-					rec.D2 = append(rec.D2, entry)
+					d2 = append(d2, entry)
 				case 3:
-					rec.D3 = append(rec.D3, entry)
+					d3 = append(d3, entry)
 				}
 				if hop < 3 {
 					nextKey := strings.ToLower(callerQual)
@@ -2966,6 +3542,7 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 		arena = nil
 		edgeCache := newReachEdgeCache(reachEdgeCacheMaxBytes, reachEdgeCacheMaxEntries)
 		var scratch reachScratch
+		defer scratch.clear()
 		cursor := []byte{'r', nativeCGSepPrev}
 		var pendingSeeds []string
 		for {
@@ -3348,6 +3925,7 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 
 	edgeCache := newReachEdgeCache(min(reachEdgeCacheMaxBytes, 8<<20), min(reachEdgeCacheMaxEntries, 4096))
 	var scratch reachScratch
+	defer scratch.clear()
 	upserts := make([]kvDoc, 0, len(affectedList))
 	var deleteIDs [][]byte
 	var payloadScratch []byte
@@ -3784,19 +4362,6 @@ func (a *compactReachArena) approxBytes() int64 {
 		a.snipPool.approxBytes() +
 		int64(cap(a.edges))*40 +
 		int64(cap(a.callees))*32
-}
-
-func readUvarintBytes(src []byte, pos int) ([]byte, int, error) {
-	n, read := binary.Uvarint(src[pos:])
-	if read <= 0 {
-		return nil, pos, errors.New("corrupt uvarint string length")
-	}
-	pos += read
-	if n > uint64(len(src)-pos) {
-		return nil, pos, errors.New("truncated uvarint string")
-	}
-	end := pos + int(n)
-	return src[pos:end], end, nil
 }
 
 func (a *compactReachArena) eqLowerIDs(idA, idB uint32) bool {
