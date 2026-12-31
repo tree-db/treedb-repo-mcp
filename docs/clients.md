@@ -68,6 +68,18 @@ args = ["mcp", "--config", "~/.config/treedb-mcp/repos.toml"]
 url = "http://127.0.0.1:7337/mcp"
 ```
 
+### PR Code Review with Codex
+
+`treedb-repo-mcp setup --client codex` automatically installs the bundled `treedb-code-review` skill into `~/.codex/skills/treedb-code-review/SKILL.md`. For a lean read-only PR review toolset (`< 9 KB` `tools/list`), add a dedicated `--profile=review` entry in `~/.codex/config.toml` (or `url = "http://127.0.0.1:7337/mcp?profile=review"` against a shared daemon):
+
+```toml
+[mcp_servers.treedb_review]
+command = "treedb-repo-mcp"
+args = ["mcp", "--config", "/absolute/path/to/.config/treedb-mcp/repos.toml", "--profile=review"]
+```
+
+For full interactive prompts, ChatGPT subscription (`codex login`) vs. OpenAI API billing, autonomous GitHub PR auto-review (`runner = "codex"` with Turn-0 `<treedb-review-dossier>` and warm `codex exec resume` follow-ups), `treedb-repo-mcp doctor` preflight checks, and `/dashboard?view=reviews` management, see **[PR Code Review with OpenAI Codex (`docs/codex-code-review.md`)](codex-code-review.md)**.
+
 ### Codex inbox notifications on macOS
 
 Use a logged-in macOS desktop account, Python 3.9+ on PATH, the default `~/.codex` home and an installed `treedb-repo-mcp` binary at a stable path. The local Codex daemon must support `queue --resume`. Setup checks the bundled daemon CLI first, then uses PATH if that executable is absent. Use a trusted shared server exposing both `/mcp` and `/api/messages/stream` with session routing. The watcher has no custom authentication headers. Keep credentials out of the URL. Use HTTPS for remote connections.

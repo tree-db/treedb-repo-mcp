@@ -111,10 +111,13 @@ webhook_secret_env = "TREEDB_GITHUB_WEBHOOK_SECRET"
 max_concurrency = 2
 timeout = "8m"
 min_severity = "medium"
-# Explicit review runner CLI (default is "agy"; supported: agy, claude, codex, codex-alpha, gemini, opencode, command).
+# Explicit review runner CLI (default is "agy"; supported: pi, codex, codex-alpha, claude, gemini, opencode, agy, command).
 # Install and authenticate your chosen runner CLI on the daemon host before enabling comment/shadow mode.
-runner = "codex-alpha"
-runner_model = "gpt-6.3-astra"
+# See docs/codex-code-review.md for the full Codex walkthrough (or set runner = "codex-alpha" for prerelease npx,
+# or runner = "pi" with runner_provider = "openai-codex" for correlated Pi/MCP traces in traces-db).
+runner = "codex"
+runner_effort = "medium"
+max_followup_rounds = 2
 mcp_profile = "review"
 org_discovery = true
 
@@ -125,7 +128,7 @@ path = "/path/to/your-repo"
 github_repo = "your-org/your-repo"
 ```
 
-> **Review runner prerequisite:** The daemon spawns the configured `auto_review.runner` subprocess (`agy` by default; also `claude`, `codex`, `codex-alpha`, `gemini`, `opencode`, or `command`) to run each PR review. Install and authenticate that CLI on the daemon host before enabling `mode = "comment"` or `"shadow"` — webhook delivery and `github_quota` telemetry can pass even if the runner CLI is missing. *(Note: `codex-alpha` invokes `npx --yes @openai/codex@alpha --no-daemon` by default, so Node.js/`npx` must be on the daemon `PATH` — or use `runner = "codex"` for a standalone Codex binary.)*
+> **Review runner prerequisite:** The daemon spawns the configured `auto_review.runner` subprocess (`agy` by default; also `pi`, `codex`, `codex-alpha`, `claude`, `gemini`, `opencode`, or `command`) to run each PR review. Install and authenticate that CLI on the daemon host before enabling `mode = "comment"` or `"shadow"` — webhook delivery and `github_quota` telemetry can pass even if the runner CLI is missing. Run `treedb-repo-mcp doctor --config ~/.config/treedb-mcp/repos.toml` to verify runner binary and auth readiness before starting the daemon. *(See [`docs/codex-code-review.md`](codex-code-review.md) for Codex setup, `codex login` vs. `OPENAI_API_KEY`, and `codex-alpha` / `pi` alternatives; `codex-alpha` invokes `npx --yes @openai/codex@alpha --no-daemon` and requires Node.js/`npx` on `PATH`.)*
 
 > **Private repository Git prerequisite:** `[github_auth]` supplies installation tokens to **REST API clients** (org discovery, PR hydration, deduplication, and posting). Repository cloning (`ensureGitHubMirrorClone`) and PR-head fetches (`FetchPRHead`) run `gh`/`git` subprocesses using the daemon account's ambient Git credentials — for automatic cloning of newly discovered private repositories (`gh repo clone` with HTTPS fallback), configure authenticated `gh`, an HTTPS Git credential helper (e.g. `gh auth setup-git`), or an explicit `git config --global url."git@github.com:".insteadOf "https://github.com/"` rewrite under the daemon user (SSH keys alone only cover already-cloned SSH checkouts). Otherwise webhook verification and `github_quota` telemetry can succeed while reviews fail during source preparation.
 

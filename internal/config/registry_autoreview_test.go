@@ -712,3 +712,48 @@ low_priority_max_concurrency = 1
 		t.Fatal("expected error for non-array low_priority_repos in JSON")
 	}
 }
+
+func TestExampleReposCodexTOML_LoadsAndValidates(t *testing.T) {
+	examplePath := filepath.Join("..", "..", "examples", "pr-review-demo", "repos.codex.example.toml")
+	reg, err := LoadRegistry(examplePath)
+	if err != nil {
+		t.Fatalf("LoadRegistry(%s): %v", examplePath, err)
+	}
+	if reg.HTTPAddr != "127.0.0.1:7337" {
+		t.Fatalf("http_addr = %q, want 127.0.0.1:7337", reg.HTTPAddr)
+	}
+	if !reg.AllowRepoAdmin {
+		t.Fatalf("expected allow_repo_admin = true in starter Codex template")
+	}
+	if reg.AutoReview == nil {
+		t.Fatalf("expected [auto_review] section in starter Codex template")
+	}
+	ar := reg.AutoReview
+	if err := ar.Validate(); err != nil {
+		t.Fatalf("AutoReview.Validate(): %v", err)
+	}
+	if !ar.Enabled {
+		t.Fatalf("expected auto_review.enabled = true")
+	}
+	if ar.EffectiveMode() != AutoReviewModeShadow {
+		t.Fatalf("mode = %q, want %q", ar.EffectiveMode(), AutoReviewModeShadow)
+	}
+	if ar.EffectiveRunner() != AutoReviewRunnerCodex {
+		t.Fatalf("runner = %q, want %q", ar.EffectiveRunner(), AutoReviewRunnerCodex)
+	}
+	if ar.RunnerProvider != "" {
+		t.Fatalf("runner_provider = %q, want empty for codex runner", ar.RunnerProvider)
+	}
+	if ar.RunnerEffort != "medium" {
+		t.Fatalf("runner_effort = %q, want medium", ar.RunnerEffort)
+	}
+	if ar.MaxFollowupRounds != 2 {
+		t.Fatalf("max_followup_rounds = %d, want 2", ar.MaxFollowupRounds)
+	}
+	if ar.EffectiveMCPProfile() != DefaultAutoReviewMCPProfile {
+		t.Fatalf("mcp_profile = %q, want %q", ar.EffectiveMCPProfile(), DefaultAutoReviewMCPProfile)
+	}
+	if _, _, _, err := ResolveRepoConfigs(reg, "/tmp/repos.toml"); err != nil {
+		t.Fatalf("ResolveRepoConfigs: %v", err)
+	}
+}
