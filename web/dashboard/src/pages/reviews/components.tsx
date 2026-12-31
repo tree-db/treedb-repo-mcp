@@ -5,7 +5,11 @@ import { Facts, Link, namesOf, TableArea } from '../../shared/parts';
 import { ADMIN_DISABLED_TIP, pullRequest } from '../../rules/repos-rules';
 import {
   type AutoReviewsResponse,
+  type CheckHeadResponse,
   counted,
+  describeCheckHead,
+  extractQueueCounts,
+  formatLowSlots,
   REVIEW_COUNTERS,
   REVIEW_PAGE_SIZES,
   type ReviewItem,
@@ -15,6 +19,93 @@ import {
   safeHttpUrl,
   workSummary,
 } from '../../rules/review-rules';
+
+export interface CheckHeadEntry {
+  loading: boolean;
+  error?: string;
+  result?: CheckHeadResponse;
+}
+
+export function checkHeadKey(repo: string, pr: number): string {
+  return `${repo.trim().toLowerCase()}#${Math.floor(pr)}`;
+}
+
+export function CheckHeadControl({
+  entry,
+  repo,
+  pr,
+  admin,
+  busy = false,
+  onCheck,
+  onQueueHead,
+  onQueueHeadMoveTop,
+}: {
+  entry?: CheckHeadEntry;
+  repo: string;
+  pr: number;
+  admin: boolean;
+  busy?: boolean;
+  onCheck: (repo: string, pr: number) => void;
+  onQueueHead: (repo: string, pr: number) => void;
+  onQueueHeadMoveTop: (repo: string, pr: number) => void;
+}) {
+  const { label } = pullRequest(repo, pr);
+  const desc = entry?.result ? describeCheckHead(entry.result) : null;
+  const prState = entry?.result?.pr_state || '';
+  return (
+    <div className="reviews-check-head" data-check-head={checkHeadKey(repo, pr)}>
+      <button
+        type="button"
+        className="btn btn-ghost btn-sm"
+        data-action="check-head"
+        data-repo={repo}
+        data-pr={String(pr)}
+        disabled={Boolean(entry?.loading)}
+        title={`Check current GitHub HEAD SHA for ${label}`}
+        onClick={() => onCheck(repo, pr)}
+      >
+        {entry?.loading ? 'Checking…' : 'Check HEAD'}
+      </button>
+      {entry?.error && (
+        <span className="badge badge-danger" data-check-head-error="">{entry.error}</span>
+      )}
+      {desc && (
+        <span className={`badge badge-${desc.tone}`} data-check-head-status={desc.tone}>{desc.text}</span>
+      )}
+      {prState && (
+        <span className="badge" data-check-head-state={prState}>{prState}</span>
+      )}
+      {desc?.needsReview && (
+        <>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            data-action="queue-head"
+            data-repo={repo}
+            data-pr={String(pr)}
+            disabled={!admin || busy}
+            title={admin ? `Queue auto-review for HEAD of ${label}` : ADMIN_DISABLED_TIP}
+            onClick={() => onQueueHead(repo, pr)}
+          >
+            Queue HEAD
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            data-action="queue-head-move-top"
+            data-repo={repo}
+            data-pr={String(pr)}
+            disabled={!admin || busy}
+            title={admin ? `Queue HEAD of ${label} and pin to top of queue` : ADMIN_DISABLED_TIP}
+            onClick={() => onQueueHeadMoveTop(repo, pr)}
+          >
+            Queue &amp; Move to Top
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
 
 const extraTokens = (cached?: number, reasoning?: number) =>
   counted(
@@ -29,10 +120,20 @@ export function ReviewSetup({
   data,
   activeStatus,
   onStatus,
+  onOpenQueue,
+  onResumeQueue,
+  admin = true,
+  queueOpen = false,
+  queueBusy = false,
 }: {
   data: AutoReviewsResponse;
   activeStatus?: string;
   onStatus?: (status: string) => void;
+  onOpenQueue?: () => void;
+  onResumeQueue?: () => void;
+  admin?: boolean;
+  queueOpen?: boolean;
+  queueBusy?: boolean;
 }) {
   const runnerParts = [data.runner, data.runner_provider, data.runner_model, data.runner_effort].filter(Boolean);
   const runnerLabel = runnerParts.length > 0
@@ -43,6 +144,58 @@ export function ReviewSetup({
   const cooldownLabel = data.quota_cooldown_until
     ? `until ${fmtLocalTime(data.quota_cooldown_until) || String(data.quota_cooldown_until)}`
     : '';
+  const qCounts = extractQueueCounts(data);
+  const showQueuedChip = Boolean(onOpenQueue) || [
+    data.queued_total,
+    data.queued_high,
+    data.queued_normal,
+    data.queued_low,
+    data.queued_pinned,
+    data.deferred_count,
+  ].some((v) => typeof v === 'number');
+  const tierLabel = `H ${qCounts.high} / N ${qCounts.normal} / L ${qCounts.low}`;
+  const lowSlotsText = formatLowSlots(data.running_low, data.low_priority_max_concurrency);
+  const lowOverCap = typeof data.low_priority_max_concurrency === 'number'
+    && data.low_priority_max_concurrency > 0
+    && (data.running_low || 0) > data.low_priority_max_concurrency;
+  const queuedTitle = [
+    `${qCounts.total} queued`,
+    `high: ${qCounts.high}, normal: ${qCounts.normal}, low: ${qCounts.low}`,
+    qCounts.pinned > 0 ? `pinned: ${qCounts.pinned}` : '',
+    qCounts.deferred > 0 ? `deferred: ${qCounts.deferred}` : '',
+  ].filter(Boolean).join(' · ');
+
+  const renderQueuedChip = (interactive: boolean) => {
+    if (interactive && onOpenQueue) {
+      return (
+        <button
+          key="queued"
+          type="button"
+          className={`reviews-status-chip reviews-queued-chip tone-info${queueOpen ? ' is-active' : ''}`}
+          data-queue-chip=""
+          aria-expanded={queueOpen}
+          title={queuedTitle}
+          onClick={onOpenQueue}
+        >
+          <span className="repos-counter-label">Queued</span>
+          <strong className="repos-counter-val tabular">{qCounts.total}</strong>
+          <span className="reviews-tier-summary mono tabular">{tierLabel}</span>
+        </button>
+      );
+    }
+    return (
+      <div
+        key="queued"
+        className="repos-counter reviews-queued-counter tone-info"
+        data-queue-chip=""
+        title={queuedTitle}
+      >
+        <span className="repos-counter-label">Queued</span>
+        <strong className="repos-counter-val tabular">{qCounts.total}</strong>
+        <span className="reviews-tier-summary mono tabular">{tierLabel}</span>
+      </div>
+    );
+  };
 
   return (
     <>
@@ -52,9 +205,23 @@ export function ReviewSetup({
           <code className="mono">[auto_review] enabled = true</code> in <code className="mono">repos.toml</code>.
         </div>
       )}
-      {data.paused && (
-        <div className="repos-hint-banner" role="status">
-          <strong>Auto Reviews queue paused.</strong> Queued reviews are held until an operator resumes dispatch.
+      {(data.queue_paused || data.paused) && (
+        <div className="repos-hint-banner reviews-queue-paused-banner" role="status">
+          <span>
+            <strong>Auto Reviews queue paused.</strong> Pending PR reviews remain queued until resumed.
+          </span>
+          {onResumeQueue && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              data-action="resume-queue-banner"
+              disabled={!admin || queueBusy}
+              title={admin ? 'Resume dispatching queued reviews' : ADMIN_DISABLED_TIP}
+              onClick={onResumeQueue}
+            >
+              Resume Queue
+            </button>
+          )}
         </div>
       )}
       {data.quota_paused && (
@@ -70,10 +237,17 @@ export function ReviewSetup({
         <span className={data.running_manager ? 'badge badge-info' : 'badge'}>
           {data.running_manager ? 'Manager active' : 'Manager idle'}
         </span>
-        {data.paused && <span className="badge badge-warn">Queue paused</span>}
+        {(data.queue_paused || data.paused) && (
+          <span className="badge badge-warn">Queue paused</span>
+        )}
         {data.quota_paused && (
           <span className="badge badge-warn">
             {cooldownLabel ? `Quota paused (${cooldownLabel})` : 'Quota paused'}
+          </span>
+        )}
+        {lowSlotsText && (
+          <span className={lowOverCap ? 'badge badge-warn tabular' : 'badge tabular'}>
+            {lowSlotsText}
           </span>
         )}
         {data.mode && <span className="badge">{`mode: ${data.mode}`}</span>}
@@ -82,6 +256,12 @@ export function ReviewSetup({
           <span className="badge">{`max_followups: ${data.max_followup_rounds}`}</span>
         )}
         {data.skip_existing_before && <span className="badge">{`skip_before: ${data.skip_existing_before}`}</span>}
+        {[...new Set(data.high_priority_repos)].map((name) => (
+          <span key={`hi-${name}`} className="badge badge-warn">{`high: ${name}`}</span>
+        ))}
+        {[...new Set(data.low_priority_repos)].map((name) => (
+          <span key={`lo-${name}`} className="badge">{`low: ${name}`}</span>
+        ))}
         {[...new Set(data.allowlist)].map((name) => (
           <span key={`+${name}`} className="badge badge-ok">{`allow: ${name}`}</span>
         ))}
@@ -97,22 +277,22 @@ export function ReviewSetup({
       )}
       {onStatus ? (
         <div className="repos-counters-bar reviews-status-chips" role="group" aria-label="Filter reviews by status">
-          {REVIEW_COUNTERS.map(([label, name, tone]) => {
+          {REVIEW_COUNTERS.flatMap(([label, name, tone]) => {
             const unavailable = data.rollups_available === false;
             const count = unavailable ? '—' : (data.counts?.[name] ?? 0);
             const countTitle = unavailable ? (data.rollups_error || 'Counts unavailable') : undefined;
             if (name === 'total_findings' || name === 'skipped') {
               const title = countTitle || (name === 'skipped' ? 'Counts both skipped and skipped_already_posted records' : undefined);
-              return (
+              return [(
                 <div key={name} className={`repos-counter tone-${tone}`} title={title}>
                   <span className="repos-counter-label">{label}</span>
                   <strong className="repos-counter-val tabular">{count}</strong>
                 </div>
-              );
+              )];
             }
             const chipValue = name === 'total' ? '' : name;
             const selected = (activeStatus || '') === chipValue;
-            return (
+            const el = (
               <button
                 key={name}
                 type="button"
@@ -126,19 +306,21 @@ export function ReviewSetup({
                 <strong className="repos-counter-val tabular">{count}</strong>
               </button>
             );
+            return name === 'running' && showQueuedChip ? [el, renderQueuedChip(Boolean(onOpenQueue))] : [el];
           })}
         </div>
       ) : (
         <div className="repos-counters-bar">
-          {REVIEW_COUNTERS.map(([label, name, tone]) => {
+          {REVIEW_COUNTERS.flatMap(([label, name, tone]) => {
             const unavailable = data.rollups_available === false;
             const count = unavailable ? '—' : (data.counts?.[name] ?? 0);
-            return (
+            const el = (
               <div key={name} className={`repos-counter tone-${tone}`} title={unavailable ? (data.rollups_error || 'Counts unavailable') : undefined}>
                 <span className="repos-counter-label">{label}</span>
                 <strong className="repos-counter-val tabular">{count}</strong>
               </div>
             );
+            return name === 'running' && showQueuedChip ? [el, renderQueuedChip(Boolean(onOpenQueue))] : [el];
           })}
         </div>
       )}
@@ -202,12 +384,22 @@ export function ReviewDetail({
   retrying = false,
   retryDisabled = false,
   onRetry,
+  checkHeadEntry,
+  checkHeadBusy = false,
+  onCheckHead,
+  onQueueHead,
+  onQueueHeadMoveTop,
 }: {
   review: ReviewItem;
   admin: boolean;
   retrying?: boolean;
   retryDisabled?: boolean;
   onRetry?: (review: ReviewItem) => void;
+  checkHeadEntry?: CheckHeadEntry;
+  checkHeadBusy?: boolean;
+  onCheckHead?: (repo: string, pr: number) => void;
+  onQueueHead?: (repo: string, pr: number) => void;
+  onQueueHeadMoveTop?: (repo: string, pr: number) => void;
 }) {
   const { label, href } = pullRequest(r.repo, r.pr_number);
   const prHref = safeHttpUrl(r.pr_url) || href;
@@ -261,6 +453,18 @@ export function ReviewDetail({
             >
               {`Open Trace ${trace.slice(0, 8)}`}
             </Link>
+          )}
+          {onCheckHead && onQueueHead && onQueueHeadMoveTop && r.repo && Number.isInteger(r.pr_number) && r.pr_number > 0 && (
+            <CheckHeadControl
+              entry={checkHeadEntry}
+              repo={r.repo}
+              pr={r.pr_number}
+              admin={admin}
+              busy={checkHeadBusy}
+              onCheck={onCheckHead}
+              onQueueHead={onQueueHead}
+              onQueueHeadMoveTop={onQueueHeadMoveTop}
+            />
           )}
         </div>
         {canRetry && (
@@ -329,6 +533,11 @@ export function ReviewsTable({
   onRetry,
   retryingId = '',
   retryBusy = false,
+  checkHeadByKey,
+  checkHeadBusyKey = '',
+  onCheckHead,
+  onQueueHead,
+  onQueueHeadMoveTop,
 }: {
   reviews: ReviewItem[];
   admin?: boolean;
@@ -338,6 +547,11 @@ export function ReviewsTable({
   onRetry?: (review: ReviewItem) => void;
   retryingId?: string;
   retryBusy?: boolean;
+  checkHeadByKey?: Record<string, CheckHeadEntry>;
+  checkHeadBusyKey?: string;
+  onCheckHead?: (repo: string, pr: number) => void;
+  onQueueHead?: (repo: string, pr: number) => void;
+  onQueueHeadMoveTop?: (repo: string, pr: number) => void;
 }) {
   const names = namesOf(reviews, (r) => r.id);
   const colCount = expandable ? 9 : 8;
@@ -439,6 +653,11 @@ export function ReviewsTable({
                         retrying={retryingId === r.id}
                         retryDisabled={retryBusy || Boolean(retryingId)}
                         onRetry={onRetry}
+                        checkHeadEntry={checkHeadByKey?.[checkHeadKey(r.repo, r.pr_number)]}
+                        checkHeadBusy={Boolean(checkHeadBusyKey)}
+                        onCheckHead={onCheckHead}
+                        onQueueHead={onQueueHead}
+                        onQueueHeadMoveTop={onQueueHeadMoveTop}
                       />
                     </td>
                   </tr>

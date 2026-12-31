@@ -1336,6 +1336,120 @@ func (m *MultiDaemon) autoReviewShouldSkipPoll(cand autoreview.PRCandidate, cfg 
 	}
 }
 
+// AutoReviewPRHeadStatus holds read-only GitHub PR HEAD metadata returned by
+// CheckAutoReviewPRHead.
+type AutoReviewPRHeadStatus struct {
+	Repo    string
+	PR      int
+	PRState string // "open" | "closed" | "merged"
+	HeadSHA string
+	PRURL   string
+	PRTitle string
+}
+
+// IsValidGitHubRepoSlug verifies a normalized "owner/repo" slug contains two
+// safe GitHub path segments with no dot-segments, wildcards, or control chars.
+func IsValidGitHubRepoSlug(normRepo string) bool {
+	owner, name, ok := strings.Cut(normRepo, "/")
+	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
+		return false
+	}
+	validSeg := func(seg string) bool {
+		if seg == "" || seg == "." || seg == ".." || len(seg) > 100 {
+			return false
+		}
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+				return false
+			}
+		}
+		return true
+	}
+	return validSeg(owner) && validSeg(name)
+}
+
+const autoReviewCheckHeadTimeout = 15 * time.Second
+
+// CheckAutoReviewPRHead fetches the current GitHub HEAD SHA and state for a PR
+// without enqueueing or writing any state. Reuses doGitHubGET so GitHub App
+// auth, ETag caching, quota backoff, and HTTPS/same-origin redirect guards apply.
+func (m *MultiDaemon) CheckAutoReviewPRHead(ctx context.Context, rawRepo string, prNumber int) (AutoReviewPRHeadStatus, int, error) {
+	if m == nil {
+		return AutoReviewPRHeadStatus{}, http.StatusServiceUnavailable, ErrAutoReviewUnavailable
+	}
+	normRepo := autoreview.NormalizeRepoPattern(rawRepo)
+	if !IsValidGitHubRepoSlug(normRepo) || prNumber <= 0 {
+		return AutoReviewPRHeadStatus{}, http.StatusBadRequest, errors.New("repo (owner/repo) and pr (> 0) are required")
+	}
+	if m.AutoReviewManager() == nil {
+		return AutoReviewPRHeadStatus{}, http.StatusServiceUnavailable, ErrAutoReviewUnavailable
+	}
+	cfg := m.AutoReviewConfig()
+	if (len(cfg.Allowlist) > 0 || len(cfg.Denylist) > 0) && !autoreview.MatchAllowlist(normRepo, cfg.Allowlist, cfg.Denylist) {
+		return AutoReviewPRHeadStatus{}, http.StatusForbidden, fmt.Errorf("repo %q is not permitted by auto_review allowlist/denylist", normRepo)
+	}
+	owner, name, _ := strings.Cut(normRepo, "/")
+	callCtx, cancel := context.WithTimeout(ctx, autoReviewCheckHeadTimeout)
+	defer cancel()
+	apiBase, _, _ := m.autoReviewAPIClient()
+	prURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", apiBase, url.PathEscape(owner), url.PathEscape(name), prNumber)
+	body, status, err := m.doGitHubGET(callCtx, prURL)
+	if err != nil {
+		if status == http.StatusNotFound {
+			return AutoReviewPRHeadStatus{}, http.StatusNotFound, fmt.Errorf("%w: %s#%d", ErrAutoReviewPRNotFound, normRepo, prNumber)
+		}
+		if status <= 0 || status >= 500 || status == http.StatusServiceUnavailable {
+			return AutoReviewPRHeadStatus{}, http.StatusServiceUnavailable, err
+		}
+		return AutoReviewPRHeadStatus{}, status, err
+	}
+	out := AutoReviewPRHeadStatus{
+		Repo: normRepo,
+		PR:   prNumber,
+	}
+	var (
+		rawState string
+		merged   bool
+		scratch  []byte
+	)
+	_ = jsoncodec.DecodeObject(body, func(key, val []byte, dt jsonparser.ValueType) error {
+		switch string(key) {
+		case "state":
+			rawState, _ = jsoncodec.String(val, dt, &scratch)
+		case "merged":
+			merged, _ = jsoncodec.Bool(val, dt)
+		case "title":
+			out.PRTitle, _ = jsoncodec.String(val, dt, &scratch)
+		case "html_url":
+			out.PRURL, _ = jsoncodec.String(val, dt, &scratch)
+		case "head":
+			if dt == jsonparser.Object {
+				if sha, err := jsonparser.GetString(val, "sha"); err == nil {
+					out.HeadSHA = strings.TrimSpace(sha)
+				}
+			}
+		}
+		return nil
+	})
+	if merged {
+		out.PRState = "merged"
+	} else {
+		switch strings.ToLower(strings.TrimSpace(rawState)) {
+		case "closed":
+			out.PRState = "closed"
+		case "open":
+			out.PRState = "open"
+		default:
+			out.PRState = strings.ToLower(strings.TrimSpace(rawState))
+		}
+	}
+	if out.HeadSHA == "" {
+		return AutoReviewPRHeadStatus{}, http.StatusBadGateway, fmt.Errorf("github PR %s#%d missing head.sha", normRepo, prNumber)
+	}
+	return out, http.StatusOK, nil
+}
+
 func (m *MultiDaemon) hydrateGitHubPR(ctx context.Context, normRepo string, prNumber int) (autoreview.PRCandidate, int, error) {
 	cand, _, status, err := m.hydrateGitHubPRWithState(ctx, normRepo, prNumber)
 	return cand, status, err

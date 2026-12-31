@@ -4,6 +4,102 @@ export const SAFE_TRACE_ID = /^[0-9a-f]{16,64}$/i;
 export const REVIEW_STATUSES = ['running', 'completed', 'shadow', 'dry_run', 'skipped', 'skipped_already_posted', 'failed'] as const;
 export type ReviewStatus = (typeof REVIEW_STATUSES)[number];
 
+export const REVIEW_PRIORITIES = ['high', 'normal', 'low'] as const;
+export type ReviewPriority = (typeof REVIEW_PRIORITIES)[number];
+
+export interface RunningItem {
+  id: string;
+  repo: string;
+  pr_number: number;
+  head_sha?: string;
+  pr_title?: string;
+  pr_url?: string;
+  mode?: string;
+  priority?: ReviewPriority | string;
+  pinned_top?: boolean;
+  runner_model?: string;
+  started_at?: string | number;
+  elapsed_ms?: number;
+  sync_indeterminate?: boolean;
+}
+
+export interface QueueItem {
+  id: string;
+  repo: string;
+  pr_number: number;
+  head_sha?: string;
+  pr_title?: string;
+  pr_author?: string;
+  pr_url?: string;
+  position: number;
+  wait_ms?: number;
+  eta_ms?: number;
+  wait_reason?: string;
+  source?: string;
+  priority?: ReviewPriority | string;
+  priority_override?: boolean;
+  pinned_top?: boolean;
+  pin_seq?: number;
+  enqueue_seq?: number;
+  mode?: string;
+  force?: boolean;
+  force_retry?: boolean;
+  deferred_until?: string | number;
+  enqueued_at?: string | number;
+  sync_indeterminate?: boolean;
+}
+
+export interface QueueCounts {
+  queued_total?: number;
+  queued_pinned?: number;
+  queued_high?: number;
+  queued_normal?: number;
+  queued_low?: number;
+  deferred_count?: number;
+  deferred_omitted_count?: number;
+  deferred_truncated?: boolean;
+  parked_count?: number;
+  indeterminate_count?: number;
+}
+
+export interface QueueSnapshotResponse {
+  paused?: boolean;
+  pause_sync_indeterminate?: boolean;
+  quota_paused?: boolean;
+  quota_cooldown_until?: string | number;
+  last_quota_error?: string;
+  max_concurrency?: number;
+  low_max_concurrency?: number;
+  queue_cap?: number;
+  low_pending_cap?: number;
+  running_count?: number;
+  running_low?: number;
+  wait_p50_ms?: number;
+  wait_p95_ms?: number;
+  wait_sample_count?: number;
+  completed_per_hour?: number;
+  worker_utilization?: number;
+  running?: RunningItem[];
+  queued?: QueueItem[];
+  parked?: QueueItem[];
+  indeterminate?: QueueItem[];
+  counts?: QueueCounts;
+}
+
+export interface CheckHeadResponse {
+  repo: string;
+  pr: number;
+  pr_state: 'open' | 'closed' | 'merged' | string;
+  head_sha: string;
+  latest_reviewed_sha?: string;
+  latest_review_status?: string;
+  queued_position: number;
+  running: boolean;
+  up_to_date: boolean;
+}
+
+export const LONG_WAIT_THRESHOLD_MS = 15 * 60 * 1000;
+
 export const REVIEW_COUNTERS: readonly [string, string, string][] = [
   ['Total', 'total', 'neutral'],
   ['Running', 'running', 'info'],
@@ -92,6 +188,22 @@ export interface AutoReviewsResponse {
   mode?: string;
   allowlist?: string[];
   denylist?: string[];
+  high_priority_repos?: string[];
+  low_priority_repos?: string[];
+  low_priority_max_concurrency?: number;
+  queued_high?: number;
+  queued_normal?: number;
+  queued_low?: number;
+  running_low?: number;
+  queue_paused?: boolean;
+  queued_pinned?: number;
+  deferred_count?: number;
+  queued_total?: number;
+  queue_cap?: number;
+  low_pending_cap?: number;
+  parked_count?: number;
+  indeterminate_count?: number;
+  queue_matches?: QueueItem[];
   runner?: string;
   runner_provider?: string;
   runner_model?: string;
@@ -193,14 +305,32 @@ export function normalizeReviewSince(raw: unknown): string {
   return 'all';
 }
 
+export function resolveReviewSearchFilter(
+  rawRepo?: string,
+  rawQ?: string,
+): { repo: string; pr?: number; q: string; repoConflict: boolean } {
+  const repo = String(rawRepo || '').trim();
+  const q = String(rawQ || '').trim();
+  const parsed = parsePRSearchQuery(q);
+  if (!parsed?.repo) {
+    return { repo, q, repoConflict: false };
+  }
+  if (repo && repo.toLowerCase() !== parsed.repo.toLowerCase()) {
+    return { repo, pr: parsed.pr, q: `${parsed.repo}#${parsed.pr}`, repoConflict: true };
+  }
+  return { repo: repo || parsed.repo, pr: parsed.pr, q: '', repoConflict: false };
+}
+
 export function buildAutoReviewsPath(filter: Partial<ReviewFilter>): string {
   const limit = normalizeReviewLimit(filter.limit);
   const offset = normalizeReviewOffset(filter.offset);
   const query = new URLSearchParams({ limit: String(limit) });
   if (offset > 0) query.set('offset', String(offset));
-  if (filter.repo?.trim()) query.set('repo', filter.repo.trim());
+  const resolved = resolveReviewSearchFilter(filter.repo, filter.q);
+  if (resolved.repo) query.set('repo', resolved.repo);
+  if (typeof resolved.pr === 'number' && resolved.pr > 0) query.set('pr', String(resolved.pr));
   if (filter.status?.trim()) query.set('status', filter.status.trim());
-  if (filter.q?.trim()) query.set('q', filter.q.trim());
+  if (resolved.q) query.set('q', resolved.q);
   const since = filter.since?.trim().toLowerCase();
   if (since && since !== 'all') query.set('since', since);
   if (filter.runner?.trim()) query.set('runner', filter.runner.trim());
@@ -274,7 +404,18 @@ export function reviewRunnerModelOptions(
 }
 
 export function describeAutoReviewRunResult(
-  answer: { status?: string; repo?: string; pr?: number; mode?: string } | null | undefined,
+  answer: {
+    id?: string;
+    queue_id?: string;
+    status?: string;
+    repo?: string;
+    pr?: number;
+    mode?: string;
+    position?: number;
+    priority?: string;
+    pinned_top?: boolean;
+    wait_reason?: string;
+  } | null | undefined,
   fallbackRepo: string,
   fallbackPR: number,
   fallbackMode = '',
@@ -282,21 +423,227 @@ export function describeAutoReviewRunResult(
 ): { tone: 'ok' | 'warn'; text: string; resetForm: boolean } {
   const status = String(answer?.status || '').trim().toLowerCase();
   const what = `${answer?.repo || fallbackRepo}#${answer?.pr || fallbackPR} (${answer?.mode || fallbackMode || 'default'})`;
+  const pos = typeof answer?.position === 'number' && Number.isFinite(answer.position) && answer.position > 0
+    ? Math.floor(answer.position)
+    : 0;
+  const details = [
+    answer?.priority ? String(answer.priority).trim().toLowerCase() : '',
+    answer?.pinned_top ? 'pinned' : '',
+    formatWaitReason(answer?.wait_reason),
+  ].filter(Boolean);
+  const queueSuffix = `${pos > 0 ? ` at #${pos}` : ''}${details.length > 0 ? ` (${details.join(', ')})` : ''}`;
   if (!status || status === 'queued' || status === 'started') {
     return {
       tone: 'ok',
-      text: isRetry ? `Review re-run queued (${status || 'queued'}) for ${what}.` : `Review queued (${status || 'queued'}) for ${what}.`,
+      text: isRetry
+        ? `Review re-run queued (${status || 'queued'}) for ${what}${queueSuffix}.`
+        : `Review queued (${status || 'queued'}) for ${what}${queueSuffix}.`,
       resetForm: true,
     };
   }
   if (status === 'already_queued') {
-    return { tone: 'ok', text: `Review already queued for ${what}.`, resetForm: true };
+    return { tone: 'ok', text: `Review already queued for ${what}${queueSuffix}.`, resetForm: true };
   }
   return {
     tone: 'warn',
     text: `Existing review returned (${status}) for ${what}; no new run was queued.`,
     resetForm: false,
   };
+}
+
+const WAIT_REASON_LABELS: Record<string, string> = {
+  concurrency_cap: 'concurrency cap',
+  'concurrency cap': 'concurrency cap',
+  low_priority_cap: 'low-priority cap',
+  'low-priority cap': 'low-priority cap',
+  low_cap: 'low-priority cap',
+  quota_cooldown: 'quota cooldown',
+  'quota cooldown': 'quota cooldown',
+  retry_backoff: 'retry backoff',
+  'retry backoff': 'retry backoff',
+  retry_timer_capacity: 'retry timer cap',
+  store_sync_indeterminate: 'sync indeterminate',
+  credentials_blocked: 'credentials blocked',
+  queue_paused: 'queue paused',
+  'queue paused': 'queue paused',
+  paused: 'queue paused',
+};
+
+export function isDeferredQueueItem(item?: { wait_reason?: string } | null): boolean {
+  const reason = String(item?.wait_reason || '').trim().toLowerCase();
+  return reason === 'retry_backoff' || reason === 'retry_timer_capacity';
+}
+
+export function formatWaitReason(reason?: string): string {
+  const raw = String(reason || '').trim();
+  if (!raw) return '';
+  const low = raw.toLowerCase();
+  if (WAIT_REASON_LABELS[low]) return WAIT_REASON_LABELS[low];
+  return low.replace(/_/g, ' ');
+}
+
+function formatCompactDuration(ms: number): string {
+  if (ms < 1000) return '<1s';
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const totalMin = Math.floor(totalSec / 60);
+  const remSec = totalSec % 60;
+  if (totalMin < 60) return remSec > 0 ? `${totalMin}m ${remSec}s` : `${totalMin}m`;
+  const hours = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  return remMin > 0 ? `${hours}h ${remMin}m` : `${hours}h`;
+}
+
+export function formatQueueEta(etaMs?: number): string {
+  if (typeof etaMs !== 'number' || !Number.isFinite(etaMs) || etaMs <= 0) return '—';
+  return `~${formatCompactDuration(etaMs)}`;
+}
+
+export function formatWaitAge(waitMs?: number): string {
+  if (typeof waitMs !== 'number' || !Number.isFinite(waitMs) || waitMs < 0) return '—';
+  if (waitMs === 0) return '0s';
+  return formatCompactDuration(waitMs);
+}
+
+export function priorityTone(priority?: string): string {
+  const p = String(priority || '').trim().toLowerCase();
+  if (p === 'high') return 'warn';
+  if (p === 'normal') return 'info';
+  return 'neutral';
+}
+
+export function formatLowSlots(runningLow?: number, lowMax?: number): string {
+  if (typeof lowMax !== 'number' || !Number.isFinite(lowMax) || lowMax <= 0) return '';
+  const used = typeof runningLow === 'number' && Number.isFinite(runningLow) && runningLow > 0
+    ? Math.floor(runningLow)
+    : 0;
+  const cap = Math.floor(lowMax);
+  return used > cap ? `low slots: ${used}/${cap} (pinned)` : `low slots: ${used}/${cap}`;
+}
+
+export function extractQueueCounts(data?: AutoReviewsResponse | null): {
+  total: number;
+  high: number;
+  normal: number;
+  low: number;
+  pinned: number;
+  deferred: number;
+} {
+  const num = (v?: number) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
+  const high = num(data?.queued_high);
+  const normal = num(data?.queued_normal);
+  const low = num(data?.queued_low);
+  const total = typeof data?.queued_total === 'number' && Number.isFinite(data.queued_total) && data.queued_total >= 0
+    ? Math.floor(data.queued_total)
+    : high + normal + low;
+  return {
+    total,
+    high,
+    normal,
+    low,
+    pinned: num(data?.queued_pinned),
+    deferred: num(data?.deferred_count),
+  };
+}
+
+export function parsePRSearchQuery(raw?: string): { repo?: string; pr: number } | null {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  const full = /^([a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+)#(\d+)$/i.exec(s);
+  if (full) {
+    const pr = Number(full[2]);
+    if (Number.isInteger(pr) && pr > 0) return { repo: full[1], pr };
+  }
+  const urlMatch = /^(?:https?:\/\/[^/]+\/)?([a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+)\/pull\/(\d+)\/?$/i.exec(s);
+  if (urlMatch) {
+    const pr = Number(urlMatch[2]);
+    if (Number.isInteger(pr) && pr > 0) return { repo: urlMatch[1], pr };
+  }
+  const bare = /^#?(\d+)$/.exec(s);
+  if (bare) {
+    const pr = Number(bare[1]);
+    if (Number.isInteger(pr) && pr > 0) return { pr };
+  }
+  return null;
+}
+
+export function formatQueueMatchSummary(item: QueueItem): string {
+  const sha = item.head_sha ? `@${item.head_sha.slice(0, 8)}` : '';
+  const pos = item.position > 0 ? ` at #${item.position}` : '';
+  const reason = formatWaitReason(item.wait_reason);
+  const waiting = typeof item.wait_ms === 'number' && Number.isFinite(item.wait_ms) && item.wait_ms >= 0
+    ? `waiting ${formatWaitAge(item.wait_ms)}`
+    : '';
+  const details = [
+    item.pinned_top ? 'pinned' : '',
+    reason,
+    waiting,
+  ].filter(Boolean);
+  return `${item.repo}#${item.pr_number}${sha} is queued${pos}${details.length > 0 ? ` (${details.join(', ')})` : ''}`;
+}
+
+export function buildCheckHeadPath(repo: string, pr: number): string {
+  const sp = new URLSearchParams({ repo: repo.trim(), pr: String(Math.floor(pr)) });
+  return `/api/auto-reviews/check-head?${sp}`;
+}
+
+export function describeCheckHead(res: CheckHeadResponse): {
+  tone: 'ok' | 'info' | 'warn';
+  text: string;
+  needsReview: boolean;
+} {
+  const headShort = (res.head_sha || '').slice(0, 8) || 'unknown';
+  const prevShort = (res.latest_reviewed_sha || '').slice(0, 8);
+  if (res.up_to_date) {
+    return { tone: 'ok', text: 'Up to date (head reviewed)', needsReview: false };
+  }
+  if (res.running) {
+    return { tone: 'info', text: `Running for HEAD ${headShort}`, needsReview: false };
+  }
+  if (res.queued_position > 0) {
+    return { tone: 'info', text: `Queued at #${res.queued_position} for HEAD ${headShort}`, needsReview: false };
+  }
+  const state = String(res.pr_state || '').trim().toLowerCase();
+  if (state === 'merged' || state === 'closed') {
+    return { tone: 'info', text: `PR is ${state} (HEAD ${headShort})`, needsReview: false };
+  }
+  const prevPart = prevShort ? ` (last reviewed ${prevShort})` : '';
+  return {
+    tone: 'warn',
+    text: `Newer unreviewed commit ${headShort}${prevPart}`,
+    needsReview: true,
+  };
+}
+
+export function formatHealthWait(ms?: number, sampleCount?: number): string {
+  if (typeof sampleCount !== 'number' || !Number.isFinite(sampleCount) || sampleCount <= 0) return '—';
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '—';
+  if (ms === 0) return '0s';
+  return formatCompactDuration(ms);
+}
+
+export function findLongWaitQueueItems(queued?: QueueItem[]): QueueItem[] {
+  if (!Array.isArray(queued)) return [];
+  return queued.filter((item) => {
+    if (isDeferredQueueItem(item)) return false;
+    const pri = String(item.priority || '').trim().toLowerCase();
+    if (pri !== 'high' && pri !== 'normal') return false;
+    return typeof item.wait_ms === 'number' && Number.isFinite(item.wait_ms) && item.wait_ms >= LONG_WAIT_THRESHOLD_MS;
+  });
+}
+
+export function isLowPendingCapReached(snapshot?: QueueSnapshotResponse | null): boolean {
+  const cap = snapshot?.low_pending_cap ?? 0;
+  const qLow = snapshot?.counts?.queued_low ?? 0;
+  return typeof cap === 'number' && Number.isFinite(cap) && cap > 0 && qLow >= cap;
+}
+
+export function isMoveTopConflict(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const status = (err as { status?: unknown }).status;
+  if (typeof status === 'number') return status === 409;
+  const msg = String((err as { message?: unknown }).message || '').toLowerCase();
+  return /\b409\b/.test(msg) || msg.includes('already running');
 }
 
 export function reviewPagination(
