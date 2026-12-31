@@ -13,8 +13,6 @@ import (
 	"strings"
 	"time"
 
-	treedb "treedb.dev"
-	backenddb "treedb.dev/engine/db"
 	"treedb.dev/objstore"
 	"treedb.dev/objstore/backup"
 	"treedb.dev/objstore/meter"
@@ -306,41 +304,6 @@ func (a stageLiveDBAdapter) CheckpointContext(ctx context.Context) error {
 	return a.checkpoint(ctx)
 }
 
-// verifyEncryptedStagedSnapshot verifies a private rebound snapshot directory
-// for an encrypted live TreeDB store (such as traces-db with EncryptionKeyRing)
-// using backenddb.PrepareSnapshot with VerifyOnly + EncryptionKeyRing, ensuring
-// no temporary LOCK file is left behind in stageDir.
-func verifyEncryptedStagedSnapshot(ctx context.Context, stageDir string, keyRing treedb.EncryptionKeyRing) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	stageRoot, err := os.OpenRoot(stageDir)
-	if err != nil {
-		return fmt.Errorf("open staged snapshot root: %w", err)
-	}
-	defer func() { _ = stageRoot.Close() }()
-
-	lockFile, err := stageRoot.OpenFile("LOCK", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return fmt.Errorf("create temporary verification lock: %w", err)
-	}
-	_ = lockFile.Close()
-
-	_, verifyErr := backenddb.PrepareSnapshot(ctx, stageDir, backenddb.SnapshotPolicy{
-		VerifyOnly:        true,
-		ReadOnlySource:    true,
-		EncryptionKeyRing: keyRing,
-	})
-	rmErr := stageRoot.Remove("LOCK")
-	if verifyErr != nil {
-		return verifyErr
-	}
-	if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-		return fmt.Errorf("remove temporary verification lock: %w", rmErr)
-	}
-	return nil
-}
-
 // s3Targets builds the live backup target inventory dynamically on every run.
 func (m *MultiDaemon) s3Targets() []backup.Target {
 	if m == nil {
@@ -373,22 +336,17 @@ func (m *MultiDaemon) s3Targets() []backup.Target {
 	if cfg.EffectiveIncludeTracesDB() && !cfg.IsRepoExcluded("traces-db") {
 		if ts := m.TraceStore(); ts != nil {
 			if dbDir := ts.DBDir(); dbDir != "" {
-				target := backup.Target{
-					Name:     "traces-db",
-					Prefix:   "traces-db",
-					LocalDir: dbDir,
+				targets = append(targets, backup.Target{
+					Name:              "traces-db",
+					Prefix:            "traces-db",
+					LocalDir:          dbDir,
+					EncryptionKeyRing: ts.Options().EncryptionKeyRing,
 					LiveDB: stageLiveDBAdapter{
 						dir:        dbDir,
 						dirInfo:    ts.DirInfo,
 						checkpoint: ts.Checkpoint,
 					},
-				}
-				if kr := ts.Options().EncryptionKeyRing; kr != nil {
-					target.VerifySnapshot = func(ctx context.Context, stagedDir string) error {
-						return verifyEncryptedStagedSnapshot(ctx, stagedDir, kr)
-					}
-				}
-				targets = append(targets, target)
+				})
 			}
 		}
 	}

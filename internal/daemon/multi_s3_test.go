@@ -925,26 +925,36 @@ func TestMultiDaemonS3_EncryptedTracesDBBackup(t *testing.T) {
 
 	objs := stub.snapshot()
 	sawTraces := false
-	for k := range objs {
+	sawTracesMeta := false
+	for k, data := range objs {
 		if strings.HasPrefix(k, "enc-host/traces-db/") {
 			sawTraces = true
-			break
+			if strings.HasSuffix(k, "/meta.tar.zst") {
+				sawTracesMeta = true
+				entries, ok := tarEntries(data)
+				if !ok {
+					t.Fatalf("failed to decode encrypted traces meta archive %q", k)
+				}
+				for _, entry := range entries {
+					if filepath.Base(entry) == "LOCK" {
+						t.Fatalf("encrypted traces archive %q unexpectedly includes LOCK entry %q", k, entry)
+					}
+				}
+			}
 		}
 	}
-	if !sawTraces {
-		t.Fatalf("expected encrypted traces-db snapshot objects under enc-host/traces-db/")
+	if !sawTraces || !sawTracesMeta {
+		t.Fatalf("expected encrypted traces-db snapshot + meta archive under enc-host/traces-db/: sawTraces=%t sawTracesMeta=%t", sawTraces, sawTracesMeta)
 	}
 
-	// Verify that staging an encrypted store fails closed when VerifySnapshot uses the wrong keyring.
+	// Verify that staging an encrypted store fails closed when EncryptionKeyRing is wrong.
 	if staged, cleanup, stageErr := objstore.StageSnapshotDir(ctx, md.TraceStore().DBDir(), objstore.StageDirOptions{
-		StagingRoot: stagingDir,
+		StagingRoot:       stagingDir,
+		EncryptionKeyRing: wrongRing,
 		LiveDB: stageLiveDBAdapter{
 			dir:        md.TraceStore().DBDir(),
 			dirInfo:    md.TraceStore().DirInfo,
 			checkpoint: md.TraceStore().Checkpoint,
-		},
-		VerifySnapshot: func(vCtx context.Context, stageDir string) error {
-			return verifyEncryptedStagedSnapshot(vCtx, stageDir, wrongRing)
 		},
 	}); stageErr == nil {
 		cleanup()
