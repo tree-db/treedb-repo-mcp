@@ -8,6 +8,7 @@ import (
 
 	"github.com/buger/jsonparser"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
@@ -212,8 +213,8 @@ func (a *FindingAccumulator) Apply(delta FindingDelta) ApplyStats {
 			continue
 		}
 		if f.Severity != "" && SeverityRank(f.Severity) == 0 {
-			stats.Warnings = append(stats.Warnings, fmt.Sprintf("skipped add with invalid severity %q for path %q", f.Severity, f.Path))
-			continue
+			stats.Warnings = append(stats.Warnings, fmt.Sprintf("normalized unrecognized severity %q to %q for path %q", f.Severity, config.AutoReviewSeverityHigh, f.Path))
+			f.Severity = config.AutoReviewSeverityHigh
 		}
 		key := makeFindingDedupeKey(f)
 		if a.activeKeys[key] > 0 {
@@ -264,6 +265,7 @@ func (a *FindingAccumulator) decrementActiveKey(key findingDedupeKey) {
 func applyFindingPatch(f *ReviewFinding, p FindingPatch) (bool, string) {
 	next := *f
 	changed := false
+	warn := ""
 	hasLine := p.Line != nil && *p.Line > 0
 	hasEndLine := p.EndLine != nil && *p.EndLine > 0
 	if hasLine || hasEndLine {
@@ -295,7 +297,8 @@ func applyFindingPatch(f *ReviewFinding, p FindingPatch) (bool, string) {
 	if p.Severity != nil {
 		if v := normalizeFindingSeverity(*p.Severity); v != "" {
 			if SeverityRank(v) == 0 {
-				return false, fmt.Sprintf("rejected invalid severity %q for finding %q", *p.Severity, strings.TrimSpace(p.ID))
+				warn = fmt.Sprintf("normalized unrecognized severity %q to %q for finding %q", *p.Severity, config.AutoReviewSeverityHigh, strings.TrimSpace(p.ID))
+				v = config.AutoReviewSeverityHigh
 			}
 			next.Severity = v
 			changed = true
@@ -332,7 +335,7 @@ func applyFindingPatch(f *ReviewFinding, p FindingPatch) (bool, string) {
 		next.InDiffHunk = false
 	}
 	*f = next
-	return true, ""
+	return true, warn
 }
 
 // Entries returns all active (non-removed) findings with their stable IDs in
@@ -1016,7 +1019,7 @@ func decodeFindingDeltaPayload(data []byte) (FindingDelta, error) {
 				f = normalizeReviewFindingFields(f)
 				f.InDiffHunk = false
 				if f.Severity != "" && SeverityRank(f.Severity) == 0 {
-					return fmt.Errorf("autoreview: invalid add.severity %q (expected critical|high|medium|low)", f.Severity)
+					f.Severity = config.AutoReviewSeverityHigh
 				}
 				items = append(items, f)
 				return nil
@@ -1151,8 +1154,11 @@ func decodeFindingPatchJSON(data []byte, out *FindingPatch) error {
 		return fmt.Errorf("autoreview: update line range %d-%d is inverted", *out.Line, *out.EndLine)
 	}
 	if out.Severity != nil {
-		if v := normalizeFindingSeverity(*out.Severity); v != "" && SeverityRank(v) == 0 {
-			return fmt.Errorf("autoreview: invalid update.severity %q (expected critical|high|medium|low)", *out.Severity)
+		if v := normalizeFindingSeverity(*out.Severity); v != "" {
+			if SeverityRank(v) == 0 {
+				v = config.AutoReviewSeverityHigh
+			}
+			*out.Severity = v
 		}
 	}
 	return nil
