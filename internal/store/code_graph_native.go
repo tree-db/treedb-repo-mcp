@@ -45,7 +45,8 @@ const (
 	reachBuildFlushBytes          = 4 << 20
 	reachEdgeCacheMaxBytes        = 32 << 20
 	reachEdgeCacheMaxEntries      = 16384
-	reachEdgeCacheMaxEdgesPerPart = 2048
+	reachEdgeCacheMaxEdgesPerPart = 4096
+	reachScanBudgetCachedWeight   = 8
 	reachIncrementalMaxSeeds      = 2048
 	reachIncrementalMaxAffected   = 8192
 )
@@ -60,7 +61,7 @@ var (
 	reachNoOpCheckMaxItems          = 2048
 	reachIncrementalMaxStagedBytes  = 64 << 20
 	reachIncrementalFlushBytes      = reachBuildFlushBytes
-	reachIncrementalMaxScannedEdges = 1 << 20
+	reachIncrementalMaxScannedEdges = 8 << 20
 	reachIncrementalRLockYieldItems = 64
 	reachIncrementalRLockYieldEdges = 16384
 	reachIncrementalRLockYieldHook  atomic.Pointer[func()]
@@ -2186,14 +2187,15 @@ func newReachEdgeCache(maxBytes, maxEntries int) *reachEdgeCache {
 }
 
 func estimateEdgeSliceBytes(edges []NativeCodeGraphEdge) int {
-	total := 64
+	edgeSize := int64(unsafe.Sizeof(NativeCodeGraphEdge{}))
+	total := int64(64)
 	for i := range edges {
 		e := &edges[i]
-		total += len(e.CallerName) + len(e.CallerQualifiedName) + len(e.CallerKind) +
-			len(e.CalleeName) + len(e.CalleeQualifiedName) + len(e.Lang) +
-			len(e.Path) + len(e.TopDir) + len(e.ParentID) + len(e.Snippet) + 160
+		total += int64(len(e.CallerName)+len(e.CallerLower)+len(e.CallerQualifiedName)+len(e.CallerKind)+
+			len(e.CalleeName)+len(e.CalleeLower)+len(e.CalleeQualifiedName)+len(e.Lang)+
+			len(e.Path)+len(e.TopDir)+len(e.ParentID)+len(e.Snippet)) + edgeSize
 	}
-	return total
+	return int(total)
 }
 
 func (c *reachEdgeCache) get(key reachCacheKey) ([]NativeCodeGraphEdge, bool) {
@@ -2985,6 +2987,7 @@ func (rs *reachScratch) resetEdgesOut(keepLimit int) []NativeCodeGraphEdge {
 type reachScanBudget struct {
 	ctx        context.Context
 	scanned    int
+	cachedHits int
 	max        int
 	overflow   bool
 	ctxErr     error
@@ -2998,6 +3001,9 @@ func (b *reachScanBudget) charge() bool {
 	if b == nil {
 		return true
 	}
+	if b.stopped() {
+		return false
+	}
 	b.scanned++
 	b.sinceYield++
 	if b.max > 0 && b.scanned > b.max {
@@ -3005,6 +3011,35 @@ func (b *reachScanBudget) charge() bool {
 		return false
 	}
 	if b.ctx != nil && (b.scanned == 1 || b.scanned&63 == 0) {
+		if err := b.ctx.Err(); err != nil {
+			b.ctxErr = err
+			return false
+		}
+	}
+	return true
+}
+
+// chargeCached accounts for an in-RAM reachEdgeCache hit at a 1/8 discount
+// (reachScanBudgetCachedWeight) relative to a TreeDB disk scan, while still
+// advancing sinceYield on every edge so RLock yielding and context
+// cancellation remain bounded and strict finite termination holds at 8x max.
+func (b *reachScanBudget) chargeCached() bool {
+	if b == nil {
+		return true
+	}
+	if b.stopped() {
+		return false
+	}
+	b.sinceYield++
+	b.cachedHits++
+	if b.cachedHits%reachScanBudgetCachedWeight == 0 {
+		b.scanned++
+		if b.max > 0 && b.scanned > b.max {
+			b.overflow = true
+			return false
+		}
+	}
+	if b.ctx != nil && (b.cachedHits == 1 || b.cachedHits&63 == 0) {
 		if err := b.ctx.Err(); err != nil {
 			b.ctxErr = err
 			return false
@@ -3083,8 +3118,12 @@ func (s *Store) scanSortedCallersLocked(
 	}
 	view := &NativeGraphView{col: s.CodeGraphAdj}
 	var seq uint64
-	collect := func(e NativeCodeGraphEdge) bool {
-		if !budget.charge() {
+	collect := func(e NativeCodeGraphEdge, fromCache bool) bool {
+		if fromCache {
+			if !budget.chargeCached() {
+				return false
+			}
+		} else if !budget.charge() {
 			return false
 		}
 		cq := e.CallerQualifiedName
@@ -3157,7 +3196,7 @@ func (s *Store) scanSortedCallersLocked(
 		key := reachCacheKey{calleeLower: calleeLower, testByte: testByte}
 		if cached, ok := cache.get(key); ok {
 			for i := range cached {
-				if !collect(cached[i]) {
+				if !collect(cached[i], true) {
 					break
 				}
 				if budget.shouldYield() && !budget.maybeYield() {
@@ -3207,7 +3246,7 @@ func (s *Store) scanSortedCallersLocked(
 					partBuf = appendBoundedPartBuf(partBuf, e)
 				}
 			}
-			if !collect(e) {
+			if !collect(e, false) {
 				aborted = true
 				return false
 			}
@@ -4316,7 +4355,7 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 	}
 	sort.Strings(affectedList)
 
-	edgeCache := newReachEdgeCache(min(reachEdgeCacheMaxBytes, 8<<20), min(reachEdgeCacheMaxEntries, 4096))
+	edgeCache := newReachEdgeCache(reachEdgeCacheMaxBytes, reachEdgeCacheMaxEntries)
 	var scratch reachScratch
 	defer scratch.clear()
 	var (

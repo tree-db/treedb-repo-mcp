@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 )
@@ -958,8 +959,8 @@ func TestRebuildCodeGraphReachIndex_StreamingFallbackRejectsOversizedPartitionMi
 		}
 		defer func() { _ = st.Close() }()
 
-		const files = 24
-		const perFile = 100 // 2,400 clean edges > reachEdgeCacheMaxEdgesPerPart (2,048)
+		const perFile = 100
+		const files = (reachEdgeCacheMaxEdgesPerPart / perFile) + 4 // > reachEdgeCacheMaxEdgesPerPart clean edges
 		byParent := make(map[string][]NativeCodeGraphEdge, files+1)
 		for f := 0; f < files; f++ {
 			path := fmt.Sprintf("pkg/p_%02d.go", f)
@@ -1386,8 +1387,8 @@ func TestRebuildCodeGraphReachIndex_StreamingFallbackRejectsMalformedRevKey(t *t
 }
 
 func TestIncrementalCodeGraphReach_ExceedsLegacy32KBudgetWithParity(t *testing.T) {
-	if reachIncrementalMaxScannedEdges != 1<<20 {
-		t.Fatalf("reachIncrementalMaxScannedEdges = %d, want %d", reachIncrementalMaxScannedEdges, 1<<20)
+	if reachIncrementalMaxScannedEdges != 8<<20 {
+		t.Fatalf("reachIncrementalMaxScannedEdges = %d, want %d", reachIncrementalMaxScannedEdges, 8<<20)
 	}
 	if reachIncrementalMaxStagedBytes != 64<<20 {
 		t.Fatalf("reachIncrementalMaxStagedBytes = %d, want %d", reachIncrementalMaxStagedBytes, 64<<20)
@@ -2432,4 +2433,335 @@ func TestIncrementalCodeGraphReach_MultiBatchFlushParityAndConcurrentAbort(t *te
 			t.Fatalf("recovery vs clean rebuild parity mismatch after post-commit cancel")
 		}
 	})
+}
+
+func TestIncrementalCodeGraphReach_CachedHitsDiscountedAndBounded(t *testing.T) {
+	// Unit-level verification of reachScanBudget.chargeCached:
+	// - charges 1 unit per reachScanBudgetCachedWeight (8) cached hits
+	// - enforces strict finite termination and stays stopped once overflowed
+	// - observes ctx cancellation on hit 1 and every 64 hits.
+	t.Run("budget_unit_discount_and_cancel", func(t *testing.T) {
+		b := &reachScanBudget{max: 10}
+		okCount := 0
+		for i := 0; i < 200; i++ {
+			if !b.chargeCached() {
+				break
+			}
+			okCount++
+		}
+		if !b.overflow {
+			t.Fatalf("expected overflow=true after exceeding 8x cached budget")
+		}
+		// max=10 at 1/8 weight allows 8*10 + 7 = 87 hits and overflows on hit 88.
+		if okCount < 10*reachScanBudgetCachedWeight || okCount >= (10+1)*reachScanBudgetCachedWeight {
+			t.Fatalf("unexpected okCount=%d for max=10 weight=%d", okCount, reachScanBudgetCachedWeight)
+		}
+		if b.chargeCached() {
+			t.Fatalf("expected already-overflowed budget to reject subsequent chargeCached calls")
+		}
+
+		// Pre-canceled context stops on hit 1.
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		cb1 := &reachScanBudget{ctx: canceledCtx, max: 100}
+		if cb1.chargeCached() {
+			t.Fatalf("expected pre-canceled context to fail on hit 1")
+		}
+		if !errors.Is(cb1.ctxErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", cb1.ctxErr)
+		}
+
+		// Mid-scan cancellation stops by hit 64.
+		midCtx, midCancel := context.WithCancel(context.Background())
+		cb2 := &reachScanBudget{ctx: midCtx, max: 100}
+		if !cb2.chargeCached() {
+			t.Fatalf("expected hit 1 to succeed before cancel")
+		}
+		midCancel()
+		extra := 0
+		for i := 0; i < 128; i++ {
+			if !cb2.chargeCached() {
+				break
+			}
+			extra++
+		}
+		if !errors.Is(cb2.ctxErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled by hit 64, got %v (extra=%d)", cb2.ctxErr, extra)
+		}
+		if extra > 64 {
+			t.Fatalf("expected cancellation check within 64 hits, took %d", extra)
+		}
+	})
+
+	// Build a graph where Hub has 320 callers (well below reachEdgeCacheMaxEdgesPerPart=4096)
+	// and calls 60 targets (Target00..Target59). Dirtying Hub triggers:
+	//   - 60 forward edges
+	//   - 321 uncached reverse edges for Hub (populates edgeCache[("hub", '0')])
+	//   - 60 uncached depth-1 reverse edges for Target00..Target59
+	//   - 60 * 321 = 19,260 cached depth-2 reverse edge hits for Hub
+	// Total 1:1 edges ~= 19,701; total 8x-discounted budget ~= 2,848.
+	const (
+		hubCallers = 320
+		numTargets = 60
+	)
+	setupCachedHubStore := func(t *testing.T) (*Store, []string) {
+		t.Helper()
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		byParent := make(map[string][]NativeCodeGraphEdge, 2)
+		callers := make([]NativeCodeGraphEdge, 0, hubCallers)
+		for i := 0; i < hubCallers; i++ {
+			caller := fmt.Sprintf("HubCaller%03d", i)
+			callers = append(callers, NativeCodeGraphEdge{
+				CallerName: caller, CallerLower: strings.ToLower(caller), CallerQualifiedName: "pkg." + caller, CallerKind: "func",
+				CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "pkg.Hub",
+				Lang: "go", Path: "pkg/hub_callers.go", TopDir: "pkg", ParentID: "file:pkg/hub_callers.go", Line: i + 1, Snippet: "Hub()",
+			})
+		}
+		byParent["file:pkg/hub_callers.go"] = callers
+
+		targets := make([]NativeCodeGraphEdge, 0, numTargets)
+		syms := make([]string, 0, numTargets+1)
+		syms = append(syms, "hub")
+		for i := 0; i < numTargets; i++ {
+			name := fmt.Sprintf("CacheTarget%02d", i)
+			lower := strings.ToLower(name)
+			syms = append(syms, lower)
+			targets = append(targets, NativeCodeGraphEdge{
+				CallerName: "Hub", CallerLower: "hub", CallerQualifiedName: "pkg.Hub", CallerKind: "func",
+				CalleeName: name, CalleeLower: lower, CalleeQualifiedName: "pkg." + name,
+				Lang: "go", Path: "pkg/hub.go", TopDir: "pkg", ParentID: "file:pkg/hub.go", Line: i + 1, Snippet: name + "()",
+			})
+		}
+		byParent["file:pkg/hub.go"] = targets
+
+		if err := st.ReplaceFileCodeGraphEdgesBatch(byParent, nil, nil); err != nil {
+			t.Fatalf("seed cached hub graph: %v", err)
+		}
+		if err := st.MarkNativeCodeGraphReadyOnly(); err != nil {
+			t.Fatalf("MarkNativeCodeGraphReadyOnly: %v", err)
+		}
+		if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
+			t.Fatalf("initial reach rebuild: %v", err)
+		}
+
+		// Dirty Hub by adding one new caller.
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:pkg/hub_new_caller.go": {{
+				CallerName: "NewHubCaller", CallerLower: "newhubcaller", CallerQualifiedName: "pkg.NewHubCaller", CallerKind: "func",
+				CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "pkg.Hub",
+				Lang: "go", Path: "pkg/hub_new_caller.go", TopDir: "pkg", ParentID: "file:pkg/hub_new_caller.go", Line: 1, Snippet: "Hub()",
+			}},
+		}, nil, nil); err != nil {
+			t.Fatalf("add NewHubCaller: %v", err)
+		}
+		return st, syms
+	}
+
+	readReach := func(t *testing.T, st *Store, syms []string, label string) map[string]NativeReachRecord {
+		t.Helper()
+		v, err := st.AcquireNativeGraphSnapshot()
+		if err != nil {
+			t.Fatalf("%s AcquireNativeGraphSnapshot: %v", label, err)
+		}
+		defer func() { _ = v.Close() }()
+		out := make(map[string]NativeReachRecord, len(syms))
+		for _, sym := range syms {
+			rec, found, err := v.GetCodeGraphReach(sym)
+			if err != nil {
+				t.Fatalf("%s GetCodeGraphReach(%q): %v", label, sym, err)
+			}
+			if found {
+				out[sym] = rec
+			}
+		}
+		return out
+	}
+
+	// (a) & (d): Cached hits succeed incrementally under a tight budget where
+	// 1:1 charging (~19.7K) would overflow, with exact reach parity vs full rebuild,
+	// and (b) RLock still yields during cached scans.
+	t.Run("discounted_cached_hits_yield_and_parity", func(t *testing.T) {
+		prevBudget := reachIncrementalMaxScannedEdges
+		prevYieldEdges := reachIncrementalRLockYieldEdges
+		reachIncrementalMaxScannedEdges = 5000 // < 19,701 (1:1), > ~2,848 (8x discounted)
+		reachIncrementalRLockYieldEdges = 512
+		defer func() {
+			reachIncrementalMaxScannedEdges = prevBudget
+			reachIncrementalRLockYieldEdges = prevYieldEdges
+			reachIncrementalRLockYieldHook.Store(nil)
+		}()
+
+		st, syms := setupCachedHubStore(t)
+
+		var yields atomic.Int32
+		hook := func() { yields.Add(1) }
+		reachIncrementalRLockYieldHook.Store(&hook)
+
+		stats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+		if err != nil {
+			t.Fatalf("incremental rebuild under tight cached budget: %v", err)
+		}
+		if !stats.Incremental || stats.FallbackReason != "" {
+			t.Fatalf("expected Incremental=true with 8x cached hit discount, got %+v", stats)
+		}
+		// 19,260+ cached edges at yieldEvery=512 must trigger >= 30 RLock yields.
+		if gotYields := yields.Load(); gotYields < 20 {
+			t.Fatalf("expected >= 20 RLock yields during cached scans, got %d", gotYields)
+		}
+		gotInc := readReach(t, st, syms, "incremental")
+		if len(gotInc["cachetarget00"].D2) != hubCallers+1 {
+			t.Fatalf("expected cachetarget00 D2=%d, got %d", hubCallers+1, len(gotInc["cachetarget00"].D2))
+		}
+
+		// Force clean full rebuild and assert exact reflect.DeepEqual parity.
+		reachIncrementalRLockYieldHook.Store(nil)
+		st.codeGraphMu.Lock()
+		st.resetReachDirtyTrackingLocked()
+		st.codeGraphMu.Unlock()
+		if _, err := st.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
+			t.Fatalf("delete meta: %v", err)
+		}
+		if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
+			t.Fatalf("full rebuild: %v", err)
+		}
+		gotFull := readReach(t, st, syms, "full")
+		if !reflect.DeepEqual(gotInc, gotFull) {
+			t.Fatalf("incremental cached-discount vs full rebuild reach parity mismatch")
+		}
+	})
+
+	// (b) Context cancellation during cached-scan RLock yields stops cleanly.
+	t.Run("cached_scan_cancel_stops_cleanly", func(t *testing.T) {
+		prevBudget := reachIncrementalMaxScannedEdges
+		prevYieldEdges := reachIncrementalRLockYieldEdges
+		reachIncrementalMaxScannedEdges = 5000
+		reachIncrementalRLockYieldEdges = 512
+		defer func() {
+			reachIncrementalMaxScannedEdges = prevBudget
+			reachIncrementalRLockYieldEdges = prevYieldEdges
+			reachIncrementalRLockYieldHook.Store(nil)
+		}()
+
+		st, _ := setupCachedHubStore(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var yields atomic.Int32
+		hook := func() {
+			if yields.Add(1) == 3 {
+				cancel()
+			}
+		}
+		reachIncrementalRLockYieldHook.Store(&hook)
+
+		_, err := st.RebuildCodeGraphReachIndexWithCapContext(ctx, DefaultCodeGraphReachCap)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled during cached-scan yield, got %v", err)
+		}
+		if got := yields.Load(); got < 3 || got > 6 {
+			t.Fatalf("expected cancel to stop promptly after yield 3, got %d yields", got)
+		}
+	})
+
+	// (c) Pathological cached scans still hit scan_budget_rev at 8x budget
+	// (strict finite termination) and fall back cleanly to full rebuild.
+	t.Run("pathological_cached_scan_hits_8x_budget", func(t *testing.T) {
+		prevBudget := reachIncrementalMaxScannedEdges
+		// Uncached work is ~441 edges; setting max=1500 leaves ~1,059 budget units
+		// (~8,472 cached hits), well below the 19,260 cached hits required.
+		reachIncrementalMaxScannedEdges = 1500
+		defer func() { reachIncrementalMaxScannedEdges = prevBudget }()
+
+		st, syms := setupCachedHubStore(t)
+
+		stats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+		if err != nil {
+			t.Fatalf("rebuild with 8x cached budget overflow: %v", err)
+		}
+		if stats.Incremental || stats.FallbackReason != "scan_budget_rev" {
+			t.Fatalf("expected full fallback with FallbackReason=scan_budget_rev at 8x cached budget, got %+v", stats)
+		}
+		gotFallback := readReach(t, st, syms, "fallback")
+		if len(gotFallback["cachetarget00"].D2) != hubCallers+1 {
+			t.Fatalf("expected fallback rebuild to produce complete cachetarget00 D2=%d, got %d", hubCallers+1, len(gotFallback["cachetarget00"].D2))
+		}
+	})
+}
+
+func TestReachEdgeCache_EstimateBytesAndEviction(t *testing.T) {
+	edges := make([]NativeCodeGraphEdge, 16)
+	var payloadBytes int64
+	for i := range edges {
+		e := NativeCodeGraphEdge{
+			CallerName:          fmt.Sprintf("Caller%02d", i),
+			CallerLower:         fmt.Sprintf("caller%02d", i),
+			CallerQualifiedName: fmt.Sprintf("pkg/sub.Caller%02d", i),
+			CallerKind:          "func",
+			CalleeName:          "Target",
+			CalleeLower:         "target",
+			CalleeQualifiedName: "pkg/sub.Target",
+			Lang:                "go",
+			Path:                fmt.Sprintf("pkg/sub/file_%02d.go", i),
+			TopDir:              "pkg",
+			ParentID:            fmt.Sprintf("file:pkg/sub/file_%02d.go", i),
+			Line:                i + 1,
+			Snippet:             "Target(ctx, arg)",
+		}
+		edges[i] = e
+		payloadBytes += int64(len(e.CallerName) + len(e.CallerLower) + len(e.CallerQualifiedName) + len(e.CallerKind) +
+			len(e.CalleeName) + len(e.CalleeLower) + len(e.CalleeQualifiedName) + len(e.Lang) +
+			len(e.Path) + len(e.TopDir) + len(e.ParentID) + len(e.Snippet))
+	}
+
+	edgeSize := int64(unsafe.Sizeof(NativeCodeGraphEdge{}))
+	minExpected := int64(len(edges))*edgeSize + payloadBytes
+	entryBytes := estimateEdgeSliceBytes(edges)
+	if int64(entryBytes) < minExpected {
+		t.Fatalf("estimateEdgeSliceBytes = %d, want >= %d (len=%d * sizeof=%d + payload=%d)",
+			entryBytes, minExpected, len(edges), edgeSize, payloadBytes)
+	}
+
+	// Capacity fits exactly 4 entries (each entry == maxBytes/4, allowed by put).
+	maxBytes := entryBytes * 4
+	cache := newReachEdgeCache(maxBytes, 16)
+	for i := 0; i < 6; i++ {
+		key := reachCacheKey{calleeLower: fmt.Sprintf("sym%d", i), testByte: '0'}
+		cache.put(key, edges)
+		if cache.curBytes > cache.maxBytes {
+			t.Fatalf("after put(%d): curBytes=%d exceeds maxBytes=%d", i, cache.curBytes, cache.maxBytes)
+		}
+	}
+	if len(cache.items) != 4 {
+		t.Fatalf("expected 4 retained entries after LRU eviction, got %d", len(cache.items))
+	}
+	for i := 0; i < 2; i++ {
+		if _, ok := cache.get(reachCacheKey{calleeLower: fmt.Sprintf("sym%d", i), testByte: '0'}); ok {
+			t.Fatalf("expected oldest key sym%d to be evicted", i)
+		}
+	}
+	for i := 2; i < 6; i++ {
+		if _, ok := cache.get(reachCacheKey{calleeLower: fmt.Sprintf("sym%d", i), testByte: '0'}); !ok {
+			t.Fatalf("expected recent key sym%d to remain cached", i)
+		}
+	}
+
+	// An entry larger than maxBytes/4 must be ignored without evicting existing entries.
+	oversized := append(append([]NativeCodeGraphEdge(nil), edges...), edges...)
+	cache.put(reachCacheKey{calleeLower: "too_big", testByte: '0'}, oversized)
+	if _, ok := cache.get(reachCacheKey{calleeLower: "too_big", testByte: '0'}); ok {
+		t.Fatalf("expected oversized entry (> maxBytes/4) to be skipped")
+	}
+	if len(cache.items) != 4 || cache.curBytes > cache.maxBytes {
+		t.Fatalf("oversized put altered cache unexpectedly: items=%d curBytes=%d maxBytes=%d", len(cache.items), cache.curBytes, cache.maxBytes)
+	}
 }
