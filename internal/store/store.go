@@ -662,6 +662,21 @@ func (s *Store) DBDir() string {
 	return s.cfg.DBDir()
 }
 
+// DirInfo returns the open-time os.FileInfo of the backing TreeDB directory.
+func (s *Store) DirInfo() os.FileInfo {
+	if s == nil {
+		return nil
+	}
+	s.closeMu.RLock()
+	b := s.backend
+	closed := s.closed
+	s.closeMu.RUnlock()
+	if closed || b == nil {
+		return nil
+	}
+	return b.DirInfo()
+}
+
 // SetAliases atomically updates the configured repository aliases visible via
 // Config() so aliases added after mount take effect for subsequent operations
 // such as alias-aware GitHub repo-rename migration.

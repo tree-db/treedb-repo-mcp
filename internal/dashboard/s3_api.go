@@ -9,21 +9,23 @@ import (
 	"strings"
 
 	"github.com/buger/jsonparser"
+	"treedb.dev/objstore/backup"
+	"treedb.dev/objstore/meter"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
-	"github.com/tree-db/treedb-repo-mcp/internal/s3backup"
 )
 
 const maxS3BackupBodyBytes = 16 * 1024
 
 type s3StatusResponse struct {
-	Configured bool   `json:"configured"`
-	Provider   string `json:"provider,omitempty"`
-	Bucket     string `json:"bucket,omitempty"`
-	Region     string `json:"region,omitempty"`
-	Prefix     string `json:"prefix,omitempty"`
-	CanTrigger bool   `json:"can_trigger"`
-	s3backup.Status
+	Configured bool            `json:"configured"`
+	Provider   string          `json:"provider,omitempty"`
+	Bucket     string          `json:"bucket,omitempty"`
+	Region     string          `json:"region,omitempty"`
+	Prefix     string          `json:"prefix,omitempty"`
+	CanTrigger bool            `json:"can_trigger"`
+	S3         *meter.Snapshot `json:"s3,omitempty"`
+	backup.Status
 }
 
 func (h *Handler) handleS3Status(w http.ResponseWriter, r *http.Request) {
@@ -33,9 +35,9 @@ func (h *Handler) handleS3Status(w http.ResponseWriter, r *http.Request) {
 	}
 	if h == nil || h.md == nil {
 		writeJSON(w, http.StatusOK, s3StatusResponse{
-			Status: s3backup.Status{
+			Status: backup.Status{
 				Enabled: false,
-				Targets: []s3backup.TargetStatus{},
+				Targets: []backup.TargetStatus{},
 			},
 		})
 		return
@@ -45,7 +47,7 @@ func (h *Handler) handleS3Status(w http.ResponseWriter, r *http.Request) {
 	cfgSum := h.md.S3ConfigSummary()
 	st := h.md.S3Status()
 	if st.Targets == nil {
-		st.Targets = []s3backup.TargetStatus{}
+		st.Targets = []backup.TargetStatus{}
 	}
 	writeJSON(w, http.StatusOK, s3StatusResponse{
 		Configured: cfgSum.Configured,
@@ -54,6 +56,7 @@ func (h *Handler) handleS3Status(w http.ResponseWriter, r *http.Request) {
 		Region:     cfgSum.Region,
 		Prefix:     cfgSum.Prefix,
 		CanTrigger: reg.AllowRepoAdmin,
+		S3:         st.Meter,
 		Status:     st,
 	})
 }

@@ -39,7 +39,11 @@ secret_access_key_env = "CUSTOM_S3_SECRET"
 session_token_env = "CUSTOM_S3_TOKEN"
 backup_interval = "2h"
 keep_recent_snapshots = 5
+disable_gc = true
 min_object_age = "48h"
+staging_dir = "/mnt/fast4tb/treedb-stage"
+staging_max_bytes = 1073741824
+upload_concurrency = 6
 include_traces_db = true
 include_control_db = false
 include_repos = true
@@ -75,7 +79,11 @@ path = "/tmp/gomap"
 		SessionTokenEnv:     "CUSTOM_S3_TOKEN",
 		BackupInterval:      "2h",
 		KeepRecentSnapshots: 5,
+		DisableGC:           true,
 		MinObjectAge:        "48h",
+		StagingDir:          "/mnt/fast4tb/treedb-stage",
+		StagingMaxBytes:     1073741824,
+		UploadConcurrency:   6,
 		IncludeTracesDB:     boolPtr(true),
 		IncludeControlDB:    boolPtr(false),
 		IncludeRepos:        boolPtr(true),
@@ -282,6 +290,18 @@ path = "/tmp/treedb"
 		if got := tc.cfg.EffectiveMaxTargetsPerRun(); got != 0 {
 			t.Fatalf("%s EffectiveMaxTargetsPerRun = %d, want 0", tc.name, got)
 		}
+		if got := tc.cfg.EffectiveStagingDir(); got != "" {
+			t.Fatalf("%s EffectiveStagingDir = %q, want empty", tc.name, got)
+		}
+		if got := tc.cfg.EffectiveStagingMaxBytes(); got != 0 {
+			t.Fatalf("%s EffectiveStagingMaxBytes = %d, want 0", tc.name, got)
+		}
+		if got := tc.cfg.EffectiveUploadConcurrency(); got <= 0 {
+			t.Fatalf("%s EffectiveUploadConcurrency = %d, want > 0", tc.name, got)
+		}
+	}
+	if got := (&ObjStoreConfig{DisableGC: true, KeepRecentSnapshots: 5}).EffectiveKeepRecentSnapshots(); got != 0 {
+		t.Fatalf("DisableGC EffectiveKeepRecentSnapshots = %d, want 0", got)
 	}
 
 	// Provider-specific region & endpoint derivation.
@@ -320,6 +340,7 @@ func TestObjStoreConfig_Validate(t *testing.T) {
 		{"custom with endpoint_url", ObjStoreConfig{Enabled: true, Provider: "custom", Bucket: "bkt", EndpointURL: "https://obj.internal"}},
 		{"gcs minimal", ObjStoreConfig{Enabled: true, Provider: "gcs", Bucket: "bkt"}},
 		{"day durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "1d", MinObjectAge: "7d"}},
+		{"spaced day durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "1 d", MinObjectAge: "2 d"}},
 		{"zero durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "0s", MinObjectAge: "0s"}},
 		{"zero day durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "0d", MinObjectAge: "0D"}},
 		{"valid exclude_repos exact and glob", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"Snissn/Legacy", "tmp/*", "org/[a-z]", "org/[^a-z]", `org/[a\-z]`, `org/[a\]b]`}}},
@@ -368,6 +389,8 @@ func TestObjStoreConfig_Validate(t *testing.T) {
 		{"min_object_age 1000000d", ObjStoreConfig{Enabled: true, Bucket: "bkt", MinObjectAge: "1000000d"}},
 		{"keep_recent_snapshots negative", ObjStoreConfig{Enabled: true, Bucket: "bkt", KeepRecentSnapshots: -1}},
 		{"max_targets_per_run negative", ObjStoreConfig{Enabled: true, Bucket: "bkt", MaxTargetsPerRun: -2}},
+		{"staging_max_bytes negative", ObjStoreConfig{Enabled: true, Bucket: "bkt", StagingMaxBytes: -1}},
+		{"upload_concurrency negative", ObjStoreConfig{Enabled: true, Bucket: "bkt", UploadConcurrency: -1}},
 		{"prefix dotdot", ObjStoreConfig{Enabled: true, Bucket: "bkt", Prefix: "host/../other"}},
 		{"prefix leading slash", ObjStoreConfig{Enabled: true, Bucket: "bkt", Prefix: "/host185"}},
 		{"prefix backslash", ObjStoreConfig{Enabled: true, Bucket: "bkt", Prefix: `host185\sub`}},
@@ -423,7 +446,7 @@ func TestParseExtendedDuration_AndRepoIdleTTL_EdgeCases(t *testing.T) {
 
 func TestObjStoreConfig_IsRepoExcluded(t *testing.T) {
 	cfg := &ObjStoreConfig{
-		ExcludeRepos: []string{"Snissn/Legacy", "tmp/*", "sandbox-*"},
+		ExcludeRepos: []string{"Snissn/Legacy", "tmp/*", "sandbox-*", "team/οσ"},
 	}
 	cases := []struct {
 		repo string
@@ -431,6 +454,8 @@ func TestObjStoreConfig_IsRepoExcluded(t *testing.T) {
 	}{
 		{"snissn/legacy", true},
 		{"SNISSN/LEGACY", true},
+		{"team/ος", true},
+		{"team/ΟΣ", true},
 		{"tmp/demo", true},
 		{"TMP/EXP", true},
 		{"tmp/a/b", false}, // path.Match '*' does not cross '/'

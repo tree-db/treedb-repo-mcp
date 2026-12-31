@@ -229,6 +229,21 @@ func (s *TraceStore) DBDir() string {
 	return filepath.Join(s.dir, "db")
 }
 
+// DirInfo returns the open-time os.FileInfo of the backing TreeDB directory.
+func (s *TraceStore) DirInfo() os.FileInfo {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	b := s.backend
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed || b == nil {
+		return nil
+	}
+	return b.DirInfo()
+}
+
 // Options returns the resolved TraceStoreOptions.
 func (s *TraceStore) Options() TraceStoreOptions {
 	if s == nil {

@@ -309,4 +309,14 @@ func TestS3API_ValidationAuthAndBackup(t *testing.T) {
 	if got["enabled"] != true || got["can_trigger"] != true || got["configured"] != true {
 		t.Fatalf("unexpected enabled GET /api/s3 payload: %+v", got)
 	}
+	// Verify both upstream "meter" and legacy "s3" telemetry snapshots are populated.
+	for _, field := range []string{"meter", "s3"} {
+		snap, ok := got[field].(map[string]any)
+		if !ok {
+			t.Fatalf("expected %q snapshot object in GET /api/s3 payload: %+v", field, got)
+		}
+		if calls, _ := snap["total_calls"].(float64); calls <= 0 {
+			t.Fatalf("expected %q.total_calls > 0, got %+v", field, snap)
+		}
+	}
 }

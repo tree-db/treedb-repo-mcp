@@ -24,12 +24,15 @@ import (
 
 	"github.com/tree-db/compress/zstd"
 
+	treedb "treedb.dev"
+	"treedb.dev/objstore"
+	"treedb.dev/objstore/backup"
+	"treedb.dev/objstore/meter"
+
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
-	"github.com/tree-db/treedb-repo-mcp/internal/s3backup"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
-	"treedb.dev/objstore"
 )
 
 type mockS3ListObject struct {
@@ -391,11 +394,34 @@ func TestMultiDaemonS3_FailClosedOnInvalidConfigOrMissingCreds(t *testing.T) {
 		t.Fatal("expected error for non-loopback IPv4 http:// endpoint")
 	}
 	c := newS3HTTPClient()
-	if c == nil || c.Timeout <= 0 {
-		t.Fatalf("expected bounded HTTP client timeout, got %+v", c)
+	if c == nil || c.Timeout != 10*time.Minute {
+		t.Fatalf("expected 10m HTTP client timeout, got %+v", c)
 	}
-	if tr, ok := c.Transport.(*http.Transport); !ok || tr.ResponseHeaderTimeout <= 0 || tr.TLSHandshakeTimeout <= 0 {
-		t.Fatalf("expected bounded transport timeouts, got %#v", c.Transport)
+	if tr, ok := c.Transport.(*http.Transport); !ok || tr.ResponseHeaderTimeout != 60*time.Second || tr.TLSHandshakeTimeout != 15*time.Second || tr.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("expected bounded transport timeouts (60s resp header, 15s TLS handshake, 90s idle), got %#v", c.Transport)
+	}
+}
+
+func TestNewObjStoreHTTPClient(t *testing.T) {
+	client := newS3HTTPClient()
+	if client == nil {
+		t.Fatal("expected non-nil HTTP client")
+	}
+	if client.Timeout != 10*time.Minute {
+		t.Fatalf("client.Timeout = %v, want %v", client.Timeout, 10*time.Minute)
+	}
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected *http.Transport, got %T", client.Transport)
+	}
+	if tr.ResponseHeaderTimeout != 60*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want %v", tr.ResponseHeaderTimeout, 60*time.Second)
+	}
+	if tr.TLSHandshakeTimeout != 15*time.Second {
+		t.Fatalf("TLSHandshakeTimeout = %v, want %v", tr.TLSHandshakeTimeout, 15*time.Second)
+	}
+	if tr.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("IdleConnTimeout = %v, want %v", tr.IdleConnTimeout, 90*time.Second)
 	}
 }
 
@@ -566,14 +592,14 @@ func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
 	}
 
 	// Unmatched non-empty target returns 404 ErrTargetNotFound.
-	if _, nfStatus, nfErr := md.TriggerS3Backup(context.Background(), "repo:does-not-exist"); nfStatus != http.StatusNotFound || !errors.Is(nfErr, s3backup.ErrTargetNotFound) {
+	if _, nfStatus, nfErr := md.TriggerS3Backup(context.Background(), "repo:does-not-exist"); nfStatus != http.StatusNotFound || !errors.Is(nfErr, backup.ErrTargetNotFound) {
 		_ = md.Close()
 		t.Fatalf("TriggerS3Backup unknown target = (status=%d, err=%v), want (404, ErrTargetNotFound)", nfStatus, nfErr)
 	}
 
 	// Verify S3Status and MultiStatusReport.ObjStore counters and zero secret leakage.
 	st := md.S3Status()
-	if !st.Enabled || st.S3 == nil || st.S3.TotalCalls == 0 {
+	if !st.Enabled || st.Meter == nil || st.Meter.TotalCalls == 0 {
 		_ = md.Close()
 		t.Fatalf("expected enabled S3Status with total_calls > 0, got %+v", st)
 	}
@@ -605,6 +631,28 @@ func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
 	if err != nil {
 		_ = md.Close()
 		t.Fatal(err)
+	}
+	// Verify GET /status payload preserves both upstream "meter" and legacy "s3" telemetry snapshots.
+	var statusPayload map[string]any
+	if err := json.Unmarshal(statusJSON, &statusPayload); err != nil {
+		_ = md.Close()
+		t.Fatalf("unmarshal MultiStatusReport JSON: %v", err)
+	}
+	objMap, ok := statusPayload["objstore"].(map[string]any)
+	if !ok {
+		_ = md.Close()
+		t.Fatalf("expected objstore object in MultiStatusReport JSON, got %s", statusJSON)
+	}
+	for _, field := range []string{"meter", "s3"} {
+		snap, ok := objMap[field].(map[string]any)
+		if !ok {
+			_ = md.Close()
+			t.Fatalf("expected objstore.%s in /status payload, got %s", field, statusJSON)
+		}
+		if calls, _ := snap["total_calls"].(float64); calls <= 0 {
+			_ = md.Close()
+			t.Fatalf("expected objstore.%s.total_calls > 0, got %+v", field, snap)
+		}
 	}
 	cfgJSON, err := json.Marshal(md.S3ConfigSummary())
 	if err != nil {
@@ -640,10 +688,10 @@ func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
 	release := make(chan struct{})
 	md.s3Mu.Lock()
 	origMgr := md.s3Mgr
-	blockMgr, err := s3backup.NewManager(s3backup.Options{
+	blockMgr, err := backup.NewManager(backup.Options{
 		Backend: newNoopBackend(),
-		TargetsFn: func() []s3backup.Target {
-			return []s3backup.Target{{
+		TargetsFn: func() []backup.Target {
+			return []backup.Target{{
 				Name:     "blocker",
 				Prefix:   "blocker",
 				LocalDir: mr.ActiveStore().DBDir(),
@@ -672,7 +720,7 @@ func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
 	_, conflictStatus, conflictErr := md.TriggerS3Backup(context.Background(), "")
 	close(release)
 	<-doneCh
-	if conflictStatus != http.StatusConflict || !errors.Is(conflictErr, s3backup.ErrRunInProgress) {
+	if conflictStatus != http.StatusConflict || !errors.Is(conflictErr, backup.ErrRunInProgress) {
 		_ = md.Close()
 		t.Fatalf("overlapping TriggerS3Backup = (status=%d, err=%v), want (409, ErrRunInProgress)", conflictStatus, conflictErr)
 	}
@@ -692,7 +740,7 @@ func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	if retainedMgr != nil {
-		if _, err := retainedMgr.RunOnce(context.Background(), ""); !errors.Is(err, s3backup.ErrManagerStopped) {
+		if _, err := retainedMgr.RunOnce(context.Background(), ""); !errors.Is(err, backup.ErrManagerStopped) {
 			t.Fatalf("expected ErrManagerStopped on retained manager after Close, got %v", err)
 		}
 	}
@@ -804,190 +852,329 @@ func TestMultiDaemonS3_RepoNamedControlDBDoesNotCollide(t *testing.T) {
 	}
 }
 
-func TestStageSnapshot_DetectsNewImmutableSegmentBeforeIndexCopy(t *testing.T) {
-	ctx := context.Background()
-	srcDir := t.TempDir()
-	dstDir := t.TempDir()
-	vlogDir := filepath.Join(srcDir, "value_vlog")
-	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(srcDir, "index.db"), []byte("root-v1"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(vlogDir, "value-l0-000001.log"), []byte("seg-1"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+func TestMultiDaemonS3_EncryptedTracesDBBackup(t *testing.T) {
+	const (
+		akEnv = "TREEDB_TEST_S3_AK_ENC_TRACES"
+		skEnv = "TREEDB_TEST_S3_SK_ENC_TRACES"
+	)
+	t.Setenv(akEnv, "AKIA_ENC_TRACES")
+	t.Setenv(skEnv, "SECRET_ENC_TRACES")
 
-	// Reproduce Codex P1 interleaving (#1054 comment 5072518600): create a new
-	// immutable .log segment AND publish a new index.db referencing it AFTER the
-	// initial walkSnapshotFiles but BEFORE index.db is copied.
-	injected := false
-	err := populateSnapshotStageOnceWithHook(ctx, srcDir, dstDir, func() {
-		injected = true
-		if err := os.WriteFile(filepath.Join(vlogDir, "value-l0-000002.log"), []byte("seg-2"), 0o600); err != nil {
-			t.Errorf("write seg-2: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(srcDir, "index.db"), []byte("root-v2-refs-seg-2"), 0o600); err != nil {
-			t.Errorf("update index.db: %v", err)
-		}
-	})
-	if !injected {
-		t.Fatal("expected hook to execute")
-	}
-	if err == nil || !strings.Contains(err.Error(), "immutable") {
-		t.Fatalf("expected immutable file inventory change error, got: %v", err)
-	}
-
-	// Retry (without interleaving) must succeed and include the new segment + root-v2.
-	if err := clearDirContents(dstDir); err != nil {
-		t.Fatal(err)
-	}
-	if err := populateSnapshotStageOnceWithHook(ctx, srcDir, dstDir, nil); err != nil {
-		t.Fatalf("retry populateSnapshotStageOnceWithHook: %v", err)
-	}
-	gotIdx, err := os.ReadFile(filepath.Join(dstDir, "index.db"))
-	if err != nil || string(gotIdx) != "root-v2-refs-seg-2" {
-		t.Fatalf("staged index.db = (%q, %v), want root-v2-refs-seg-2", gotIdx, err)
-	}
-	gotSeg2, err := os.ReadFile(filepath.Join(dstDir, "value_vlog", "value-l0-000002.log"))
-	if err != nil || string(gotSeg2) != "seg-2" {
-		t.Fatalf("staged seg-2 = (%q, %v), want seg-2", gotSeg2, err)
-	}
-}
-
-func TestStageSnapshot_DetectsImmutableSegmentGrowth(t *testing.T) {
-	ctx := context.Background()
-	srcDir := t.TempDir()
-	dstDir := t.TempDir()
-	vlogDir := filepath.Join(srcDir, "value_vlog")
-	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(srcDir, "index.db"), []byte("root-v1"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	segPath := filepath.Join(vlogDir, "value-l0-000001.log")
-	if err := os.WriteFile(segPath, []byte("seg-1"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	err := populateSnapshotStageOnceWithHook(ctx, srcDir, dstDir, func() {
-		if err := os.WriteFile(segPath, []byte("seg-1-appended-bytes"), 0o600); err != nil {
-			t.Errorf("grow seg-1: %v", err)
-		}
-	})
-	if err != nil {
-		// Expected if growth occurred after stat or during re-stat.
-		return
-	}
-	// If growth finished before hardlinkOrCopyImmutable's preInfo stat,
-	// ensure the staged segment contains the full consistent bytes.
-	got, rErr := os.ReadFile(filepath.Join(dstDir, "value_vlog", "value-l0-000001.log"))
-	if rErr != nil || string(got) != "seg-1-appended-bytes" {
-		t.Fatalf("staged seg-1 = (%q, %v), want seg-1-appended-bytes", got, rErr)
-	}
-}
-
-func TestStageSnapshot_CopiesLogSegmentsAndResolvesSymlinkedDBDir(t *testing.T) {
-	ctx := context.Background()
-	realDir := t.TempDir()
-	vlogDir := filepath.Join(realDir, "value_vlog")
-	colDir := filepath.Join(realDir, "column_assets")
-	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(colDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(realDir, "index.db"), []byte("root-v1"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	logSrc := filepath.Join(vlogDir, "value-l0-000001.log")
-	if err := os.WriteFile(logSrc, []byte("seg-1"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	tcaSrc := filepath.Join(colDir, "part-000001.tca")
-	if err := os.WriteFile(tcaSrc, []byte("asset-1"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// Stage via a symlinked DBDir; stageSnapshotDir resolves it once up front.
-	linkDir := filepath.Join(t.TempDir(), "db-symlink")
-	if err := os.Symlink(realDir, linkDir); err != nil {
-		t.Fatalf("symlink: %v", err)
-	}
-	// Stage directly with populateSnapshotStageOnce (since PrepareSnapshot requires a real TreeDB index.db).
-	stageDir := t.TempDir()
-	resolved, err := filepath.EvalSymlinks(filepath.Clean(linkDir))
-	if err != nil {
-		t.Fatalf("EvalSymlinks: %v", err)
-	}
-	if err := populateSnapshotStageOnce(ctx, resolved, stageDir); err != nil {
-		t.Fatalf("populateSnapshotStageOnce: %v", err)
-	}
-
-	// .log must be copied (not hardlinked) so later live appends cannot mutate staged bytes.
-	logDst := filepath.Join(stageDir, "value_vlog", "value-l0-000001.log")
-	srcLogInfo, err := os.Stat(logSrc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dstLogInfo, err := os.Stat(logDst)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if os.SameFile(srcLogInfo, dstLogInfo) {
-		t.Fatal("expected .log segment to be copied, not hardlinked")
-	}
-	f, err := os.OpenFile(logSrc, os.O_WRONLY|os.O_APPEND, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteString("-appended"); err != nil {
-		_ = f.Close()
-		t.Fatal(err)
-	}
-	_ = f.Close()
-	gotLog, err := os.ReadFile(logDst)
-	if err != nil || string(gotLog) != "seg-1" {
-		t.Fatalf("staged .log mutated after live append: got=%q err=%v", gotLog, err)
-	}
-
-	// Write-once .tca column asset may stay hardlinked.
-	tcaDst := filepath.Join(stageDir, "column_assets", "part-000001.tca")
-	srcTCAInfo, err := os.Stat(tcaSrc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dstTCAInfo, err := os.Stat(tcaDst)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !os.SameFile(srcTCAInfo, dstTCAInfo) {
-		t.Fatal("expected write-once .tca asset to be hardlinked")
-	}
-
-	// Also exercise stageSnapshotDir end-to-end on a real symlinked TreeDB directory.
-	repoDir := filepath.Join(t.TempDir(), "repo")
+	stub := newMockS3Stub(t)
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
 	initTestGitRepoForS3(t, repoDir)
-	realDBRoot := t.TempDir()
-	symDBRoot := filepath.Join(t.TempDir(), "db-link")
-	cs, err := telemetry.OpenControlStore(realDBRoot)
+	stagingDir := filepath.Join(tmp, "staging")
+
+	key := bytes.Repeat([]byte{0x42}, 32)
+	ring, err := treedb.NewSingleKeyRing(1, key)
 	if err != nil {
-		t.Fatalf("OpenControlStore: %v", err)
+		t.Fatalf("NewSingleKeyRing: %v", err)
 	}
-	defer cs.Close()
-	if err := os.Symlink(cs.DBDir(), symDBRoot); err != nil {
-		t.Fatalf("symlink db dir: %v", err)
-	}
-	staged, cleanup, err := stageSnapshotDir(ctx, symDBRoot, func(context.Context) error { return cs.Checkpoint() })
+	wrongRing, err := treedb.NewSingleKeyRing(1, bytes.Repeat([]byte{0x99}, 32))
 	if err != nil {
-		t.Fatalf("stageSnapshotDir on symlinked dbDir: %v", err)
+		t.Fatalf("NewSingleKeyRing(wrong): %v", err)
 	}
-	defer cleanup()
-	if _, err := os.Stat(filepath.Join(staged, "index.db")); err != nil {
-		t.Fatalf("expected index.db in staged symlink snapshot: %v", err)
+
+	includeTrue := true
+	includeFalse := false
+	reg := config.RegistryConfig{
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		TracesDBDir:  filepath.Join(tmp, "traces-db"),
+		ObjStore: &config.ObjStoreConfig{
+			Enabled:             true,
+			Provider:            "s3",
+			Bucket:              "enc-traces-bucket",
+			Region:              "us-west-2",
+			EndpointURL:         stub.srv.URL,
+			Prefix:              "enc-host",
+			UsePathStyle:        true,
+			AccessKeyIDEnv:      akEnv,
+			SecretAccessKeyEnv:  skEnv,
+			BackupInterval:      "1h",
+			KeepRecentSnapshots: 2,
+			MinObjectAge:        "0s",
+			StagingDir:          stagingDir,
+			IncludeTracesDB:     &includeTrue,
+			IncludeControlDB:    &includeFalse,
+			IncludeRepos:        &includeFalse,
+		},
+	}
+	cfg := config.NamedRepoConfig{
+		Name: "tree-db/demo",
+		Config: config.Config{
+			RepoDir:       repoDir,
+			DataDir:       filepath.Join(tmp, "repo-data"),
+			DisableGitHub: true,
+			DisableWatch:  true,
+		},
+	}
+	md, err := NewMultiWithRegistryOTLP("", reg, []config.NamedRepoConfig{cfg}, "", "", Options{}, OTLPConfig{
+		TracesEncryptionKeyRing: ring,
+	})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistryOTLP: %v", err)
+	}
+	defer func() {
+		if err := md.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	ctx := context.Background()
+	now := time.Now().UTC().UnixNano()
+	if _, err := md.TraceStore().WriteSpans(ctx, []traces.SpanRecord{{
+		TraceID:    "tr-enc-backup-1",
+		SpanID:     "sp-enc-backup-1",
+		AgentID:    "agent-enc",
+		Model:      "gpt-5",
+		OpName:     "chat",
+		Status:     "ok",
+		StartNs:    now,
+		DurationMs: 42,
+		InputText:  "TOP-SECRET-PROMPT-CONTENT-FOR-ENCRYPTED-BACKUP",
+		OutputText: "TOP-SECRET-COMPLETION-CONTENT-FOR-ENCRYPTED-BACKUP",
+	}}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	sum, status, err := md.TriggerS3Backup(ctx, "traces-db")
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("TriggerS3Backup(traces-db) = (status=%d, err=%v)", status, err)
+	}
+	if sum.TargetsRun != 1 || sum.TargetsOK != 1 || sum.TargetsFailed != 0 {
+		t.Fatalf("unexpected RunSummary for encrypted traces-db: %+v", sum)
+	}
+
+	objs := stub.snapshot()
+	sawTraces := false
+	sawTracesMeta := false
+	for k, data := range objs {
+		if strings.HasPrefix(k, "enc-host/traces-db/") {
+			sawTraces = true
+			if strings.HasSuffix(k, "/meta.tar.zst") {
+				sawTracesMeta = true
+				entries, ok := tarEntries(data)
+				if !ok {
+					t.Fatalf("failed to decode encrypted traces meta archive %q", k)
+				}
+				for _, entry := range entries {
+					if filepath.Base(entry) == "LOCK" {
+						t.Fatalf("encrypted traces archive %q unexpectedly includes LOCK entry %q", k, entry)
+					}
+				}
+			}
+		}
+	}
+	if !sawTraces || !sawTracesMeta {
+		t.Fatalf("expected encrypted traces-db snapshot + meta archive under enc-host/traces-db/: sawTraces=%t sawTracesMeta=%t", sawTraces, sawTracesMeta)
+	}
+
+	// Verify that staging an encrypted store fails closed when EncryptionKeyRing is wrong.
+	if staged, cleanup, stageErr := objstore.StageSnapshotDir(ctx, md.TraceStore().DBDir(), objstore.StageDirOptions{
+		StagingRoot:       stagingDir,
+		EncryptionKeyRing: wrongRing,
+		LiveDB: stageLiveDBAdapter{
+			dir:        md.TraceStore().DBDir(),
+			dirInfo:    md.TraceStore().DirInfo,
+			checkpoint: md.TraceStore().Checkpoint,
+		},
+	}); stageErr == nil {
+		cleanup()
+		t.Fatalf("expected StageSnapshotDir with wrong keyring to fail closed, got %q", staged)
+	}
+}
+
+func TestMultiDaemonS3_StagingDirOverlapRejectedAtStartupAndRegisterRepo(t *testing.T) {
+	const (
+		akEnv = "TREEDB_TEST_S3_AK_OVERLAP"
+		skEnv = "TREEDB_TEST_S3_SK_OVERLAP"
+	)
+	t.Setenv(akEnv, "AKIA_OVERLAP")
+	t.Setenv(skEnv, "SECRET_OVERLAP")
+
+	stub := newMockS3Stub(t)
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo1")
+	initTestGitRepoForS3(t, repoDir)
+	repo2Dir := filepath.Join(tmp, "repo2")
+	initTestGitRepoForS3(t, repo2Dir)
+	data1Dir := filepath.Join(tmp, "data1")
+	controlDir := filepath.Join(tmp, "control-db")
+	tracesDir := filepath.Join(tmp, "traces-db")
+	managedDataDir := filepath.Join(tmp, "managed-data")
+
+	baseObj := func(stagingDir string) *config.ObjStoreConfig {
+		return &config.ObjStoreConfig{
+			Enabled:             true,
+			Provider:            "s3",
+			Bucket:              "overlap-bucket",
+			Region:              "us-west-2",
+			EndpointURL:         stub.srv.URL,
+			Prefix:              "overlap-host",
+			UsePathStyle:        true,
+			AccessKeyIDEnv:      akEnv,
+			SecretAccessKeyEnv:  skEnv,
+			BackupInterval:      "1h",
+			KeepRecentSnapshots: 2,
+			MinObjectAge:        "0s",
+			StagingDir:          stagingDir,
+		}
+	}
+	cfg1 := config.NamedRepoConfig{
+		Name: "tree-db/demo1",
+		Config: config.Config{
+			RepoDir:       repoDir,
+			DataDir:       data1Dir,
+			DisableGitHub: true,
+			DisableWatch:  true,
+		},
+	}
+
+	// 1. Startup must reject staging_dir inside control-db/db, traces-db/db, or repo treedb dir.
+	for name, badStage := range map[string]string{
+		"control_db": filepath.Join(controlDir, "db", "stage"),
+		"traces_db":  filepath.Join(tracesDir, "db", "stage"),
+		"repo_db":    filepath.Join(data1Dir, "treedb", "stage"),
+	} {
+		t.Run("startup_"+name, func(t *testing.T) {
+			reg := config.RegistryConfig{
+				ControlDBDir: controlDir,
+				TracesDBDir:  tracesDir,
+				ObjStore:     baseObj(badStage),
+			}
+			md, err := NewMultiWithRegistry("", reg, []config.NamedRepoConfig{cfg1}, "", "", Options{})
+			if err == nil {
+				_ = md.Close()
+				t.Fatalf("expected startup error when staging_dir=%q overlaps %s", badStage, name)
+			}
+			if !strings.Contains(err.Error(), "staging_dir") {
+				t.Fatalf("expected staging_dir error, got: %v", err)
+			}
+		})
+	}
+
+	// 2. Startup succeeds when staging_dir does not overlap initial DBs,
+	//    and RegisterRepo rejects a dynamic repo whose DBDir overlaps staging_dir.
+	overlapStage := filepath.Join(managedDataDir, "tree-db__overlap-db", "treedb", "stage")
+	reg := config.RegistryConfig{
+		AllowRepoAdmin: true,
+		ControlDBDir:   filepath.Join(tmp, "control-ok"),
+		TracesDBDir:    filepath.Join(tmp, "traces-ok"),
+		ManagedDataDir: managedDataDir,
+		ObjStore:       baseObj(overlapStage),
+	}
+	cfgOK := config.NamedRepoConfig{
+		Name: "tree-db/demo-ok",
+		Config: config.Config{
+			RepoDir:       repoDir,
+			DataDir:       filepath.Join(tmp, "data-ok"),
+			DisableGitHub: true,
+			DisableWatch:  true,
+		},
+	}
+	md, err := NewMultiWithRegistry("", reg, []config.NamedRepoConfig{cfgOK}, "", "", Options{})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry(disjoint): %v", err)
+	}
+	defer func() {
+		if err := md.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	_, regErr := md.RegisterRepo(context.Background(), RegisterRepoRequest{
+		Name:             "tree-db/overlap",
+		Path:             repo2Dir,
+		SkipSnapshotPull: true,
+	})
+	if regErr == nil {
+		t.Fatal("expected RegisterRepo to reject repo whose DBDir overlaps objstore staging_dir")
+	}
+	if !strings.Contains(regErr.Error(), "staging_dir") {
+		t.Fatalf("expected staging_dir overlap error from RegisterRepo, got: %v", regErr)
+	}
+}
+
+func TestMultiDaemonS3_BackgroundSyncCancelsAndStopsCleanly(t *testing.T) {
+	const (
+		akEnv = "TREEDB_TEST_S3_AK_BG"
+		skEnv = "TREEDB_TEST_S3_SK_BG"
+	)
+	t.Setenv(akEnv, "AKIA_BG")
+	t.Setenv(skEnv, "SECRET_BG")
+
+	stub := newMockS3Stub(t)
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	initTestGitRepoForS3(t, repoDir)
+
+	reg := config.RegistryConfig{
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		ObjStore: &config.ObjStoreConfig{
+			Enabled:             true,
+			Provider:            "s3",
+			Bucket:              "bg-bucket",
+			Region:              "us-west-2",
+			EndpointURL:         stub.srv.URL,
+			Prefix:              "bg-host",
+			UsePathStyle:        true,
+			AccessKeyIDEnv:      akEnv,
+			SecretAccessKeyEnv:  skEnv,
+			BackupInterval:      "1h",
+			KeepRecentSnapshots: 2,
+			MinObjectAge:        "0s",
+			StagingDir:          filepath.Join(tmp, "staging"),
+		},
+	}
+	cfg := config.NamedRepoConfig{
+		Name: "tree-db/demo",
+		Config: config.Config{
+			RepoDir:       repoDir,
+			DataDir:       filepath.Join(tmp, "data"),
+			DisableGitHub: true,
+			DisableWatch:  true,
+		},
+	}
+	md, err := NewMultiWithRegistry("", reg, []config.NamedRepoConfig{cfg}, "", "", Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() {
+		if err := md.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	// Before StartBackgroundSync, periodic loop is not yet started (NextRunAt is zero).
+	if st := md.S3Status(); !st.NextRunAt.IsZero() {
+		t.Fatalf("expected zero NextRunAt before StartBackgroundSync, got %v", st.NextRunAt)
+	}
+
+	bgCtx, cancel := context.WithCancel(context.Background())
+	retainedMgr := md.s3MgrRef()
+	waitBG := md.StartBackgroundSync(bgCtx)
+	if st := md.S3Status(); st.NextRunAt.IsZero() {
+		cancel()
+		waitBG()
+		t.Fatal("expected non-zero NextRunAt after StartBackgroundSync")
+	}
+
+	cancel()
+	waitDone := make(chan struct{})
+	go func() {
+		waitBG()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("waitBG() deadlocked or timed out stopping backup manager")
+	}
+	if retainedMgr != nil {
+		if _, err := retainedMgr.RunOnce(context.Background(), ""); !errors.Is(err, backup.ErrManagerStopped) {
+			t.Fatalf("expected ErrManagerStopped after waitBG(), got %v", err)
+		}
 	}
 }
 
@@ -1034,11 +1221,102 @@ func TestSanitizeS3Prefix(t *testing.T) {
 	if !strings.HasPrefix(sanitizeS3Prefix("tree-db/treedb-repo-mcp"), "tree-db__treedb-repo-mcp__") {
 		t.Fatalf("expected readable slug prefix, got %q", sanitizeS3Prefix("tree-db/treedb-repo-mcp"))
 	}
+	// Preserve legacy mixed-case, single-dot, and full-length repository backup namespaces.
+	if got := sanitizeS3Prefix("Team/My.Repo"); !strings.HasPrefix(got, "Team__My.Repo__") {
+		t.Fatalf("sanitizeS3Prefix(Team/My.Repo) = %q, want prefix Team__My.Repo__", got)
+	}
+	longRepo := "Org-Name/" + strings.Repeat("a", 60) + ".v2"
+	if got := sanitizeS3Prefix(longRepo); !strings.HasPrefix(got, "Org-Name__"+strings.Repeat("a", 60)+".v2__") {
+		t.Fatalf("sanitizeS3Prefix(longRepo) unexpectedly truncated or altered slug: %q", got)
+	}
 	if !strings.HasPrefix(sanitizeS3Prefix("   "), "repo__") {
 		t.Fatalf("expected fallback repo slug for blank input, got %q", sanitizeS3Prefix("   "))
 	}
 	if !strings.HasPrefix(sanitizeS3Prefix("../.."), "repo__") {
 		t.Fatalf("expected fallback repo slug for traversal input, got %q", sanitizeS3Prefix("../.."))
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestObjStoreProviderOptions_R2AddressingCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cfg          config.ObjStoreConfig
+		wantHost     string
+		wantPath     string
+		wantVHostOpt bool
+	}{
+		{
+			name: "r2_account_id_virtual_host_default",
+			cfg: config.ObjStoreConfig{
+				Enabled:      true,
+				Provider:     "r2",
+				Bucket:       "treedb-bkt",
+				AccountID:    "acct123",
+				UsePathStyle: false,
+			},
+			wantHost:     "treedb-bkt.acct123.r2.cloudflarestorage.com",
+			wantPath:     "/host185/manifest.json",
+			wantVHostOpt: true,
+		},
+		{
+			name: "r2_custom_endpoint_virtual_host",
+			cfg: config.ObjStoreConfig{
+				Enabled:      true,
+				Provider:     "r2",
+				Bucket:       "treedb-bkt",
+				EndpointURL:  "https://r2.example.com",
+				UsePathStyle: false,
+			},
+			wantHost:     "treedb-bkt.r2.example.com",
+			wantPath:     "/host185/manifest.json",
+			wantVHostOpt: true,
+		},
+		{
+			name: "r2_custom_endpoint_path_style",
+			cfg: config.ObjStoreConfig{
+				Enabled:      true,
+				Provider:     "r2",
+				Bucket:       "treedb-bkt",
+				EndpointURL:  "https://r2.example.com",
+				UsePathStyle: true,
+			},
+			wantHost:     "r2.example.com",
+			wantPath:     "/treedb-bkt/host185/manifest.json",
+			wantVHostOpt: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotHost, gotPath string
+			client := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					gotHost = req.URL.Host
+					gotPath = req.URL.Path
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"ETag": {`"e1"`}, "Content-Length": {"2"}},
+						Body:       io.NopCloser(strings.NewReader("ok")),
+					}, nil
+				}),
+			}
+			opts := objStoreProviderOptions(&tc.cfg, "AKIA_TEST", "SECRET_TEST", "", client)
+			if opts.UseVirtualHost != tc.wantVHostOpt {
+				t.Fatalf("UseVirtualHost = %t, want %t", opts.UseVirtualHost, tc.wantVHostOpt)
+			}
+			backend, _, err := meter.NewProviderMeteredBackend(opts)
+			if err != nil {
+				t.Fatalf("NewProviderMeteredBackend: %v", err)
+			}
+			if _, err := backend.Stat(context.Background(), "host185/manifest.json"); err != nil {
+				t.Fatalf("Stat: %v", err)
+			}
+			if gotHost != tc.wantHost || gotPath != tc.wantPath {
+				t.Fatalf("request = (host=%q, path=%q), want (host=%q, path=%q)", gotHost, gotPath, tc.wantHost, tc.wantPath)
+			}
+		})
 	}
 }
 

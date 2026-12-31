@@ -6,33 +6,26 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"path"
-	"path/filepath"
-	"sort"
 	"strings"
-	"syscall"
 	"time"
 
-	backenddb "treedb.dev/engine/db"
+	"treedb.dev/objstore"
+	"treedb.dev/objstore/backup"
+	"treedb.dev/objstore/meter"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
-	"github.com/tree-db/treedb-repo-mcp/internal/s3backup"
-	"github.com/tree-db/treedb-repo-mcp/internal/s3mon"
 )
 
-// ErrS3BackupDisabled indicates [objstore] backups are disabled or not initialized.
+// ErrS3BackupDisabled is returned by TriggerS3Backup when [objstore] backup is
+// not configured or enabled.
 var ErrS3BackupDisabled = errors.New("objstore backup is disabled")
 
-const maxLiveSnapshotStageAttempts = 5
-
-// S3ConfigSummary exposes non-secret [objstore] configuration metadata for HTTP status APIs.
-// Raw credentials and secret environment variable values are never included.
+// S3ConfigSummary exposes non-secret [objstore] configuration metadata for
+// dashboard/status endpoints.
 type S3ConfigSummary struct {
 	Configured bool   `json:"configured"`
 	Enabled    bool   `json:"enabled"`
@@ -42,30 +35,54 @@ type S3ConfigSummary struct {
 	Prefix     string `json:"prefix,omitempty"`
 }
 
-func validateObjStoreEndpointScheme(rawEndpoint string) error {
-	endpoint := strings.TrimSpace(rawEndpoint)
-	if endpoint == "" {
+// ObjStoreStatus wraps upstream backup.Status while preserving the legacy "s3"
+// telemetry JSON field alongside upstream's "meter" field on GET /status.
+type ObjStoreStatus struct {
+	backup.Status
+	S3 *meter.Snapshot `json:"s3,omitempty"`
+}
+
+// S3ConfigSummary returns non-secret configuration metadata for [objstore].
+func (m *MultiDaemon) S3ConfigSummary() S3ConfigSummary {
+	if m == nil {
+		return S3ConfigSummary{}
+	}
+	m.regMu.Lock()
+	cfg := m.regConfig.ObjStore
+	m.regMu.Unlock()
+	if cfg == nil {
+		return S3ConfigSummary{}
+	}
+	return S3ConfigSummary{
+		Configured: true,
+		Enabled:    cfg.Enabled,
+		Provider:   cfg.EffectiveProvider(),
+		Bucket:     strings.TrimSpace(cfg.Bucket),
+		Region:     cfg.EffectiveRegion(),
+		Prefix:     cfg.EffectivePrefix(),
+	}
+}
+
+func validateObjStoreEndpointScheme(raw string) error {
+	ep := strings.TrimSpace(raw)
+	if ep == "" {
 		return nil
 	}
-	u, err := url.Parse(endpoint)
+	u, err := url.Parse(ep)
 	if err != nil {
-		return fmt.Errorf("objstore.endpoint_url: invalid URL %q: %w", rawEndpoint, err)
+		return fmt.Errorf("multi-daemon: objstore endpoint_url: %w", err)
 	}
-	switch strings.ToLower(u.Scheme) {
-	case "https":
+	if !strings.EqualFold(u.Scheme, "http") {
 		return nil
-	case "http":
-		host := strings.TrimSpace(u.Hostname())
-		if strings.EqualFold(host, "localhost") {
-			return nil
-		}
-		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-			return nil
-		}
-		return fmt.Errorf("objstore.endpoint_url: non-loopback http:// endpoint %q is not allowed; use https://", rawEndpoint)
-	default:
-		return fmt.Errorf("objstore.endpoint_url: unsupported scheme %q (want https://)", u.Scheme)
 	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	return fmt.Errorf("multi-daemon: objstore endpoint_url must use https:// for non-loopback host %q", u.Hostname())
 }
 
 func newS3HTTPClient() *http.Client {
@@ -84,18 +101,104 @@ func newS3HTTPClient() *http.Client {
 	}
 }
 
+// allBackupDBDirs collects every physical TreeDB directory owned by MultiDaemon
+// so staging_dir can be validated against overlap at startup.
+func (m *MultiDaemon) allBackupDBDirs() []string {
+	var dirs []string
+	if cs := m.ControlStore(); cs != nil {
+		if d := cs.DBDir(); d != "" {
+			dirs = append(dirs, d)
+		}
+	}
+	if ts := m.TraceStore(); ts != nil {
+		if d := ts.DBDir(); d != "" {
+			dirs = append(dirs, d)
+		}
+	}
+	if gs := m.GlobalStore(); gs != nil {
+		if d := gs.DBDir(); d != "" {
+			dirs = append(dirs, d)
+		}
+	}
+	for _, r := range m.Repos() {
+		if r == nil {
+			continue
+		}
+		if st := r.ActiveStore(); st != nil {
+			if d := st.DBDir(); d != "" {
+				dirs = append(dirs, d)
+				continue
+			}
+		}
+		if d := r.ActiveConfig().DBDir(); d != "" {
+			dirs = append(dirs, d)
+		}
+	}
+	return dirs
+}
+
+// validateStagingDirForDBDir rejects mounting a database whose directory would
+// overlap a configured objstore staging_dir.
+func (m *MultiDaemon) validateStagingDirForDBDir(dbDir string) error {
+	if m == nil || strings.TrimSpace(dbDir) == "" {
+		return nil
+	}
+	m.regMu.Lock()
+	cfg := m.regConfig.ObjStore
+	m.regMu.Unlock()
+	if cfg == nil || !cfg.Enabled {
+		return nil
+	}
+	stagingDir := cfg.EffectiveStagingDir()
+	if stagingDir == "" {
+		return nil
+	}
+	if err := objstore.ValidateStagingRootAgainstDirs(stagingDir, []string{dbDir}); err != nil {
+		return fmt.Errorf("multi-daemon: repository db_dir %q overlaps objstore staging_dir %q: %w", dbDir, stagingDir, err)
+	}
+	return nil
+}
+
+func objStoreProviderOptions(cfg *config.ObjStoreConfig, accessKeyID, secretAccessKey, sessionToken string, httpClient *http.Client) meter.ProviderOptions {
+	provider := cfg.EffectiveProvider()
+	endpointURL := cfg.EffectiveEndpointURL()
+	// Preserve legacy virtual-hosted addressing for R2 endpoints when
+	// use_path_style is false (upstream NewR2Backend defaults to path-style
+	// unless UseVirtualHost is explicitly requested).
+	useVirtualHost := provider == config.ObjStoreProviderR2 && endpointURL != "" && !cfg.UsePathStyle
+	return meter.ProviderOptions{
+		Provider:        provider,
+		Bucket:          strings.TrimSpace(cfg.Bucket),
+		Region:          cfg.EffectiveRegion(),
+		EndpointURL:     endpointURL,
+		AccountID:       strings.TrimSpace(cfg.AccountID),
+		AccessKeyID:     accessKeyID,
+		SecretAccessKey: secretAccessKey,
+		SessionToken:    sessionToken,
+		UsePathStyle:    cfg.UsePathStyle,
+		UseVirtualHost:  useVirtualHost,
+		Prefix:          cfg.EffectivePrefix(),
+		HTTPClient:      httpClient,
+	}
+}
+
 func (m *MultiDaemon) initS3Backup(cfg *config.ObjStoreConfig) error {
-	if m == nil || cfg == nil || !cfg.Enabled {
+	if cfg == nil || !cfg.Enabled {
 		return nil
 	}
 	if err := cfg.Validate(); err != nil {
-		return fmt.Errorf("multi-daemon: objstore config: %w", err)
+		return fmt.Errorf("multi-daemon: invalid [objstore] config: %w", err)
 	}
-	endpointURL := cfg.EffectiveEndpointURL()
-	if err := validateObjStoreEndpointScheme(endpointURL); err != nil {
-		return fmt.Errorf("multi-daemon: %w", err)
+	if err := validateObjStoreEndpointScheme(cfg.EffectiveEndpointURL()); err != nil {
+		return err
 	}
-	accessKeyID, secretAccessKey, sessionToken, err := cfg.ResolveCredentials()
+	stagingDir := cfg.EffectiveStagingDir()
+	if stagingDir != "" {
+		if err := objstore.ValidateStagingRootAgainstDirs(stagingDir, m.allBackupDBDirs()); err != nil {
+			return fmt.Errorf("multi-daemon: invalid objstore staging_dir %q: %w", stagingDir, err)
+		}
+	}
+	ak, sk, st, err := cfg.ResolveCredentials()
 	if err != nil {
 		return fmt.Errorf("multi-daemon: objstore credentials: %w", err)
 	}
@@ -103,68 +206,51 @@ func (m *MultiDaemon) initS3Backup(cfg *config.ObjStoreConfig) error {
 	if err != nil {
 		return fmt.Errorf("multi-daemon: objstore backup_interval: %w", err)
 	}
-	minObjectAge, err := cfg.EffectiveMinObjectAge()
+	minAge, err := cfg.EffectiveMinObjectAge()
 	if err != nil {
 		return fmt.Errorf("multi-daemon: objstore min_object_age: %w", err)
 	}
 
 	provider := cfg.EffectiveProvider()
-	bucket := strings.TrimSpace(cfg.Bucket)
 	region := cfg.EffectiveRegion()
 	prefix := cfg.EffectivePrefix()
+	bucket := strings.TrimSpace(cfg.Bucket)
 
-	backend, meter, err := s3mon.NewProviderMeteredBackend(s3mon.ProviderOptions{
-		Provider:        provider,
-		Bucket:          bucket,
-		Region:          region,
-		EndpointURL:     endpointURL,
-		AccountID:       strings.TrimSpace(cfg.AccountID),
-		AccessKeyID:     accessKeyID,
-		SecretAccessKey: secretAccessKey,
-		SessionToken:    sessionToken,
-		UsePathStyle:    cfg.UsePathStyle,
-		Prefix:          prefix,
-		HTTPClient:      newS3HTTPClient(),
-	})
+	backend, mb, err := meter.NewProviderMeteredBackend(objStoreProviderOptions(cfg, ak, sk, st, newS3HTTPClient()))
 	if err != nil {
-		return fmt.Errorf("multi-daemon: objstore backend: %w", err)
+		return fmt.Errorf("multi-daemon: init objstore backend: %w", err)
 	}
 
-	mgr, err := s3backup.NewManager(s3backup.Options{
+	mgr, err := backup.NewManager(backup.Options{
 		Backend:             backend,
-		Meter:               meter,
+		Meter:               mb,
 		BasePrefix:          prefix,
 		Interval:            interval,
 		KeepRecentSnapshots: cfg.EffectiveKeepRecentSnapshots(),
-		MinObjectAge:        minObjectAge,
+		DisableGC:           cfg.DisableGC,
+		MinObjectAge:        minAge,
 		VerifyPriorObjects:  cfg.EffectiveVerifyPriorObjects(),
 		MaxTargetsPerRun:    cfg.EffectiveMaxTargetsPerRun(),
+		UploadConcurrency:   cfg.EffectiveUploadConcurrency(),
+		StagingRoot:         stagingDir,
+		StagingMaxBytes:     cfg.EffectiveStagingMaxBytes(),
 		TargetsFn:           m.s3Targets,
 		Logf:                m.logf,
 	})
 	if err != nil {
-		return fmt.Errorf("multi-daemon: s3backup manager: %w", err)
+		return fmt.Errorf("multi-daemon: backup manager: %w", err)
 	}
 
 	m.s3Mu.Lock()
-	prev := m.s3Mgr
 	m.s3Mgr = mgr
 	m.s3Mu.Unlock()
-	if prev != nil {
-		prev.Stop()
-	}
-
-	m.bgMu.Lock()
-	bgCtx := m.bgCtx
-	m.bgMu.Unlock()
-	mgr.Start(bgCtx)
 
 	m.logf("[s3backup] enabled provider=%s bucket=%s region=%s prefix=%s interval=%s keep_recent=%d",
 		provider, bucket, region, prefix, interval, cfg.EffectiveKeepRecentSnapshots())
 	return nil
 }
 
-func (m *MultiDaemon) s3MgrRef() *s3backup.Manager {
+func (m *MultiDaemon) s3MgrRef() *backup.Manager {
 	if m == nil {
 		return nil
 	}
@@ -178,58 +264,102 @@ func (m *MultiDaemon) stopS3Backup() {
 	if m == nil {
 		return
 	}
-	m.s3Mu.Lock()
+	m.s3Mu.RLock()
 	mgr := m.s3Mgr
-	m.s3Mgr = nil
-	m.s3Mu.Unlock()
+	m.s3Mu.RUnlock()
 	if mgr != nil {
 		mgr.Stop()
 	}
 }
 
-func (m *MultiDaemon) s3Targets() []s3backup.Target {
+// stageLiveDBAdapter bridges MultiDaemon's collection-wrapped TreeDB stores
+// (ControlStore, TraceStore, Store) to upstream objstore.StageLiveDB and
+// objstore.ContextCheckpointDB so staging flushes collection buffers before
+// checkpointing and verifies open-time directory identity fail-closed.
+type stageLiveDBAdapter struct {
+	dir        string
+	dirInfo    func() os.FileInfo
+	checkpoint func(ctx context.Context) error
+}
+
+var (
+	_ objstore.StageLiveDB         = stageLiveDBAdapter{}
+	_ objstore.ContextCheckpointDB = stageLiveDBAdapter{}
+)
+
+func (a stageLiveDBAdapter) Dir() string { return a.dir }
+
+func (a stageLiveDBAdapter) DirInfo() os.FileInfo {
+	if a.dirInfo == nil {
+		return nil
+	}
+	return a.dirInfo()
+}
+
+func (a stageLiveDBAdapter) Checkpoint() error {
+	return a.checkpoint(context.Background())
+}
+
+func (a stageLiveDBAdapter) CheckpointContext(ctx context.Context) error {
+	return a.checkpoint(ctx)
+}
+
+// s3Targets builds the live backup target inventory dynamically on every run.
+func (m *MultiDaemon) s3Targets() []backup.Target {
 	if m == nil {
 		return nil
 	}
-	cfg := m.RegistryConfigSnapshot().ObjStore
-	if cfg == nil {
+	m.regMu.Lock()
+	cfg := m.regConfig.ObjStore
+	m.regMu.Unlock()
+	if cfg == nil || !cfg.Enabled {
 		return nil
 	}
 
-	var targets []s3backup.Target
-	if cfg.EffectiveIncludeControlDB() && m.control != nil && !cfg.IsRepoExcluded("control-db") {
-		cs := m.control
-		if dbDir := cs.DBDir(); dbDir != "" {
-			targets = append(targets, s3backup.Target{
-				Name:     "control-db",
-				Prefix:   "control-db",
-				LocalDir: dbDir,
-				StageDir: func(ctx context.Context) (string, func(), error) {
-					return stageSnapshotDir(ctx, dbDir, func(context.Context) error { return cs.Checkpoint() })
-				},
-			})
+	var targets []backup.Target
+	if cfg.EffectiveIncludeControlDB() && !cfg.IsRepoExcluded("control-db") {
+		if cs := m.ControlStore(); cs != nil {
+			if dbDir := cs.DBDir(); dbDir != "" {
+				targets = append(targets, backup.Target{
+					Name:     "control-db",
+					Prefix:   "control-db",
+					LocalDir: dbDir,
+					LiveDB: stageLiveDBAdapter{
+						dir:        dbDir,
+						dirInfo:    cs.DirInfo,
+						checkpoint: func(context.Context) error { return cs.Checkpoint() },
+					},
+				})
+			}
 		}
 	}
-	if cfg.EffectiveIncludeTracesDB() && m.traces != nil && !cfg.IsRepoExcluded("traces-db") {
-		ts := m.traces
-		if dbDir := ts.DBDir(); dbDir != "" {
-			targets = append(targets, s3backup.Target{
-				Name:     "traces-db",
-				Prefix:   "traces-db",
-				LocalDir: dbDir,
-				StageDir: func(ctx context.Context) (string, func(), error) {
-					return stageSnapshotDir(ctx, dbDir, ts.Checkpoint)
-				},
-			})
+	if cfg.EffectiveIncludeTracesDB() && !cfg.IsRepoExcluded("traces-db") {
+		if ts := m.TraceStore(); ts != nil {
+			if dbDir := ts.DBDir(); dbDir != "" {
+				targets = append(targets, backup.Target{
+					Name:              "traces-db",
+					Prefix:            "traces-db",
+					LocalDir:          dbDir,
+					EncryptionKeyRing: ts.Options().EncryptionKeyRing,
+					LiveDB: stageLiveDBAdapter{
+						dir:        dbDir,
+						dirInfo:    ts.DirInfo,
+						checkpoint: ts.Checkpoint,
+					},
+				})
+			}
 		}
 	}
 	if cfg.EffectiveIncludeRepos() {
-		for _, mr := range m.Repos() {
-			if mr == nil || cfg.IsRepoExcluded(mr.Name) {
+		for _, r := range m.Repos() {
+			if r == nil {
 				continue
 			}
-			st := mr.ActiveStore()
-			if st == nil || st.ReadOnly() {
+			if cfg.IsRepoExcluded(r.Name) {
+				continue
+			}
+			st := r.ActiveStore()
+			if st == nil {
 				continue
 			}
 			dbDir := st.DBDir()
@@ -237,419 +367,19 @@ func (m *MultiDaemon) s3Targets() []s3backup.Target {
 				continue
 			}
 			storeRef := st
-			targets = append(targets, s3backup.Target{
-				Name:     "repo:" + mr.Name,
-				Prefix:   "repos/" + sanitizeS3Prefix(mr.Name),
+			targets = append(targets, backup.Target{
+				Name:     "repo:" + r.Name,
+				Prefix:   "repos/" + sanitizeS3Prefix(r.Name),
 				LocalDir: dbDir,
-				StageDir: func(ctx context.Context) (string, func(), error) {
-					return stageSnapshotDir(ctx, dbDir, func(context.Context) error { return storeRef.Checkpoint() })
+				LiveDB: stageLiveDBAdapter{
+					dir:        dbDir,
+					dirInfo:    storeRef.DirInfo,
+					checkpoint: func(context.Context) error { return storeRef.Checkpoint() },
 				},
 			})
 		}
 	}
 	return targets
-}
-
-// stageSnapshotDir checkpoints the store and materializes an isolated physical
-// snapshot directory (copying mutable metadata files and live-appendable .log
-// segments bounded to their initial size, and hardlinking write-once .tca
-// assets with copy fallback on EXDEV/EMLINK) so S3 uploads never read a
-// mutating live DB directory. Any PrepareSnapshot lock is released before
-// returning so no store lock is ever held across S3 network I/O.
-func stageSnapshotDir(ctx context.Context, dbDir string, checkpointFn func(context.Context) error) (string, func(), error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return "", nil, err
-	}
-	if checkpointFn != nil {
-		if err := checkpointFn(ctx); err != nil {
-			return "", nil, fmt.Errorf("checkpoint: %w", err)
-		}
-	}
-	resolvedDir, err := filepath.EvalSymlinks(filepath.Clean(dbDir))
-	if err != nil {
-		return "", nil, fmt.Errorf("resolve snapshot source %q: %w", dbDir, err)
-	}
-
-	stageDir, err := os.MkdirTemp("", "treedb-s3-snap-*")
-	if err != nil {
-		return "", nil, fmt.Errorf("create snapshot stage dir: %w", err)
-	}
-	cleanup := func() { _ = os.RemoveAll(stageDir) }
-
-	// Fast/verified path when the source LOCK can be acquired shared (closed or
-	// externally read-only stores).
-	_, prepErr := backenddb.PrepareSnapshot(ctx, resolvedDir, backenddb.SnapshotPolicy{
-		VerifyOnly:     true,
-		ReadOnlySource: true,
-		Stage: func(stageCtx context.Context, _ backenddb.SnapshotPreparation) error {
-			return populateSnapshotStageOnce(stageCtx, resolvedDir, stageDir)
-		},
-	})
-	if prepErr == nil {
-		return stageDir, cleanup, nil
-	}
-	if !strings.Contains(prepErr.Error(), "lock already held") {
-		cleanup()
-		return "", nil, prepErr
-	}
-
-	// Live RW stores opened by this process hold LOCK_EX via flock, so retry
-	// metadata-verified staging until all metadata files (including index.db)
-	// and immutable inventories match before and after staging.
-	var lastErr error
-	for attempt := 0; attempt < maxLiveSnapshotStageAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			cleanup()
-			return "", nil, err
-		}
-		if attempt > 0 {
-			if err := clearDirContents(stageDir); err != nil {
-				cleanup()
-				return "", nil, err
-			}
-		}
-		if err := populateSnapshotStageOnce(ctx, resolvedDir, stageDir); err == nil {
-			return stageDir, cleanup, nil
-		} else {
-			lastErr = err
-		}
-	}
-	cleanup()
-	return "", nil, fmt.Errorf("stage live snapshot after %d attempts: %w", maxLiveSnapshotStageAttempts, lastErr)
-}
-
-type metaDigest struct {
-	size   int64
-	sha256 string
-}
-
-func populateSnapshotStageOnce(ctx context.Context, srcDir, dstDir string) error {
-	return populateSnapshotStageOnceWithHook(ctx, srcDir, dstDir, nil)
-}
-
-func populateSnapshotStageOnceWithHook(ctx context.Context, srcDir, dstDir string, beforeCopyMeta func()) error {
-	metaFiles, immutableFiles, err := walkSnapshotFiles(ctx, srcDir)
-	if err != nil {
-		return err
-	}
-	if len(metaFiles) == 0 {
-		return errors.New("snapshot source has no metadata files")
-	}
-	if beforeCopyMeta != nil {
-		beforeCopyMeta()
-	}
-	// Copy index.db first so any concurrent root publication after this copy is
-	// guaranteed to be detected by the post-link metadata re-hash below.
-	sort.Slice(metaFiles, func(i, j int) bool {
-		if metaFiles[i] == "index.db" {
-			return true
-		}
-		if metaFiles[j] == "index.db" {
-			return false
-		}
-		return metaFiles[i] < metaFiles[j]
-	})
-
-	preMeta := make(map[string]metaDigest, len(metaFiles))
-	buf := make([]byte, 256<<10)
-	for _, rel := range metaFiles {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		d, err := copyFileWithDigest(ctx, filepath.Join(srcDir, filepath.FromSlash(rel)), filepath.Join(dstDir, filepath.FromSlash(rel)), buf)
-		if err != nil {
-			return fmt.Errorf("copy metadata %q: %w", rel, err)
-		}
-		preMeta[rel] = d
-	}
-
-	preImm := make(map[string]os.FileInfo, len(immutableFiles))
-	for _, rel := range immutableFiles {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		src := filepath.Join(srcDir, filepath.FromSlash(rel))
-		dst := filepath.Join(dstDir, filepath.FromSlash(rel))
-		info, err := stageImmutableFile(ctx, rel, src, dst, buf)
-		if err != nil {
-			return fmt.Errorf("stage immutable %q: %w", rel, err)
-		}
-		preImm[rel] = info
-	}
-
-	// Re-walk BOTH metadata and immutable files and verify:
-	// 1. Metadata file set and SHA-256 digests are unchanged (no root publish or rewrite).
-	// 2. Immutable file set, size, mtime, and inode are unchanged (no new/deleted/replaced/grown segment).
-	postMetaFiles, postImmFiles, err := walkSnapshotFiles(ctx, srcDir)
-	if err != nil {
-		return err
-	}
-	if len(postMetaFiles) != len(preMeta) {
-		return errors.New("metadata file list changed during snapshot staging")
-	}
-	for _, rel := range postMetaFiles {
-		want, ok := preMeta[rel]
-		if !ok {
-			return fmt.Errorf("metadata file %q appeared during snapshot staging", rel)
-		}
-		got, err := digestFile(ctx, filepath.Join(srcDir, filepath.FromSlash(rel)), buf)
-		if err != nil {
-			return fmt.Errorf("re-hash metadata %q: %w", rel, err)
-		}
-		if got != want {
-			return fmt.Errorf("metadata file %q changed during snapshot staging", rel)
-		}
-	}
-	if len(postImmFiles) != len(preImm) {
-		return errors.New("immutable file list changed during snapshot staging")
-	}
-	for _, rel := range postImmFiles {
-		want, ok := preImm[rel]
-		if !ok {
-			return fmt.Errorf("immutable file %q appeared during snapshot staging", rel)
-		}
-		got, err := os.Stat(filepath.Join(srcDir, filepath.FromSlash(rel)))
-		if err != nil {
-			return fmt.Errorf("re-stat immutable %q: %w", rel, err)
-		}
-		if got.Size() != want.Size() || !got.ModTime().Equal(want.ModTime()) || !os.SameFile(got, want) {
-			return fmt.Errorf("immutable file %q changed during snapshot staging", rel)
-		}
-	}
-	return nil
-}
-
-func walkSnapshotFiles(ctx context.Context, root string) (metaFiles, immutableFiles []string, err error) {
-	err = filepath.WalkDir(root, func(absPath string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if absPath == root {
-			return nil
-		}
-		rel, err := filepath.Rel(root, absPath)
-		if err != nil {
-			return err
-		}
-		relSlash := filepath.ToSlash(rel)
-		if entry.IsDir() {
-			if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		base := path.Base(relSlash)
-		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".tmp") || strings.HasSuffix(base, ".lock") {
-			return nil
-		}
-		if !entry.Type().IsRegular() {
-			return nil
-		}
-		if isSnapshotImmutableRelPath(relSlash) {
-			immutableFiles = append(immutableFiles, relSlash)
-		} else {
-			metaFiles = append(metaFiles, relSlash)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	sort.Strings(metaFiles)
-	sort.Strings(immutableFiles)
-	return metaFiles, immutableFiles, nil
-}
-
-func isSnapshotImmutableRelPath(relSlash string) bool {
-	if strings.HasSuffix(relSlash, ".log") && (strings.HasPrefix(relSlash, "leaf_vlog/") || strings.HasPrefix(relSlash, "value_vlog/")) {
-		return true
-	}
-	if strings.HasSuffix(relSlash, ".tca") && strings.HasPrefix(relSlash, "column_assets/") {
-		return true
-	}
-	return false
-}
-
-func copyFileWithDigest(ctx context.Context, src, dst string, buf []byte) (metaDigest, error) {
-	in, err := os.Open(src)
-	if err != nil {
-		return metaDigest{}, err
-	}
-	defer in.Close()
-	info, err := in.Stat()
-	if err != nil {
-		return metaDigest{}, err
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-		return metaDigest{}, err
-	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return metaDigest{}, err
-	}
-	h := sha256.New()
-	var size int64
-	for {
-		if err := ctx.Err(); err != nil {
-			_ = out.Close()
-			return metaDigest{}, err
-		}
-		n, rErr := in.Read(buf)
-		if n > 0 {
-			if _, wErr := out.Write(buf[:n]); wErr != nil {
-				_ = out.Close()
-				return metaDigest{}, wErr
-			}
-			_, _ = h.Write(buf[:n])
-			size += int64(n)
-		}
-		if rErr == io.EOF {
-			break
-		}
-		if rErr != nil {
-			_ = out.Close()
-			return metaDigest{}, rErr
-		}
-	}
-	if err := out.Close(); err != nil {
-		return metaDigest{}, err
-	}
-	_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
-	return metaDigest{size: size, sha256: hex.EncodeToString(h.Sum(nil))}, nil
-}
-
-func digestFile(ctx context.Context, src string, buf []byte) (metaDigest, error) {
-	in, err := os.Open(src)
-	if err != nil {
-		return metaDigest{}, err
-	}
-	defer in.Close()
-	h := sha256.New()
-	var size int64
-	for {
-		if err := ctx.Err(); err != nil {
-			return metaDigest{}, err
-		}
-		n, rErr := in.Read(buf)
-		if n > 0 {
-			_, _ = h.Write(buf[:n])
-			size += int64(n)
-		}
-		if rErr == io.EOF {
-			break
-		}
-		if rErr != nil {
-			return metaDigest{}, rErr
-		}
-	}
-	return metaDigest{size: size, sha256: hex.EncodeToString(h.Sum(nil))}, nil
-}
-
-func stageImmutableFile(ctx context.Context, rel, src, dst string, buf []byte) (os.FileInfo, error) {
-	preInfo, err := os.Stat(src)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-		return nil, err
-	}
-	// Only write-once .tca column assets may be hardlinked. Live .log segments
-	// may still be appended to by active writers after os.Link, so always copy
-	// them bounded to their initial size so subsequent appends cannot alter
-	// the staged snapshot bytes.
-	if strings.HasSuffix(rel, ".tca") {
-		if linkErr := os.Link(src, dst); linkErr == nil {
-			postInfo, err := os.Stat(src)
-			if err != nil {
-				_ = os.Remove(dst)
-				return nil, err
-			}
-			if postInfo.Size() != preInfo.Size() || !postInfo.ModTime().Equal(preInfo.ModTime()) || !os.SameFile(postInfo, preInfo) {
-				_ = os.Remove(dst)
-				return nil, fmt.Errorf("immutable asset changed during staging (%d -> %d)", preInfo.Size(), postInfo.Size())
-			}
-			return preInfo, nil
-		} else if !errors.Is(linkErr, syscall.EXDEV) && !errors.Is(linkErr, syscall.EMLINK) {
-			return nil, linkErr
-		}
-	}
-	if err := copyFileBounded(ctx, src, dst, preInfo, buf); err != nil {
-		_ = os.Remove(dst)
-		return nil, err
-	}
-	postInfo, err := os.Stat(src)
-	if err != nil {
-		_ = os.Remove(dst)
-		return nil, err
-	}
-	if postInfo.Size() != preInfo.Size() || !postInfo.ModTime().Equal(preInfo.ModTime()) || !os.SameFile(postInfo, preInfo) {
-		_ = os.Remove(dst)
-		return nil, fmt.Errorf("immutable segment changed during copy staging (%d -> %d)", preInfo.Size(), postInfo.Size())
-	}
-	return preInfo, nil
-}
-
-func copyFileBounded(ctx context.Context, src, dst string, preInfo os.FileInfo, buf []byte) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	expected := preInfo.Size()
-	lr := io.LimitReader(in, expected)
-	var written int64
-	for {
-		if err := ctx.Err(); err != nil {
-			_ = out.Close()
-			return err
-		}
-		n, rErr := lr.Read(buf)
-		if n > 0 {
-			if _, wErr := out.Write(buf[:n]); wErr != nil {
-				_ = out.Close()
-				return wErr
-			}
-			written += int64(n)
-		}
-		if rErr == io.EOF {
-			break
-		}
-		if rErr != nil {
-			_ = out.Close()
-			return rErr
-		}
-	}
-	if err := out.Close(); err != nil {
-		return err
-	}
-	if written != expected {
-		return fmt.Errorf("bounded copy size mismatch: got %d, want %d", written, expected)
-	}
-	_ = os.Chtimes(dst, preInfo.ModTime(), preInfo.ModTime())
-	return nil
-}
-
-func clearDirContents(dir string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // sanitizeS3Prefix maps a target name deterministically to a collision-resistant,
@@ -694,58 +424,39 @@ func sanitizeS3Prefix(raw string) string {
 	return slug + "__" + hashSuffix
 }
 
-// S3ConfigSummary returns non-secret [objstore] metadata for dashboard APIs.
-func (m *MultiDaemon) S3ConfigSummary() S3ConfigSummary {
-	if m == nil {
-		return S3ConfigSummary{}
-	}
-	cfg := m.RegistryConfigSnapshot().ObjStore
-	if cfg == nil {
-		return S3ConfigSummary{}
-	}
-	return S3ConfigSummary{
-		Configured: true,
-		Enabled:    cfg.Enabled,
-		Provider:   cfg.EffectiveProvider(),
-		Bucket:     strings.TrimSpace(cfg.Bucket),
-		Region:     cfg.EffectiveRegion(),
-		Prefix:     cfg.EffectivePrefix(),
-	}
-}
-
-// S3Status returns a lock-safe snapshot of the S3 backup scheduler and meter.
-func (m *MultiDaemon) S3Status() s3backup.Status {
+// S3Status returns the current object storage backup scheduler and metering
+// snapshot. When objstore backup is disabled, Enabled is false.
+func (m *MultiDaemon) S3Status() backup.Status {
 	mgr := m.s3MgrRef()
 	if mgr == nil {
-		return s3backup.Status{
+		return backup.Status{
 			Enabled: false,
-			Targets: []s3backup.TargetStatus{},
+			Targets: []backup.TargetStatus{},
 		}
 	}
 	return mgr.Status()
 }
 
 // TriggerS3Backup executes a manual incremental backup cycle across all targets
-// (when target is empty) or the named target. It returns 503 when disabled or
-// stopped, 404 when a non-empty target matches nothing, 409 when another backup
-// run is already active, and 200 on completion.
-func (m *MultiDaemon) TriggerS3Backup(ctx context.Context, target string) (s3backup.RunSummary, int, error) {
+// (or a single named target) and returns the summary alongside an HTTP status
+// code suitable for API handlers (200, 404, 409, 500, or 503).
+func (m *MultiDaemon) TriggerS3Backup(ctx context.Context, target string) (backup.RunSummary, int, error) {
 	mgr := m.s3MgrRef()
 	if mgr == nil {
-		return s3backup.RunSummary{}, http.StatusServiceUnavailable, ErrS3BackupDisabled
+		return backup.RunSummary{}, http.StatusServiceUnavailable, ErrS3BackupDisabled
 	}
-	summary, err := mgr.RunOnce(ctx, strings.TrimSpace(target))
+	sum, err := mgr.RunOnce(ctx, target)
 	if err != nil {
 		switch {
-		case errors.Is(err, s3backup.ErrRunInProgress):
-			return s3backup.RunSummary{}, http.StatusConflict, err
-		case errors.Is(err, s3backup.ErrManagerStopped):
-			return s3backup.RunSummary{}, http.StatusServiceUnavailable, err
-		case errors.Is(err, s3backup.ErrTargetNotFound):
-			return s3backup.RunSummary{}, http.StatusNotFound, err
+		case errors.Is(err, backup.ErrRunInProgress):
+			return backup.RunSummary{}, http.StatusConflict, err
+		case errors.Is(err, backup.ErrManagerStopped):
+			return backup.RunSummary{}, http.StatusServiceUnavailable, err
+		case errors.Is(err, backup.ErrTargetNotFound):
+			return backup.RunSummary{}, http.StatusNotFound, err
 		default:
-			return summary, http.StatusInternalServerError, err
+			return sum, http.StatusInternalServerError, err
 		}
 	}
-	return summary, http.StatusOK, nil
+	return sum, http.StatusOK, nil
 }

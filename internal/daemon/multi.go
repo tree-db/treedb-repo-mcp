@@ -29,13 +29,13 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 	"github.com/tree-db/treedb-repo-mcp/internal/releasepack"
-	"github.com/tree-db/treedb-repo-mcp/internal/s3backup"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
 	"github.com/tree-db/treedb-repo-mcp/internal/snapshot"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 	treedb "treedb.dev"
+	"treedb.dev/objstore/backup"
 )
 
 // RepoSummary is a concise freshness and health snapshot for one mounted repository.
@@ -90,7 +90,7 @@ type MultiStatusReport struct {
 	OverallHealth string                          `json:"overall_health"` // "green", "syncing", "stale", "error"
 	BackfillQueue []string                        `json:"backfill_queue,omitempty"`
 	GitHubQuota   *autoreview.GitHubQuotaSnapshot `json:"github_quota,omitempty"`
-	ObjStore      *s3backup.Status                `json:"objstore,omitempty"`
+	ObjStore      *ObjStoreStatus                 `json:"objstore,omitempty"`
 	Summaries     []RepoSummary                   `json:"summaries"`
 	Repos         map[string]StatusReport         `json:"repos"`
 }
@@ -576,7 +576,7 @@ type MultiDaemon struct {
 	autoReviewHydrated   map[string]autoReviewHydratedEntry
 
 	s3Mu  sync.RWMutex
-	s3Mgr *s3backup.Manager
+	s3Mgr *backup.Manager
 
 	initialSyncConcurrency int              // optional test override; defaults to defaultInitialSyncConcurrency
 	nowFn                  func() time.Time // optional test hook; defaults to time.Now().UTC()
@@ -1505,6 +1505,10 @@ func (m *MultiDaemon) StartBackgroundSync(ctx context.Context) func() {
 		r.lifeMu.Unlock()
 	}
 
+	if mgr := m.s3MgrRef(); mgr != nil {
+		mgr.Start(ctx)
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -1517,6 +1521,7 @@ func (m *MultiDaemon) StartBackgroundSync(ctx context.Context) func() {
 	}()
 
 	return func() {
+		m.stopS3Backup()
 		sched.stop()
 		for _, r := range m.Repos() {
 			r.cancelLifecycle()
@@ -3423,6 +3428,9 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	if err := resolved.Config.ValidatePDFOCR(); err != nil {
 		return RegisterRepoResult{}, fmt.Errorf("resolve repo config: %w", err)
 	}
+	if err := m.validateStagingDirForDBDir(resolved.Config.DBDir()); err != nil {
+		return RegisterRepoResult{}, err
+	}
 
 	hydratedFromSnapshot := false
 	if ghSlug != "" && !req.SkipSnapshotPull {
@@ -4039,10 +4047,13 @@ func (m *MultiDaemon) MultiStatusWithQueries24h(q24Map map[string]int) MultiStat
 	if snap, ok := m.autoReviewQuotaGovernor().Snapshot(); ok {
 		ghQuota = &snap
 	}
-	var objStoreStatus *s3backup.Status
+	var objStoreStatus *ObjStoreStatus
 	if mgr := m.s3MgrRef(); mgr != nil {
 		st := mgr.Status()
-		objStoreStatus = &st
+		objStoreStatus = &ObjStoreStatus{
+			Status: st,
+			S3:     st.Meter,
+		}
 	}
 	return MultiStatusReport{
 		MultiRepo:     true,
