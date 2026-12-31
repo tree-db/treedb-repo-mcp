@@ -1371,4 +1371,361 @@ func TestDashboardAutoReviewsQueueEndpointsAndMatches(t *testing.T) {
 	if len(afterSnap.Queued) != 1 || afterSnap.Queued[0].ID != id2 || afterSnap.Counts.QueuedTotal != 1 || afterSnap.Counts.QueuedPinned != 0 {
 		t.Fatalf("unexpected queue after cancel: %+v", afterSnap)
 	}
+
+	// Verify strict MIME media type check rejects application/json-seq (415) while accepting application/json; charset=utf-8 (200).
+	badCTReq := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/queue/pause", strings.NewReader(`{}`))
+	badCTReq.Header.Set("Content-Type", "application/json-seq")
+	badCTRec := httptest.NewRecorder()
+	hAdmin.ServeHTTP(badCTRec, badCTReq)
+	if badCTRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("POST with application/json-seq status=%d, want 415 body=%s", badCTRec.Code, badCTRec.Body.String())
+	}
+	okCTReq := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/queue/pause", strings.NewReader(`{}`))
+	okCTReq.Header.Set("Content-Type", "application/json; charset=utf-8")
+	okCTRec := httptest.NewRecorder()
+	hAdmin.ServeHTTP(okCTRec, okCTReq)
+	if okCTRec.Code != http.StatusOK {
+		t.Fatalf("POST with application/json; charset=utf-8 status=%d, want 200 body=%s", okCTRec.Code, okCTRec.Body.String())
+	}
+}
+
+func TestDashboardAutoReviewsCheckHeadAndHealth(t *testing.T) {
+	tmp := t.TempDir()
+	originDir := filepath.Join(tmp, "origin.git")
+	workDir := filepath.Join(tmp, "work")
+	mirrorDir := filepath.Join(tmp, "mirror")
+	now := time.Now().UTC()
+
+	gitRun := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	gitRun(tmp, "init", "--bare", originDir)
+	gitRun(tmp, "clone", originDir, workDir)
+	if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(workDir, "add", "main.go")
+	gitRun(workDir, "commit", "-m", "base")
+	baseSHA := gitRun(workDir, "rev-parse", "HEAD")
+	gitRun(workDir, "push", "origin", "HEAD:refs/heads/main")
+
+	makeCommit := func(prNum int) string {
+		content := fmt.Sprintf("package main\nfunc main() { println(%d) }\n", prNum)
+		if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(workDir, "commit", "-am", fmt.Sprintf("pr%d", prNum))
+		sha := gitRun(workDir, "rev-parse", "HEAD")
+		gitRun(workDir, "push", "origin", fmt.Sprintf("HEAD:refs/pull/%d/head", prNum))
+		return sha
+	}
+	shaRun := makeCommit(17)
+	shaQueued := makeCommit(18)
+	gitRun(tmp, "clone", originDir, mirrorDir)
+
+	sha10 := strings.Repeat("1", 40)
+	sha11 := strings.Repeat("2", 40)
+	sha12 := strings.Repeat("3", 40)
+	sha13 := strings.Repeat("4", 40)
+	sha14Old := strings.Repeat("5", 40)
+	sha14New := strings.Repeat("6", 40)
+	sha15 := strings.Repeat("7", 40)
+	sha16 := strings.Repeat("8", 40)
+	shaOther := strings.Repeat("9", 40)
+
+	type mockPR struct {
+		state  string
+		merged bool
+		sha    string
+		title  string
+	}
+	mockPRs := map[string]mockPR{
+		"/repos/tree-db/demo/pulls/10": {state: "open", merged: false, sha: sha10, title: "Open completed"},
+		"/repos/tree-db/demo/pulls/11": {state: "closed", merged: true, sha: sha11, title: "Merged shadow"},
+		"/repos/tree-db/demo/pulls/12": {state: "closed", merged: false, sha: sha12, title: "Closed dry run"},
+		"/repos/tree-db/demo/pulls/13": {state: "open", merged: false, sha: sha13, title: "Already posted"},
+		"/repos/tree-db/demo/pulls/14": {state: "open", merged: false, sha: sha14New, title: "Stale reviewed"},
+		"/repos/tree-db/demo/pulls/15": {state: "open", merged: false, sha: sha15, title: "Failed head"},
+		"/repos/tree-db/demo/pulls/16": {state: "open", merged: false, sha: sha16, title: "Skipped head"},
+		"/repos/tree-db/demo/pulls/17": {state: "open", merged: false, sha: shaRun, title: "Running head"},
+		"/repos/tree-db/demo/pulls/18": {state: "open", merged: false, sha: shaQueued, title: "Queued head"},
+		"/repos/other/repo/pulls/1":    {state: "open", merged: false, sha: shaOther, title: "Unlisted repo"},
+	}
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/tree-db/demo/pulls/500" {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"boom"}`))
+			return
+		}
+		if p, ok := mockPRs[r.URL.Path]; ok {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"state":%q,"merged":%t,"title":%q,"html_url":"https://github.com%s","head":{"sha":%q},"base":{"sha":%q}}`,
+				p.state, p.merged, p.title, r.URL.Path, p.sha, baseSHA)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"message":"Not Found"}`))
+	}))
+	defer ghSrv.Close()
+
+	makeRepoCfg := func(name string) []config.NamedRepoConfig {
+		cfg, err := config.DefaultConfig(mirrorDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(tmp, name+"-data")
+		cfg.DisableGitHub = true
+		cfg.DisableWatch = true
+		return []config.NamedRepoConfig{{Name: "tree-db/demo", Config: cfg}}
+	}
+
+	// Non-admin viewer with running manager must still be allowed to call check-head (read-only).
+	reg := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl"),
+		DisableTracesDB: true,
+		AllowRepoAdmin:  false,
+		AutoReview: &config.AutoReviewConfig{
+			Enabled:        true,
+			Mode:           config.AutoReviewModeShadow,
+			Allowlist:      []string{"github.com/tree-db/*"},
+			MaxConcurrency: 1,
+		},
+	}
+	md, err := daemon.NewMultiWithRegistry("", reg, makeRepoCfg("viewer"), "", "127.0.0.1:0", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() { _ = md.Close() }()
+	h := dashboard.New(md)
+
+	// Method / validation / unavailable checks BEFORE manager starts.
+	rec405 := httptest.NewRecorder()
+	h.ServeHTTP(rec405, httptest.NewRequest(http.MethodPost, "/api/auto-reviews/check-head?repo=tree-db/demo&pr=10", nil))
+	if rec405.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST check-head status=%d, want 405", rec405.Code)
+	}
+	for _, badQuery := range []string{
+		"",
+		"repo=&pr=10",
+		"repo=tree-db&pr=10",
+		"repo=tree-db/a/b&pr=10",
+		"repo=tree-db/&pr=10",
+		"repo=/demo&pr=10",
+		"repo=tree-db/demo&pr=0",
+		"repo=tree-db/demo&pr=-5",
+		"repo=tree-db/demo&pr=abc",
+		"repo=tree-db/demo",
+	} {
+		rec400 := httptest.NewRecorder()
+		h.ServeHTTP(rec400, httptest.NewRequest(http.MethodGet, "/api/auto-reviews/check-head?"+badQuery, nil))
+		if rec400.Code != http.StatusBadRequest {
+			t.Fatalf("GET check-head?%s status=%d body=%s, want 400", badQuery, rec400.Code, rec400.Body.String())
+		}
+	}
+	rec503 := httptest.NewRecorder()
+	h.ServeHTTP(rec503, httptest.NewRequest(http.MethodGet, "/api/auto-reviews/check-head?repo=tree-db/demo&pr=10", nil))
+	if rec503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET check-head (nil mgr) status=%d body=%s, want 503", rec503.Code, rec503.Body.String())
+	}
+
+	// Seed review records for status / completed_per_hour checks.
+	st := md.AutoReviewStore()
+	seedRec := func(repo string, pr int, sha, status string, at time.Time) {
+		t.Helper()
+		claim, err := st.TryClaim(repo, pr, sha, autoreview.ClaimOptions{
+			Mode: config.AutoReviewModeShadow,
+			Now:  at,
+		})
+		if err != nil || !claim.Claimed {
+			t.Fatalf("TryClaim %s#%d@%s failed: claimed=%v err=%v", repo, pr, sha[:8], claim.Claimed, err)
+		}
+		if _, err := st.MarkResult(claim.Record.ID, autoreview.ResultUpdate{
+			ExpectedClaimToken: claim.Record.ClaimToken,
+			Status:             status,
+			Mode:               config.AutoReviewModeShadow,
+			Now:                at,
+		}); err != nil {
+			t.Fatalf("MarkResult %s#%d@%s failed: %v", repo, pr, sha[:8], err)
+		}
+	}
+	seedRec("tree-db/demo", 10, sha10, autoreview.StatusCompleted, now.Add(-10*time.Minute))
+	seedRec("tree-db/demo", 11, sha11, autoreview.StatusShadow, now.Add(-20*time.Minute))
+	seedRec("tree-db/demo", 12, sha12, autoreview.StatusDryRun, now.Add(-30*time.Minute))
+	seedRec("tree-db/demo", 13, sha13, autoreview.StatusSkippedAlreadyPosted, now.Add(-40*time.Minute))
+	seedRec("tree-db/demo", 14, sha14Old, autoreview.StatusCompleted, now.Add(-3*time.Hour))
+	seedRec("tree-db/demo", 15, sha15, autoreview.StatusFailed, now.Add(-15*time.Minute))
+	seedRec("tree-db/demo", 16, sha16, autoreview.StatusSkipped, now.Add(-12*time.Minute))
+
+	enteredPR17 := make(chan struct{})
+	releasePR17 := make(chan struct{})
+	md.SetAutoReviewTestHooks(ghSrv.URL, ghSrv.Client(), dashboardBlockingRunner{
+		onReview: func(rCtx context.Context, req autoreview.ReviewRequest) (autoreview.ReviewOutput, error) {
+			if req.PRNumber == 17 {
+				close(enteredPR17)
+				select {
+				case <-releasePR17:
+				case <-rCtx.Done():
+					return autoreview.ReviewOutput{}, rCtx.Err()
+				}
+			}
+			return autoreview.ReviewOutput{Summary: "ok"}, nil
+		},
+	}, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = md.Serve(ctx, http.NewServeMux())
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for md.AutoReviewManager() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for AutoReviewManager")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	defer close(releasePR17)
+
+	mgr := md.AutoReviewManager()
+	mgr.TrySubmitWithSource(autoreview.PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 17,
+		HeadSHA:  shaRun,
+		BaseSHA:  baseSHA,
+	}, config.AutoReviewModeShadow, "manual")
+	select {
+	case <-enteredPR17:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for PR #17 to enter runner")
+	}
+	mgr.TrySubmitWithSource(autoreview.PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 18,
+		HeadSHA:  shaQueued,
+		BaseSHA:  baseSHA,
+	}, config.AutoReviewModeShadow, "manual")
+
+	type checkHeadResp struct {
+		Repo               string `json:"repo"`
+		PR                 int    `json:"pr"`
+		PRState            string `json:"pr_state"`
+		HeadSHA            string `json:"head_sha"`
+		LatestReviewedSHA  string `json:"latest_reviewed_sha"`
+		LatestReviewStatus string `json:"latest_review_status"`
+		QueuedPosition     int    `json:"queued_position"`
+		Running            bool   `json:"running"`
+		UpToDate           bool   `json:"up_to_date"`
+	}
+	getCheckHead := func(repo string, pr int) (int, checkHeadResp) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/auto-reviews/check-head?repo=%s&pr=%d", repo, pr), nil))
+		var resp checkHeadResp
+		if rec.Code == http.StatusOK {
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal check-head %s#%d: %v", repo, pr, err)
+			}
+		}
+		return rec.Code, resp
+	}
+
+	// Up-to-date statuses + open/merged/closed pr_state mapping.
+	code, r10 := getCheckHead("tree-db/demo", 10)
+	if code != http.StatusOK || !r10.UpToDate || r10.PRState != "open" || r10.HeadSHA != sha10 || r10.LatestReviewedSHA != sha10 || r10.LatestReviewStatus != autoreview.StatusCompleted {
+		t.Fatalf("PR #10 got code=%d resp=%+v", code, r10)
+	}
+	code, r11 := getCheckHead("tree-db/demo", 11)
+	if code != http.StatusOK || !r11.UpToDate || r11.PRState != "merged" {
+		t.Fatalf("PR #11 got code=%d resp=%+v, want merged up_to_date", code, r11)
+	}
+	code, r12 := getCheckHead("tree-db/demo", 12)
+	if code != http.StatusOK || !r12.UpToDate || r12.PRState != "closed" {
+		t.Fatalf("PR #12 got code=%d resp=%+v, want closed up_to_date", code, r12)
+	}
+	code, r13 := getCheckHead("tree-db/demo", 13)
+	if code != http.StatusOK || !r13.UpToDate {
+		t.Fatalf("PR #13 (skipped_already_posted) got code=%d resp=%+v, want up_to_date=true", code, r13)
+	}
+	// Stale newer commit.
+	code, r14 := getCheckHead("tree-db/demo", 14)
+	if code != http.StatusOK || r14.UpToDate || r14.HeadSHA != sha14New || r14.LatestReviewedSHA != sha14Old || r14.LatestReviewStatus != autoreview.StatusCompleted {
+		t.Fatalf("PR #14 (stale) got code=%d resp=%+v", code, r14)
+	}
+	// failed and generic skipped must NOT be marked up_to_date.
+	code, r15 := getCheckHead("tree-db/demo", 15)
+	if code != http.StatusOK || r15.UpToDate || r15.LatestReviewStatus != autoreview.StatusFailed {
+		t.Fatalf("PR #15 (failed) got code=%d resp=%+v, want up_to_date=false", code, r15)
+	}
+	code, r16 := getCheckHead("tree-db/demo", 16)
+	if code != http.StatusOK || r16.UpToDate || r16.LatestReviewStatus != autoreview.StatusSkipped {
+		t.Fatalf("PR #16 (skipped) got code=%d resp=%+v, want up_to_date=false", code, r16)
+	}
+	// Running & queued flags.
+	code, r17 := getCheckHead("tree-db/demo", 17)
+	if code != http.StatusOK || !r17.Running || r17.UpToDate || r17.QueuedPosition != 0 {
+		t.Fatalf("PR #17 (running) got code=%d resp=%+v", code, r17)
+	}
+	code, r18 := getCheckHead("tree-db/demo", 18)
+	if code != http.StatusOK || r18.QueuedPosition != 1 || r18.Running || r18.UpToDate {
+		t.Fatalf("PR #18 (queued) got code=%d resp=%+v", code, r18)
+	}
+	// Non-allowlisted repo is rejected with 403 Forbidden (prevents arbitrary private repo probing).
+	if code, _ = getCheckHead("other/repo", 1); code != http.StatusForbidden {
+		t.Fatalf("non-allowlisted other/repo#1 code=%d, want 403", code)
+	}
+	// Path-traversal / invalid slugs and duplicate params -> 400 Bad Request.
+	for _, badSlug := range []string{"../..", "tree-db/..", "./demo", "tree-db/*"} {
+		if code, _ = getCheckHead(badSlug, 1); code != http.StatusBadRequest {
+			t.Fatalf("invalid slug %q code=%d, want 400", badSlug, code)
+		}
+	}
+	dupRec := httptest.NewRecorder()
+	h.ServeHTTP(dupRec, httptest.NewRequest(http.MethodGet, "/api/auto-reviews/check-head?repo=tree-db/demo&repo=tree-db/demo&pr=10", nil))
+	if dupRec.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate repo query code=%d, want 400", dupRec.Code)
+	}
+	// Missing PR -> 404; GitHub 500 -> 503.
+	if code, _ = getCheckHead("tree-db/demo", 404); code != http.StatusNotFound {
+		t.Fatalf("PR #404 code=%d, want 404", code)
+	}
+	if code, _ = getCheckHead("tree-db/demo", 500); code != http.StatusServiceUnavailable {
+		t.Fatalf("PR #500 code=%d, want 503", code)
+	}
+
+	// Verify GET /api/auto-reviews/queue exposes health metrics (completed_per_hour=3: #10 completed, #11 shadow, #12 dry_run).
+	recQ := httptest.NewRecorder()
+	h.ServeHTTP(recQ, httptest.NewRequest(http.MethodGet, "/api/auto-reviews/queue", nil))
+	if recQ.Code != http.StatusOK {
+		t.Fatalf("GET /api/auto-reviews/queue status=%d body=%s", recQ.Code, recQ.Body.String())
+	}
+	var rawQ map[string]any
+	if err := json.Unmarshal(recQ.Body.Bytes(), &rawQ); err != nil {
+		t.Fatalf("unmarshal queue health: %v", err)
+	}
+	for _, key := range []string{"wait_p50_ms", "wait_p95_ms", "wait_sample_count", "completed_per_hour", "low_pending_cap", "worker_utilization"} {
+		if _, ok := rawQ[key]; !ok {
+			t.Fatalf("GET /api/auto-reviews/queue missing health key %q: %s", key, recQ.Body.String())
+		}
+	}
+	if got := rawQ["completed_per_hour"]; got != float64(3) {
+		t.Fatalf("completed_per_hour=%v, want 3 (completed + shadow + dry_run within 60m)", got)
+	}
+	if got := rawQ["worker_utilization"]; got != float64(1) {
+		t.Fatalf("worker_utilization=%v, want 1 (1 running / max_concurrency 1)", got)
+	}
 }

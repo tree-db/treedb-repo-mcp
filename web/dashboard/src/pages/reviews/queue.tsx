@@ -5,11 +5,14 @@ import { ADMIN_DISABLED_TIP, pullRequest } from '../../rules/repos-rules';
 import {
   type AutoReviewsResponse,
   extractQueueCounts,
+  findLongWaitQueueItems,
+  formatHealthWait,
   formatLowSlots,
   formatQueueEta,
   formatWaitAge,
   formatWaitReason,
   isDeferredQueueItem,
+  isLowPendingCapReached,
   priorityTone,
   type QueueItem,
   type QueueSnapshotResponse,
@@ -102,6 +105,23 @@ export function ActiveQueuePanel({
     ? `until ${fmtLocalTime(cooldownRaw) || String(cooldownRaw)}`
     : '';
   const anyBusy = Boolean(busyActionId);
+  const lowCapReached = isLowPendingCapReached(snapshot);
+  const lowCap = snapshot?.low_pending_cap ?? 0;
+  const longWaitItems = findLongWaitQueueItems(queued);
+  const longestWait = longWaitItems.length > 0
+    ? [...longWaitItems].sort((a, b) => (b.wait_ms || 0) - (a.wait_ms || 0))[0]
+    : null;
+  const runningLowVal = runningLow ?? 0;
+  const lowMaxVal = lowMaxConc ?? 0;
+  const activeSlotsText = typeof snapshot?.max_concurrency === 'number' && snapshot.max_concurrency > 0
+    ? `${runningCount} / ${snapshot.max_concurrency}`
+    : String(runningCount);
+  const lowHealthText = lowMaxVal > 0
+    ? `low: ${runningLowVal} / ${lowMaxVal}${runningLowVal > lowMaxVal ? ' pinned' : ''}`
+    : '';
+  const completedPerHrText = typeof snapshot?.completed_per_hour === 'number' && Number.isFinite(snapshot.completed_per_hour)
+    ? String(snapshot.completed_per_hour)
+    : '—';
 
   return (
     <section className="reviews-queue-panel" id="reviewsQueuePanel" aria-label="Active and queued reviews">
@@ -218,6 +238,60 @@ export function ActiveQueuePanel({
 
         {snapshot && (
           <>
+            <div className="reviews-queue-health" data-queue-health="" role="region" aria-label="Queue health metrics">
+              <div className="reviews-health-item">
+                <span className="reviews-health-label">Wait p50 / p95</span>
+                <strong className="reviews-health-val tabular mono">
+                  {`${formatHealthWait(snapshot.wait_p50_ms, snapshot.wait_sample_count)} / ${formatHealthWait(snapshot.wait_p95_ms, snapshot.wait_sample_count)}`}
+                </strong>
+              </div>
+              <div className="reviews-health-item">
+                <span className="reviews-health-label">Completed/hr</span>
+                <strong className="reviews-health-val tabular mono">{completedPerHrText}</strong>
+              </div>
+              <div className="reviews-health-item">
+                <span className="reviews-health-label">Active slots</span>
+                <strong className="reviews-health-val tabular mono">
+                  {activeSlotsText}
+                  {lowHealthText && (
+                    <span className={runningLowVal > lowMaxVal ? 'reviews-health-sub is-warn' : 'reviews-health-sub'}>
+                      {` (${lowHealthText})`}
+                    </span>
+                  )}
+                </strong>
+              </div>
+            </div>
+
+            {lowCapReached && (
+              <div className="repos-hint-banner reviews-queue-warning-banner" role="status" data-queue-warning="low-cap">
+                <span>
+                  <strong>Low-priority queue at capacity ({qLow}/{lowCap}).</strong>{' '}
+                  Excess low-priority submissions may return 429 queue_full while high and normal tiers retain reserved headroom.
+                </span>
+              </div>
+            )}
+
+            {longestWait && (
+              <div className="repos-hint-banner reviews-queue-warning-banner" role="status" data-queue-warning="long-wait">
+                <span>
+                  <strong>Long wait detected.</strong>{' '}
+                  {`${longestWait.repo}#${longestWait.pr_number} (${normalizePriority(longestWait.priority)}) waiting ${formatWaitAge(longestWait.wait_ms)}`}
+                  {longWaitItems.length > 1 ? ` (+${longWaitItems.length - 1} more)` : ''}.
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  data-action="long-wait-move-top"
+                  data-queue-id={longestWait.id}
+                  disabled={!admin || anyBusy || isDeferredQueueItem(longestWait) || (longestWait.position === 1 && Boolean(longestWait.pinned_top))}
+                  title={admin ? (isDeferredQueueItem(longestWait) ? 'Retry-backoff entries cannot be moved to top' : `Move ${longestWait.repo}#${longestWait.pr_number} to top of queue`) : ADMIN_DISABLED_TIP}
+                  onClick={() => onMoveTop(longestWait)}
+                >
+                  Move to Top
+                </button>
+              </div>
+            )}
+
             <div className="reviews-queue-section" data-queue-section="running">
               <div className="reviews-queue-subhead">
                 <h3 className="reviews-queue-subtitle">Running</h3>

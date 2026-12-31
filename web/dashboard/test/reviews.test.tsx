@@ -4,14 +4,21 @@ import page from '../src/pages/reviews';
 import { ReviewSetup } from '../src/pages/reviews/components';
 import {
   buildAutoReviewsPath,
+  buildCheckHeadPath,
   describeAutoReviewRunResult,
+  describeCheckHead,
   extractQueueCounts,
   filterReviews,
+  findLongWaitQueueItems,
+  formatHealthWait,
   formatLowSlots,
   formatQueueEta,
   formatQueueMatchSummary,
   formatWaitAge,
   formatWaitReason,
+  isLowPendingCapReached,
+  isMoveTopConflict,
+  LONG_WAIT_THRESHOLD_MS,
   normalizeReviewLimit,
   normalizeReviewOffset,
   normalizeReviewSince,
@@ -1059,7 +1066,7 @@ describe('queue helpers and UI (#1082)', () => {
     await page.refresh(at({ overview: { allow_repo_admin: true }, repo: 'tree-db/other', search: '#1933', params: {} }));
     await tick();
     expect($('[data-queue-search-banner="running"]')).toBeNull();
-    expect($('[data-queue-search-banner="none"]').textContent).toBe('Not currently queued or running.');
+    expect($('[data-queue-search-banner="none"]').textContent).toContain('Not currently queued or running.');
 
     // Truncated deferred snapshot without server queue_matches suppresses false-negative "none" banner.
     api.get.mockImplementation(async (url: string) => {
@@ -1179,5 +1186,203 @@ describe('queue helpers and UI (#1082)', () => {
       visSpy.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  test('check-head and health pure helpers cover status wording, thresholds, and 409 detection', () => {
+    expect(buildCheckHeadPath('tree-db/treedb', 42)).toBe('/api/auto-reviews/check-head?repo=tree-db%2Ftreedb&pr=42');
+    expect(describeCheckHead({
+      repo: 'tree-db/treedb', pr: 42, pr_state: 'open', head_sha: 'aaaa1111bbbb',
+      queued_position: 0, running: false, up_to_date: true,
+    })).toEqual({ tone: 'ok', text: 'Up to date (head reviewed)', needsReview: false });
+    expect(describeCheckHead({
+      repo: 'tree-db/treedb', pr: 42, pr_state: 'open', head_sha: 'aaaa1111bbbb',
+      queued_position: 0, running: true, up_to_date: false,
+    })).toEqual({ tone: 'info', text: 'Running for HEAD aaaa1111', needsReview: false });
+    expect(describeCheckHead({
+      repo: 'tree-db/treedb', pr: 42, pr_state: 'open', head_sha: 'aaaa1111bbbb',
+      queued_position: 3, running: false, up_to_date: false,
+    })).toEqual({ tone: 'info', text: 'Queued at #3 for HEAD aaaa1111', needsReview: false });
+    expect(describeCheckHead({
+      repo: 'tree-db/treedb', pr: 42, pr_state: 'open', head_sha: 'bbbb2222cccc',
+      latest_reviewed_sha: 'aaaa1111dddd', queued_position: 0, running: false, up_to_date: false,
+    })).toEqual({ tone: 'warn', text: 'Newer unreviewed commit bbbb2222 (last reviewed aaaa1111)', needsReview: true });
+
+    expect(formatHealthWait(120_000, 0)).toBe('—');
+    expect(formatHealthWait(120_000, 4)).toBe('2m');
+    expect(formatHealthWait(0, 2)).toBe('0s');
+
+    expect(findLongWaitQueueItems([
+      { id: '1', repo: 'a/b', pr_number: 1, position: 1, priority: 'high', wait_ms: LONG_WAIT_THRESHOLD_MS },
+      { id: '2', repo: 'a/b', pr_number: 2, position: 2, priority: 'normal', wait_ms: LONG_WAIT_THRESHOLD_MS + 1000 },
+      { id: '3', repo: 'a/b', pr_number: 3, position: 3, priority: 'low', wait_ms: LONG_WAIT_THRESHOLD_MS + 60_000 },
+      { id: '4', repo: 'a/b', pr_number: 4, position: 4, priority: 'high', wait_ms: LONG_WAIT_THRESHOLD_MS - 1 },
+    ]).map((i) => i.id)).toEqual(['1', '2']);
+
+    expect(isLowPendingCapReached({ low_pending_cap: 10, counts: { queued_low: 10 } })).toBe(true);
+    expect(isLowPendingCapReached({ low_pending_cap: 10, counts: { queued_low: 9 } })).toBe(false);
+    expect(isLowPendingCapReached({ low_pending_cap: 0, counts: { queued_low: 99 } })).toBe(false);
+
+    expect(isMoveTopConflict(Object.assign(new Error('conflict'), { status: 409 }))).toBe(true);
+    expect(isMoveTopConflict(new Error('HTTP 409: already running'))).toBe(true);
+    expect(isMoveTopConflict(Object.assign(new Error('boom'), { status: 500 }))).toBe(false);
+    expect(isMoveTopConflict(Object.assign(new Error('PR #409 failed'), { status: 500 }))).toBe(false);
+    expect(describeCheckHead({
+      repo: 'tree-db/treedb',
+      pr: 42,
+      pr_state: 'merged',
+      head_sha: 'deadbeef1234',
+      queued_position: 0,
+      running: false,
+      up_to_date: false,
+    })).toEqual({ tone: 'info', text: 'PR is merged (HEAD deadbeef)', needsReview: false });
+    expect(findLongWaitQueueItems([
+      { id: 'q-def', repo: 'tree-db/treedb', pr_number: 1, position: 0, priority: 'high', wait_ms: 30 * 60_000, wait_reason: 'retry_backoff' },
+    ])).toEqual([]);
+  });
+
+  test('Check HEAD shows stale SHA actions, invokes Queue HEAD / Queue & Move to Top, and handles 409 gracefully', async () => {
+    api.get.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/auto-reviews/check-head?')) {
+        return {
+          repo: 'tree-db/treedb',
+          pr: 1933,
+          pr_state: 'open',
+          head_sha: 'newsha1234567890',
+          latest_reviewed_sha: 'oldsha1234567890',
+          latest_review_status: 'completed',
+          queued_position: 0,
+          running: false,
+          up_to_date: false,
+        };
+      }
+      if (url === '/api/auto-reviews/queue') return queueSnapshot();
+      return { enabled: true, items: [], total: 0, queue_matches: [] };
+    });
+
+    await page.refresh(at({ overview: { allow_repo_admin: true }, search: 'tree-db/treedb#1933', params: {} }));
+    await tick();
+    await press($('[data-action="check-head"]'));
+    await tick();
+
+    expect(api.get).toHaveBeenCalledWith('/api/auto-reviews/check-head?repo=tree-db%2Ftreedb&pr=1933', { signal: expect.any(AbortSignal) });
+    expect($('[data-check-head-status="warn"]').textContent).toBe('Newer unreviewed commit newsha12 (last reviewed oldsha12)');
+    expect($('[data-check-head-state="open"]').textContent).toBe('open');
+
+    // Queue HEAD calls POST /api/auto-reviews/run only.
+    api.post.mockResolvedValueOnce({ id: 'q-1933', status: 'queued', repo: 'tree-db/treedb', pr: 1933, position: 2 });
+    await press($('[data-action="queue-head"]'));
+    await tick();
+    expect(api.post).toHaveBeenCalledWith('/api/auto-reviews/run', { repo: 'tree-db/treedb', pr: 1933 });
+
+    // Queue & Move to Top calls run then move-top; 409 Conflict shows friendly toast instead of error.
+    api.post.mockClear();
+    ui.emitToast.mockClear();
+    api.post
+      .mockResolvedValueOnce({ id: 'q-1933', status: 'queued', repo: 'tree-db/treedb', pr: 1933, position: 2 })
+      .mockRejectedValueOnce(Object.assign(new Error('item already running'), { status: 409 }));
+    await press($('[data-action="queue-head-move-top"]'));
+    await tick();
+    expect(api.post).toHaveBeenNthCalledWith(1, '/api/auto-reviews/run', { repo: 'tree-db/treedb', pr: 1933 });
+    expect(api.post).toHaveBeenNthCalledWith(2, '/api/auto-reviews/queue/move-top', { id: 'q-1933' });
+    expect(ui.emitToast).toHaveBeenCalledWith('Queued and already started running', 'ok');
+  });
+
+  test('Check HEAD inside ReviewDetail gates Queue buttons cleanly when allow_repo_admin is false', async () => {
+    api.get.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/auto-reviews/check-head?')) {
+        return {
+          repo: 'tree-db/treedb',
+          pr: 42,
+          pr_state: 'open',
+          head_sha: 'deadbeef1234',
+          latest_reviewed_sha: 'cafebabe1234',
+          latest_review_status: 'completed',
+          queued_position: 0,
+          running: false,
+          up_to_date: false,
+        };
+      }
+      return { enabled: true, items: [review('r1', { pr_number: 42 })], total: 1 };
+    });
+    await page.refresh(at({ overview: { allow_repo_admin: false }, params: {} }));
+    await press($('[data-action="toggle-review-detail"][data-review-id="r1"]'));
+    await press($('[data-action="check-head"]'));
+    await tick();
+
+    expect($('[data-check-head-status="warn"]').textContent).toContain('Newer unreviewed commit deadbeef');
+    expect($('[data-check-head-state="open"]').textContent).toBe('open');
+    for (const sel of ['[data-action="queue-head"]', '[data-action="queue-head-move-top"]']) {
+      const btn = $<HTMLButtonElement>(sel);
+      expect(btn.disabled).toBe(true);
+      expect(btn.title).toContain('allow_repo_admin = true');
+    }
+  });
+
+  test('renders Queue Health strip and capacity/long-wait banners only when thresholds are exceeded', async () => {
+    const healthy = queueSnapshot({
+      wait_sample_count: 0,
+      wait_p50_ms: 0,
+      wait_p95_ms: 0,
+      completed_per_hour: 7,
+      running_count: 1,
+      max_concurrency: 4,
+      running_low: 1,
+      low_max_concurrency: 2,
+      low_pending_cap: 10,
+      counts: { queued_total: 2, queued_high: 1, queued_normal: 0, queued_low: 1, queued_pinned: 0, deferred_count: 0 },
+    });
+    let currentSnap = healthy;
+    api.get.mockImplementation(async (url: string) => {
+      if (url === '/api/auto-reviews/queue') return currentSnap;
+      return { enabled: true, queued_total: 2, items: [review('r1')], total: 1 };
+    });
+    await page.refresh(at({ overview: { allow_repo_admin: true }, params: {} }));
+    await press($('[data-queue-chip]'));
+    await tick();
+
+    const health = $('[data-queue-health]');
+    expect(health.textContent).toContain('— / —');
+    expect(health.textContent).toContain('7');
+    expect(health.textContent).toContain('1 / 4');
+    expect(health.textContent).toContain('low: 1 / 2');
+    expect(t.root().querySelector('[data-queue-warning="low-cap"]')).toBeNull();
+    expect(t.root().querySelector('[data-queue-warning="long-wait"]')).toBeNull();
+
+    // Exceed low cap, long-wait threshold, and pin over low concurrency cap.
+    currentSnap = queueSnapshot({
+      wait_sample_count: 5,
+      wait_p50_ms: 120_000,
+      wait_p95_ms: 960_000,
+      completed_per_hour: 12,
+      running_count: 2,
+      max_concurrency: 2,
+      running_low: 2,
+      low_max_concurrency: 1,
+      low_pending_cap: 4,
+      counts: { queued_total: 5, queued_high: 1, queued_normal: 0, queued_low: 4, queued_pinned: 0, deferred_count: 0 },
+      queued: [
+        {
+          id: 'q-slow',
+          repo: 'tree-db/treedb',
+          pr_number: 777,
+          position: 1,
+          priority: 'high',
+          wait_ms: 20 * 60_000,
+          wait_reason: 'concurrency_cap',
+        },
+      ],
+    });
+    await press($('[data-action="refresh-queue"]'));
+    await tick();
+
+    expect($('[data-queue-health]').textContent).toContain('2m / 16m');
+    expect($('[data-queue-health]').textContent).toContain('12');
+    expect($('[data-queue-health]').textContent).toContain('low: 2 / 1 pinned');
+    expect($('[data-queue-warning="low-cap"]').textContent).toContain('4/4');
+    expect($('[data-queue-warning="long-wait"]').textContent).toContain('tree-db/treedb#777 (high) waiting 20m');
+
+    api.post.mockResolvedValueOnce({ ok: true });
+    await press($('[data-action="long-wait-move-top"]'));
+    expect(api.post).toHaveBeenCalledWith('/api/auto-reviews/queue/move-top', { id: 'q-slow' });
   });
 });

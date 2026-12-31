@@ -5,7 +5,9 @@ import { Facts, Link, namesOf, TableArea } from '../../shared/parts';
 import { ADMIN_DISABLED_TIP, pullRequest } from '../../rules/repos-rules';
 import {
   type AutoReviewsResponse,
+  type CheckHeadResponse,
   counted,
+  describeCheckHead,
   extractQueueCounts,
   formatLowSlots,
   REVIEW_COUNTERS,
@@ -17,6 +19,93 @@ import {
   safeHttpUrl,
   workSummary,
 } from '../../rules/review-rules';
+
+export interface CheckHeadEntry {
+  loading: boolean;
+  error?: string;
+  result?: CheckHeadResponse;
+}
+
+export function checkHeadKey(repo: string, pr: number): string {
+  return `${repo.trim().toLowerCase()}#${Math.floor(pr)}`;
+}
+
+export function CheckHeadControl({
+  entry,
+  repo,
+  pr,
+  admin,
+  busy = false,
+  onCheck,
+  onQueueHead,
+  onQueueHeadMoveTop,
+}: {
+  entry?: CheckHeadEntry;
+  repo: string;
+  pr: number;
+  admin: boolean;
+  busy?: boolean;
+  onCheck: (repo: string, pr: number) => void;
+  onQueueHead: (repo: string, pr: number) => void;
+  onQueueHeadMoveTop: (repo: string, pr: number) => void;
+}) {
+  const { label } = pullRequest(repo, pr);
+  const desc = entry?.result ? describeCheckHead(entry.result) : null;
+  const prState = entry?.result?.pr_state || '';
+  return (
+    <div className="reviews-check-head" data-check-head={checkHeadKey(repo, pr)}>
+      <button
+        type="button"
+        className="btn btn-ghost btn-sm"
+        data-action="check-head"
+        data-repo={repo}
+        data-pr={String(pr)}
+        disabled={Boolean(entry?.loading)}
+        title={`Check current GitHub HEAD SHA for ${label}`}
+        onClick={() => onCheck(repo, pr)}
+      >
+        {entry?.loading ? 'Checking…' : 'Check HEAD'}
+      </button>
+      {entry?.error && (
+        <span className="badge badge-danger" data-check-head-error="">{entry.error}</span>
+      )}
+      {desc && (
+        <span className={`badge badge-${desc.tone}`} data-check-head-status={desc.tone}>{desc.text}</span>
+      )}
+      {prState && (
+        <span className="badge" data-check-head-state={prState}>{prState}</span>
+      )}
+      {desc?.needsReview && (
+        <>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            data-action="queue-head"
+            data-repo={repo}
+            data-pr={String(pr)}
+            disabled={!admin || busy}
+            title={admin ? `Queue auto-review for HEAD of ${label}` : ADMIN_DISABLED_TIP}
+            onClick={() => onQueueHead(repo, pr)}
+          >
+            Queue HEAD
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            data-action="queue-head-move-top"
+            data-repo={repo}
+            data-pr={String(pr)}
+            disabled={!admin || busy}
+            title={admin ? `Queue HEAD of ${label} and pin to top of queue` : ADMIN_DISABLED_TIP}
+            onClick={() => onQueueHeadMoveTop(repo, pr)}
+          >
+            Queue &amp; Move to Top
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
 
 const extraTokens = (cached?: number, reasoning?: number) =>
   counted(
@@ -295,12 +384,22 @@ export function ReviewDetail({
   retrying = false,
   retryDisabled = false,
   onRetry,
+  checkHeadEntry,
+  checkHeadBusy = false,
+  onCheckHead,
+  onQueueHead,
+  onQueueHeadMoveTop,
 }: {
   review: ReviewItem;
   admin: boolean;
   retrying?: boolean;
   retryDisabled?: boolean;
   onRetry?: (review: ReviewItem) => void;
+  checkHeadEntry?: CheckHeadEntry;
+  checkHeadBusy?: boolean;
+  onCheckHead?: (repo: string, pr: number) => void;
+  onQueueHead?: (repo: string, pr: number) => void;
+  onQueueHeadMoveTop?: (repo: string, pr: number) => void;
 }) {
   const { label, href } = pullRequest(r.repo, r.pr_number);
   const prHref = safeHttpUrl(r.pr_url) || href;
@@ -354,6 +453,18 @@ export function ReviewDetail({
             >
               {`Open Trace ${trace.slice(0, 8)}`}
             </Link>
+          )}
+          {onCheckHead && onQueueHead && onQueueHeadMoveTop && r.repo && Number.isInteger(r.pr_number) && r.pr_number > 0 && (
+            <CheckHeadControl
+              entry={checkHeadEntry}
+              repo={r.repo}
+              pr={r.pr_number}
+              admin={admin}
+              busy={checkHeadBusy}
+              onCheck={onCheckHead}
+              onQueueHead={onQueueHead}
+              onQueueHeadMoveTop={onQueueHeadMoveTop}
+            />
           )}
         </div>
         {canRetry && (
@@ -422,6 +533,11 @@ export function ReviewsTable({
   onRetry,
   retryingId = '',
   retryBusy = false,
+  checkHeadByKey,
+  checkHeadBusyKey = '',
+  onCheckHead,
+  onQueueHead,
+  onQueueHeadMoveTop,
 }: {
   reviews: ReviewItem[];
   admin?: boolean;
@@ -431,6 +547,11 @@ export function ReviewsTable({
   onRetry?: (review: ReviewItem) => void;
   retryingId?: string;
   retryBusy?: boolean;
+  checkHeadByKey?: Record<string, CheckHeadEntry>;
+  checkHeadBusyKey?: string;
+  onCheckHead?: (repo: string, pr: number) => void;
+  onQueueHead?: (repo: string, pr: number) => void;
+  onQueueHeadMoveTop?: (repo: string, pr: number) => void;
 }) {
   const names = namesOf(reviews, (r) => r.id);
   const colCount = expandable ? 9 : 8;
@@ -532,6 +653,11 @@ export function ReviewsTable({
                         retrying={retryingId === r.id}
                         retryDisabled={retryBusy || Boolean(retryingId)}
                         onRetry={onRetry}
+                        checkHeadEntry={checkHeadByKey?.[checkHeadKey(r.repo, r.pr_number)]}
+                        checkHeadBusy={Boolean(checkHeadBusyKey)}
+                        onCheckHead={onCheckHead}
+                        onQueueHead={onQueueHead}
+                        onQueueHeadMoveTop={onQueueHeadMoveTop}
                       />
                     </td>
                   </tr>
