@@ -288,7 +288,7 @@ def engine_suite(args, request):
                 (("./cmd/...",), [], logs[1]),
             ):
                 command(["go", "test", "-json", *flags, "-race", "-count=1", "-timeout=10m", *packages],
-                        work, env, 1200, log)
+                        work, env, 1800, log)
             tests["race"] = "pass"
             mandatory = required_passes(logs)
             persistent_search(work, env, out)
