@@ -12,7 +12,7 @@ Run commit-exact, cross-file PR code reviews using OpenAI Codex and `treedb-repo
 | --- | --- | --- | --- |
 | **Interactive Codex CLI** (`setup --client codex` + `--profile=review`) | Reviewing a PR on demand from your terminal or IDE | Local Codex CLI session connected to `treedb-repo-mcp` over stdio or Streamable HTTP | Installs `~/.codex/skills/treedb-code-review/SKILL.md`, exposes the lean read-only `--profile=review` toolset, and pins reads to exact `base_ref`/`ref` SHAs. |
 | **Self-hosted daemon: `runner = "codex"`** *(Recommended for Codex users)* | Automatic reviews on GitHub PRs with native Codex CLI | Daemon spawns `codex exec` (read-only sandbox, stdin prompt) against local loopback MCP | Zero-LLM-token Turn-0 `<treedb-review-dossier>`, `runner_effort` wiring, `max_followup_rounds = 2` warm-session `confirm` → `cross_file` via `codex exec resume` in an isolated temp `CODEX_HOME`, `cached_input_tokens` / `Turns` / `ToolCalls` telemetry, and automatic quota circuit breaking. |
-| **Self-hosted daemon: `runner = "pi"` + `runner_provider = "openai-codex"`** | Teams wanting full OpenTelemetry span waterfalls | Daemon spawns Pi coding agent using OpenAI Codex auth | Uses the same ChatGPT / OpenAI credentials and Turn-0 dossier + warm follow-up pipeline, plus persists correlated Pi + MCP trace spans into `traces-db` for `/dashboard?view=telemetry`. |
+| **Self-hosted daemon: `runner = "pi"` + `runner_provider = "openai-codex"`** | Teams wanting full OpenTelemetry span waterfalls | Daemon spawns Pi coding agent using Pi's `openai-codex` OAuth provider (`~/.pi/agent/auth.json`) | Uses the same Turn-0 dossier + warm follow-up pipeline and persists correlated Pi + MCP trace spans into `traces-db` for `/dashboard?view=telemetry`. Requires Pi's own OAuth `~/.pi/agent/auth.json` under the daemon account (`openai-codex` has no API-key fallback; `codex login` or `OPENAI_API_KEY` alone does not satisfy it). |
 
 > **Need the prerelease Codex CLI?** Set `runner = "codex-alpha"` to invoke `npx --yes @openai/codex@alpha --no-daemon` (requires Node.js/`npx` on `PATH`); it shares the same Turn-0 dossier, `runner_effort`, stdin delivery, and `exec resume` follow-up pipeline as `runner = "codex"`.
 
@@ -88,15 +88,17 @@ url = "http://127.0.0.1:7337/mcp?profile=review"
 
 ### Step 3: Run a Commit-Pinned PR Review in Codex
 
-Launch `codex` inside your workspace and invoke the bundled `treedb-code-review` workflow with exact commit SHAs:
+Resolve the verified merge base of the PR target branch and head first (for example, `MERGE_BASE_SHA=$(git merge-base <target> <head>)` and `HEAD_SHA=$(git rev-parse <head>)`), then launch `codex` inside your workspace and invoke the bundled `treedb-code-review` workflow:
 
 ```text
-Use the treedb-code-review skill to review <OWNER/REPO> from base_ref=<BASE_SHA> to ref=<HEAD_SHA>.
-Call review_context(repo="<OWNER/REPO>", base_ref="<BASE_SHA>", ref="<HEAD_SHA>", view="outline")
+Use the treedb-code-review skill to review <OWNER/REPO> from base_ref=<MERGE_BASE_SHA> to ref=<HEAD_SHA>.
+If <MERGE_BASE_SHA> has not already been verified as the PR merge base, follow the skill's merge-base
+verification step first before relying on base_ref.
+Call review_context(repo="<OWNER/REPO>", base_ref="<MERGE_BASE_SHA>", ref="<HEAD_SHA>", view="outline")
 and review_context(..., view="evidence") in parallel first.
 Inspect changed hunks via review_context(..., view="hunks") and read relevant changed code,
 untouched callers, and uncovered test paths via batched get_file_context at <HEAD_SHA>
-(use <BASE_SHA> for deletions or before/after comparisons).
+(use <MERGE_BASE_SHA> for deletions or before/after comparisons).
 Verify every stale_code_warning memory against <HEAD_SHA> before reporting.
 ```
 
@@ -118,14 +120,19 @@ gh auth login                     # Local gh CLI token (zero tunnel needed)
 # OR: export GITHUB_TOKEN="ghp_..."
 ```
 
-### Step 2: Copy the Starter Config (`repos.codex.example.toml`)
+### Step 2: Configure `repos.toml` (Starter Template: `repos.codex.example.toml`)
 
-Start from the test-validated starter template [`examples/pr-review-demo/repos.codex.example.toml`](../examples/pr-review-demo/repos.codex.example.toml):
+Use the test-validated starter template [`examples/pr-review-demo/repos.codex.example.toml`](../examples/pr-review-demo/repos.codex.example.toml) from a `treedb-repo-mcp` repository checkout (or copy its contents directly from GitHub):
 
-```sh
-install -d -m 700 ~/.config/treedb-mcp
-cp examples/pr-review-demo/repos.codex.example.toml ~/.config/treedb-mcp/repos.toml
-```
+- **Starting fresh** (no existing `~/.config/treedb-mcp/repos.toml`), or keeping an isolated review config:
+  ```sh
+  install -d -m 700 ~/.config/treedb-mcp
+  # From a treedb-repo-mcp checkout (`cp -n` refuses to overwrite an existing repos.toml):
+  cp -n examples/pr-review-demo/repos.codex.example.toml ~/.config/treedb-mcp/repos.toml
+  # Or save to a dedicated file and pass `--config ~/.config/treedb-mcp/repos.codex.toml` to doctor/sync/daemon:
+  # cp examples/pr-review-demo/repos.codex.example.toml ~/.config/treedb-mcp/repos.codex.toml
+  ```
+- **Already have `~/.config/treedb-mcp/repos.toml`** (for example, created earlier via `treedb-repo-mcp repo add`): merge the `http_addr`, `allow_repo_admin`, and `[auto_review]` block below into your existing file instead of overwriting it.
 
 Edit `your-org/your-repo` and `/path/to/your-repo`. Key settings in the starter template:
 
@@ -154,7 +161,7 @@ github_repo = "your-org/your-repo"
 
 > **Production org setup (GitHub App + HMAC webhooks):** Uncomment `[github_auth]` and `webhook_secret_env = "TREEDB_GITHUB_WEBHOOK_SECRET"`, widen `allowlist = ["github.com/your-org/*"]`, set `org_discovery = true`, and slow `poll_interval = "15m"` as a safety-net fallback. Follow **[`docs/github-app-and-webhooks.md`](github-app-and-webhooks.md)** to isolate your org rate limit (`5,000+` req/hr) and expose only `POST /webhooks/github`.
 >
-> **Want correlated Pi + MCP trace waterfalls in `traces-db`?** Switch `runner = "pi"` and add `runner_provider = "openai-codex"` (keeping the same ChatGPT/OpenAI auth).
+> **Want correlated Pi + MCP trace waterfalls in `traces-db`?** Switch `runner = "pi"` and add `runner_provider = "openai-codex"`. Note that Pi's `openai-codex` provider requires Pi's own OAuth session in `~/.pi/agent/auth.json` (or `$PI_CODING_AGENT_DIR/auth.json`) under the daemon account — it has no API-key fallback, so `codex login` (`~/.codex/auth.json`) or `OPENAI_API_KEY` alone does not satisfy Pi's `openai-codex` provider.
 
 ### Step 3: Run Preflight Verification (`treedb-repo-mcp doctor`)
 
@@ -218,7 +225,7 @@ Open **`http://127.0.0.1:7337/dashboard?view=reviews`** to operate and inspect C
 - Auth lookup checks `$CODEX_HOME/auth.json` first, then `~/.codex/auth.json` (falling back to `OPENAI_API_KEY` or `CODEX_API_KEY`).
 - When `max_followup_rounds = 0`, the daemon runs `codex exec --ephemeral` without writing session files.
 - When `max_followup_rounds > 0`, the daemon creates a temporary `0700` `CODEX_HOME` per review, symlinks your `auth.json` (and `config.toml` only when you explicitly pass `-p`/`--profile` in `runner_args`), runs `codex exec` + `codex exec resume`, and deletes the temp directory on exit so daemon reviews never clutter your personal `~/.codex` history.
-- If running under `systemd`, ensure the service user has `HOME` (or `CODEX_HOME`) pointing to the directory containing `auth.json`, or pass `OPENAI_API_KEY` via `EnvironmentFile=`.
+- If running under `systemd`, ensure the service user's `HOME` points to its home directory (so Codex reads `$HOME/.codex/auth.json`), or set `CODEX_HOME` directly to the directory containing `auth.json` (for example `CODEX_HOME=/var/lib/treedb-mcp/.codex`), or pass `OPENAI_API_KEY` / `CODEX_API_KEY` via `EnvironmentFile=`.
 
 ### `runner_provider` is ignored on `runner = "codex"`
 `runner_provider` (such as `"openai-codex"`) is only consumed by `runner = "pi"`. Remove `runner_provider` when using `runner = "codex"` or `runner = "codex-alpha"` so `treedb-repo-mcp doctor` reports zero config warnings.
