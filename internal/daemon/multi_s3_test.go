@@ -27,6 +27,7 @@ import (
 	treedb "treedb.dev"
 	"treedb.dev/objstore"
 	"treedb.dev/objstore/backup"
+	"treedb.dev/objstore/meter"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
@@ -608,6 +609,28 @@ func TestMultiDaemonS3_EnabledBackupTargetsStatusAndClose(t *testing.T) {
 		_ = md.Close()
 		t.Fatal(err)
 	}
+	// Verify GET /status payload preserves both upstream "meter" and legacy "s3" telemetry snapshots.
+	var statusPayload map[string]any
+	if err := json.Unmarshal(statusJSON, &statusPayload); err != nil {
+		_ = md.Close()
+		t.Fatalf("unmarshal MultiStatusReport JSON: %v", err)
+	}
+	objMap, ok := statusPayload["objstore"].(map[string]any)
+	if !ok {
+		_ = md.Close()
+		t.Fatalf("expected objstore object in MultiStatusReport JSON, got %s", statusJSON)
+	}
+	for _, field := range []string{"meter", "s3"} {
+		snap, ok := objMap[field].(map[string]any)
+		if !ok {
+			_ = md.Close()
+			t.Fatalf("expected objstore.%s in /status payload, got %s", field, statusJSON)
+		}
+		if calls, _ := snap["total_calls"].(float64); calls <= 0 {
+			_ = md.Close()
+			t.Fatalf("expected objstore.%s.total_calls > 0, got %+v", field, snap)
+		}
+	}
 	cfgJSON, err := json.Marshal(md.S3ConfigSummary())
 	if err != nil {
 		_ = md.Close()
@@ -1165,11 +1188,102 @@ func TestSanitizeS3Prefix(t *testing.T) {
 	if !strings.HasPrefix(sanitizeS3Prefix("tree-db/treedb-repo-mcp"), "tree-db__treedb-repo-mcp__") {
 		t.Fatalf("expected readable slug prefix, got %q", sanitizeS3Prefix("tree-db/treedb-repo-mcp"))
 	}
+	// Preserve legacy mixed-case, single-dot, and full-length repository backup namespaces.
+	if got := sanitizeS3Prefix("Team/My.Repo"); !strings.HasPrefix(got, "Team__My.Repo__") {
+		t.Fatalf("sanitizeS3Prefix(Team/My.Repo) = %q, want prefix Team__My.Repo__", got)
+	}
+	longRepo := "Org-Name/" + strings.Repeat("a", 60) + ".v2"
+	if got := sanitizeS3Prefix(longRepo); !strings.HasPrefix(got, "Org-Name__"+strings.Repeat("a", 60)+".v2__") {
+		t.Fatalf("sanitizeS3Prefix(longRepo) unexpectedly truncated or altered slug: %q", got)
+	}
 	if !strings.HasPrefix(sanitizeS3Prefix("   "), "repo__") {
 		t.Fatalf("expected fallback repo slug for blank input, got %q", sanitizeS3Prefix("   "))
 	}
 	if !strings.HasPrefix(sanitizeS3Prefix("../.."), "repo__") {
 		t.Fatalf("expected fallback repo slug for traversal input, got %q", sanitizeS3Prefix("../.."))
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestObjStoreProviderOptions_R2AddressingCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cfg          config.ObjStoreConfig
+		wantHost     string
+		wantPath     string
+		wantVHostOpt bool
+	}{
+		{
+			name: "r2_account_id_virtual_host_default",
+			cfg: config.ObjStoreConfig{
+				Enabled:      true,
+				Provider:     "r2",
+				Bucket:       "treedb-bkt",
+				AccountID:    "acct123",
+				UsePathStyle: false,
+			},
+			wantHost:     "treedb-bkt.acct123.r2.cloudflarestorage.com",
+			wantPath:     "/host185/manifest.json",
+			wantVHostOpt: true,
+		},
+		{
+			name: "r2_custom_endpoint_virtual_host",
+			cfg: config.ObjStoreConfig{
+				Enabled:      true,
+				Provider:     "r2",
+				Bucket:       "treedb-bkt",
+				EndpointURL:  "https://r2.example.com",
+				UsePathStyle: false,
+			},
+			wantHost:     "treedb-bkt.r2.example.com",
+			wantPath:     "/host185/manifest.json",
+			wantVHostOpt: true,
+		},
+		{
+			name: "r2_custom_endpoint_path_style",
+			cfg: config.ObjStoreConfig{
+				Enabled:      true,
+				Provider:     "r2",
+				Bucket:       "treedb-bkt",
+				EndpointURL:  "https://r2.example.com",
+				UsePathStyle: true,
+			},
+			wantHost:     "r2.example.com",
+			wantPath:     "/treedb-bkt/host185/manifest.json",
+			wantVHostOpt: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotHost, gotPath string
+			client := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					gotHost = req.URL.Host
+					gotPath = req.URL.Path
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"ETag": {`"e1"`}, "Content-Length": {"2"}},
+						Body:       io.NopCloser(strings.NewReader("ok")),
+					}, nil
+				}),
+			}
+			opts := objStoreProviderOptions(&tc.cfg, "AKIA_TEST", "SECRET_TEST", "", client)
+			if opts.UseVirtualHost != tc.wantVHostOpt {
+				t.Fatalf("UseVirtualHost = %t, want %t", opts.UseVirtualHost, tc.wantVHostOpt)
+			}
+			backend, _, err := meter.NewProviderMeteredBackend(opts)
+			if err != nil {
+				t.Fatalf("NewProviderMeteredBackend: %v", err)
+			}
+			if _, err := backend.Stat(context.Background(), "host185/manifest.json"); err != nil {
+				t.Fatalf("Stat: %v", err)
+			}
+			if gotHost != tc.wantHost || gotPath != tc.wantPath {
+				t.Fatalf("request = (host=%q, path=%q), want (host=%q, path=%q)", gotHost, gotPath, tc.wantHost, tc.wantPath)
+			}
+		})
 	}
 }
 

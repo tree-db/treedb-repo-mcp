@@ -340,6 +340,7 @@ func TestObjStoreConfig_Validate(t *testing.T) {
 		{"custom with endpoint_url", ObjStoreConfig{Enabled: true, Provider: "custom", Bucket: "bkt", EndpointURL: "https://obj.internal"}},
 		{"gcs minimal", ObjStoreConfig{Enabled: true, Provider: "gcs", Bucket: "bkt"}},
 		{"day durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "1d", MinObjectAge: "7d"}},
+		{"spaced day durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "1 d", MinObjectAge: "2 d"}},
 		{"zero durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "0s", MinObjectAge: "0s"}},
 		{"zero day durations", ObjStoreConfig{Enabled: true, Bucket: "bkt", BackupInterval: "0d", MinObjectAge: "0D"}},
 		{"valid exclude_repos exact and glob", ObjStoreConfig{Enabled: true, Bucket: "bkt", ExcludeRepos: []string{"Snissn/Legacy", "tmp/*", "org/[a-z]", "org/[^a-z]", `org/[a\-z]`, `org/[a\]b]`}}},
@@ -445,7 +446,7 @@ func TestParseExtendedDuration_AndRepoIdleTTL_EdgeCases(t *testing.T) {
 
 func TestObjStoreConfig_IsRepoExcluded(t *testing.T) {
 	cfg := &ObjStoreConfig{
-		ExcludeRepos: []string{"Snissn/Legacy", "tmp/*", "sandbox-*"},
+		ExcludeRepos: []string{"Snissn/Legacy", "tmp/*", "sandbox-*", "team/οσ"},
 	}
 	cases := []struct {
 		repo string
@@ -453,6 +454,8 @@ func TestObjStoreConfig_IsRepoExcluded(t *testing.T) {
 	}{
 		{"snissn/legacy", true},
 		{"SNISSN/LEGACY", true},
+		{"team/ος", true},
+		{"team/ΟΣ", true},
 		{"tmp/demo", true},
 		{"TMP/EXP", true},
 		{"tmp/a/b", false}, // path.Match '*' does not cross '/'

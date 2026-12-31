@@ -242,7 +242,7 @@ func (o *ObjStoreConfig) IsRepoExcluded(name string) bool {
 		if pat == "" {
 			continue
 		}
-		if pat == target {
+		if strings.EqualFold(target, pat) {
 			return true
 		}
 		if matched, err := path.Match(pat, target); err == nil && matched {
@@ -273,11 +273,19 @@ func (o *ObjStoreConfig) Validate() error {
 	if bc.EffectiveRegion() == "" {
 		bc.Region = o.EffectiveRegion()
 	}
-	if strings.TrimSpace(o.BackupInterval) != "" && interval == 0 {
-		bc.BackupInterval = ""
+	if strings.TrimSpace(o.BackupInterval) != "" {
+		if interval == 0 {
+			bc.BackupInterval = ""
+		} else {
+			bc.BackupInterval = interval.String()
+		}
 	}
-	if strings.TrimSpace(o.MinObjectAge) != "" && minAge == 0 {
-		bc.MinObjectAge = ""
+	if strings.TrimSpace(o.MinObjectAge) != "" {
+		if minAge == 0 {
+			bc.MinObjectAge = ""
+		} else {
+			bc.MinObjectAge = minAge.String()
+		}
 	}
 	if err := bc.Validate(); err != nil {
 		return err

@@ -37,6 +37,13 @@ type S3ConfigSummary struct {
 	Prefix     string `json:"prefix,omitempty"`
 }
 
+// ObjStoreStatus wraps upstream backup.Status while preserving the legacy "s3"
+// telemetry JSON field alongside upstream's "meter" field on GET /status.
+type ObjStoreStatus struct {
+	backup.Status
+	S3 *meter.Snapshot `json:"s3,omitempty"`
+}
+
 // S3ConfigSummary returns non-secret configuration metadata for [objstore].
 func (m *MultiDaemon) S3ConfigSummary() S3ConfigSummary {
 	if m == nil {
@@ -154,6 +161,29 @@ func (m *MultiDaemon) validateStagingDirForDBDir(dbDir string) error {
 	return nil
 }
 
+func objStoreProviderOptions(cfg *config.ObjStoreConfig, accessKeyID, secretAccessKey, sessionToken string, httpClient *http.Client) meter.ProviderOptions {
+	provider := cfg.EffectiveProvider()
+	endpointURL := cfg.EffectiveEndpointURL()
+	// Preserve legacy virtual-hosted addressing for R2 endpoints when
+	// use_path_style is false (upstream NewR2Backend defaults to path-style
+	// unless UseVirtualHost is explicitly requested).
+	useVirtualHost := provider == config.ObjStoreProviderR2 && endpointURL != "" && !cfg.UsePathStyle
+	return meter.ProviderOptions{
+		Provider:        provider,
+		Bucket:          strings.TrimSpace(cfg.Bucket),
+		Region:          cfg.EffectiveRegion(),
+		EndpointURL:     endpointURL,
+		AccountID:       strings.TrimSpace(cfg.AccountID),
+		AccessKeyID:     accessKeyID,
+		SecretAccessKey: secretAccessKey,
+		SessionToken:    sessionToken,
+		UsePathStyle:    cfg.UsePathStyle,
+		UseVirtualHost:  useVirtualHost,
+		Prefix:          cfg.EffectivePrefix(),
+		HTTPClient:      httpClient,
+	}
+}
+
 func (m *MultiDaemon) initS3Backup(cfg *config.ObjStoreConfig) error {
 	if cfg == nil || !cfg.Enabled {
 		return nil
@@ -188,19 +218,7 @@ func (m *MultiDaemon) initS3Backup(cfg *config.ObjStoreConfig) error {
 	prefix := cfg.EffectivePrefix()
 	bucket := strings.TrimSpace(cfg.Bucket)
 
-	backend, mb, err := meter.NewProviderMeteredBackend(meter.ProviderOptions{
-		Provider:        provider,
-		Bucket:          bucket,
-		Region:          region,
-		EndpointURL:     cfg.EffectiveEndpointURL(),
-		AccountID:       strings.TrimSpace(cfg.AccountID),
-		AccessKeyID:     ak,
-		SecretAccessKey: sk,
-		SessionToken:    st,
-		UsePathStyle:    cfg.UsePathStyle,
-		Prefix:          prefix,
-		HTTPClient:      newS3HTTPClient(),
-	})
+	backend, mb, err := meter.NewProviderMeteredBackend(objStoreProviderOptions(cfg, ak, sk, st, newS3HTTPClient()))
 	if err != nil {
 		return fmt.Errorf("multi-daemon: init objstore backend: %w", err)
 	}
@@ -406,47 +424,44 @@ func (m *MultiDaemon) s3Targets() []backup.Target {
 	return targets
 }
 
-// sanitizeS3Prefix converts a repository name (e.g. "tree-db/treedb-repo-mcp")
-// into a flat, deterministic, collision-resistant single path segment of the
-// form "<readable-slug>__<12-hex-sha256>". Because the result never contains
-// '/', two distinct repository names can never share or nest under one
-// another's snapshot namespace.
-func sanitizeS3Prefix(name string) string {
-	sum := sha256.Sum256([]byte(name))
+// sanitizeS3Prefix maps a target name deterministically to a collision-resistant,
+// flat single-segment S3 key prefix (<slug>__<sha256[:12]>). Keeping repository
+// prefixes single-segment prevents distinct repo names from colliding on
+// sanitized characters (e.g. "team/a+b" vs "team/a_b") or nesting inside another
+// repository's snapshots/ namespace (e.g. "repo" vs "repo/snapshots/child").
+func sanitizeS3Prefix(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
 	hashSuffix := hex.EncodeToString(sum[:6])
 
-	s := strings.ToLower(strings.TrimSpace(name))
-	s = strings.ReplaceAll(s, "\\", "/")
+	norm := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
 	var b strings.Builder
-	b.Grow(len(s))
-	lastWasSep := false
-	for _, r := range s {
+	b.Grow(len(norm))
+	prevSep := false
+	for i := 0; i < len(norm); i++ {
+		c := norm[i]
 		switch {
-		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-':
-			b.WriteRune(r)
-			lastWasSep = false
-		case r == '/':
-			if b.Len() > 0 && !lastWasSep {
+		case c == '/':
+			if b.Len() > 0 && !prevSep {
 				b.WriteString("__")
-				lastWasSep = true
+				prevSep = true
 			}
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-':
+			b.WriteByte(c)
+			prevSep = false
+		case c == '.':
+			// Collapse consecutive dots so segments never resemble traversal.
+			if b.Len() == 0 || norm[i-1] != '.' {
+				b.WriteByte('.')
+			}
+			prevSep = false
 		default:
-			if b.Len() > 0 && !lastWasSep {
-				b.WriteByte('_')
-				lastWasSep = true
-			}
+			b.WriteByte('_')
+			prevSep = false
 		}
 	}
-	slug := strings.Trim(b.String(), "_-")
-	if slug == "" || slug == "." || slug == ".." {
+	slug := strings.Trim(b.String(), "._")
+	if slug == "" {
 		slug = "repo"
-	}
-	const maxSlugLen = 48
-	if len(slug) > maxSlugLen {
-		slug = strings.TrimRight(slug[:maxSlugLen], "_-")
-		if slug == "" {
-			slug = "repo"
-		}
 	}
 	return slug + "__" + hashSuffix
 }
@@ -482,7 +497,7 @@ func (m *MultiDaemon) TriggerS3Backup(ctx context.Context, target string) (backu
 		case errors.Is(err, backup.ErrTargetNotFound):
 			return backup.RunSummary{}, http.StatusNotFound, err
 		default:
-			return backup.RunSummary{}, http.StatusInternalServerError, err
+			return sum, http.StatusInternalServerError, err
 		}
 	}
 	return sum, http.StatusOK, nil

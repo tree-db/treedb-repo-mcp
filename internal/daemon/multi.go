@@ -90,7 +90,7 @@ type MultiStatusReport struct {
 	OverallHealth string                          `json:"overall_health"` // "green", "syncing", "stale", "error"
 	BackfillQueue []string                        `json:"backfill_queue,omitempty"`
 	GitHubQuota   *autoreview.GitHubQuotaSnapshot `json:"github_quota,omitempty"`
-	ObjStore      *backup.Status                  `json:"objstore,omitempty"`
+	ObjStore      *ObjStoreStatus                 `json:"objstore,omitempty"`
 	Summaries     []RepoSummary                   `json:"summaries"`
 	Repos         map[string]StatusReport         `json:"repos"`
 }
@@ -4047,10 +4047,13 @@ func (m *MultiDaemon) MultiStatusWithQueries24h(q24Map map[string]int) MultiStat
 	if snap, ok := m.autoReviewQuotaGovernor().Snapshot(); ok {
 		ghQuota = &snap
 	}
-	var objStoreStatus *backup.Status
+	var objStoreStatus *ObjStoreStatus
 	if mgr := m.s3MgrRef(); mgr != nil {
 		st := mgr.Status()
-		objStoreStatus = &st
+		objStoreStatus = &ObjStoreStatus{
+			Status: st,
+			S3:     st.Meter,
+		}
 	}
 	return MultiStatusReport{
 		MultiRepo:     true,
