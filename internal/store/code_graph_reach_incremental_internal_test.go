@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -885,6 +886,18 @@ func TestRebuildCodeGraphReachIndex_StreamingFallbackRejectsOversizedPartitionMi
 	reachTransientGraphBudget = 1
 	t.Cleanup(func() { reachTransientGraphBudget = prevBudget })
 
+	overwriteRevRecord := func(t *testing.T, st *Store, calleeLower string, isTest bool, parentID string, edges []NativeCodeGraphEdge) {
+		t.Helper()
+		revID := encodeNativeRevGroupID(calleeLower, isTest, parentID)
+		if _, err := st.CodeGraphAdj.DeleteBatch([][]byte{revID}); err != nil {
+			t.Fatalf("delete reverse record %q: %v", string(revID), err)
+		}
+		doc := wrapBSONBinary(encodeNativeEdgeGroup(nil, edges))
+		if err := st.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs([][]byte{revID}, [][]byte{doc}); err != nil {
+			t.Fatalf("insert corrupted reverse record %q: %v", string(revID), err)
+		}
+	}
+
 	t.Run("same_record_after_cache_cutoff", func(t *testing.T) {
 		cfg, err := config.DefaultConfig(t.TempDir())
 		if err != nil {
@@ -898,26 +911,31 @@ func TestRebuildCodeGraphReachIndex_StreamingFallbackRejectsOversizedPartitionMi
 		defer func() { _ = st.Close() }()
 
 		const total = reachEdgeCacheMaxEdgesPerPart + 16
-		edges := make([]NativeCodeGraphEdge, 0, total)
+		cleanEdges := make([]NativeCodeGraphEdge, 0, total)
 		for i := 0; i < total; i++ {
 			caller := fmt.Sprintf("Caller%04d", i)
-			callerQual := "pkg." + caller
-			if i == reachEdgeCacheMaxEdgesPerPart+5 {
-				// Bare-name mismatch placed strictly AFTER the 2,048-edge cache
-				// cutoff inside the SAME parent reverse record.
-				callerQual = "pkg.DifferentBareName"
-			}
-			edges = append(edges, NativeCodeGraphEdge{
-				CallerName: caller, CallerLower: strings.ToLower(caller), CallerQualifiedName: callerQual, CallerKind: "func",
+			cleanEdges = append(cleanEdges, NativeCodeGraphEdge{
+				CallerName: caller, CallerLower: strings.ToLower(caller), CallerQualifiedName: "pkg." + caller, CallerKind: "func",
 				CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "pkg.Hub",
 				Lang: "go", Path: "pkg/big.go", TopDir: "pkg", ParentID: "file:pkg/big.go", Line: i + 1,
 			})
 		}
-		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:pkg/big.go": edges}, nil, nil); err != nil {
-			t.Fatalf("seed big.go: %v", err)
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:pkg/big.go": cleanEdges}, nil, nil); err != nil {
+			t.Fatalf("seed clean big.go: %v", err)
 		}
 		if err := st.MarkNativeCodeGraphReadyOnly(); err != nil {
 			t.Fatalf("MarkNativeCodeGraphReadyOnly: %v", err)
+		}
+
+		// Overwrite ONLY the reverse record with a bare-name mismatch strictly
+		// past the 2,048-edge cache cutoff so forward keys remain 100% clean.
+		revEdges := append([]NativeCodeGraphEdge(nil), cleanEdges...)
+		revEdges[reachEdgeCacheMaxEdgesPerPart+5].CallerQualifiedName = "pkg.DifferentBareName"
+		overwriteRevRecord(t, st, "hub", false, "file:pkg/big.go", revEdges)
+
+		fwdSafe, fwdErr := st.verifyStoredForwardKeysIncrementalSafe(context.Background(), st.nativeReachGen.Load())
+		if fwdErr != nil || !fwdSafe {
+			t.Fatalf("expected clean forward keys to isolate reverse check, got fwdSafe=%v err=%v", fwdSafe, fwdErr)
 		}
 		if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
 			t.Fatalf("streaming rebuild: %v", err)
@@ -956,24 +974,340 @@ func TestRebuildCodeGraphReachIndex_StreamingFallbackRejectsOversizedPartitionMi
 			}
 			byParent[pid] = list
 		}
-		// Subsequent parent record sorting after p_23.go in the same oversized
-		// partition carrying a bare-name mismatch.
+		// Seed clean forward+reverse record for z_mismatch.go first.
 		byParent["file:pkg/z_mismatch.go"] = []NativeCodeGraphEdge{{
-			CallerName: "LateAlias", CallerLower: "latealias", CallerQualifiedName: "pkg.OtherSym", CallerKind: "func",
+			CallerName: "LateAlias", CallerLower: "latealias", CallerQualifiedName: "pkg.LateAlias", CallerKind: "func",
 			CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "pkg.Hub",
 			Lang: "go", Path: "pkg/z_mismatch.go", TopDir: "pkg", ParentID: "file:pkg/z_mismatch.go", Line: 1,
 		}}
 		if err := st.ReplaceFileCodeGraphEdgesBatch(byParent, nil, nil); err != nil {
-			t.Fatalf("seed multi-file oversized partition: %v", err)
+			t.Fatalf("seed clean multi-file oversized partition: %v", err)
 		}
 		if err := st.MarkNativeCodeGraphReadyOnly(); err != nil {
 			t.Fatalf("MarkNativeCodeGraphReadyOnly: %v", err)
+		}
+
+		// Overwrite ONLY the reverse record for z_mismatch.go with a bare-name
+		// mismatch so forward verification still passes.
+		overwriteRevRecord(t, st, "hub", false, "file:pkg/z_mismatch.go", []NativeCodeGraphEdge{{
+			CallerName: "LateAlias", CallerLower: "latealias", CallerQualifiedName: "pkg.OtherSym", CallerKind: "func",
+			CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "pkg.Hub",
+			Lang: "go", Path: "pkg/z_mismatch.go", TopDir: "pkg", ParentID: "file:pkg/z_mismatch.go", Line: 1,
+		}})
+
+		fwdSafe, fwdErr := st.verifyStoredForwardKeysIncrementalSafe(context.Background(), st.nativeReachGen.Load())
+		if fwdErr != nil || !fwdSafe {
+			t.Fatalf("expected clean forward keys to isolate reverse check, got fwdSafe=%v err=%v", fwdSafe, fwdErr)
 		}
 		if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
 			t.Fatalf("streaming rebuild: %v", err)
 		}
 		if _, incSafe := readReachMetaIncSafe(t, st); incSafe {
 			t.Fatalf("expected incSafe=false when bare-name mismatch occurs in subsequent record of oversized partition")
+		}
+	})
+}
+
+func TestRebuildCodeGraphReachIndex_CompactArenaRejectsMalformedReverse(t *testing.T) {
+	t.Run("malformed_rev_key", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:pkg/a.go": {{
+				CallerName: "A", CallerLower: "a", CallerQualifiedName: "A", CallerKind: "func",
+				CalleeName: "B", CalleeLower: "b", CalleeQualifiedName: "B",
+				Lang: "go", Path: "pkg/a.go", TopDir: "pkg", ParentID: "file:pkg/a.go", Line: 1,
+			}},
+		}, nil, nil); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		malformedID := []byte{'r', nativeCGSep, 'b', nativeCGSep, '9', nativeCGSep, 'p'}
+		if err := st.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(
+			[][]byte{malformedID},
+			[][]byte{wrapBSONBinary([]byte{nativeCGVersion, 0})},
+		); err != nil {
+			t.Fatalf("inject malformed r key: %v", err)
+		}
+		if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
+			t.Fatalf("compact arena rebuild: %v", err)
+		}
+		if _, incSafe := readReachMetaIncSafe(t, st); incSafe {
+			t.Fatalf("expected compact arena rebuild to fail closed (incSafe=false) on malformed r\\x1f key")
+		}
+	})
+
+	t.Run("malformed_rev_payload", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:pkg/a.go": {{
+				CallerName: "A", CallerLower: "a", CallerQualifiedName: "A", CallerKind: "func",
+				CalleeName: "B", CalleeLower: "b", CalleeQualifiedName: "B",
+				Lang: "go", Path: "pkg/a.go", TopDir: "pkg", ParentID: "file:pkg/a.go", Line: 1,
+			}},
+		}, nil, nil); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		revID := encodeNativeRevGroupID("b", false, "file:pkg/a.go")
+		if _, err := st.CodeGraphAdj.DeleteBatch([][]byte{revID}); err != nil {
+			t.Fatalf("delete rev record: %v", err)
+		}
+		// Truncated edge-group payload (version+flags only, missing header strings).
+		if err := st.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(
+			[][]byte{revID},
+			[][]byte{wrapBSONBinary([]byte{nativeCGVersion, 0})},
+		); err != nil {
+			t.Fatalf("insert truncated rev payload: %v", err)
+		}
+		if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
+			t.Fatalf("compact arena rebuild: %v", err)
+		}
+		if _, incSafe := readReachMetaIncSafe(t, st); incSafe {
+			t.Fatalf("expected compact arena rebuild to fail closed (incSafe=false) on malformed reverse payload")
+		}
+	})
+}
+
+func TestRebuildCodeGraphReachIndex_RejectsNonCanonicalKeysAndTestFlagDisagreement(t *testing.T) {
+	// Verify zero-alloc isCanonicalKeyTokenBytes matches round-trip canonicalization.
+	for _, tok := range []string{"", "b", "file:pkg/a.go", "~62", "~1f", "~1F", "~7e", "~7E", "~zz", "a~", "a\x01b"} {
+		want := tok == sanitizeKeyToken(unescapeKeyToken(tok))
+		if got := isCanonicalKeyTokenBytes([]byte(tok)); got != want {
+			t.Fatalf("isCanonicalKeyTokenBytes(%q) = %v, want %v", tok, got, want)
+		}
+	}
+
+	t.Run("streaming_non_canonical_reverse_callee_and_parent", func(t *testing.T) {
+		prevBudget := reachTransientGraphBudget
+		reachTransientGraphBudget = 1
+		t.Cleanup(func() { reachTransientGraphBudget = prevBudget })
+
+		for _, tc := range []struct {
+			name  string
+			revID []byte
+		}{
+			{
+				name:  "non_canonical_callee_token",
+				revID: []byte("r\x1f~62\x1f0\x1ffile:pkg/a.go"), // ~62 decodes to "b"
+			},
+			{
+				name:  "non_canonical_parent_token",
+				revID: []byte("r\x1fb\x1f0\x1ffile:pkg/~61.go"), // ~61 decodes to "a"
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg, err := config.DefaultConfig(t.TempDir())
+				if err != nil {
+					t.Fatalf("DefaultConfig: %v", err)
+				}
+				cfg.DataDir = t.TempDir()
+				st, err := Open(cfg, false)
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				defer func() { _ = st.Close() }()
+
+				edge := NativeCodeGraphEdge{
+					CallerName: "A", CallerLower: "a", CallerQualifiedName: "A", CallerKind: "func",
+					CalleeName: "B", CalleeLower: "b", CalleeQualifiedName: "B",
+					Lang: "go", Path: "pkg/a.go", TopDir: "pkg", ParentID: "file:pkg/a.go", Line: 1,
+				}
+				if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:pkg/a.go": {edge}}, nil, nil); err != nil {
+					t.Fatalf("seed: %v", err)
+				}
+				// Replace canonical reverse key with non-canonical key.
+				canonRev := encodeNativeRevGroupID("b", false, "file:pkg/a.go")
+				if _, err := st.CodeGraphAdj.DeleteBatch([][]byte{canonRev}); err != nil {
+					t.Fatalf("delete canon rev: %v", err)
+				}
+				if err := st.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(
+					[][]byte{tc.revID},
+					[][]byte{wrapBSONBinary(encodeNativeEdgeGroup(nil, []NativeCodeGraphEdge{edge}))},
+				); err != nil {
+					t.Fatalf("insert non-canonical rev: %v", err)
+				}
+
+				// Verify discoverNextCalleeBatchLocked rejects it and does NOT preload into cache.
+				cache := newReachEdgeCache(reachEdgeCacheMaxBytes, reachEdgeCacheMaxEntries)
+				var scratch reachScratch
+				st.codeGraphMu.RLock()
+				_, _, mismatch, err := st.discoverNextCalleeBatchLocked(context.Background(), []byte{'r', nativeCGSepPrev}, 16, cache, &scratch)
+				st.codeGraphMu.RUnlock()
+				scratch.clear()
+				if err != nil || !mismatch {
+					t.Fatalf("expected mismatch=true err=nil for %s, got mismatch=%v err=%v", tc.name, mismatch, err)
+				}
+				if _, cached := cache.get(reachCacheKey{calleeLower: "b", testByte: '0'}); cached {
+					t.Fatalf("expected non-canonical partition (%s) NOT to be preloaded into cache", tc.name)
+				}
+
+				if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
+					t.Fatalf("streaming rebuild: %v", err)
+				}
+				if _, incSafe := readReachMetaIncSafe(t, st); incSafe {
+					t.Fatalf("expected incSafe=false for %s", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("streaming_payload_test_flag_disagrees_with_key_test_byte", func(t *testing.T) {
+		prevBudget := reachTransientGraphBudget
+		reachTransientGraphBudget = 1
+		t.Cleanup(func() { reachTransientGraphBudget = prevBudget })
+
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		cleanEdge := NativeCodeGraphEdge{
+			CallerName: "A", CallerLower: "a", CallerQualifiedName: "A", CallerKind: "func",
+			CalleeName: "B", CalleeLower: "b", CalleeQualifiedName: "B",
+			Lang: "go", Path: "pkg/a.go", TopDir: "pkg", ParentID: "file:pkg/a.go", Line: 1,
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:pkg/a.go": {cleanEdge}}, nil, nil); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		// Write payload with IsTest=true under non-test key testByte='0'.
+		revID := encodeNativeRevGroupID("b", false, "file:pkg/a.go")
+		if _, err := st.CodeGraphAdj.DeleteBatch([][]byte{revID}); err != nil {
+			t.Fatalf("delete rev: %v", err)
+		}
+		mismatchedEdge := cleanEdge
+		mismatchedEdge.IsTest = true
+		if err := st.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(
+			[][]byte{revID},
+			[][]byte{wrapBSONBinary(encodeNativeEdgeGroup(nil, []NativeCodeGraphEdge{mismatchedEdge}))},
+		); err != nil {
+			t.Fatalf("insert test-flag-mismatched rev: %v", err)
+		}
+
+		cache := newReachEdgeCache(reachEdgeCacheMaxBytes, reachEdgeCacheMaxEntries)
+		var scratch reachScratch
+		st.codeGraphMu.RLock()
+		_, _, mismatch, err := st.discoverNextCalleeBatchLocked(context.Background(), []byte{'r', nativeCGSepPrev}, 16, cache, &scratch)
+		st.codeGraphMu.RUnlock()
+		scratch.clear()
+		if err != nil || !mismatch {
+			t.Fatalf("expected mismatch=true on test-flag disagreement, got mismatch=%v err=%v", mismatch, err)
+		}
+		if _, cached := cache.get(reachCacheKey{calleeLower: "b", testByte: '0'}); cached {
+			t.Fatalf("expected test-flag-mismatched partition NOT to be preloaded into cache")
+		}
+
+		if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
+			t.Fatalf("streaming rebuild: %v", err)
+		}
+		if _, incSafe := readReachMetaIncSafe(t, st); incSafe {
+			t.Fatalf("expected incSafe=false on payload test-flag disagreement")
+		}
+	})
+
+	t.Run("non_canonical_forward_key_alias_fails_closed", func(t *testing.T) {
+		prevBudget := reachTransientGraphBudget
+		reachTransientGraphBudget = 1
+		t.Cleanup(func() { reachTransientGraphBudget = prevBudget })
+
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		edge := NativeCodeGraphEdge{
+			CallerName: "A", CallerLower: "a", CallerQualifiedName: "A", CallerKind: "func",
+			CalleeName: "B", CalleeLower: "b", CalleeQualifiedName: "B",
+			Lang: "go", Path: "pkg/a.go", TopDir: "pkg", ParentID: "file:pkg/a.go", Line: 1,
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:pkg/a.go": {edge}}, nil, nil); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		// Keep canonical reverse record intact; replace canonical forward key
+		// f\x1fa\x1ffile:pkg/a.go with non-canonical alias f\x1f~61\x1ffile:pkg/a.go.
+		canonFwd := encodeNativeFwdGroupID("a", "file:pkg/a.go")
+		if _, err := st.CodeGraphAdj.DeleteBatch([][]byte{canonFwd}); err != nil {
+			t.Fatalf("delete canon fwd: %v", err)
+		}
+		aliasFwd := []byte("f\x1f~61\x1ffile:pkg/a.go")
+		if err := st.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(
+			[][]byte{aliasFwd},
+			[][]byte{wrapBSONBinary(encodeNativeEdgeGroup(nil, []NativeCodeGraphEdge{edge}))},
+		); err != nil {
+			t.Fatalf("insert alias fwd: %v", err)
+		}
+
+		if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
+			t.Fatalf("streaming rebuild: %v", err)
+		}
+		if _, incSafe := readReachMetaIncSafe(t, st); incSafe {
+			t.Fatalf("expected incSafe=false when forward record uses non-canonical alias key ~61")
+		}
+	})
+
+	t.Run("discover_next_callee_batch_honors_context_cancellation", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		edge := NativeCodeGraphEdge{
+			CallerName: "A", CallerLower: "a", CallerQualifiedName: "A", CallerKind: "func",
+			CalleeName: "B", CalleeLower: "b", CalleeQualifiedName: "B",
+			Lang: "go", Path: "pkg/a.go", TopDir: "pkg", ParentID: "file:pkg/a.go", Line: 1,
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:pkg/a.go": {edge}}, nil, nil); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		st.codeGraphMu.RLock()
+		_, _, _, err = st.discoverNextCalleeBatchLocked(canceledCtx, []byte{'r', nativeCGSepPrev}, 16, nil, nil)
+		st.codeGraphMu.RUnlock()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from discoverNextCalleeBatchLocked, got %v", err)
+		}
+
+		raw := encodeNativeEdgeGroup(nil, []NativeCodeGraphEdge{edge})
+		if _, err := nativeEdgeGroupHasBareNameMismatch(canceledCtx, raw, "b", false); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from nativeEdgeGroupHasBareNameMismatch, got %v", err)
 		}
 	})
 }

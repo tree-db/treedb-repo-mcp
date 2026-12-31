@@ -2184,6 +2184,44 @@ func (c *reachEdgeCache) put(key reachCacheKey, edges []NativeCodeGraphEdge) {
 	}
 }
 
+func lowerHexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// isCanonicalKeyTokenBytes reports whether escaped is the exact canonical output
+// of sanitizeKeyToken(unescapeKeyToken(string(escaped))) without allocating.
+func isCanonicalKeyTokenBytes(escaped []byte) bool {
+	for i := 0; i < len(escaped); i++ {
+		c := escaped[i]
+		if c < 0x20 {
+			return false
+		}
+		if c == '~' {
+			if i+2 >= len(escaped) {
+				return false
+			}
+			hi, ok1 := lowerHexNibble(escaped[i+1])
+			lo, ok2 := lowerHexNibble(escaped[i+2])
+			if !ok1 || !ok2 {
+				return false
+			}
+			v := (hi << 4) | lo
+			if v >= 0x20 && v != '~' {
+				return false
+			}
+			i += 2
+		}
+	}
+	return true
+}
+
 // nativeRevEdgeHasBareNameMismatch reports whether a stored reverse-adjacency
 // edge under key calleeLower violates the bare-name invariants required for
 // incremental reachability updates. Shared by compactReachArena and the
@@ -2206,14 +2244,18 @@ func nativeRevEdgeHasBareNameMismatch(calleeLower string, isTest bool, callerKin
 
 // nativeEdgeGroupHasBareNameMismatch scans an encoded edge group without
 // allocating per-edge strings and reports whether any edge violates
-// nativeRevEdgeHasBareNameMismatch. Returns a non-nil error if raw is
-// malformed or truncated.
-func nativeEdgeGroupHasBareNameMismatch(raw []byte, calleeLower string, isTest bool) (bool, error) {
+// nativeRevEdgeHasBareNameMismatch or whether the payload test flag disagrees
+// with isTest. Returns a non-nil error if raw is malformed/truncated or ctx is
+// canceled.
+func nativeEdgeGroupHasBareNameMismatch(ctx context.Context, raw []byte, calleeLower string, isTest bool) (bool, error) {
 	if len(raw) < 2 {
 		return false, errors.New("short native code graph edge group")
 	}
 	if raw[0] != nativeCGVersion {
 		return false, fmt.Errorf("unsupported native code graph version %d", raw[0])
+	}
+	if (raw[1]&nativeCGFlagIsTest != 0) != isTest {
+		return true, nil
 	}
 	pos := 2
 	var err error
@@ -2232,6 +2274,11 @@ func nativeEdgeGroupHasBareNameMismatch(raw []byte, calleeLower string, isTest b
 	}
 	pos += read
 	for i := uint64(0); i < count; i++ {
+		if ctx != nil && i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
 		if len(raw)-pos < 12 {
 			return false, errors.New("truncated native code graph edge entry")
 		}
@@ -2272,27 +2319,36 @@ func nativeEdgeGroupHasBareNameMismatch(raw []byte, calleeLower string, isTest b
 // discoverNextCalleeBatchLocked performs a single sequential zero-copy scan
 // over reverse adjacency records (`r\x1f<calleeEsc>\x1f<testByte>\x1f<parentEsc>`)
 // strictly after cursor, returning up to limit distinct calleeLower names, the
-// next cursor, and whether any scanned reverse record had a bare-name mismatch
-// or malformed encoding (fail-closed for incremental reachability safety).
-// While scanning, it also preloads complete reverse-edge partitions into cache
-// so hop-1 lookups avoid re-reading and re-decompressing those frames.
+// next cursor, and whether any scanned reverse record had a bare-name mismatch,
+// non-canonical key encoding, test-flag disagreement, or malformed payload
+// (fail-closed for incremental reachability safety).
+// While scanning, it also preloads complete canonical reverse-edge partitions
+// into cache so hop-1 lookups avoid re-reading and re-decompressing those frames.
 // Caller must hold s.codeGraphMu (RLock or Lock).
-func (s *Store) discoverNextCalleeBatchLocked(cursor []byte, limit int, cache *reachEdgeCache, scratch *reachScratch) ([]string, []byte, bool, error) {
+func (s *Store) discoverNextCalleeBatchLocked(ctx context.Context, cursor []byte, limit int, cache *reachEdgeCache, scratch *reachScratch) ([]string, []byte, bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, cursor, false, err
+		}
+	}
 	revPrefix := []byte{'r', nativeCGSep}
 	for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
 		seeds := make([]string, 0, limit)
 		var (
-			lastCalleeEsc   []byte
-			lastCalleeLower string
-			hasLastCallee   bool
-			curPartByte     byte
-			hasCurPart      bool
-			curPartEdges    []NativeCodeGraphEdge
-			curPartOK       bool
-			batchMismatch   bool
-			nextCur         []byte
-			yielded         bool
-			hitLimit        bool
+			lastCalleeEsc       []byte
+			lastCalleeLower     string
+			lastCalleeCanonical bool
+			hasLastCallee       bool
+			curPartByte         byte
+			hasCurPart          bool
+			curPartEdges        []NativeCodeGraphEdge
+			curPartOK           bool
+			batchMismatch       bool
+			scannedDocs         int
+			ctxErr              error
+			nextCur             []byte
+			yielded             bool
+			hitLimit            bool
 		)
 		if scratch != nil {
 			curPartEdges = scratch.resetPartBuf()
@@ -2326,6 +2382,13 @@ func (s *Store) discoverNextCalleeBatchLocked(cursor []byte, limit int, cache *r
 				return false, nil
 			}
 			yielded = true
+			scannedDocs++
+			if ctx != nil && scannedDocs&63 == 0 {
+				if cErr := ctx.Err(); cErr != nil {
+					ctxErr = cErr
+					return false, nil
+				}
+			}
 			rest := rec.ID[len(revPrefix):]
 			sepIdx := bytes.IndexByte(rest, nativeCGSep)
 			if sepIdx <= 0 {
@@ -2349,57 +2412,94 @@ func (s *Store) discoverNextCalleeBatchLocked(cursor []byte, limit int, cache *r
 				}
 				lastCalleeEsc = append(lastCalleeEsc[:0], calleeEsc...)
 				lastCalleeLower = unescapeKeyToken(string(calleeEsc))
+				lastCalleeCanonical = isCanonicalKeyTokenBytes(calleeEsc)
 				hasLastCallee = true
 				seeds = append(seeds, lastCalleeLower)
 				curPartByte = testByte
 				hasCurPart = true
-				curPartOK = cache != nil
+				curPartOK = cache != nil && lastCalleeCanonical
+				if !lastCalleeCanonical {
+					batchMismatch = true
+				}
 			} else if !hasCurPart || curPartByte != testByte {
 				flushPart()
 				curPartByte = testByte
 				hasCurPart = true
-				curPartOK = cache != nil
+				curPartOK = cache != nil && lastCalleeCanonical
+			}
+
+			if !isCanonicalKeyTokenBytes(parentEsc) {
+				batchMismatch = true
+				curPartOK = false
+				clear(curPartEdges)
+				curPartEdges = curPartEdges[:0]
 			}
 
 			isTest := testByte == '1'
 			if curPartOK {
 				parentID := unescapeKeyToken(string(parentEsc))
 				payload, uErr := unwrapBSONBinary(rec.Document)
-				if uErr != nil {
+				if uErr != nil || len(payload) < 2 || (payload[1]&nativeCGFlagIsTest != 0) != isTest {
 					batchMismatch = true
 					curPartOK = false
 					clear(curPartEdges)
 					curPartEdges = curPartEdges[:0]
-				} else if _, decErr := decodeNativeEdgeGroup(payload, parentID, func(e NativeCodeGraphEdge) bool {
-					if !batchMismatch && nativeRevEdgeHasBareNameMismatch(lastCalleeLower, isTest, e.CallerKind, e.CallerName, e.CallerQualifiedName, e.CalleeName) {
-						batchMismatch = true
-					}
-					if curPartOK {
+				} else {
+					hitCacheCutoff := false
+					_, decErr := decodeNativeEdgeGroup(payload, parentID, func(e NativeCodeGraphEdge) bool {
+						if !batchMismatch && nativeRevEdgeHasBareNameMismatch(lastCalleeLower, isTest, e.CallerKind, e.CallerName, e.CallerQualifiedName, e.CalleeName) {
+							batchMismatch = true
+						}
 						if len(curPartEdges) >= reachEdgeCacheMaxEdgesPerPart {
 							curPartOK = false
+							hitCacheCutoff = true
 							clear(curPartEdges)
 							curPartEdges = curPartEdges[:0]
-						} else {
-							curPartEdges = appendBoundedPartBuf(curPartEdges, e)
+							return false
+						}
+						curPartEdges = appendBoundedPartBuf(curPartEdges, e)
+						return true
+					})
+					if decErr != nil {
+						batchMismatch = true
+						curPartOK = false
+						clear(curPartEdges)
+						curPartEdges = curPartEdges[:0]
+					} else if hitCacheCutoff && !batchMismatch {
+						mismatch, chkErr := nativeEdgeGroupHasBareNameMismatch(ctx, payload, lastCalleeLower, isTest)
+						if chkErr != nil {
+							if errors.Is(chkErr, context.Canceled) || errors.Is(chkErr, context.DeadlineExceeded) {
+								ctxErr = chkErr
+								return false, nil
+							}
+							batchMismatch = true
+						} else if mismatch {
+							batchMismatch = true
 						}
 					}
-					return curPartOK || !batchMismatch
-				}); decErr != nil {
-					batchMismatch = true
-					curPartOK = false
-					clear(curPartEdges)
-					curPartEdges = curPartEdges[:0]
 				}
 			} else if !batchMismatch {
 				payload, uErr := unwrapBSONBinary(rec.Document)
-				if uErr != nil {
+				if uErr != nil || len(payload) < 2 || (payload[1]&nativeCGFlagIsTest != 0) != isTest {
 					batchMismatch = true
-				} else if mismatch, decErr := nativeEdgeGroupHasBareNameMismatch(payload, lastCalleeLower, isTest); decErr != nil || mismatch {
+				} else if mismatch, decErr := nativeEdgeGroupHasBareNameMismatch(ctx, payload, lastCalleeLower, isTest); decErr != nil {
+					if errors.Is(decErr, context.Canceled) || errors.Is(decErr, context.DeadlineExceeded) {
+						ctxErr = decErr
+						return false, nil
+					}
+					batchMismatch = true
+				} else if mismatch {
 					batchMismatch = true
 				}
 			}
 			return true, nil
 		})
+		if ctxErr != nil {
+			if scratch != nil {
+				scratch.savePartBuf(curPartEdges)
+			}
+			return nil, cursor, false, ctxErr
+		}
 		if scanErr != nil {
 			if scratch != nil {
 				scratch.savePartBuf(curPartEdges)
@@ -3666,9 +3766,12 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 				return NativeReachStats{}, nil
 			}
 			if len(pendingSeeds) == 0 {
-				batchSeeds, nextCursor, batchMismatch, discErr := s.discoverNextCalleeBatchLocked(cursor, reachBuildBatchSize, edgeCache, &scratch)
+				batchSeeds, nextCursor, batchMismatch, discErr := s.discoverNextCalleeBatchLocked(ctx, cursor, reachBuildBatchSize, edgeCache, &scratch)
 				if discErr != nil {
 					s.codeGraphMu.RUnlock()
+					if errors.Is(discErr, context.Canceled) || errors.Is(discErr, context.DeadlineExceeded) {
+						return stats, discErr
+					}
 					return stats, fmt.Errorf("scan native code graph reverse edges: %w", discErr)
 				}
 				if batchMismatch {
@@ -3857,7 +3960,12 @@ func (s *Store) verifyStoredForwardKeysIncrementalSafe(ctx context.Context, star
 					mismatch = true
 					return false, nil
 				}
-				fwdKey := unescapeKeyToken(string(rest[:sepIdx]))
+				fwdKeyEsc := rest[:sepIdx]
+				if !isCanonicalKeyTokenBytes(fwdKeyEsc) {
+					mismatch = true
+					return false, nil
+				}
+				fwdKey := unescapeKeyToken(string(fwdKeyEsc))
 				payload, uErr := unwrapBSONBinary(rec.Document)
 				if uErr != nil {
 					mismatch = true
@@ -4485,23 +4593,31 @@ func (a *compactReachArena) eqLowerIDs(idA, idB uint32) bool {
 
 func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCallee *compactReachCallee, budget int64) bool {
 	if len(raw) < 2 || raw[0] != nativeCGVersion {
+		a.hasBareNameMismatch = true
 		return true
+	}
+	if (raw[1]&nativeCGFlagIsTest != 0) != (isTest == '1') {
+		a.hasBareNameMismatch = true
 	}
 	pos := 2
 	langB, pos, err := readUvarintBytes(raw, pos)
 	if err != nil {
+		a.hasBareNameMismatch = true
 		return true
 	}
 	pathB, pos, err := readUvarintBytes(raw, pos)
 	if err != nil {
+		a.hasBareNameMismatch = true
 		return true
 	}
 	_, pos, err = readUvarintBytes(raw, pos) // topDir unused in reach records
 	if err != nil {
+		a.hasBareNameMismatch = true
 		return true
 	}
 	count, read := binary.Uvarint(raw[pos:])
 	if read <= 0 {
+		a.hasBareNameMismatch = true
 		return true
 	}
 	pos += read
@@ -4518,6 +4634,7 @@ func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCalle
 
 	for i := uint64(0); i < count; i++ {
 		if len(raw)-pos < 12 {
+			a.hasBareNameMismatch = true
 			return true
 		}
 		cStart := int32(binary.LittleEndian.Uint32(raw[pos : pos+4]))
@@ -4526,26 +4643,32 @@ func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCalle
 		pos += 12
 		cnB, p, err := readUvarintBytes(raw, pos)
 		if err != nil {
+			a.hasBareNameMismatch = true
 			return true
 		}
 		cqB, p, err := readUvarintBytes(raw, p)
 		if err != nil {
+			a.hasBareNameMismatch = true
 			return true
 		}
 		ckB, p, err := readUvarintBytes(raw, p)
 		if err != nil {
+			a.hasBareNameMismatch = true
 			return true
 		}
 		enB, p, err := readUvarintBytes(raw, p)
 		if err != nil {
+			a.hasBareNameMismatch = true
 			return true
 		}
 		eqB, p, err := readUvarintBytes(raw, p)
 		if err != nil {
+			a.hasBareNameMismatch = true
 			return true
 		}
 		snB, p, err := readUvarintBytes(raw, p)
 		if err != nil {
+			a.hasBareNameMismatch = true
 			return true
 		}
 		pos = p
@@ -4708,14 +4831,19 @@ func (s *Store) scanCompactReachArena(ctx context.Context, budget int64, startGe
 				rest := rec.ID[len(revPrefix):]
 				sepIdx := bytes.IndexByte(rest, nativeCGSep)
 				if sepIdx <= 0 {
+					a.hasBareNameMismatch = true
 					return true, nil
 				}
 				calleeEsc := rest[:sepIdx]
 				afterCallee := rest[sepIdx+1:]
 				if len(afterCallee) < 2 || (afterCallee[0] != '0' && afterCallee[0] != '1') || afterCallee[1] != nativeCGSep {
+					a.hasBareNameMismatch = true
 					return true, nil
 				}
 				testByte := afterCallee[0]
+				if !isCanonicalKeyTokenBytes(calleeEsc) || !isCanonicalKeyTokenBytes(afterCallee[2:]) {
+					a.hasBareNameMismatch = true
+				}
 
 				if !hasLastCallee || !bytes.Equal(lastCalleeEsc, calleeEsc) {
 					lastCalleeEsc = append(lastCalleeEsc[:0], calleeEsc...)
@@ -4754,6 +4882,7 @@ func (s *Store) scanCompactReachArena(ctx context.Context, budget int64, startGe
 
 				payload, uErr := unwrapBSONBinary(rec.Document)
 				if uErr != nil {
+					a.hasBareNameMismatch = true
 					return true, nil
 				}
 				if !a.appendEncodedGroup(payload, testByte, cur, budget) {
