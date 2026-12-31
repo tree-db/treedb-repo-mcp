@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
+	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/mcpserver"
@@ -76,6 +77,10 @@ func runDoctor(args []string) error {
 }
 
 func buildDoctorReport(home, cfgPath string) doctorReport {
+	return buildDoctorReportWithEnv(home, cfgPath, autoreview.PreflightEnv{HomeDir: home})
+}
+
+func buildDoctorReportWithEnv(home, cfgPath string, env autoreview.PreflightEnv) doctorReport {
 	rep := doctorReport{
 		Version: mcpserver.ServerVersion,
 		OSArch:  runtime.GOOS + "/" + runtime.GOARCH,
@@ -210,6 +215,88 @@ func buildDoctorReport(home, cfgPath string) doctorReport {
 			} else {
 				add(doctorCheck{Name: "webhook", Status: "ok", Summary: fmt.Sprintf("POST /webhooks/github configured (%s set)", secEnv)})
 			}
+		}
+
+		pf := autoreview.InspectAutoReviewPreflight(&reg, env)
+		if pf.HTTPBlocked {
+			add(doctorCheck{
+				Name:        "auto_review_http",
+				Status:      "fail",
+				Summary:     pf.HTTPError,
+				Remediation: "Set tls.require_client_cert = false in repos.toml (or run a separate listener without mTLS for auto_review)",
+			})
+		} else if pf.HTTPAddrSet {
+			add(doctorCheck{
+				Name:    "auto_review_http",
+				Status:  "ok",
+				Summary: fmt.Sprintf("http_addr configured (%s)", strings.TrimSpace(reg.HTTPAddr)),
+			})
+		} else {
+			add(doctorCheck{
+				Name:        "auto_review_http",
+				Status:      "warn",
+				Summary:     "http_addr is not set in registry config (auto-review requires an HTTP MCP endpoint)",
+				Remediation: `Set http_addr = "127.0.0.1:7337" in repos.toml or pass --http 127.0.0.1:7337 when starting the daemon`,
+			})
+		}
+
+		ar := pf.ActiveRunner
+		if !ar.BinaryFound {
+			if autoreview.IsRelativeRunnerBin(ar.Binary) {
+				add(doctorCheck{
+					Name:        "auto_review_runner",
+					Status:      "warn",
+					Summary:     fmt.Sprintf("runner %q uses relative runner_bin %q (unverified from current working directory)", ar.Runner, ar.Binary),
+					Remediation: ar.Hint,
+				})
+			} else {
+				summary := fmt.Sprintf("runner %q binary %q not found on PATH", ar.Runner, ar.Binary)
+				if ar.Binary == "" {
+					summary = fmt.Sprintf("runner %q has no binary configured", ar.Runner)
+				}
+				add(doctorCheck{
+					Name:        "auto_review_runner",
+					Status:      "fail",
+					Summary:     summary,
+					Remediation: ar.Hint,
+				})
+			}
+		} else {
+			add(doctorCheck{
+				Name:    "auto_review_runner",
+				Status:  "ok",
+				Summary: fmt.Sprintf("runner=%s binary=%s", ar.Runner, ar.Binary),
+			})
+		}
+
+		if !ar.AuthReady {
+			add(doctorCheck{
+				Name:        "auto_review_auth",
+				Status:      "warn",
+				Summary:     fmt.Sprintf("runner=%s credentials not detected (%s)", ar.Runner, ar.AuthSource),
+				Remediation: ar.Hint,
+			})
+		} else {
+			add(doctorCheck{
+				Name:    "auto_review_auth",
+				Status:  "ok",
+				Summary: fmt.Sprintf("runner=%s auth=%s", ar.Runner, ar.AuthSource),
+			})
+		}
+
+		if len(pf.ConfigWarnings) > 0 {
+			add(doctorCheck{
+				Name:        "auto_review_config",
+				Status:      "warn",
+				Summary:     strings.Join(pf.ConfigWarnings, "; "),
+				Remediation: "Update [auto_review] in " + resolvedCfg,
+			})
+		} else {
+			add(doctorCheck{
+				Name:    "auto_review_config",
+				Status:  "ok",
+				Summary: fmt.Sprintf("mode=%s runner=%s", reg.AutoReview.EffectiveMode(), ar.Runner),
+			})
 		}
 	}
 
