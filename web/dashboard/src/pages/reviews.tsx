@@ -45,6 +45,7 @@ import {
   ReviewsTable,
 } from './reviews/components';
 import { ActiveQueuePanel } from './reviews/queue';
+import { SetupPanel } from './reviews/setup_panel';
 
 interface FilterValues {
   repo: string;
@@ -259,6 +260,7 @@ function ReviewsContent({
   const [expandedId, setExpandedId] = useState('');
   const [retryingId, setRetryingId] = useState('');
   const [open, setOpen] = useState(false);
+  const [setupOpenOverride, setSetupOpenOverride] = useState<boolean | null>(null);
   const [said, setSaid] = useState<Said | null>(null);
   const [lastSubmittedQueue, setLastSubmittedQueue] = useState<SubmittedQueueRef | null>(null);
   const [queueOpen, setQueueOpen] = useState(false);
@@ -501,6 +503,8 @@ function ReviewsContent({
 
   const data = part?.data || undefined;
   const items = data?.items || [];
+  const setupOpen = setupOpenOverride ?? (data?.enabled === false);
+  const preflightWarningCount = Array.isArray(data?.preflight_warnings) ? data!.preflight_warnings!.length : 0;
   const pager = data ? reviewPagination(data, filters.offset, filters.limit) : null;
   const qCounts = extractQueueCounts(data);
   const hasQueueActivity = qCounts.total > 0
@@ -706,6 +710,25 @@ function ReviewsContent({
         <div className="form-row">
           <button
             type="button"
+            className={`btn btn-ghost btn-sm reviews-setup-toggle${setupOpen ? ' is-active' : ''}`}
+            data-action="toggle-setup-panel"
+            aria-expanded={setupOpen}
+            aria-controls="reviewsSetupPanel"
+            onClick={() => setSetupOpenOverride(!setupOpen)}
+          >
+            <span>Configure &amp; Setup</span>
+            {preflightWarningCount > 0 && (
+              <span
+                className="badge badge-warn tabular reviews-setup-warn-badge"
+                data-preflight-warning-badge=""
+                title={`${preflightWarningCount} preflight warning${preflightWarningCount === 1 ? '' : 's'}`}
+              >
+                {preflightWarningCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             className="btn btn-ghost btn-sm"
             data-action="refresh-reviews"
             onClick={() => {
@@ -738,6 +761,16 @@ function ReviewsContent({
           admin={admin}
           queueOpen={queueOpen}
           queueBusy={Boolean(queueBusyId)}
+          hideDisabledBanner
+        />
+      )}
+
+      {data && setupOpen && (
+        <SetupPanel
+          data={data}
+          admin={admin}
+          onClose={() => setSetupOpenOverride(false)}
+          onToast={ui.emitToast}
         />
       )}
 

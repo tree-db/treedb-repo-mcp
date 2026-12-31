@@ -125,6 +125,7 @@ export function ReviewSetup({
   admin = true,
   queueOpen = false,
   queueBusy = false,
+  hideDisabledBanner = false,
 }: {
   data: AutoReviewsResponse;
   activeStatus?: string;
@@ -134,6 +135,7 @@ export function ReviewSetup({
   admin?: boolean;
   queueOpen?: boolean;
   queueBusy?: boolean;
+  hideDisabledBanner?: boolean;
 }) {
   const runnerParts = [data.runner, data.runner_provider, data.runner_model, data.runner_effort].filter(Boolean);
   const runnerLabel = runnerParts.length > 0
@@ -199,7 +201,7 @@ export function ReviewSetup({
 
   return (
     <>
-      {!data.enabled && (
+      {!hideDisabledBanner && !data.enabled && (
         <div className="repos-hint-banner">
           <strong>Auto Reviews disabled.</strong> Enable automated PR reviews by setting{' '}
           <code className="mono">[auto_review] enabled = true</code> in <code className="mono">repos.toml</code>.

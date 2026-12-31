@@ -179,6 +179,29 @@ export interface ReviewRollup {
   avg_duration_ms?: number;
 }
 
+export interface RunnerReadiness {
+  runner: string;
+  binary: string;
+  binary_found: boolean;
+  auth_ready: boolean;
+  auth_source: string;
+  ready: boolean;
+  hint?: string;
+}
+
+export interface AutoReviewConfigSummary {
+  timeout: string;
+  poll_interval: string;
+  min_severity: string;
+  max_concurrency: number;
+  static_analysis_enabled: boolean;
+  static_analysis_sandbox: string;
+  org_discovery: boolean;
+  github_auth_mode: string;
+  webhook_configured: boolean;
+  mcp_profile: string;
+}
+
 export interface AutoReviewsResponse {
   enabled?: boolean;
   running_manager?: boolean;
@@ -210,6 +233,9 @@ export interface AutoReviewsResponse {
   runner_effort?: string;
   max_followup_rounds?: number;
   skip_existing_before?: string;
+  runner_readiness?: RunnerReadiness[];
+  preflight_warnings?: string[];
+  config_summary?: AutoReviewConfigSummary;
   counts?: Record<string, number>;
   rollups?: { by_runner_model?: ReviewRollup[] };
   rollups_available?: boolean;
@@ -685,4 +711,281 @@ export function workSummary(turns?: number, tools?: number, followups?: number):
     [tools, (n) => `${n} tools`],
     [followups, (n) => `${n} fu`],
   );
+}
+
+export const AUTO_REVIEW_RUNNERS = [
+  'codex',
+  'pi',
+  'claude',
+  'gemini',
+  'opencode',
+  'agy',
+  'codex-alpha',
+] as const;
+
+export const AUTO_REVIEW_MODES = ['shadow', 'comment', 'dry_run'] as const;
+export const AUTO_REVIEW_EFFORTS = ['', 'low', 'medium', 'high', 'xhigh'] as const;
+export const AUTO_REVIEW_SEVERITIES = ['critical', 'high', 'medium', 'low'] as const;
+export const AUTO_REVIEW_FOLLOWUP_ROUNDS = [0, 1, 2] as const;
+export const AUTO_REVIEW_VERIFY_CMD = 'treedb-repo-mcp doctor';
+
+const SUPPORTED_RUNNERS = new Set<string>([...AUTO_REVIEW_RUNNERS, 'command']);
+const SUPPORTED_MODES = new Set<string>(AUTO_REVIEW_MODES);
+const SUPPORTED_EFFORTS = new Set<string>(['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+const SUPPORTED_SEVERITIES = new Set<string>(AUTO_REVIEW_SEVERITIES);
+
+export interface AutoReviewDraft {
+  enabled: boolean;
+  runner: string;
+  runner_provider: string;
+  runner_model: string;
+  runner_effort: string;
+  mode: string;
+  max_followup_rounds: number;
+  min_severity: string;
+  max_concurrency: number;
+  static_analysis_enabled: boolean;
+  allowlist: string[];
+}
+
+export interface AutoReviewDraftIssue {
+  field: string;
+  severity: 'error' | 'warn';
+  message: string;
+}
+
+export function runnerReadinessState(r: RunnerReadiness): { tone: 'ok' | 'warn' | 'danger'; label: string } {
+  if (r.ready) return { tone: 'ok', label: 'Ready' };
+  if (r.binary_found) return { tone: 'warn', label: 'Needs auth' };
+  return { tone: 'danger', label: 'Missing binary' };
+}
+
+export function parseAllowlistInput(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of String(raw || '').split(/[\n,]/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function draftFromAutoReviewsResponse(data?: AutoReviewsResponse | null): AutoReviewDraft {
+  const rawRunner = String(data?.runner || '').trim().toLowerCase();
+  let runner = rawRunner;
+  if (!runner) {
+    const firstReady = (data?.runner_readiness || []).find((r) => r.ready);
+    runner = firstReady?.runner || 'codex';
+  }
+  const rawMode = String(data?.mode || '').trim().toLowerCase();
+  const mode = SUPPORTED_MODES.has(rawMode) ? rawMode : 'shadow';
+  const rawSev = String(data?.config_summary?.min_severity || '').trim().toLowerCase();
+  const minSeverity = SUPPORTED_SEVERITIES.has(rawSev) ? rawSev : 'medium';
+  const rawConc = data?.config_summary?.max_concurrency;
+  const maxConcurrency = typeof rawConc === 'number' && Number.isInteger(rawConc) && rawConc > 0 ? rawConc : 2;
+  const rawFollowups = data?.max_followup_rounds;
+  const maxFollowups = typeof rawFollowups === 'number' && Number.isInteger(rawFollowups) && rawFollowups >= 0 ? rawFollowups : 0;
+  return {
+    enabled: true,
+    runner,
+    runner_provider: String(data?.runner_provider || '').trim(),
+    runner_model: String(data?.runner_model || '').trim(),
+    runner_effort: String(data?.runner_effort || '').trim().toLowerCase(),
+    mode,
+    max_followup_rounds: maxFollowups,
+    min_severity: minSeverity,
+    max_concurrency: maxConcurrency,
+    static_analysis_enabled: Boolean(data?.config_summary?.static_analysis_enabled),
+    allowlist: Array.isArray(data?.allowlist)
+      ? data!.allowlist.map((s) => String(s || '').trim()).filter(Boolean)
+      : [],
+  };
+}
+
+export function tomlQuote(value: string): string {
+  let out = '"';
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    const code = value.charCodeAt(i);
+    if (ch === '\\') out += '\\\\';
+    else if (ch === '"') out += '\\"';
+    else if (ch === '\b') out += '\\b';
+    else if (ch === '\f') out += '\\f';
+    else if (ch === '\n') out += '\\n';
+    else if (ch === '\r') out += '\\r';
+    else if (ch === '\t') out += '\\t';
+    else if (code < 0x20 || code === 0x7f) out += `\\u${code.toString(16).padStart(4, '0')}`;
+    else out += ch;
+  }
+  out += '"';
+  return out;
+}
+
+function normalizeAutoReviewPattern(raw: string): string {
+  let s = String(raw || '').trim().toLowerCase();
+  for (const prefix of [
+    'https://',
+    'http://',
+    'ssh://git@',
+    'git@github.com:',
+    'www.github.com/',
+    'github.com/',
+  ]) {
+    if (s.startsWith(prefix)) s = s.slice(prefix.length);
+  }
+  s = s.replace(/^\/+/, '');
+  while (true) {
+    const prev = s;
+    s = s.replace(/\/+$/, '');
+    if (s.endsWith('.git')) s = s.slice(0, -4);
+    if (s === prev) break;
+  }
+  return s;
+}
+
+function isValidRepoGlobPattern(raw: string): boolean {
+  const norm = normalizeAutoReviewPattern(raw);
+  const slash = norm.indexOf('/');
+  if (slash <= 0) return false;
+  const owner = norm.slice(0, slash);
+  const repo = norm.slice(slash + 1);
+  if (!owner || !repo || repo.includes('/')) return false;
+  return true;
+}
+
+export function buildAutoReviewTomlSnippet(draft: AutoReviewDraft): string {
+  const runner = String(draft.runner || '').trim().toLowerCase() || 'codex';
+  const mode = String(draft.mode || '').trim().toLowerCase() || 'shadow';
+  const minSeverity = String(draft.min_severity || '').trim().toLowerCase() || 'medium';
+  const provider = String(draft.runner_provider || '').trim();
+  const model = String(draft.runner_model || '').trim();
+  const effort = String(draft.runner_effort || '').trim().toLowerCase();
+  const maxConc = Number.isInteger(draft.max_concurrency) && draft.max_concurrency > 0
+    ? draft.max_concurrency
+    : 2;
+  const maxFollowups = Number.isInteger(draft.max_followup_rounds) && draft.max_followup_rounds >= 0
+    ? draft.max_followup_rounds
+    : 0;
+  const allowlist = (draft.allowlist || []).map((s) => String(s || '').trim()).filter(Boolean);
+
+  const lines: string[] = [
+    '[auto_review]',
+    `enabled = ${draft.enabled ? 'true' : 'false'}`,
+    `mode = ${tomlQuote(mode)}`,
+    `allowlist = [${allowlist.map(tomlQuote).join(', ')}]`,
+    `runner = ${tomlQuote(runner)}`,
+  ];
+  if (runner === 'pi' && provider) {
+    lines.push(`runner_provider = ${tomlQuote(provider)}`);
+  }
+  if (model) {
+    lines.push(`runner_model = ${tomlQuote(model)}`);
+  }
+  if (effort) {
+    lines.push(`runner_effort = ${tomlQuote(effort)}`);
+  }
+  lines.push(`max_followup_rounds = ${maxFollowups}`);
+  lines.push(`min_severity = ${tomlQuote(minSeverity)}`);
+  lines.push(`max_concurrency = ${maxConc}`);
+  if (draft.static_analysis_enabled) {
+    lines.push('static_analysis_enabled = true');
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export function validateAutoReviewDraft(
+  draft: AutoReviewDraft,
+  readiness?: RunnerReadiness[],
+): AutoReviewDraftIssue[] {
+  const issues: AutoReviewDraftIssue[] = [];
+  const runner = String(draft.runner || '').trim().toLowerCase();
+  if (!SUPPORTED_RUNNERS.has(runner)) {
+    issues.push({
+      field: 'runner',
+      severity: 'error',
+      message: `Unsupported runner "${draft.runner || ''}".`,
+    });
+  }
+  const mode = String(draft.mode || '').trim().toLowerCase();
+  if (!SUPPORTED_MODES.has(mode)) {
+    issues.push({
+      field: 'mode',
+      severity: 'error',
+      message: `Unsupported mode "${draft.mode || ''}" (want shadow, comment, or dry_run).`,
+    });
+  }
+  const effort = String(draft.runner_effort || '').trim().toLowerCase();
+  if (!SUPPORTED_EFFORTS.has(effort)) {
+    issues.push({
+      field: 'runner_effort',
+      severity: 'error',
+      message: `Unsupported runner_effort "${draft.runner_effort || ''}" (want low, medium, high, or xhigh).`,
+    });
+  }
+  const minSev = String(draft.min_severity || '').trim().toLowerCase();
+  if (!SUPPORTED_SEVERITIES.has(minSev)) {
+    issues.push({
+      field: 'min_severity',
+      severity: 'error',
+      message: `Unsupported min_severity "${draft.min_severity || ''}" (want critical, high, medium, or low).`,
+    });
+  }
+  if (!Number.isInteger(draft.max_followup_rounds) || draft.max_followup_rounds < 0) {
+    issues.push({
+      field: 'max_followup_rounds',
+      severity: 'error',
+      message: 'max_followup_rounds must be a non-negative integer (0, 1, or 2).',
+    });
+  }
+  if (!Number.isInteger(draft.max_concurrency) || draft.max_concurrency < 1) {
+    issues.push({
+      field: 'max_concurrency',
+      severity: 'error',
+      message: 'max_concurrency must be a positive integer (>= 1).',
+    });
+  }
+  const allowlist = (draft.allowlist || []).map((s) => String(s || '').trim()).filter(Boolean);
+  if (draft.enabled && allowlist.length === 0) {
+    issues.push({
+      field: 'allowlist',
+      severity: 'error',
+      message: 'allowlist must contain at least one owner/repo or owner/* pattern when enabled = true.',
+    });
+  }
+  for (const pat of allowlist) {
+    if (!isValidRepoGlobPattern(pat)) {
+      issues.push({
+        field: 'allowlist',
+        severity: 'error',
+        message: `Invalid allowlist pattern "${pat}" (expected "owner/repo" or "owner/*").`,
+      });
+    }
+  }
+  if (String(draft.runner_provider || '').trim() && runner !== 'pi') {
+    issues.push({
+      field: 'runner_provider',
+      severity: 'warn',
+      message: `runner_provider is only used when runner = "pi" and is omitted from the generated snippet for runner = "${runner || 'codex'}".`,
+    });
+  }
+  if (mode === 'comment') {
+    issues.push({
+      field: 'mode',
+      severity: 'warn',
+      message: 'comment mode posts review comments directly to GitHub PRs; start with shadow mode first to verify finding quality.',
+    });
+  }
+  if (Array.isArray(readiness) && runner) {
+    const match = readiness.find((r) => r.runner === runner);
+    if (match && !match.ready) {
+      issues.push({
+        field: 'runner',
+        severity: 'warn',
+        message: match.hint || `Runner "${runner}" is not ready on this daemon host.`,
+      });
+    }
+  }
+  return issues;
 }

@@ -62,6 +62,89 @@ func writeAutoReviewError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
 }
 
+type autoReviewConfigSummary struct {
+	Timeout               string `json:"timeout"`
+	PollInterval          string `json:"poll_interval"`
+	MinSeverity           string `json:"min_severity"`
+	MaxConcurrency        int    `json:"max_concurrency"`
+	StaticAnalysisEnabled bool   `json:"static_analysis_enabled"`
+	StaticAnalysisSandbox string `json:"static_analysis_sandbox"`
+	OrgDiscovery          bool   `json:"org_discovery"`
+	GitHubAuthMode        string `json:"github_auth_mode"`
+	WebhookConfigured     bool   `json:"webhook_configured"`
+	MCPProfile            string `json:"mcp_profile"`
+}
+
+func buildAutoReviewConfigSummary(reg *config.RegistryConfig) autoReviewConfigSummary {
+	var (
+		cfg    *config.AutoReviewConfig
+		ghAuth *config.GitHubAuthConfig
+	)
+	if reg != nil {
+		cfg = reg.AutoReview
+		ghAuth = reg.GitHubAuth
+	}
+	timeoutStr := config.DefaultAutoReviewTimeout.String()
+	if cfg != nil {
+		if raw := strings.TrimSpace(cfg.Timeout); raw != "" {
+			if _, err := cfg.EffectiveTimeout(); err == nil {
+				timeoutStr = raw
+			}
+		}
+	}
+	pollStr := config.DefaultAutoReviewPollInterval.String()
+	if cfg != nil {
+		if raw := strings.TrimSpace(cfg.PollInterval); raw != "" {
+			if _, err := cfg.EffectivePollInterval(); err == nil {
+				pollStr = raw
+			}
+		}
+	}
+	var (
+		staticEnabled     bool
+		sandbox           string
+		webhookConfigured bool
+	)
+	if cfg != nil {
+		staticEnabled = cfg.StaticAnalysisEnabled
+		sandbox = strings.ToLower(strings.TrimSpace(cfg.StaticAnalysisSandbox))
+		webhookConfigured = strings.TrimSpace(cfg.WebhookSecretEnv) != ""
+	}
+	return autoReviewConfigSummary{
+		Timeout:               timeoutStr,
+		PollInterval:          pollStr,
+		MinSeverity:           cfg.EffectiveMinSeverity(),
+		MaxConcurrency:        cfg.EffectiveMaxConcurrency(),
+		StaticAnalysisEnabled: staticEnabled,
+		StaticAnalysisSandbox: sandbox,
+		OrgDiscovery:          cfg.EffectiveOrgDiscovery(),
+		GitHubAuthMode:        ghAuth.EffectiveMode(),
+		WebhookConfigured:     webhookConfigured,
+		MCPProfile:            cfg.EffectiveMCPProfile(),
+	}
+}
+
+func buildAutoReviewPreflightPayload(reg *config.RegistryConfig) ([]autoreview.RunnerReadiness, []string, autoReviewConfigSummary) {
+	pf := autoreview.InspectAutoReviewPreflight(reg, autoreview.PreflightEnv{})
+	runners := pf.Runners
+	if runners == nil {
+		runners = []autoreview.RunnerReadiness{}
+	}
+	warnings := make([]string, 0, len(pf.ConfigWarnings)+2)
+	if pf.HTTPWarning != "" {
+		warnings = append(warnings, pf.HTTPWarning)
+	}
+	if pf.Enabled && !pf.ActiveRunner.Ready {
+		if pf.ActiveRunner.Hint != "" {
+			warnings = append(warnings, "Active runner "+pf.ActiveRunner.Runner+" is not ready: "+pf.ActiveRunner.Hint)
+		} else {
+			warnings = append(warnings, "Active runner "+pf.ActiveRunner.Runner+" is not ready")
+		}
+	}
+	warnings = append(warnings, pf.ConfigWarnings...)
+	return runners, warnings, buildAutoReviewConfigSummary(reg)
+}
+
 func (h *Handler) autoReviewSummary() map[string]any {
 	if h == nil || h.md == nil {
 		return map[string]any{
@@ -383,6 +466,12 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		if includeQueueMatches {
 			resp["queue_matches"] = []autoreview.QueueEntrySnapshot{}
 		}
+		if !rollupsOnly {
+			runners, warnings, cfgSummary := buildAutoReviewPreflightPayload(nil)
+			resp["runner_readiness"] = runners
+			resp["preflight_warnings"] = warnings
+			resp["config_summary"] = cfgSummary
+		}
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
@@ -543,6 +632,18 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		"offset":                       offset,
 		"limit":                        limit,
 		"has_more":                     hasMore,
+	}
+	if !rollupsOnly {
+		reg := h.md.RegistryConfigSnapshot()
+		if strings.TrimSpace(reg.HTTPAddr) == "" {
+			if bound := strings.TrimSpace(h.md.BoundHTTPAddr()); bound != "" {
+				reg.HTTPAddr = bound
+			}
+		}
+		runners, warnings, cfgSummary := buildAutoReviewPreflightPayload(&reg)
+		resp["runner_readiness"] = runners
+		resp["preflight_warnings"] = warnings
+		resp["config_summary"] = cfgSummary
 	}
 	if includeQueueMatches {
 		matches := []autoreview.QueueEntrySnapshot{}
