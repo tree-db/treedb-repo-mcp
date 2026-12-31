@@ -62,6 +62,7 @@ type PiTelemetry struct {
 	LastAssistantTextStopReason     string
 	StopReason                      string
 	ErrorMessage                    string
+	Refusal                         string
 	MCPFailureReason                string
 	MCPFailure                      bool
 	ConfirmedFailure                bool
@@ -379,19 +380,79 @@ func restorePiSessionFile(tempDir string, hasSession bool, bakPath string) error
 	return copyRegularFileAtomic(bakPath, sessionPath)
 }
 
-// isContentPolicyRefusalError reports whether err reflects an LLM provider
-// content, safety, usage, or cybersecurity policy refusal.
-func isContentPolicyRefusalError(err error) bool {
+// ContentFilterRefusalCode is the stable machine-readable error
+// classification emitted when an LLM provider rejects a review request due to
+// a content-filter, safety-system, or cybersecurity policy refusal.
+const ContentFilterRefusalCode = "content_filter_refusal"
+
+// ErrContentFilterRefusal marks an LLM provider content-filter, safety,
+// usage-policy, or cybersecurity refusal. It is intentionally NOT retryable
+// via IsRetryableInfraError so automated runners fail fast and surface the
+// refusal instead of blindly retrying or failing silently.
+var ErrContentFilterRefusal = errors.New("autoreview: " + ContentFilterRefusalCode)
+
+// ClassifyReviewError returns the stable machine-readable error classification
+// for a review failure (currently "content_filter_refusal"), or "" if none applies.
+func ClassifyReviewError(err error) string {
+	if IsContentFilterRefusalError(err) {
+		return ContentFilterRefusalCode
+	}
+	return ""
+}
+
+// IsContentFilterRefusalError reports whether err reflects an LLM provider
+// content-filter, safety-system, usage-policy, or cybersecurity policy refusal.
+func IsContentFilterRefusalError(err error) bool {
 	if err == nil {
 		return false
 	}
-	low := strings.ToLower(err.Error())
+	if errors.Is(err, ErrContentFilterRefusal) {
+		return true
+	}
+	var ghErr *GitHubAPIError
+	if errors.As(err, &ghErr) {
+		return false
+	}
+	return isContentFilterRefusalMsg(err.Error())
+}
+
+// isContentFilterRefusalMsg reports whether an error/stream message reflects an
+// LLM provider content-filter, safety-system, usage-policy, or cybersecurity
+// policy refusal. Local tool/MCP errors and untrusted prompt blocks are excluded.
+func isContentFilterRefusalMsg(msg string) bool {
+	if strings.TrimSpace(msg) == "" {
+		return false
+	}
+	low := strings.ToLower(msg)
+	for _, localPrefix := range []string{
+		"pi mcp tool failed:",
+		"treedb mcp tool call(s) failed",
+		"treedb mcp tool failure",
+		"reported mcp tools unavailable",
+		"summary reported mcp tools unavailable",
+		"verify citations:",
+		"verify claim_audit evidence:",
+		"resolve repo dir:",
+	} {
+		if strings.Contains(low, localPrefix) {
+			return false
+		}
+	}
+	low = stripUntrustedPromptBlocks(low)
+	if strings.TrimSpace(low) == "" {
+		return false
+	}
 	for _, needle := range []string{
+		"content_filter_refusal",
 		"flagged for possible cybersecurity risk",
+		"flagged for possible cybersecurity",
 		"cybersecurity risk",
 		"cybersecurity policy",
+		"cybersecurity_policy_violation",
 		"content_filter",
 		"content_policy_violation",
+		"usage_policy_violation",
+		"flagged as potentially",
 		"content policy",
 		"usage policy",
 		"usage policies",
@@ -403,6 +464,12 @@ func isContentPolicyRefusalError(err error) bool {
 		}
 	}
 	return false
+}
+
+// isContentPolicyRefusalError reports whether err reflects an LLM provider
+// content, safety, usage, or cybersecurity policy refusal.
+func isContentPolicyRefusalError(err error) bool {
+	return IsContentFilterRefusalError(err)
 }
 
 func isFollowUpContentPolicyRefusal(tel PiTelemetry, piErr error, stderr string) bool {
@@ -1781,6 +1848,7 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				model      string
 				stopReason string
 				errMsg     string
+				refusal    string
 				durMs      int64
 				text       string
 				tcCount    int
@@ -1807,6 +1875,10 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				case "errorMessage", "error_message":
 					if dt == jsonparser.String {
 						errMsg, _ = jsoncodec.String(val, dt, &scratch)
+					}
+				case "refusal":
+					if dt == jsonparser.String {
+						refusal, _ = jsoncodec.String(val, dt, &scratch)
 					}
 				case "durationMs", "duration_ms":
 					if dt == jsonparser.Number {
@@ -1850,6 +1922,10 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 				}
 				tel.StopReason = normStop
 				tel.ErrorMessage = strings.TrimSpace(errMsg)
+				tel.Refusal = strings.TrimSpace(refusal)
+				if tel.ErrorMessage == "" && tel.Refusal != "" {
+					tel.ErrorMessage = tel.Refusal
+				}
 				msgToolCallCount += tcCount
 				msgTreeDBToolCallCount += tdbCount
 			}
@@ -2060,7 +2136,14 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 		if msg == "" {
 			msg = fmt.Sprintf("pi stream stopped with reason %q", tel.StopReason)
 		}
+		if tel.Refusal != "" || isContentFilterRefusalMsg(msg) {
+			return tel, true, fmt.Errorf("%w: %s", ErrContentFilterRefusal, truncateErrSnippet(msg, 300))
+		}
 		return tel, true, fmt.Errorf("%w: %s", ErrRetryableRunner, truncateErrSnippet(msg, 300))
+	}
+	if tel.Refusal != "" {
+		tel.ConfirmedFailure = true
+		return tel, true, fmt.Errorf("%w: %s", ErrContentFilterRefusal, truncateErrSnippet(tel.Refusal, 300))
 	}
 	if tel.TreeDBToolSuccessCount == 0 && treeDBToolErrorCount > 0 && (treeDBClientParamValidationErrorCount+treeDBDeterministicLimitErrorCount) < treeDBToolErrorCount {
 		tel.MCPFailure = true
@@ -2071,12 +2154,28 @@ func parsePiJSONStream(raw []byte) (tel PiTelemetry, isPi bool, err error) {
 		return tel, true, fmt.Errorf("%w: pi stream ended with %d pending tool call(s)", ErrRetryableRunner, tel.PendingToolCalls)
 	}
 	if tel.StopReason != "" && tel.StopReason != "stop" && tel.StopReason != "end_turn" {
+		if tel.StopReason == "content_filter" {
+			tel.ConfirmedFailure = true
+			msg := tel.ErrorMessage
+			if msg == "" {
+				msg = fmt.Sprintf("pi stream ended with stop reason %q", tel.StopReason)
+			}
+			return tel, true, fmt.Errorf("%w: %s", ErrContentFilterRefusal, truncateErrSnippet(msg, 300))
+		}
 		return tel, true, fmt.Errorf("%w: pi stream ended with non-terminal stop reason %q", ErrRetryableRunner, tel.StopReason)
 	}
 	if strings.TrimSpace(tel.LastAssistantText) != "" &&
 		tel.LastAssistantTextStopReason != "" &&
 		tel.LastAssistantTextStopReason != "stop" &&
 		tel.LastAssistantTextStopReason != "end_turn" {
+		if tel.LastAssistantTextStopReason == "content_filter" {
+			tel.ConfirmedFailure = true
+			msg := tel.ErrorMessage
+			if msg == "" {
+				msg = fmt.Sprintf("retained assistant output came from stop reason %q", tel.LastAssistantTextStopReason)
+			}
+			return tel, true, fmt.Errorf("%w: %s", ErrContentFilterRefusal, truncateErrSnippet(msg, 300))
+		}
 		return tel, true, fmt.Errorf("%w: retained assistant output came from non-terminal turn %q", ErrRetryableRunner, tel.LastAssistantTextStopReason)
 	}
 	if tel.TreeDBToolSuccessCount == 0 && treeDBDeterministicLimitErrorCount > 0 && (treeDBClientParamValidationErrorCount+treeDBDeterministicLimitErrorCount) == treeDBToolErrorCount {
@@ -2519,7 +2618,7 @@ func IsRetryableInfraError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, search.ErrConclusiveMergeBase) || errors.Is(err, search.ErrShallowHistoryUncertain) {
+	if errors.Is(err, search.ErrConclusiveMergeBase) || errors.Is(err, search.ErrShallowHistoryUncertain) || errors.Is(err, ErrContentFilterRefusal) {
 		return false
 	}
 	if errors.Is(err, ErrRetryableRunner) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, exec.ErrNotFound) {

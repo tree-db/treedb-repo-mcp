@@ -2,6 +2,7 @@ package autoreview
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -747,4 +748,104 @@ exit 1
 			t.Fatalf("expected turn.failed to take precedence over error, got: %v", err)
 		}
 	})
+}
+
+func TestParseRunnerOutput_ContentFilterRefusalAndNoFalsePositives(t *testing.T) {
+	t.Parallel()
+
+	refusalCases := []struct {
+		name         string
+		raw          string
+		wantContains string
+	}{
+		{
+			name:         "openai_error_code_content_filter",
+			raw:          `{"error":{"code":"content_filter","type":"invalid_request_error","message":"Request blocked"}}`,
+			wantContains: "[content_filter] Request blocked",
+		},
+		{
+			name:         "openai_error_code_cybersecurity_only",
+			raw:          `{"error":{"code":"cybersecurity_policy_violation"}}`,
+			wantContains: "cybersecurity_policy_violation",
+		},
+		{
+			name:         "openai_choices_finish_reason_content_filter",
+			raw:          `{"choices":[{"finish_reason":"content_filter","message":{"content":""}}]}`,
+			wantContains: "content_filter",
+		},
+		{
+			name:         "openai_choices_message_refusal",
+			raw:          `{"choices":[{"finish_reason":"stop","message":{"refusal":"Cannot review this diff due to safety policy."}}]}`,
+			wantContains: "Cannot review this diff due to safety policy.",
+		},
+		{
+			name:         "codex_turn_failed_cybersecurity",
+			raw:          `{"type":"thread.started","thread_id":"th_cf1"}` + "\n" + `{"type":"turn.failed","error":{"message":"Your prompt was flagged for possible cybersecurity risk."}}`,
+			wantContains: "cybersecurity risk",
+		},
+		{
+			name:         "result_envelope_is_error_flagged_as_potentially",
+			raw:          `{"type":"result","is_error":true,"result":"Your request was flagged as potentially violating policy."}`,
+			wantContains: "flagged as potentially",
+		},
+	}
+	for _, tc := range refusalCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseRunnerOutput([]byte(tc.raw))
+			if !errors.Is(err, ErrContentFilterRefusal) {
+				t.Fatalf("expected ErrContentFilterRefusal, got: %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantContains) {
+				t.Fatalf("expected error to contain %q, got: %v", tc.wantContains, err)
+			}
+			if IsRetryableInfraError(err) {
+				t.Fatalf("expected refusal error NOT to be retryable: %v", err)
+			}
+		})
+	}
+
+	// Normal PR review JSON discussing security and content filter must succeed.
+	validReview := `{"summary":"Security review complete; content_filter helper looks safe.","findings":[{"path":"security.go","line":12,"severity":"low","title":"Note on content filter","body":"Consider logging content_filter metrics."}]}`
+	out, err := ParseRunnerOutput([]byte(validReview))
+	if err != nil {
+		t.Fatalf("expected valid review mentioning security/content filter to succeed, got: %v", err)
+	}
+	if len(out.Findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(out.Findings))
+	}
+}
+
+func TestCLIRunner_CodexContentFilterRefusal(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "fake-codex-refusal.sh")
+	body := `#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"th_cf2"}'
+printf '%s\n' '{"type":"turn.failed","error":{"code":"content_filter","message":"This content was flagged for possible cybersecurity risk."}}'
+exit 1
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	r := &CLIRunner{
+		Runner:  config.AutoReviewRunnerCodex,
+		Bin:     script,
+		Timeout: 10 * time.Second,
+	}
+	_, err := r.Review(context.Background(), ReviewRequest{
+		Repo:     "tree-db/treedb-repo-mcp",
+		PRNumber: 1105,
+		BaseSHA:  strings.Repeat("a", 40),
+		HeadSHA:  strings.Repeat("b", 40),
+	})
+	if err == nil {
+		t.Fatalf("expected error on non-zero exit")
+	}
+	if !errors.Is(err, ErrContentFilterRefusal) {
+		t.Fatalf("expected ErrContentFilterRefusal, got: %v", err)
+	}
+	if IsRetryableInfraError(err) {
+		t.Fatalf("expected refusal error NOT to be retryable: %v", err)
+	}
+	if got := ClassifyReviewError(err); got != ContentFilterRefusalCode {
+		t.Fatalf("expected ClassifyReviewError=%q, got %q", ContentFilterRefusalCode, got)
+	}
 }

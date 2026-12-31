@@ -685,6 +685,22 @@ func runCodexFollowUpRounds(
 					snippet: truncateErrSnippet(runErr.Error(), 512),
 				}
 			}
+			var refusalDetail string
+			switch {
+			case isContentFilterRefusalMsg(streamErrMsg):
+				refusalDetail = streamErrMsg
+			case isContentFilterRefusalMsg(stderrMsg):
+				refusalDetail = stderrMsg
+			case isContentFilterRefusalMsg(runErr.Error()):
+				refusalDetail = runErr.Error()
+			}
+			if refusalDetail != "" {
+				if r.Logf != nil {
+					r.Logf("autoreview: %s follow-up round %d (%s) hit %s; keeping %d accumulated finding(s): %s",
+						kind, round, stage, ContentFilterRefusalCode, len(out.Findings), truncateErrSnippet(refusalDetail, 256))
+				}
+				break
+			}
 			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 				if r.Logf != nil {
 					r.Logf("autoreview: %s follow-up round %d (%s) timed out; keeping accumulated findings", kind, round, stage)
@@ -703,6 +719,13 @@ func runCodexFollowUpRounds(
 					stage:   stage,
 					snippet: truncateErrSnippet(streamErrMsg, 512),
 				}
+			}
+			if isContentFilterRefusalMsg(streamErrMsg) {
+				if r.Logf != nil {
+					r.Logf("autoreview: %s follow-up round %d (%s) hit %s; keeping %d accumulated finding(s): %s",
+						kind, round, stage, ContentFilterRefusalCode, len(out.Findings), truncateErrSnippet(streamErrMsg, 256))
+				}
+				break
 			}
 			if r.Logf != nil {
 				r.Logf("autoreview: %s follow-up round %d (%s) reported stream error (%s); keeping accumulated findings", kind, round, stage, truncateErrSnippet(streamErrMsg, 256))

@@ -145,3 +145,28 @@ func TestFormatReviewMarkerWithFindingsSeverityBreakdown(t *testing.T) {
 		}
 	})
 }
+
+func TestFormatReviewFailureMarker_ContentFilterRefusal(t *testing.T) {
+	head := strings.Repeat("c", 40)
+	marker := FormatReviewFailureMarker(head, ContentFilterRefusalCode, "pi", "gpt-6.2-sol")
+	if !BodyHasReviewMarkerForSHA(marker, head) {
+		t.Fatalf("expected marker to match head SHA: %s", marker)
+	}
+	m := extractMarkerJSON(t, marker)
+	if m["status"] != StatusFailed {
+		t.Fatalf("expected status=%q, got %+v", StatusFailed, m["status"])
+	}
+	if m["error_class"] != ContentFilterRefusalCode {
+		t.Fatalf("expected error_class=%q, got %+v", ContentFilterRefusalCode, m["error_class"])
+	}
+	if int(m["findings"].(float64)) != 0 {
+		t.Fatalf("expected findings=0, got %+v", m["findings"])
+	}
+
+	// Normal completed marker must continue to omit error_class.
+	okMarker := FormatReviewMarker(head, StatusCompleted, 0, "pi", "gpt-6.2-sol")
+	okMap := extractMarkerJSON(t, okMarker)
+	if _, exists := okMap["error_class"]; exists {
+		t.Fatalf("expected completed marker to omit error_class, got %+v", okMap)
+	}
+}
