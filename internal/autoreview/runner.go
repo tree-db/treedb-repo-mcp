@@ -119,6 +119,7 @@ type CLIRunner struct {
 	GOOS               string   // optional override for tests; defaults to runtime.GOOS
 	Logf               func(string, ...any)
 	followUpRetryDelay time.Duration // optional override for tests; 0 uses defaultPiFollowUpRetryBackoff, <0 skips sleep
+	dossierSyncWaitMax time.Duration // optional override for tests; 0 uses piDossierSyncWaitMax
 }
 
 // neverForwardEnvKeys are unconditionally blocked from every LLM review subprocess,
@@ -518,6 +519,20 @@ type claudeMCPConfigFile struct {
 	MCPServers map[string]claudeMCPServerEntry `json:"mcpServers"`
 }
 
+// supportsTurn0Dossier reports whether kind delivers prompts via stdin and
+// supports Turn-0 <treedb-review-dossier> pre-gathering plus
+// execution-efficiency guidance without risking OS ARG_MAX/E2BIG errors.
+func supportsTurn0Dossier(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case config.AutoReviewRunnerPi,
+		config.AutoReviewRunnerCodex,
+		config.AutoReviewRunnerCodexAlpha:
+		return true
+	default:
+		return false
+	}
+}
+
 // Review runs the configured CLI reviewer with a secret-scrubbed environment,
 // sandboxed MCP config, bounded timeout + process-group kill, strict JSON
 // parsing, and head_sha citation grounding.
@@ -569,17 +584,23 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// For every pi run with MCP configured, deterministically pre-gather a
-	// bounded turn-0 <treedb-review-dossier> in Go (with mid-sync wait/retry)
-	// and always append generic parallel/batch tool-call guidance (even when
-	// SkillPrompt is overridden). When Go supplies a non-empty dossier, set
-	// TREEDB_REVIEW_PREGATHER=0 on the launch env (inherited by follow-ups) so
-	// attached pi-treedb extensions neither duplicate nor silently disable it.
-	if kind == config.AutoReviewRunnerPi {
+	// For stdin-delivered runners that support Turn-0 dossiers (pi, codex,
+	// codex-alpha), deterministically pre-gather a bounded turn-0
+	// <treedb-review-dossier> in Go (with mid-sync wait/retry) when MCP is
+	// configured and always append generic parallel/batch tool-call guidance
+	// (even when SkillPrompt is overridden). For pi runs where Go supplies a
+	// non-empty dossier, set TREEDB_REVIEW_PREGATHER=0 on the launch env
+	// (inherited by follow-ups) so attached pi-treedb extensions neither
+	// duplicate nor silently disable it.
+	if supportsTurn0Dossier(kind) {
 		dossier := ""
 		if mcpURL != "" {
+			syncWaitMax := r.dossierSyncWaitMax
+			if syncWaitMax <= 0 {
+				syncWaitMax = piDossierSyncWaitMax
+			}
 			var syncErr error
-			dossier, syncErr = pregatherPiReviewDossierWithWait(runCtx, mcpURL, r.MCPAuthHeader, traceID, req, piDossierSyncWaitMax, r.Logf)
+			dossier, syncErr = pregatherPiReviewDossierWithWait(runCtx, mcpURL, r.MCPAuthHeader, traceID, req, syncWaitMax, r.Logf)
 			if syncErr != nil {
 				if errors.Is(ctx.Err(), context.Canceled) {
 					return ReviewOutput{}, ctx.Err()
@@ -592,9 +613,11 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 				}, syncErr
 			}
 			if dossier != "" {
-				env = setEnvKey(env, "TREEDB_REVIEW_PREGATHER", "0")
+				if kind == config.AutoReviewRunnerPi {
+					env = setEnvKey(env, "TREEDB_REVIEW_PREGATHER", "0")
+				}
 				if r.Logf != nil {
-					r.Logf("autoreview: injected pi turn-0 dossier for %s#%d@%s (%d bytes)", req.Repo, req.PRNumber, shortSHA(req.HeadSHA), len(dossier))
+					r.Logf("autoreview: injected %s turn-0 dossier for %s#%d@%s (%d bytes)", kind, req.Repo, req.PRNumber, shortSHA(req.HeadSHA), len(dossier))
 				}
 			}
 		}

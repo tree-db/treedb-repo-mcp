@@ -482,10 +482,16 @@ printf '%%s\n' '{"summary":"Codex clean.","findings":[]}'
 	if err := os.WriteFile(codexScript, []byte(codexBody), 0o755); err != nil {
 		t.Fatalf("write fake-codex.sh: %v", err)
 	}
+	codexMCPStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer codexMCPStub.Close()
+	codexMCPBaseURL := codexMCPStub.URL + "/mcp"
+
 	codexRunner := &CLIRunner{
 		Runner:     config.AutoReviewRunnerCodex,
 		Bin:        codexScript,
-		MCPBaseURL: "http://127.0.0.1:7337/mcp",
+		MCPBaseURL: codexMCPBaseURL,
 		MCPProfile: "review",
 		Env:        baseEnv,
 		Timeout:    15 * time.Second,
@@ -515,7 +521,7 @@ printf '%%s\n' '{"summary":"Codex clean.","findings":[]}'
 		"ANTHROPIC_API_KEY=<unset>",
 		"OPENAI_API_KEY=sk-openai-only",
 		"STDIN_HAS_REPO=1",
-		`exec --json --ephemeral --skip-git-repo-check --ignore-user-config -s read-only -c mcp_servers.treedb.url="http://127.0.0.1:7337/mcp?profile=review" -- -`,
+		fmt.Sprintf("exec --json --ephemeral --skip-git-repo-check --ignore-user-config -s read-only -c mcp_servers.treedb.url=%q -- -", codexMCPBaseURL+"?profile=review"),
 	} {
 		if !strings.Contains(cxInspect, want) {
 			t.Fatalf("codex inspect missing %q;\nfull inspect:\n%s", want, cxInspect)

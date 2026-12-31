@@ -28,9 +28,10 @@ const (
 	piDossierMaxResponseBytes = 256 * 1024
 )
 
-// piExecutionEfficiencyPrompt is appended for every pi autoreview run (even
-// when CLIRunner.SkillPrompt is overridden with skills.CodeReviewSkillMD) to
-// minimize serial 1-tool-per-turn execution without overfitting to any PR.
+// piExecutionEfficiencyPrompt is appended for every Turn-0 dossier autoreview
+// run (pi, codex, codex-alpha — even when CLIRunner.SkillPrompt is overridden
+// with skills.CodeReviewSkillMD) to minimize serial 1-tool-per-turn execution
+// without overfitting to any PR.
 const piExecutionEfficiencyPrompt = `## Execution Efficiency (Parallel & Batched Tool Calls)
 - **Use the turn-0 dossier when its base matches the review scope:** A <treedb-review-dossier> verifies its echoed (base_ref, head_ref) commit pair, which is distinct from PR merge-base ancestry (## Pull Request Metadata (Trusted) base_sha alone does not establish fail-closed ancestry unless trusted metadata explicitly includes base_verified: true). For explicit two-commit comparisons—or PR reviews where trusted metadata explicitly attests base_verified: true or a fail-closed merge-base check already verified base_ref as the PR merge base—do NOT re-call review_context for delivered views at offset 0 and do NOT re-read already-delivered spans (restart an affected view at offset 0 with the same pinned SHAs only when a continuation token for that view is rejected). For PR reviews without verified merge-base ancestry, establish <merge_base_sha> first: if probing via unpaged review_context omitting base_ref, accept snapshot.base_commit only when snapshot.drift=false, snapshot.verified_commit matches <head_sha>, snapshot.merge_base_resolved=true, and the effective indexed SHA—snapshot.indexed_commit, or snapshot.base_commit when omitted—matches the trusted PR target SHA (target_sha in ## Pull Request Metadata (Trusted), or resolved via git/PR tools when available); if snapshot.merge_base_resolved is absent/false, the effective indexed SHA differs from the trusted PR target SHA, or no trusted target SHA matches, compute <merge_base_sha> independently from the trusted PR target and head SHAs with fail-closed unique/no-graft/no-shallow-boundary ancestry checks and pass it explicitly. In MCP-only runs without base_verified: true where the unpaged probe cannot match a trusted PR target SHA and no git/PR tools are available, do NOT reuse an unverified PR dossier or guess <merge_base_sha>—stop without unverified findings and state in summary that PR merge-base ancestry could not be verified fail-closed from available MCP metadata. If verified <merge_base_sha> differs from the dossier's base_ref, discard the diverged dossier views and restart outline/hunks/evidence at offset 0 with base_ref="<merge_base_sha>" and ref="<head_sha>".
 - **Pin both SHAs on follow-up review_context calls:** Whenever calling review_context (for continuation pages, additional views, or legacy fallback), always pass the verified base SHA (base_ref="<merge_base_sha>" for PR reviews, or base_ref="<base_sha>" for explicit two-commit comparisons) alongside ref="<head_sha>" so follow-up pages match the verified commit pair identically.
@@ -76,8 +77,9 @@ func escapeDossierTags(s string) string {
 }
 
 // augmentPiPrompt appends generic parallel/batch tool guidance and, when
-// available, the pre-gathered <treedb-review-dossier> payload. Pi delivers
-// prompts via stdin so bounded dossier injection never hits CLI argv E2BIG.
+// available, the pre-gathered <treedb-review-dossier> payload. Turn-0 dossier
+// runners (pi, codex, codex-alpha) deliver prompts via stdin so bounded dossier
+// injection never hits CLI argv E2BIG.
 func augmentPiPrompt(prompt, dossier string) string {
 	var b strings.Builder
 	b.WriteString(prompt)
@@ -97,8 +99,9 @@ func augmentPiPrompt(prompt, dossier string) string {
 
 // pregatherPiReviewDossier deterministically fetches commit-pinned outline,
 // hunks (up to 2 pages), and caller/wrapper evidence in parallel from mcpURL
-// before Turn 1. Returns "" on any unavailable, mismatched, or timed-out call
-// so the review degrades gracefully.
+// before Turn 1 for Turn-0 dossier runners (pi, codex, codex-alpha). Returns ""
+// on any unavailable, mismatched, or timed-out call so the review degrades
+// gracefully.
 func pregatherPiReviewDossier(ctx context.Context, mcpURL, authHeader, traceID string, req ReviewRequest) string {
 	dossier, _ := pregatherPiReviewDossierWithWait(ctx, mcpURL, authHeader, traceID, req, 0, nil)
 	return dossier
@@ -187,9 +190,10 @@ func fetchPiDossierHunksAndEvidence(
 }
 
 // pregatherPiReviewDossierWithWait behaves like pregatherPiReviewDossier on the
-// happy path and on non-sync errors (degrading gracefully to ""). When the MCP
-// server explicitly reports that the base index is invalidated by an in-progress
-// or interrupted sync and syncWaitMax > 0, it polls a lightweight outline probe
+// happy path and on non-sync errors (degrading gracefully to ""). Used by
+// Turn-0 dossier runners (pi, codex, codex-alpha). When the MCP server
+// explicitly reports that the base index is invalidated by an in-progress or
+// interrupted sync and syncWaitMax > 0, it polls a lightweight outline probe
 // up to syncWaitMax (bounded by ctx) before fetching the dossier. If the base
 // index remains invalidated when syncWaitMax expires, it returns a retryable
 // fail-closed error so the caller does not waste LLM tokens against an
