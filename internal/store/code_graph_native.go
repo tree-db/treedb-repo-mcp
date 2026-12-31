@@ -2187,14 +2187,15 @@ func newReachEdgeCache(maxBytes, maxEntries int) *reachEdgeCache {
 }
 
 func estimateEdgeSliceBytes(edges []NativeCodeGraphEdge) int {
-	total := 64
+	edgeSize := int64(unsafe.Sizeof(NativeCodeGraphEdge{}))
+	total := int64(64)
 	for i := range edges {
 		e := &edges[i]
-		total += len(e.CallerName) + len(e.CallerQualifiedName) + len(e.CallerKind) +
-			len(e.CalleeName) + len(e.CalleeQualifiedName) + len(e.Lang) +
-			len(e.Path) + len(e.TopDir) + len(e.ParentID) + len(e.Snippet) + 160
+		total += int64(len(e.CallerName)+len(e.CallerLower)+len(e.CallerQualifiedName)+len(e.CallerKind)+
+			len(e.CalleeName)+len(e.CalleeLower)+len(e.CalleeQualifiedName)+len(e.Lang)+
+			len(e.Path)+len(e.TopDir)+len(e.ParentID)+len(e.Snippet)) + edgeSize
 	}
-	return total
+	return int(total)
 }
 
 func (c *reachEdgeCache) get(key reachCacheKey) ([]NativeCodeGraphEdge, bool) {

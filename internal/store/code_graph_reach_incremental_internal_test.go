@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 )
@@ -2695,4 +2696,72 @@ func TestIncrementalCodeGraphReach_CachedHitsDiscountedAndBounded(t *testing.T) 
 			t.Fatalf("expected fallback rebuild to produce complete cachetarget00 D2=%d, got %d", hubCallers+1, len(gotFallback["cachetarget00"].D2))
 		}
 	})
+}
+
+func TestReachEdgeCache_EstimateBytesAndEviction(t *testing.T) {
+	edges := make([]NativeCodeGraphEdge, 16)
+	var payloadBytes int64
+	for i := range edges {
+		e := NativeCodeGraphEdge{
+			CallerName:          fmt.Sprintf("Caller%02d", i),
+			CallerLower:         fmt.Sprintf("caller%02d", i),
+			CallerQualifiedName: fmt.Sprintf("pkg/sub.Caller%02d", i),
+			CallerKind:          "func",
+			CalleeName:          "Target",
+			CalleeLower:         "target",
+			CalleeQualifiedName: "pkg/sub.Target",
+			Lang:                "go",
+			Path:                fmt.Sprintf("pkg/sub/file_%02d.go", i),
+			TopDir:              "pkg",
+			ParentID:            fmt.Sprintf("file:pkg/sub/file_%02d.go", i),
+			Line:                i + 1,
+			Snippet:             "Target(ctx, arg)",
+		}
+		edges[i] = e
+		payloadBytes += int64(len(e.CallerName) + len(e.CallerLower) + len(e.CallerQualifiedName) + len(e.CallerKind) +
+			len(e.CalleeName) + len(e.CalleeLower) + len(e.CalleeQualifiedName) + len(e.Lang) +
+			len(e.Path) + len(e.TopDir) + len(e.ParentID) + len(e.Snippet))
+	}
+
+	edgeSize := int64(unsafe.Sizeof(NativeCodeGraphEdge{}))
+	minExpected := int64(len(edges))*edgeSize + payloadBytes
+	entryBytes := estimateEdgeSliceBytes(edges)
+	if int64(entryBytes) < minExpected {
+		t.Fatalf("estimateEdgeSliceBytes = %d, want >= %d (len=%d * sizeof=%d + payload=%d)",
+			entryBytes, minExpected, len(edges), edgeSize, payloadBytes)
+	}
+
+	// Capacity fits exactly 4 entries (each entry == maxBytes/4, allowed by put).
+	maxBytes := entryBytes * 4
+	cache := newReachEdgeCache(maxBytes, 16)
+	for i := 0; i < 6; i++ {
+		key := reachCacheKey{calleeLower: fmt.Sprintf("sym%d", i), testByte: '0'}
+		cache.put(key, edges)
+		if cache.curBytes > cache.maxBytes {
+			t.Fatalf("after put(%d): curBytes=%d exceeds maxBytes=%d", i, cache.curBytes, cache.maxBytes)
+		}
+	}
+	if len(cache.items) != 4 {
+		t.Fatalf("expected 4 retained entries after LRU eviction, got %d", len(cache.items))
+	}
+	for i := 0; i < 2; i++ {
+		if _, ok := cache.get(reachCacheKey{calleeLower: fmt.Sprintf("sym%d", i), testByte: '0'}); ok {
+			t.Fatalf("expected oldest key sym%d to be evicted", i)
+		}
+	}
+	for i := 2; i < 6; i++ {
+		if _, ok := cache.get(reachCacheKey{calleeLower: fmt.Sprintf("sym%d", i), testByte: '0'}); !ok {
+			t.Fatalf("expected recent key sym%d to remain cached", i)
+		}
+	}
+
+	// An entry larger than maxBytes/4 must be ignored without evicting existing entries.
+	oversized := append(append([]NativeCodeGraphEdge(nil), edges...), edges...)
+	cache.put(reachCacheKey{calleeLower: "too_big", testByte: '0'}, oversized)
+	if _, ok := cache.get(reachCacheKey{calleeLower: "too_big", testByte: '0'}); ok {
+		t.Fatalf("expected oversized entry (> maxBytes/4) to be skipped")
+	}
+	if len(cache.items) != 4 || cache.curBytes > cache.maxBytes {
+		t.Fatalf("oversized put altered cache unexpectedly: items=%d curBytes=%d maxBytes=%d", len(cache.items), cache.curBytes, cache.maxBytes)
+	}
 }
