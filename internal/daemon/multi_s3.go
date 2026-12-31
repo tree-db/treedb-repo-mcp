@@ -269,6 +269,11 @@ func (m *MultiDaemon) stopS3Backup() {
 	m.s3Mu.RUnlock()
 	if mgr != nil {
 		mgr.Stop()
+		m.s3Mu.Lock()
+		if m.s3Mgr == mgr {
+			m.s3Mgr = nil
+		}
+		m.s3Mu.Unlock()
 	}
 }
 

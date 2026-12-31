@@ -1178,6 +1178,129 @@ func TestMultiDaemonS3_BackgroundSyncCancelsAndStopsCleanly(t *testing.T) {
 	}
 }
 
+func TestMultiDaemonS3_StopClearsStatusAndOmitsObjStore(t *testing.T) {
+	stub := newMockS3Stub(t)
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	initTestGitRepoForS3(t, repoDir)
+
+	t.Setenv("TEST_S3_STOP_AK", "AKIA_STOP_TEST")
+	t.Setenv("TEST_S3_STOP_SK", "SECRET_STOP_TEST")
+
+	reg := config.RegistryConfig{
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		ObjStore: &config.ObjStoreConfig{
+			Enabled:             true,
+			Provider:            "s3",
+			Bucket:              "stop-test-bucket",
+			Region:              "us-east-1",
+			EndpointURL:         stub.srv.URL,
+			UsePathStyle:        true,
+			Prefix:              "stop-test",
+			AccessKeyIDEnv:      "TEST_S3_STOP_AK",
+			SecretAccessKeyEnv:  "TEST_S3_STOP_SK",
+			BackupInterval:      "1h",
+			KeepRecentSnapshots: 2,
+			MinObjectAge:        "0s",
+			StagingDir:          filepath.Join(tmp, "staging"),
+		},
+	}
+	cfg := config.NamedRepoConfig{
+		Name: "tree-db/demo",
+		Config: config.Config{
+			RepoDir:       repoDir,
+			DataDir:       filepath.Join(tmp, "data"),
+			DisableGitHub: true,
+			DisableWatch:  true,
+		},
+	}
+	md, err := NewMultiWithRegistry("", reg, []config.NamedRepoConfig{cfg}, "", "", Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() {
+		if err := md.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	// Before shutdown, /api/s3 backing status is enabled and /status includes objstore.
+	if st := md.S3Status(); !st.Enabled {
+		t.Fatalf("expected S3Status().Enabled=true before shutdown, got %+v", st)
+	}
+	beforeRep := md.MultiStatus()
+	if beforeRep.ObjStore == nil || !beforeRep.ObjStore.Enabled {
+		t.Fatalf("expected MultiStatus().ObjStore enabled before shutdown, got %+v", beforeRep.ObjStore)
+	}
+	beforeJSON, err := json.Marshal(beforeRep)
+	if err != nil {
+		t.Fatalf("marshal before status: %v", err)
+	}
+	if !strings.Contains(string(beforeJSON), `"objstore"`) {
+		t.Fatalf("expected /status JSON to include objstore before shutdown, got: %s", beforeJSON)
+	}
+
+	bgCtx, cancel := context.WithCancel(context.Background())
+	waitBG := md.StartBackgroundSync(bgCtx)
+
+	// Exercise concurrent readers racing with stopS3Backup under -race.
+	stopReaders := make(chan struct{})
+	var readerWG sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+					_ = md.S3Status()
+					_ = md.MultiStatus()
+				}
+			}
+		}()
+	}
+
+	cancel()
+	waitBG()
+	close(stopReaders)
+	readerWG.Wait()
+
+	// After shutdown, s3Mgr is cleared so /api/s3 reports enabled: false,
+	// /status omits objstore, and POST /api/s3/backup returns 503.
+	if md.s3MgrRef() != nil {
+		t.Fatalf("expected s3Mgr to be cleared after stopS3Backup")
+	}
+	afterSt := md.S3Status()
+	if afterSt.Enabled {
+		t.Fatalf("expected S3Status().Enabled=false after shutdown, got %+v", afterSt)
+	}
+	if afterSt.Meter != nil {
+		t.Fatalf("expected S3Status().Meter=nil after shutdown, got %+v", afterSt.Meter)
+	}
+	if afterSt.Targets == nil || len(afterSt.Targets) != 0 {
+		t.Fatalf("expected empty non-nil Targets slice after shutdown, got %#v", afterSt.Targets)
+	}
+	afterRep := md.MultiStatus()
+	if afterRep.ObjStore != nil {
+		t.Fatalf("expected MultiStatus().ObjStore=nil after shutdown, got %+v", afterRep.ObjStore)
+	}
+	afterJSON, err := json.Marshal(afterRep)
+	if err != nil {
+		t.Fatalf("marshal after status: %v", err)
+	}
+	if strings.Contains(string(afterJSON), `"objstore"`) {
+		t.Fatalf("expected /status JSON to omit objstore after shutdown, got: %s", afterJSON)
+	}
+	if _, status, err := md.TriggerS3Backup(context.Background(), ""); status != http.StatusServiceUnavailable || !errors.Is(err, ErrS3BackupDisabled) {
+		t.Fatalf("TriggerS3Backup after shutdown = (status=%d, err=%v), want (503, ErrS3BackupDisabled)", status, err)
+	}
+
+	// Idempotent second stop call.
+	md.stopS3Backup()
+}
+
 func TestSanitizeS3Prefix(t *testing.T) {
 	// Deterministic, flat single-segment, safe characters, readable slug + 12-hex hash.
 	samples := []string{

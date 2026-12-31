@@ -12,7 +12,7 @@ require (
 	github.com/zeebo/xxh3 v1.2.0
 	golang.org/x/sys v0.48.0
 	gopkg.in/yaml.v3 v3.0.1
-	treedb.dev v0.1.26-0.20261231002655-4cf644249d66
+	treedb.dev v0.1.26-0.20261231062813-76a64540352a
 )
 
 require (
