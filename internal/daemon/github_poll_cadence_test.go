@@ -60,6 +60,7 @@ func TestMultiDaemonEffectiveGitHubPollInterval_TieredCadence(t *testing.T) {
 	}
 	defer func() { _ = md.Close() }()
 
+	now = time.Now().UTC().Truncate(time.Second)
 	var clockUnix atomic.Int64
 	clockUnix.Store(now.Unix())
 	md.nowFn = func() time.Time { return time.Unix(clockUnix.Load(), 0).UTC() }
@@ -83,7 +84,12 @@ func TestMultiDaemonEffectiveGitHubPollInterval_TieredCadence(t *testing.T) {
 	mustInterval("acme/disabled", 0)
 
 	// Touching an idle unpinned repo via ControlStore brings it back to active unpinned (5m).
+	// ControlStore.TouchRepo records wall-clock time.Now().UTC(), so sync the
+	// synthetic clock afterward to stay within repoLastActivityAt's +5s
+	// future-clock guard even when fixture setup is slow under -race.
 	md.ControlStore().TouchRepo("acme/unpinned-idle", "agent-1", "search_code")
+	now = time.Now().UTC().Truncate(time.Second)
+	clockUnix.Store(now.Unix())
 	mustInterval("acme/unpinned-idle", 5*time.Minute)
 
 	// Advancing clock by 2 hours makes both active unpinned repos idle (15m),
