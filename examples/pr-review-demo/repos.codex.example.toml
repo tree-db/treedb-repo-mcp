@@ -1,0 +1,61 @@
+# Starter multi-repo configuration for self-hosted PR auto-review with OpenAI Codex.
+# Full walkthrough: docs/codex-code-review.md
+#
+# Quick start (personal / small team — zero tunnel required):
+#   1. Authenticate Codex: `codex login` (ChatGPT subscription) OR `export OPENAI_API_KEY="sk-..."`
+#   2. Authenticate GitHub: `gh auth login` OR `export GITHUB_TOKEN="ghp_..."`
+#   3. Replace `your-org/your-repo` and `/path/to/your-repo` below.
+#   4. Verify preflight: `treedb-repo-mcp doctor --config ~/.config/treedb-mcp/repos.toml`
+#   5. Start daemon:     `treedb-repo-mcp daemon --config ~/.config/treedb-mcp/repos.toml`
+#   6. Inspect results:  http://127.0.0.1:7337/dashboard?view=reviews
+
+# Required so the Codex runner subprocess can reach the local Streamable HTTP MCP server.
+http_addr = "127.0.0.1:7337"
+
+# Required for manual 1-PR smoke tests via POST /api/auto-reviews/run (and org_discovery auto-mount).
+allow_repo_admin = true
+
+# Optional: Production GitHub App authentication (isolated 5,000+ req/hr quota + instant webhooks).
+# Leave commented out to poll with your local `gh auth token` / `GITHUB_TOKEN` (no tunnel needed).
+# See docs/github-app-and-webhooks.md for step-by-step setup.
+#
+# [github_auth]
+# mode = "github_app"
+# app_id = 123456
+# installation_id = 78901234
+# private_key_file = "/path/to/.config/treedb-mcp/github-app.pem"
+# # Or pass the PEM via env var (literal \n escapes supported):
+# # private_key_env = "TREEDB_GITHUB_APP_KEY"
+
+[auto_review]
+enabled = true
+# Start in "shadow" (runs full review & stores grounded findings in control.db without posting to GitHub).
+# Switch to "comment" once you have verified results in /dashboard?view=reviews.
+mode = "shadow" # "dry_run" | "shadow" | "comment"
+allowlist = ["github.com/your-org/your-repo"] # or ["github.com/your-org/*"] for org-wide discovery
+poll_interval = "5m" # slow to "15m" when using GitHub App webhooks
+# webhook_secret_env = "TREEDB_GITHUB_WEBHOOK_SECRET" # uncomment for instant POST /webhooks/github triggers
+max_concurrency = 2
+timeout = "12m"
+min_severity = "medium"
+
+# Codex CLI runner (`codex exec` + Turn-0 <treedb-review-dossier> + warm `codex exec resume` follow-ups).
+# Note: Do NOT set `runner_provider` here — it is only used by `runner = "pi"`.
+runner = "codex"
+# runner_model = "gpt-5.4" # optional: leave unset to use Codex's default model
+runner_effort = "medium"   # "low" | "medium" | "high" | "xhigh" ("max" maps to "xhigh")
+max_followup_rounds = 2    # 0 = single pass (--ephemeral); 2 = warm confirm -> cross_file via `codex exec resume`
+mcp_profile = "review"
+# org_discovery = true     # enable with wildcard allowlist + allow_repo_admin = true
+# static_analysis_enabled = true # optional read-only Go static analyzers (zero test execution)
+
+[defaults]
+git_poll_interval = "60s"
+github_poll_interval = "180s"
+maintain_interval = "5m"
+
+# At least one [[repos]] entry is required before starting the daemon.
+[[repos]]
+name = "your-org/your-repo"
+path = "/path/to/your-repo"
+github_repo = "your-org/your-repo"
