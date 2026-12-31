@@ -6452,7 +6452,8 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 			effEnqueuedAt = existingItem.EnqueuedAt
 		}
 		cand.Force = cand.Force || existingItem.Force
-		if !runningBefore && existingItem.ForceRetryFailed && !cand.ForceRetryFailed {
+		continuingPersistedRetry := existingItem.IsPersistedRetry && normSource == "retry"
+		if (!runningBefore || continuingPersistedRetry) && existingItem.ForceRetryFailed && !cand.ForceRetryFailed {
 			inheritForceRetry := true
 			if existingItem.EnqueueSeq > 0 && m.store != nil {
 				if rec, ok, gErr := m.store.Get(recID); gErr == nil && ok && rec.ConsumedForceEnqueueSeq >= existingItem.EnqueueSeq {
@@ -6557,7 +6558,8 @@ func (m *Manager) trySubmitWithSource(cand PRCandidate, displayMode, source stri
 		seq         uint64
 		allocateSeq bool
 	)
-	if existedBefore && (!existingItem.IsPersistedRetry || normSource == "retry") && existingItem.EnqueueSeq > 0 && !runningBefore && (!explicitForceRetry || normSource == "retry") {
+	continuingPersistedRetry := existedBefore && existingItem.IsPersistedRetry && normSource == "retry"
+	if existedBefore && (!existingItem.IsPersistedRetry || normSource == "retry") && existingItem.EnqueueSeq > 0 && (!runningBefore || continuingPersistedRetry) && (!explicitForceRetry || normSource == "retry") {
 		seq = existingItem.EnqueueSeq
 	} else {
 		allocateSeq = true

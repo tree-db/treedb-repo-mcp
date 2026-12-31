@@ -19896,6 +19896,84 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("persisted_retry_preserves_force_enqueue_seq_while_previous_permit_unwinds", func(t *testing.T) {
+		st, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+		st.nowFn = clock.Now
+
+		c := fx.Cands[0]
+		c.Repo = "tree-db/demo"
+		id := ReviewRecordID(c.Repo, c.PRNumber, c.HeadSHA)
+		cl, err := st.TryClaim(c.Repo, c.PRNumber, c.HeadSHA, ClaimOptions{
+			BaseSHA: c.BaseSHA, Mode: config.AutoReviewModeComment, Timeout: time.Minute,
+		})
+		if err != nil || !cl.Claimed {
+			t.Fatalf("TryClaim: %v", err)
+		}
+		if _, err := st.MarkResult(id, ResultUpdate{
+			ExpectedClaimToken: cl.Record.ClaimToken,
+			Status:             StatusFailed,
+			Mode:               config.AutoReviewModeComment,
+			RetryCount:         maxInfraRetries,
+			RetryAfter:         clock.Now().Add(-time.Second).Unix(),
+			Error:              "prior transient error",
+		}); err != nil {
+			t.Fatalf("MarkResult: %v", err)
+		}
+		if _, err := st.UpsertQueueItem(QueueItem{
+			ID: id, Repo: c.Repo, PRNumber: c.PRNumber, BaseSHA: c.BaseSHA, HeadSHA: c.HeadSHA,
+			Mode: config.AutoReviewModeComment, Force: true, ForceRetryFailed: true,
+			IsPersistedRetry: true, DeferredUntil: clock.Now().Unix(),
+			Priority: ReviewPriorityNormal, EnqueueSeq: 7, EnqueuedAt: clock.Now().Unix(), Source: "manual",
+		}); err != nil {
+			t.Fatalf("UpsertQueueItem: %v", err)
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: st,
+			Config: config.AutoReviewConfig{
+				Enabled:        true,
+				Mode:           config.AutoReviewModeComment,
+				Allowlist:      []string{"tree-db/*"},
+				MaxConcurrency: 1,
+			},
+			NowFn:           clock.Now,
+			RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		// Simulate the previous worker permit still unwinding after persistPreClaimRetryProgress
+		// and scheduleRetryAt returned, so isRunningLocked(id) is still true when onRetryTimer fires.
+		mgr.mu.Lock()
+		permit := &inFlightWorkerPermit{recID: id, enqueueSeq: 7}
+		mgr.inFlightPermits = map[string][]*inFlightWorkerPermit{id: {permit}}
+		mgr.mu.Unlock()
+
+		cRetry := c
+		cRetry.fromRetryTimer = true
+		cRetry.persistedRetrySeq = 7
+		res, _, _ := mgr.trySubmitWithSource(cRetry, config.AutoReviewModeComment, "retry", 1, 7)
+		if res != SubmitQueued {
+			t.Fatalf("trySubmitWithSource(retry): got %s, want queued", res)
+		}
+
+		gotItem, ok, err := st.GetQueueItem(id)
+		if err != nil || !ok {
+			t.Fatalf("GetQueueItem: ok=%v err=%v", ok, err)
+		}
+		if gotItem.EnqueueSeq != 7 {
+			t.Fatalf("persisted retry bumped EnqueueSeq from 7 to %d while prior permit unwound", gotItem.EnqueueSeq)
+		}
+		if !gotItem.ForceRetryFailed {
+			t.Fatalf("persisted retry dropped ForceRetryFailed while prior permit unwound: %+v", gotItem)
+		}
+	})
+
 	// (16) PRRT_kwDOV7_xSs7KlS88: Parked credential-blocked rows outside the live queue MUST count
 	// toward queueCap, while existing parked items remain eligible for explicit retry or cancel.
 	t.Run("parked_credential_blocked_rows_bounded_by_queue_cap", func(t *testing.T) {
@@ -21963,12 +22041,9 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewManager: %v", err)
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		mgr.Start(ctx)
-		defer mgr.Close()
-
 		// Simulate onRetryTimer holding inFlightRetryCands[id] with seq=42 during trySubmitWithSource.
+		// Run handoff before mgr.Start(ctx) so the background retry scanner cannot race ahead
+		// and claim/enqueue the already-due failed record first.
 		mgr.mu.Lock()
 		if mgr.inFlightRetryCands == nil {
 			mgr.inFlightRetryCands = make(map[string]inFlightRetryEntry)
@@ -21989,6 +22064,11 @@ func TestManager_AuthAndCredentialBlockedEdgeCases(t *testing.T) {
 		if stillInRetryCands {
 			t.Fatalf("inFlightRetryCands[%s] still set after enqueue handoff", id)
 		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.Start(ctx)
+		defer mgr.Close()
 
 		// Worker hits 401 and MUST park the durable queue row and register parkedCredQueueIDs!
 		dl := time.Now().Add(5 * time.Second)
