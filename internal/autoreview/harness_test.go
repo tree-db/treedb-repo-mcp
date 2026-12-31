@@ -39,11 +39,14 @@ func TestCodexAlphaHarness_FlagOrdering_BypassSandbox_AndPATHPrepend(t *testing.
 	inspectPath := filepath.Join(tmp, "inspect.txt")
 	fakeNpx := filepath.Join(binDir, "npx")
 	script := fmt.Sprintf(`#!/bin/sh
+STDIN_PROMPT="$(cat)"
 {
   echo "PATH=$PATH"
   echo "OPENAI_API_KEY=${OPENAI_API_KEY:-<unset>}"
   echo "GITHUB_TOKEN=${GITHUB_TOKEN:-<unset>}"
   echo "ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-<unset>}"
+  echo "TREEDB_MCP_BEARER_TOKEN=${TREEDB_MCP_BEARER_TOKEN:-<unset>}"
+  echo "STDIN_HAS_DIFF=$(printf '%%s' "$STDIN_PROMPT" | grep -c 'diff --git a/a.go b/a.go' || true)"
   printf 'ARGC=%%s\n' "$#"
   for a in "$@"; do
     printf 'ARG=%%s\n' "$a"
@@ -62,12 +65,13 @@ EOF
 	}
 
 	r := &CLIRunner{
-		Runner:     config.AutoReviewRunnerCodexAlpha,
-		Bin:        fakeNpx,
-		Model:      "gpt-6.3-astra",
-		Args:       []string{"--dangerously-bypass-approvals-and-sandbox", "-c", `model_reasoning_effort="medium"`},
-		MCPBaseURL: "http://127.0.0.1:7337/mcp",
-		MCPProfile: "review",
+		Runner:        config.AutoReviewRunnerCodexAlpha,
+		Bin:           fakeNpx,
+		Model:         "gpt-6.3-astra",
+		Args:          []string{"--dangerously-bypass-approvals-and-sandbox", "-c", `model_reasoning_effort="medium"`},
+		MCPBaseURL:    "http://127.0.0.1:7337/mcp",
+		MCPProfile:    "review",
+		MCPAuthHeader: "Bearer codex-alpha-secret",
 		Env: []string{
 			"PATH=/usr/bin:/bin",
 			"HOME=" + tmp,
@@ -91,8 +95,9 @@ EOF
 	if out.Summary != "Codex alpha clean." || len(out.Findings) != 0 {
 		t.Fatalf("unexpected output: %+v", out)
 	}
-	if out.InputTokens != 1200 || out.OutputTokens != 85 {
-		t.Fatalf("expected tokens (1200, 85), got (%d, %d)", out.InputTokens, out.OutputTokens)
+	if out.InputTokens != 1200 || out.CacheReadTokens != 400 || out.OutputTokens != 85 || out.Turns != 1 || out.ToolCalls != 1 {
+		t.Fatalf("expected telemetry (in=1200, cacheRead=400, out=85, turns=1, tools=1), got (%d, %d, %d, %d, %d)",
+			out.InputTokens, out.CacheReadTokens, out.OutputTokens, out.Turns, out.ToolCalls)
 	}
 	if out.Runner != config.AutoReviewRunnerCodexAlpha || out.Model != "gpt-6.3-astra" {
 		t.Fatalf("unexpected runner/model metadata: %+v", out)
@@ -108,15 +113,22 @@ EOF
 		"OPENAI_API_KEY=sk-openai-test",
 		"GITHUB_TOKEN=<unset>",
 		"ANTHROPIC_API_KEY=<unset>",
+		"TREEDB_MCP_BEARER_TOKEN=codex-alpha-secret",
+		"STDIN_HAS_DIFF=1",
 		"ARG=--yes\nARG=@openai/codex@alpha\nARG=--no-daemon\nARG=exec\n",
 		"ARG=--dangerously-bypass-approvals-and-sandbox\n",
 		"ARG=--model\nARG=gpt-6.3-astra\n",
 		`ARG=-c` + "\n" + `ARG=model_reasoning_effort="medium"` + "\n",
 		`ARG=mcp_servers.treedb.url="http://127.0.0.1:7337/mcp?profile=review"` + "\n",
+		`ARG=-c` + "\n" + `ARG=mcp_servers.treedb.bearer_token_env_var="TREEDB_MCP_BEARER_TOKEN"` + "\n",
+		"ARG=--\nARG=-\n",
 	} {
 		if !strings.Contains(inspect, want) {
 			t.Fatalf("codex-alpha inspect missing %q;\nfull:\n%s", want, inspect)
 		}
+	}
+	if strings.Contains(inspect, "ARG=codex-alpha-secret") || strings.Contains(inspect, "diff --git a/a.go b/a.go") {
+		t.Fatalf("codex-alpha must not leak bearer secret or prompt diff into argv:\n%s", inspect)
 	}
 	if strings.Contains(inspect, "ARG=-s\nARG=read-only\n") {
 		t.Fatalf("codex-alpha must omit -s read-only when --dangerously-bypass-approvals-and-sandbox is set:\n%s", inspect)
@@ -306,8 +318,11 @@ func TestGeminiAndOpenCodeHarnesses_BuildIsolatedConfigs(t *testing.T) {
 	if !sliceContainsExact(npxCmd.Args, "--ignore-user-config") {
 		t.Fatalf("expected --ignore-user-config to be preserved when npx uses -p <pkg>, got args=%v", npxCmd.Args)
 	}
-	if len(npxCmd.Args) < 2 || npxCmd.Args[len(npxCmd.Args)-2] != "--" || npxCmd.Args[len(npxCmd.Args)-1] != "check" {
-		t.Fatalf("expected '--' separator before positional prompt, got args=%v", npxCmd.Args)
+	if len(npxCmd.Args) < 2 || npxCmd.Args[len(npxCmd.Args)-2] != "--" || npxCmd.Args[len(npxCmd.Args)-1] != "-" {
+		t.Fatalf("expected '-- -' stdin marker at end of args, got args=%v", npxCmd.Args)
+	}
+	if string(npxCmd.StdinData) != "check" {
+		t.Fatalf("expected StdinData=%q, got %q", "check", string(npxCmd.StdinData))
 	}
 	// If runner_args already includes "--", do not emit a duplicate "--".
 	dupCmd, err := cxHarness.BuildCommand(&CLIRunner{
@@ -334,4 +349,394 @@ func TestFallbackReviewRetrieval(t *testing.T) {
 			t.Errorf("missing fallback review guidance %q", hint)
 		}
 	}
+}
+
+func TestCodexHarness_EffortWiringAndOverrides(t *testing.T) {
+	h, ok := LookupHarness(config.AutoReviewRunnerCodex)
+	if !ok {
+		t.Fatal("missing codex harness")
+	}
+
+	// 1. Effort: "medium" -> -c model_reasoning_effort="medium" before execExtra.
+	cmdMed, err := h.BuildCommand(&CLIRunner{
+		Runner: config.AutoReviewRunnerCodex,
+		Effort: "medium",
+		Args:   []string{"--color", "never"},
+	}, ReviewRequest{}, "prompt", "http://127.0.0.1:7337/mcp")
+	if err != nil {
+		t.Fatalf("BuildCommand medium: %v", err)
+	}
+	effortIdx, colorIdx := -1, -1
+	for i := 0; i < len(cmdMed.Args); i++ {
+		if cmdMed.Args[i] == "-c" && i+1 < len(cmdMed.Args) && cmdMed.Args[i+1] == `model_reasoning_effort="medium"` {
+			effortIdx = i
+		}
+		if cmdMed.Args[i] == "--color" {
+			colorIdx = i
+		}
+	}
+	if effortIdx < 0 {
+		t.Fatalf("expected -c model_reasoning_effort=\"medium\", got args=%v", cmdMed.Args)
+	}
+	if colorIdx < 0 || effortIdx >= colorIdx {
+		t.Fatalf("expected model_reasoning_effort before execExtra (--color), got effortIdx=%d colorIdx=%d args=%v", effortIdx, colorIdx, cmdMed.Args)
+	}
+
+	// 2. Effort: "max" -> normalized to "xhigh".
+	cmdMax, err := h.BuildCommand(&CLIRunner{
+		Runner: config.AutoReviewRunnerCodex,
+		Effort: " MAX ",
+	}, ReviewRequest{}, "prompt", "http://127.0.0.1:7337/mcp")
+	if err != nil {
+		t.Fatalf("BuildCommand max: %v", err)
+	}
+	foundXHigh := false
+	for i := 0; i < len(cmdMax.Args)-1; i++ {
+		if cmdMax.Args[i] == "-c" && cmdMax.Args[i+1] == `model_reasoning_effort="xhigh"` {
+			foundXHigh = true
+		}
+	}
+	if !foundXHigh {
+		t.Fatalf("expected Effort=max normalized to model_reasoning_effort=\"xhigh\", got args=%v", cmdMax.Args)
+	}
+
+	// 3. Explicit overrides via -c, --config=, --config, or PrefixArgs must not be duplicated.
+	overrideCases := []struct {
+		name       string
+		prefixArgs []string
+		args       []string
+	}{
+		{name: "args_-c", args: []string{"-c", `model_reasoning_effort="low"`}},
+		{name: "args_--config=", args: []string{`--config=model_reasoning_effort="low"`}},
+		{name: "args_--config", args: []string{"--config", `model_reasoning_effort="low"`}},
+		{name: "prefix_-c", prefixArgs: []string{"-c", `model_reasoning_effort="low"`}},
+	}
+	for _, tc := range overrideCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd, err := h.BuildCommand(&CLIRunner{
+				Runner:     config.AutoReviewRunnerCodex,
+				Effort:     "high",
+				PrefixArgs: tc.prefixArgs,
+				Args:       tc.args,
+			}, ReviewRequest{}, "prompt", "http://127.0.0.1:7337/mcp")
+			if err != nil {
+				t.Fatalf("BuildCommand %s: %v", tc.name, err)
+			}
+			count := 0
+			for _, a := range cmd.Args {
+				if strings.Contains(a, "model_reasoning_effort") {
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatalf("expected exactly 1 model_reasoning_effort entry, got %d in args=%v", count, cmd.Args)
+			}
+		})
+	}
+}
+
+func TestCodexHarness_StdinPromptDelivery(t *testing.T) {
+	promptText := "review this large diff\n<untrusted_pr_content>diff --git a/x.go b/x.go</untrusted_pr_content>"
+	for _, runnerKind := range []string{config.AutoReviewRunnerCodex, config.AutoReviewRunnerCodexAlpha} {
+		h, ok := LookupHarness(runnerKind)
+		if !ok {
+			t.Fatalf("missing harness %s", runnerKind)
+		}
+		cmd, err := h.BuildCommand(&CLIRunner{
+			Runner: runnerKind,
+		}, ReviewRequest{}, promptText, "http://127.0.0.1:7337/mcp")
+		if err != nil {
+			t.Fatalf("%s BuildCommand: %v", runnerKind, err)
+		}
+		if string(cmd.StdinData) != promptText {
+			t.Fatalf("%s expected StdinData=%q, got %q", runnerKind, promptText, string(cmd.StdinData))
+		}
+		if len(cmd.Args) < 2 || cmd.Args[len(cmd.Args)-2] != "--" || cmd.Args[len(cmd.Args)-1] != "-" {
+			t.Fatalf("%s expected argv to end with [-- -], got args=%v", runnerKind, cmd.Args)
+		}
+		for _, a := range cmd.Args {
+			if strings.Contains(a, "review this large diff") {
+				t.Fatalf("%s prompt leaked into argv: %v", runnerKind, cmd.Args)
+			}
+		}
+	}
+
+	// Preserve single "--" when execExtra already includes "--".
+	h, _ := LookupHarness(config.AutoReviewRunnerCodex)
+	cmdDash, err := h.BuildCommand(&CLIRunner{
+		Runner: config.AutoReviewRunnerCodex,
+		Args:   []string{"--"},
+	}, ReviewRequest{}, promptText, "http://127.0.0.1:7337/mcp")
+	if err != nil {
+		t.Fatalf("BuildCommand with --: %v", err)
+	}
+	dashCount := 0
+	for _, a := range cmdDash.Args {
+		if a == "--" {
+			dashCount++
+		}
+	}
+	if dashCount != 1 || cmdDash.Args[len(cmdDash.Args)-1] != "-" {
+		t.Fatalf("expected single '--' followed by '-', got args=%v", cmdDash.Args)
+	}
+	if string(cmdDash.StdinData) != promptText {
+		t.Fatalf("expected StdinData=%q, got %q", promptText, string(cmdDash.StdinData))
+	}
+}
+
+func TestCodexHarness_MCPAuthHeaderForwarding(t *testing.T) {
+	h, ok := LookupHarness(config.AutoReviewRunnerCodex)
+	if !ok {
+		t.Fatal("missing codex harness")
+	}
+
+	// 1. Bearer token -> bearer_token_env_var + ExtraEnv, never in argv.
+	cmdBearer, err := h.BuildCommand(&CLIRunner{
+		Runner:        config.AutoReviewRunnerCodex,
+		MCPAuthHeader: "Bearer secret-tok",
+	}, ReviewRequest{}, "prompt", "http://127.0.0.1:7337/mcp?profile=review")
+	if err != nil {
+		t.Fatalf("BuildCommand bearer: %v", err)
+	}
+	if got := cmdBearer.ExtraEnv["TREEDB_MCP_BEARER_TOKEN"]; got != "secret-tok" {
+		t.Fatalf("expected ExtraEnv[TREEDB_MCP_BEARER_TOKEN]=secret-tok, got %q (env=%v)", got, cmdBearer.ExtraEnv)
+	}
+	foundBearerCfg := false
+	for i := 0; i < len(cmdBearer.Args); i++ {
+		if strings.Contains(cmdBearer.Args[i], "secret-tok") {
+			t.Fatalf("raw bearer secret leaked into argv: %v", cmdBearer.Args)
+		}
+		if cmdBearer.Args[i] == "-c" && i+1 < len(cmdBearer.Args) &&
+			cmdBearer.Args[i+1] == `mcp_servers.treedb.bearer_token_env_var="TREEDB_MCP_BEARER_TOKEN"` {
+			foundBearerCfg = true
+		}
+	}
+	if !foundBearerCfg {
+		t.Fatalf("missing bearer_token_env_var config in args=%v", cmdBearer.Args)
+	}
+
+	// 2. Case-insensitive bearer prefix.
+	cmdLower, err := h.BuildCommand(&CLIRunner{
+		Runner:        config.AutoReviewRunnerCodex,
+		MCPAuthHeader: "bearer   tok-lower",
+	}, ReviewRequest{}, "prompt", "http://127.0.0.1:7337/mcp")
+	if err != nil {
+		t.Fatalf("BuildCommand lower bearer: %v", err)
+	}
+	if got := cmdLower.ExtraEnv["TREEDB_MCP_BEARER_TOKEN"]; got != "tok-lower" {
+		t.Fatalf("expected ExtraEnv[TREEDB_MCP_BEARER_TOKEN]=tok-lower, got %q", got)
+	}
+
+	// 3. Non-Bearer auth header -> env_http_headers.Authorization + ExtraEnv, never in argv.
+	cmdBasic, err := h.BuildCommand(&CLIRunner{
+		Runner:        config.AutoReviewRunnerCodex,
+		MCPAuthHeader: "Basic dXNlcjpwYXNz",
+	}, ReviewRequest{}, "prompt", "http://127.0.0.1:7337/mcp")
+	if err != nil {
+		t.Fatalf("BuildCommand basic: %v", err)
+	}
+	if got := cmdBasic.ExtraEnv["TREEDB_MCP_AUTH_HEADER"]; got != "Basic dXNlcjpwYXNz" {
+		t.Fatalf("expected ExtraEnv[TREEDB_MCP_AUTH_HEADER]=Basic dXNlcjpwYXNz, got %q", got)
+	}
+	foundHeaderCfg := false
+	for i := 0; i < len(cmdBasic.Args); i++ {
+		if strings.Contains(cmdBasic.Args[i], "dXNlcjpwYXNz") {
+			t.Fatalf("raw auth header leaked into argv: %v", cmdBasic.Args)
+		}
+		if cmdBasic.Args[i] == "-c" && i+1 < len(cmdBasic.Args) &&
+			cmdBasic.Args[i+1] == `mcp_servers.treedb.env_http_headers.Authorization="TREEDB_MCP_AUTH_HEADER"` {
+			foundHeaderCfg = true
+		}
+	}
+	if !foundHeaderCfg {
+		t.Fatalf("missing env_http_headers.Authorization config in args=%v", cmdBasic.Args)
+	}
+
+	// 4. Empty mcpURL -> do not inject auth args or env.
+	cmdNoMCP, err := h.BuildCommand(&CLIRunner{
+		Runner:        config.AutoReviewRunnerCodex,
+		MCPAuthHeader: "Bearer secret-tok",
+	}, ReviewRequest{}, "prompt", "")
+	if err != nil {
+		t.Fatalf("BuildCommand no mcp: %v", err)
+	}
+	if len(cmdNoMCP.ExtraEnv) != 0 {
+		t.Fatalf("expected empty ExtraEnv when mcpURL is empty, got %v", cmdNoMCP.ExtraEnv)
+	}
+}
+
+func TestParseRunnerOutput_CodexTelemetry(t *testing.T) {
+	codexJSONL := strings.Join([]string{
+		`{"type":"thread.started","thread_id":"th_123"}`,
+		`{"type":"turn.started"}`,
+		`{"type":"item.completed","item":{"id":"it_1","type":"mcp_tool_call","server":"treedb","tool":"review_context"}}`,
+		`{"type":"item.completed","item":{"id":"it_2","type":"agent_message","text":"{\"summary\":\"Codex clean.\",\"findings\":[]}"}}`,
+		`{"type":"turn.completed","usage":{"input_tokens":1200,"cached_input_tokens":400,"output_tokens":85}}`,
+	}, "\n")
+	out, err := ParseRunnerOutput([]byte(codexJSONL))
+	if err != nil {
+		t.Fatalf("ParseRunnerOutput codex: %v", err)
+	}
+	if out.InputTokens != 1200 {
+		t.Fatalf("InputTokens = %d, want 1200 (must not double-count cached_input_tokens)", out.InputTokens)
+	}
+	if out.CacheReadTokens != 400 {
+		t.Fatalf("CacheReadTokens = %d, want 400", out.CacheReadTokens)
+	}
+	if out.OutputTokens != 85 {
+		t.Fatalf("OutputTokens = %d, want 85", out.OutputTokens)
+	}
+	if out.Turns != 1 {
+		t.Fatalf("Turns = %d, want 1", out.Turns)
+	}
+	if out.ToolCalls != 1 {
+		t.Fatalf("ToolCalls = %d, want 1", out.ToolCalls)
+	}
+	if gotThread := extractCodexThreadID([]byte(codexJSONL)); gotThread != "th_123" {
+		t.Fatalf("extractCodexThreadID = %q, want %q", gotThread, "th_123")
+	}
+	if gotEmpty := extractCodexThreadID([]byte(`{"type":"turn.started"}`)); gotEmpty != "" {
+		t.Fatalf("extractCodexThreadID without thread.started = %q, want empty", gotEmpty)
+	}
+
+	// Verify multi-turn Codex JSONL accumulates CacheReadTokens, Turns, and ToolCalls.
+	multiTurnCodex := strings.Join([]string{
+		`{"type":"thread.started","thread_id":"th_multi"}`,
+		`{"type":"item.completed","item":{"id":"it_1","type":"mcp_tool_call","server":"treedb","tool":"review_context"}}`,
+		`{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":150,"output_tokens":30}}`,
+		`{"type":"item.completed","item":{"id":"it_2","type":"mcp_tool_call","server":"treedb","tool":"get_file_context"}}`,
+		`{"type":"item.completed","item":{"id":"it_3","type":"agent_message","text":"{\"summary\":\"Multi ok\",\"findings\":[]}"}}`,
+		`{"type":"turn.completed","usage":{"input_tokens":700,"cached_input_tokens":250,"output_tokens":55}}`,
+	}, "\n")
+	mOut, err := ParseRunnerOutput([]byte(multiTurnCodex))
+	if err != nil {
+		t.Fatalf("ParseRunnerOutput multi-turn codex: %v", err)
+	}
+	if mOut.InputTokens != 1200 || mOut.CacheReadTokens != 400 || mOut.OutputTokens != 85 || mOut.Turns != 2 || mOut.ToolCalls != 2 {
+		t.Fatalf("unexpected multi-turn codex telemetry: %+v", mOut)
+	}
+
+	// Verify Claude result envelope retains input_tokens addition AND populates CacheReadTokens.
+	claudeNDJSON := strings.Join([]string{
+		`{"type":"system","subtype":"init"}`,
+		`{"type":"result","subtype":"success","result":"{\"summary\":\"Claude ok\",\"findings\":[]}","usage":{"input_tokens":500,"cache_read_input_tokens":200,"cache_creation_input_tokens":50,"output_tokens":75},"duration_ms":300}`,
+	}, "\n")
+	cOut, err := ParseRunnerOutput([]byte(claudeNDJSON))
+	if err != nil {
+		t.Fatalf("ParseRunnerOutput claude: %v", err)
+	}
+	if cOut.InputTokens != 750 || cOut.CacheReadTokens != 200 || cOut.OutputTokens != 75 {
+		t.Fatalf("unexpected claude telemetry: in=%d cacheRead=%d out=%d", cOut.InputTokens, cOut.CacheReadTokens, cOut.OutputTokens)
+	}
+
+	// Verify single-JSON envelope populates CacheReadTokens too.
+	singleEnv := []byte(`{"type":"result","result":"{\"summary\":\"Single ok\",\"findings\":[]}","usage":{"input_tokens":1000,"cached_input_tokens":250,"output_tokens":40}}`)
+	sOut, err := ParseRunnerOutput(singleEnv)
+	if err != nil {
+		t.Fatalf("ParseRunnerOutput single envelope: %v", err)
+	}
+	if sOut.InputTokens != 1000 || sOut.CacheReadTokens != 250 || sOut.OutputTokens != 40 {
+		t.Fatalf("unexpected single envelope telemetry: in=%d cacheRead=%d out=%d", sOut.InputTokens, sOut.CacheReadTokens, sOut.OutputTokens)
+	}
+}
+
+func TestCLIRunner_CodexNonZeroExitStdoutErrorExtraction(t *testing.T) {
+	// 1. Non-zero exit with empty stderr and stdout turn.failed quota error -> IsProviderQuotaExhaustedError == true.
+	for _, runnerKind := range []string{config.AutoReviewRunnerCodex, config.AutoReviewRunnerCodexAlpha} {
+		t.Run(runnerKind+"_turn_failed_quota", func(t *testing.T) {
+			script := filepath.Join(t.TempDir(), "fake-codex-quota.sh")
+			body := `#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"th_q1"}'
+printf '%s\n' '{"type":"turn.failed","error":{"message":"You hit your usage limit"}}'
+exit 1
+`
+			if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+				t.Fatalf("write script: %v", err)
+			}
+			r := &CLIRunner{
+				Runner:  runnerKind,
+				Bin:     script,
+				Timeout: 10 * time.Second,
+			}
+			_, err := r.Review(context.Background(), ReviewRequest{
+				Repo:     "tree-db/treedb-repo-mcp",
+				PRNumber: 1118,
+				BaseSHA:  strings.Repeat("a", 40),
+				HeadSHA:  strings.Repeat("b", 40),
+			})
+			if err == nil {
+				t.Fatalf("expected error on non-zero exit")
+			}
+			if !strings.Contains(err.Error(), "You hit your usage limit") {
+				t.Fatalf("expected stdout turn.failed message in error, got: %v", err)
+			}
+			if !IsProviderQuotaExhaustedError(err) {
+				t.Fatalf("expected IsProviderQuotaExhaustedError(err)==true, got false for: %v", err)
+			}
+		})
+	}
+
+	// 2. Transient reconnect error cleared by subsequent turn.completed -> falls back to stderr on crash.
+	t.Run("transient_error_cleared_by_turn_completed", func(t *testing.T) {
+		script := filepath.Join(t.TempDir(), "fake-codex-crash.sh")
+		body := `#!/bin/sh
+printf '%s\n' '{"type":"error","message":"Reconnecting... 1/5"}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":10}}'
+echo "fatal runtime crash on stderr" >&2
+exit 2
+`
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatalf("write script: %v", err)
+		}
+		r := &CLIRunner{
+			Runner:  config.AutoReviewRunnerCodex,
+			Bin:     script,
+			Timeout: 10 * time.Second,
+		}
+		_, err := r.Review(context.Background(), ReviewRequest{
+			Repo:     "tree-db/treedb-repo-mcp",
+			PRNumber: 1118,
+			BaseSHA:  strings.Repeat("a", 40),
+			HeadSHA:  strings.Repeat("b", 40),
+		})
+		if err == nil {
+			t.Fatalf("expected error on non-zero exit")
+		}
+		if !strings.Contains(err.Error(), "fatal runtime crash on stderr") {
+			t.Fatalf("expected stderr crash message after cleared transient error, got: %v", err)
+		}
+		if strings.Contains(err.Error(), "Reconnecting") {
+			t.Fatalf("stale transient reconnect error should have been cleared by turn.completed: %v", err)
+		}
+	})
+
+	// 3. turn.failed takes precedence over error even when error follows or precedes it.
+	t.Run("turn_failed_precedence_over_error", func(t *testing.T) {
+		script := filepath.Join(t.TempDir(), "fake-codex-prec.sh")
+		body := `#!/bin/sh
+printf '%s\n' '{"type":"turn.failed","error":{"message":"You hit your usage limit"}}'
+printf '%s\n' '{"type":"error","message":"secondary stream notice"}'
+exit 1
+`
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatalf("write script: %v", err)
+		}
+		r := &CLIRunner{
+			Runner:  config.AutoReviewRunnerCodex,
+			Bin:     script,
+			Timeout: 10 * time.Second,
+		}
+		_, err := r.Review(context.Background(), ReviewRequest{
+			Repo:     "tree-db/treedb-repo-mcp",
+			PRNumber: 1118,
+			BaseSHA:  strings.Repeat("a", 40),
+			HeadSHA:  strings.Repeat("b", 40),
+		})
+		if err == nil {
+			t.Fatalf("expected error on non-zero exit")
+		}
+		if !IsProviderQuotaExhaustedError(err) || !strings.Contains(err.Error(), "You hit your usage limit") {
+			t.Fatalf("expected turn.failed to take precedence over error, got: %v", err)
+		}
+	})
 }

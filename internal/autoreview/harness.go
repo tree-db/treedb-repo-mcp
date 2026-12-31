@@ -233,7 +233,7 @@ func (c codexHarness) BuildCommand(r *CLIRunner, _ ReviewRequest, prompt, mcpURL
 		execExtra = append(execExtra, arg)
 	}
 
-	args := make([]string, 0, len(preExec)+len(execExtra)+12)
+	args := make([]string, 0, len(preExec)+len(execExtra)+16)
 	args = append(args, preExec...)
 	args = append(args, "exec", "--json", "--ephemeral", "--skip-git-repo-check")
 	if !hasIgnoreUserConfig && !hasProfile {
@@ -242,21 +242,92 @@ func (c codexHarness) BuildCommand(r *CLIRunner, _ ReviewRequest, prompt, mcpURL
 	if !hasSandboxOverride {
 		args = append(args, "-s", "read-only")
 	}
+	var extraEnv map[string]string
 	if mcpURL != "" {
 		args = append(args, "-c", fmt.Sprintf("mcp_servers.treedb.url=%s", strconv.Quote(mcpURL)))
+		authArgs, authEnv := codexMCPAuthArgsAndEnv(r.MCPAuthHeader)
+		args = append(args, authArgs...)
+		if len(authEnv) > 0 {
+			extraEnv = authEnv
+		}
 	}
 	if m := strings.TrimSpace(r.Model); m != "" {
 		args = append(args, "--model", m)
+	}
+	if eff := normalizeCodexEffort(r.Effort); eff != "" &&
+		!hasCodexConfigKey(preExec[preScanStart:], "model_reasoning_effort") &&
+		!hasCodexConfigKey(execExtra, "model_reasoning_effort") {
+		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%s", strconv.Quote(eff)))
 	}
 	args = append(args, execExtra...)
 	if !sliceContainsExact(execExtra, "--") {
 		args = append(args, "--")
 	}
-	args = append(args, prompt)
+	args = append(args, "-")
 	return harnessCommand{
-		Bin:  bin,
-		Args: args,
+		Bin:       bin,
+		Args:      args,
+		StdinData: []byte(prompt),
+		ExtraEnv:  extraEnv,
 	}, nil
+}
+
+func normalizeCodexEffort(raw string) string {
+	eff := strings.ToLower(strings.TrimSpace(raw))
+	if eff == "" {
+		return ""
+	}
+	if eff == "max" {
+		return "xhigh"
+	}
+	return eff
+}
+
+func hasCodexConfigKey(args []string, key string) bool {
+	matchesKey := func(kv string) bool {
+		k, _, ok := strings.Cut(kv, "=")
+		return ok && strings.TrimSpace(k) == key
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		switch {
+		case a == "-c" || a == "--config":
+			if i+1 < len(args) {
+				if matchesKey(args[i+1]) {
+					return true
+				}
+				i++
+			}
+		case strings.HasPrefix(a, "--config="):
+			if matchesKey(strings.TrimPrefix(a, "--config=")) {
+				return true
+			}
+		case strings.HasPrefix(a, "-c="):
+			if matchesKey(strings.TrimPrefix(a, "-c=")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func codexMCPAuthArgsAndEnv(authHeader string) ([]string, map[string]string) {
+	auth := strings.TrimSpace(authHeader)
+	if auth == "" {
+		return nil, nil
+	}
+	const bearerPrefix = "Bearer "
+	if len(auth) >= len(bearerPrefix) && strings.EqualFold(auth[:len(bearerPrefix)], bearerPrefix) {
+		if tok := strings.TrimSpace(auth[len(bearerPrefix):]); tok != "" {
+			return []string{"-c", `mcp_servers.treedb.bearer_token_env_var="TREEDB_MCP_BEARER_TOKEN"`},
+				map[string]string{"TREEDB_MCP_BEARER_TOKEN": tok}
+		}
+	}
+	return []string{"-c", `mcp_servers.treedb.env_http_headers.Authorization="TREEDB_MCP_AUTH_HEADER"`},
+		map[string]string{"TREEDB_MCP_AUTH_HEADER": auth}
 }
 
 type geminiMCPServerEntry struct {
