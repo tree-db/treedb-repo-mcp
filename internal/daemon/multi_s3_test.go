@@ -394,11 +394,34 @@ func TestMultiDaemonS3_FailClosedOnInvalidConfigOrMissingCreds(t *testing.T) {
 		t.Fatal("expected error for non-loopback IPv4 http:// endpoint")
 	}
 	c := newS3HTTPClient()
-	if c == nil || c.Timeout <= 0 {
-		t.Fatalf("expected bounded HTTP client timeout, got %+v", c)
+	if c == nil || c.Timeout != 10*time.Minute {
+		t.Fatalf("expected 10m HTTP client timeout, got %+v", c)
 	}
-	if tr, ok := c.Transport.(*http.Transport); !ok || tr.ResponseHeaderTimeout <= 0 || tr.TLSHandshakeTimeout <= 0 {
-		t.Fatalf("expected bounded transport timeouts, got %#v", c.Transport)
+	if tr, ok := c.Transport.(*http.Transport); !ok || tr.ResponseHeaderTimeout != 60*time.Second || tr.TLSHandshakeTimeout != 15*time.Second || tr.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("expected bounded transport timeouts (60s resp header, 15s TLS handshake, 90s idle), got %#v", c.Transport)
+	}
+}
+
+func TestNewObjStoreHTTPClient(t *testing.T) {
+	client := newS3HTTPClient()
+	if client == nil {
+		t.Fatal("expected non-nil HTTP client")
+	}
+	if client.Timeout != 10*time.Minute {
+		t.Fatalf("client.Timeout = %v, want %v", client.Timeout, 10*time.Minute)
+	}
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected *http.Transport, got %T", client.Transport)
+	}
+	if tr.ResponseHeaderTimeout != 60*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want %v", tr.ResponseHeaderTimeout, 60*time.Second)
+	}
+	if tr.TLSHandshakeTimeout != 15*time.Second {
+		t.Fatalf("TLSHandshakeTimeout = %v, want %v", tr.TLSHandshakeTimeout, 15*time.Second)
+	}
+	if tr.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("IdleConnTimeout = %v, want %v", tr.IdleConnTimeout, 90*time.Second)
 	}
 }
 

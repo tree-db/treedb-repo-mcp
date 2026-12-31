@@ -86,18 +86,18 @@ func validateObjStoreEndpointScheme(raw string) error {
 }
 
 func newS3HTTPClient() *http.Client {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.DialContext = (&net.Dialer{
-		Timeout:   15 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}).DialContext
-	tr.TLSHandshakeTimeout = 10 * time.Second
-	tr.ResponseHeaderTimeout = 30 * time.Second
-	tr.ExpectContinueTimeout = 2 * time.Second
-	tr.IdleConnTimeout = 90 * time.Second
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.TLSHandshakeTimeout = 15 * time.Second
+	transport.ResponseHeaderTimeout = 60 * time.Second
+	transport.IdleConnTimeout = 90 * time.Second
 	return &http.Client{
-		Transport: tr,
-		Timeout:   5 * time.Minute,
+		Timeout:   10 * time.Minute,
+		Transport: transport,
 	}
 }
 
