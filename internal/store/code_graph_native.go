@@ -2040,9 +2040,17 @@ func (h *boundedCallerTopK) reset(limit int) {
 }
 
 func (h *boundedCallerTopK) clearAndDropReferences() {
-	clear(h.items)
-	h.items = h.items[:0]
-	clear(h.bySym)
+	if cap(h.items) > reachScratchMaxTopKCap {
+		h.items = nil
+	} else {
+		clear(h.items)
+		h.items = h.items[:0]
+	}
+	if len(h.bySym) > reachScratchMaxTopKCap {
+		h.bySym = nil
+	} else {
+		clear(h.bySym)
+	}
 }
 
 func (h *boundedCallerTopK) swap(i, j int) {
@@ -2418,8 +2426,12 @@ func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int
 		scratch = &local
 	}
 	defer func() {
-		clear(scratch.edgesOut)
-		scratch.edgesOut = scratch.edgesOut[:0]
+		if cap(scratch.edgesOut) > reachScratchMaxTopKCap {
+			scratch.edgesOut = nil
+		} else {
+			clear(scratch.edgesOut)
+			scratch.edgesOut = scratch.edgesOut[:0]
+		}
 	}()
 	scratch.resetForSeed(seedLower)
 	visitedSym := scratch.visitedSym

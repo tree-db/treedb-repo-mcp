@@ -278,6 +278,67 @@ func TestComputeSeedReachLocked_ScratchReuseParityAndBounds(t *testing.T) {
 			t.Fatalf("expected cleared partBuf backing[%d], got %+v", i, e)
 		}
 	}
+
+	// 3. Verify oversized top.items, top.bySym, and edgesOut (> reachScratchMaxTopKCap)
+	//    are dropped immediately on scan/seed exit without waiting for a smaller follow-up seed.
+	t.Run("drops_oversized_top_and_edgesOut_on_exit", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		bigSt, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = bigSt.Close() }()
+
+		const callers = reachScratchMaxTopKCap + 64
+		byParent := make(map[string][]NativeCodeGraphEdge, 48)
+		for i := 0; i < callers; i++ {
+			path := fmt.Sprintf("pkg/big/c_%02d.go", i/100)
+			pid := "file:" + path
+			name := fmt.Sprintf("BigCaller%05d", i)
+			byParent[pid] = append(byParent[pid], NativeCodeGraphEdge{
+				CallerName:          name,
+				CallerLower:         fmt.Sprintf("bigcaller%05d", i),
+				CallerQualifiedName: "pkg/big." + name,
+				CallerKind:          "func",
+				CalleeName:          "MegaHub",
+				CalleeLower:         "megahub",
+				CalleeQualifiedName: "pkg/core.MegaHub",
+				Lang:                "go",
+				Path:                path,
+				TopDir:              "pkg",
+				ParentID:            pid,
+				Line:                10 + (i % 100),
+				Snippet:             "MegaHub()",
+			})
+		}
+		if err := bigSt.ReplaceFileCodeGraphEdgesBatch(byParent, nil, nil); err != nil {
+			t.Fatalf("ReplaceFileCodeGraphEdgesBatch: %v", err)
+		}
+
+		bigSt.codeGraphMu.RLock()
+		var s reachScratch
+		rec, err := bigSt.computeSeedReachLocked("megahub", callers, nil, nil, &s)
+		bigSt.codeGraphMu.RUnlock()
+		if err != nil {
+			t.Fatalf("computeSeedReachLocked(megahub): %v", err)
+		}
+		if len(rec.D1) != callers {
+			t.Fatalf("len(rec.D1) = %d, want %d", len(rec.D1), callers)
+		}
+		if s.top.items != nil {
+			t.Fatalf("expected oversized top.items to be released (nil) on scan exit, got cap=%d", cap(s.top.items))
+		}
+		if s.top.bySym != nil {
+			t.Fatalf("expected oversized top.bySym to be released (nil) on scan exit")
+		}
+		if s.edgesOut != nil {
+			t.Fatalf("expected oversized edgesOut to be released (nil) on seed exit, got cap=%d", cap(s.edgesOut))
+		}
+	})
 }
 
 func TestBoundedCallerTopK_StructKeyNoAtCollision(t *testing.T) {
