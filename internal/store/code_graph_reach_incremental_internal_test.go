@@ -2102,7 +2102,10 @@ func TestIncrementalCodeGraphReach_MultiBatchFlushParityAndConcurrentAbort(t *te
 
 	t.Run("multi_batch_flush_exact_parity", func(t *testing.T) {
 		prevFlush := reachIncrementalFlushBytes
-		reachIncrementalFlushBytes = 128 // force >= 4 batches across 12 changed symbols
+		// Larger than each individual ~170 B record yet small enough to force
+		// >= 4 batches across 12 changed symbols, proving pre-append flushing
+		// bounds every batch to <= reachIncrementalFlushBytes.
+		reachIncrementalFlushBytes = 350
 		t.Cleanup(func() {
 			reachIncrementalFlushBytes = prevFlush
 			reachIncrementalFlushHook.Store(nil)
@@ -2133,9 +2136,16 @@ func TestIncrementalCodeGraphReach_MultiBatchFlushParityAndConcurrentAbort(t *te
 		}
 
 		var flushCount atomic.Int64
+		var maxBatchBytes atomic.Int64
 		var sawFinalPublish atomic.Bool
-		hook := func(batchIdx int, publishMeta bool) {
+		hook := func(batchIdx int, batchBytes int, publishMeta bool) {
 			flushCount.Add(1)
+			for {
+				cur := maxBatchBytes.Load()
+				if int64(batchBytes) <= cur || maxBatchBytes.CompareAndSwap(cur, int64(batchBytes)) {
+					break
+				}
+			}
 			if publishMeta {
 				sawFinalPublish.Store(true)
 			}
@@ -2151,6 +2161,9 @@ func TestIncrementalCodeGraphReach_MultiBatchFlushParityAndConcurrentAbort(t *te
 		}
 		if flushCount.Load() < 4 || !sawFinalPublish.Load() {
 			t.Fatalf("expected >=4 flushes with final publishMeta=true, got flushes=%d finalPublish=%v", flushCount.Load(), sawFinalPublish.Load())
+		}
+		if maxBatchBytes.Load() > int64(reachIncrementalFlushBytes) {
+			t.Fatalf("pre-append flush failed to bound batch size: maxBatchBytes=%d > flushThreshold=%d", maxBatchBytes.Load(), reachIncrementalFlushBytes)
 		}
 
 		readAll := func(label string) map[string]NativeReachRecord {
@@ -2226,7 +2239,7 @@ func TestIncrementalCodeGraphReach_MultiBatchFlushParityAndConcurrentAbort(t *te
 		// acquires Lock, inject a concurrent mutation to BatchSym05.
 		var injected atomic.Bool
 		var injectErr error
-		hook := func(batchIdx int, publishMeta bool) {
+		hook := func(batchIdx int, _ int, publishMeta bool) {
 			if batchIdx == 1 && injected.CompareAndSwap(false, true) {
 				injectErr = st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
 					"file:pkg/concurrent.go": {{
@@ -2313,6 +2326,110 @@ func TestIncrementalCodeGraphReach_MultiBatchFlushParityAndConcurrentAbort(t *te
 		gotFull := readAll("full")
 		if !reflect.DeepEqual(gotInc, gotFull) {
 			t.Fatalf("follow-up incremental vs full reach parity mismatch after concurrent-batch abort")
+		}
+	})
+
+	t.Run("cancel_after_batch_commit_invalidates_base_without_gen_change", func(t *testing.T) {
+		prevFlush := reachIncrementalFlushBytes
+		reachIncrementalFlushBytes = 128
+		t.Cleanup(func() {
+			reachIncrementalFlushBytes = prevFlush
+			reachIncrementalFlushHook.Store(nil)
+		})
+
+		st, symbols := setupMultiTargetStore(t)
+
+		// Dirty all 12 symbols so batch 0 commits before batch 1 runs.
+		extra := make([]NativeCodeGraphEdge, 0, len(symbols))
+		for i, sym := range symbols {
+			extra = append(extra, NativeCodeGraphEdge{
+				CallerName: "CancelExtra", CallerLower: "cancelextra", CallerQualifiedName: "pkg.CancelExtra", CallerKind: "func",
+				CalleeName: fmt.Sprintf("BatchSym%02d", i), CalleeLower: sym, CalleeQualifiedName: fmt.Sprintf("pkg.BatchSym%02d", i),
+				Lang: "go", Path: "pkg/cancel_extra.go", TopDir: "pkg", ParentID: "file:pkg/cancel_extra.go", Line: i + 1, Snippet: "cancel_extra()",
+			})
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:pkg/cancel_extra.go": extra}, nil, nil); err != nil {
+			t.Fatalf("seed cancel_extra: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		// Cancel context on batch 1 (after batch 0 has already committed) without
+		// mutating edges (nativeReachGen stays identical to startGen).
+		var canceled atomic.Bool
+		hook := func(batchIdx int, _ int, _ bool) {
+			if batchIdx == 1 && canceled.CompareAndSwap(false, true) {
+				cancel()
+			}
+		}
+		reachIncrementalFlushHook.Store(&hook)
+
+		_, err := st.RebuildCodeGraphReachIndexWithCapContext(ctx, DefaultCodeGraphReachCap)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled after batch 0 commit, got %v", err)
+		}
+		if !canceled.Load() {
+			t.Fatalf("expected cancel hook to fire on batch 1")
+		}
+		if _, found, err := getIntoWithRetry(st.CodeGraphAdj, nativeCGReachMetaDocID); err != nil {
+			t.Fatalf("check readiness marker: %v", err)
+		} else if found {
+			t.Fatalf("canceled incremental rebuild must NOT publish readiness marker")
+		}
+
+		// Same nativeReachGen + mutated && !published must fail closed by
+		// invalidating reachDirtyBaseValid.
+		reachIncrementalFlushHook.Store(nil)
+		st.codeGraphMu.RLock()
+		baseValid := st.reachDirtyBaseValid
+		st.codeGraphMu.RUnlock()
+		if baseValid {
+			t.Fatalf("expected reachDirtyBaseValid=false after mid-commit cancellation without gen change")
+		}
+
+		// Subsequent rebuild must fall back cleanly to full rebuild (base_invalid)
+		// and restore exact parity with a clean rebuild.
+		recoveryStats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+		if err != nil {
+			t.Fatalf("recovery rebuild: %v", err)
+		}
+		if recoveryStats.Incremental || recoveryStats.FallbackReason != "base_invalid" {
+			t.Fatalf("expected full recovery rebuild (Incremental=false, FallbackReason=base_invalid), got %+v", recoveryStats)
+		}
+
+		readAll := func(label string) map[string]NativeReachRecord {
+			v, err := st.AcquireNativeGraphSnapshot()
+			if err != nil {
+				t.Fatalf("%s AcquireNativeGraphSnapshot: %v", label, err)
+			}
+			defer func() { _ = v.Close() }()
+			out := make(map[string]NativeReachRecord, len(symbols))
+			for _, sym := range symbols {
+				rec, found, err := v.GetCodeGraphReach(sym)
+				if err != nil {
+					t.Fatalf("%s GetCodeGraphReach(%q): %v", label, sym, err)
+				}
+				if found {
+					out[sym] = rec
+				}
+			}
+			return out
+		}
+		gotRecovered := readAll("recovered")
+
+		st.codeGraphMu.Lock()
+		st.resetReachDirtyTrackingLocked()
+		st.codeGraphMu.Unlock()
+		if _, err := st.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
+			t.Fatalf("delete meta: %v", err)
+		}
+		if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
+			t.Fatalf("clean rebuild: %v", err)
+		}
+		gotClean := readAll("clean")
+		if !reflect.DeepEqual(gotRecovered, gotClean) {
+			t.Fatalf("recovery vs clean rebuild parity mismatch after post-commit cancel")
 		}
 	})
 }

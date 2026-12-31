@@ -64,7 +64,7 @@ var (
 	reachIncrementalRLockYieldItems = 64
 	reachIncrementalRLockYieldEdges = 16384
 	reachIncrementalRLockYieldHook  atomic.Pointer[func()]
-	reachIncrementalFlushHook       atomic.Pointer[func(batchIndex int, publishMeta bool)]
+	reachIncrementalFlushHook       atomic.Pointer[func(batchIndex int, batchBytes int, publishMeta bool)]
 )
 
 const nativeCGReachMetaFlagIncrementalSafe byte = 0x01
@@ -4338,7 +4338,7 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 		}
 		unlockR()
 		if hookPtr := reachIncrementalFlushHook.Load(); hookPtr != nil && *hookPtr != nil {
-			(*hookPtr)(batchIndex, publishMeta)
+			(*hookPtr)(batchIndex, batchStagedBytes, publishMeta)
 		}
 		batchIndex++
 
@@ -4418,6 +4418,27 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 		return false, nil
 	}
 
+	flushIntermediate := func() (bool, error) {
+		aborted, fErr := flushBatch(false)
+		if fErr != nil || aborted {
+			return aborted, fErr
+		}
+		if budget != nil {
+			budget.sinceYield = 0
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		lockR()
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if s.nativeReachGen.Load() != startGen {
+			return true, nil
+		}
+		return false, nil
+	}
+
 	for i, seedLower := range affectedList {
 		if i > 0 && (i%yieldItems == 0 || budget.shouldYield()) {
 			aborted, yErr := yieldRLock()
@@ -4454,11 +4475,21 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 				continue
 			}
 			diffReadBuf = existing
-			totalChangedBytes += len(id)
+			changedBytes := len(id)
+			totalChangedBytes += changedBytes
 			if maxStagedBytes > 0 && totalChangedBytes > maxStagedBytes {
 				return NativeReachStats{}, false, "staged_bytes", nil
 			}
-			batchStagedBytes += len(id)
+			if flushThreshold > 0 && batchStagedBytes > 0 && batchStagedBytes+changedBytes > flushThreshold {
+				aborted, fErr := flushIntermediate()
+				if fErr != nil {
+					return stats, false, "", fErr
+				}
+				if aborted {
+					return NativeReachStats{}, true, "", nil
+				}
+			}
+			batchStagedBytes += changedBytes
 			deleteIDs = append(deleteIDs, id)
 		} else {
 			stats.SymbolsIndexed++
@@ -4485,6 +4516,15 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 			if maxStagedBytes > 0 && totalChangedBytes > maxStagedBytes {
 				return NativeReachStats{}, false, "staged_bytes", nil
 			}
+			if flushThreshold > 0 && batchStagedBytes > 0 && batchStagedBytes+changedBytes > flushThreshold {
+				aborted, fErr := flushIntermediate()
+				if fErr != nil {
+					return stats, false, "", fErr
+				}
+				if aborted {
+					return NativeReachStats{}, true, "", nil
+				}
+			}
 			batchStagedBytes += changedBytes
 			doc := make([]byte, len(docScratch))
 			copy(doc, docScratch)
@@ -4492,24 +4532,11 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 		}
 
 		if flushThreshold > 0 && batchStagedBytes >= flushThreshold && i+1 < len(affectedList) {
-			aborted, fErr := flushBatch(false)
+			aborted, fErr := flushIntermediate()
 			if fErr != nil {
 				return stats, false, "", fErr
 			}
 			if aborted {
-				return NativeReachStats{}, true, "", nil
-			}
-			if budget != nil {
-				budget.sinceYield = 0
-			}
-			if err := ctx.Err(); err != nil {
-				return stats, false, "", err
-			}
-			lockR()
-			if err := ctx.Err(); err != nil {
-				return stats, false, "", err
-			}
-			if s.nativeReachGen.Load() != startGen {
 				return NativeReachStats{}, true, "", nil
 			}
 		}
