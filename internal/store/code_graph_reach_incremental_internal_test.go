@@ -1,7 +1,9 @@
 package store
 
 import (
+	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -730,6 +732,320 @@ func TestNativeCodeGraph_IncrementalReachSafetyAndBudgets(t *testing.T) {
 		}
 		if !stats.Incremental || stats.FallbackReason != "" || stats.SymbolsIndexed != 1 {
 			t.Fatalf("expected Incremental=true SymbolsIndexed=1 without dirtying unchanged multi-edge groups, got %+v", stats)
+		}
+	})
+}
+
+func readReachMetaIncSafe(t *testing.T, st *Store) (int, bool) {
+	t.Helper()
+	metaDoc, found, err := getIntoWithRetry(st.CodeGraphAdj, nativeCGReachMetaDocID)
+	if err != nil {
+		t.Fatalf("getIntoWithRetry(meta): %v", err)
+	}
+	if !found {
+		t.Fatalf("expected native reach readiness marker %q to exist", string(nativeCGReachMetaDocID))
+	}
+	capVal, incSafe, ok := decodeNativeReachMeta(metaDoc)
+	if !ok {
+		t.Fatalf("decodeNativeReachMeta failed on %x", metaDoc)
+	}
+	return capVal, incSafe
+}
+
+func TestRebuildCodeGraphReachIndex_StreamingFallbackEnablesIncremental(t *testing.T) {
+	prevBudget := reachTransientGraphBudget
+	reachTransientGraphBudget = 1
+	t.Cleanup(func() { reachTransientGraphBudget = prevBudget })
+
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = t.TempDir()
+	st, err := Open(cfg, false)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	baseEdges := map[string][]NativeCodeGraphEdge{
+		"file:pkg/a.go": {
+			{
+				CallerName: "Mid", CallerLower: "mid", CallerQualifiedName: "pkg.Mid", CallerKind: "func",
+				CalleeName: "Leaf", CalleeLower: "leaf", CalleeQualifiedName: "pkg.Leaf",
+				Lang: "go", Path: "pkg/a.go", TopDir: "pkg", ParentID: "file:pkg/a.go", Line: 10, Snippet: "Leaf()",
+			},
+			{
+				CallerName: "Top", CallerLower: "top", CallerQualifiedName: "pkg.Top", CallerKind: "func",
+				CalleeName: "Mid", CalleeLower: "mid", CalleeQualifiedName: "pkg.Mid",
+				Lang: "go", Path: "pkg/a.go", TopDir: "pkg", ParentID: "file:pkg/a.go", Line: 20, Snippet: "Mid()",
+			},
+		},
+		"file:pkg/b.go": {
+			{
+				CallerName: "Other", CallerLower: "other", CallerQualifiedName: "pkg.Other", CallerKind: "func",
+				CalleeName: "Leaf", CalleeLower: "leaf", CalleeQualifiedName: "pkg.Leaf",
+				Lang: "go", Path: "pkg/b.go", TopDir: "pkg", ParentID: "file:pkg/b.go", Line: 15, Snippet: "Leaf()",
+			},
+		},
+	}
+	if err := st.ReplaceFileCodeGraphEdgesBatch(baseEdges, nil, nil); err != nil {
+		t.Fatalf("seed edges: %v", err)
+	}
+	if err := st.MarkNativeCodeGraphReadyOnly(); err != nil {
+		t.Fatalf("MarkNativeCodeGraphReadyOnly: %v", err)
+	}
+
+	// Initial streaming full rebuild must publish incSafe == true.
+	initialStats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+	if err != nil {
+		t.Fatalf("initial streaming rebuild: %v", err)
+	}
+	if initialStats.Incremental {
+		t.Fatalf("expected initial rebuild to be full, got %+v", initialStats)
+	}
+	capVal, incSafe := readReachMetaIncSafe(t, st)
+	if capVal != DefaultCodeGraphReachCap || !incSafe {
+		t.Fatalf("expected streaming full rebuild meta (cap=%d, incSafe=true), got (cap=%d, incSafe=%v)", DefaultCodeGraphReachCap, capVal, incSafe)
+	}
+
+	// Mutate 1 file: subsequent rebuild must take the incremental fast path
+	// (Incremental == true, FallbackReason == "") even with reachTransientGraphBudget == 1.
+	updatedB := []NativeCodeGraphEdge{
+		{
+			CallerName: "Other", CallerLower: "other", CallerQualifiedName: "pkg.Other", CallerKind: "func",
+			CalleeName: "Leaf", CalleeLower: "leaf", CalleeQualifiedName: "pkg.Leaf",
+			Lang: "go", Path: "pkg/b.go", TopDir: "pkg", ParentID: "file:pkg/b.go", Line: 15, Snippet: "Leaf()",
+		},
+		{
+			CallerName: "Entry", CallerLower: "entry", CallerQualifiedName: "pkg.Entry", CallerKind: "func",
+			CalleeName: "Top", CalleeLower: "top", CalleeQualifiedName: "pkg.Top",
+			Lang: "go", Path: "pkg/b.go", TopDir: "pkg", ParentID: "file:pkg/b.go", Line: 30, Snippet: "Top()",
+		},
+	}
+	if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:pkg/b.go": updatedB}, []string{"file:pkg/b.go"}, nil); err != nil {
+		t.Fatalf("mutate pkg/b.go: %v", err)
+	}
+	incStats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+	if err != nil {
+		t.Fatalf("incremental rebuild: %v", err)
+	}
+	if !incStats.Incremental || incStats.FallbackReason != "" {
+		t.Fatalf("expected Incremental=true FallbackReason=\"\" after streaming base, got %+v", incStats)
+	}
+
+	// Capture incremental reach records for every symbol and compare against a
+	// forced full rebuild of the exact same graph.
+	symbols := []string{"leaf", "mid", "top", "other", "entry"}
+	readAll := func(label string) map[string]NativeReachRecord {
+		view, err := st.AcquireNativeGraphSnapshot()
+		if err != nil {
+			t.Fatalf("%s AcquireNativeGraphSnapshot: %v", label, err)
+		}
+		defer func() { _ = view.Close() }()
+		out := make(map[string]NativeReachRecord, len(symbols))
+		for _, sym := range symbols {
+			rec, found, err := view.GetCodeGraphReach(sym)
+			if err != nil {
+				t.Fatalf("%s GetCodeGraphReach(%q): %v", label, sym, err)
+			}
+			if found {
+				out[sym] = rec
+			}
+		}
+		return out
+	}
+	gotInc := readAll("incremental")
+	if len(gotInc["leaf"].D3) != 1 || gotInc["leaf"].D3[0].CallerName != "Entry" {
+		t.Fatalf("expected Entry at Leaf D3 after incremental update, got %+v", gotInc["leaf"])
+	}
+
+	// Force a full streaming rebuild and assert exact parity across all symbols.
+	st.codeGraphMu.Lock()
+	st.resetReachDirtyTrackingLocked()
+	st.codeGraphMu.Unlock()
+	if _, err := st.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
+		t.Fatalf("delete meta: %v", err)
+	}
+	fullStats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+	if err != nil {
+		t.Fatalf("forced full rebuild: %v", err)
+	}
+	if fullStats.Incremental {
+		t.Fatalf("expected forced full rebuild, got %+v", fullStats)
+	}
+	gotFull := readAll("full")
+	if !reflect.DeepEqual(gotInc, gotFull) {
+		t.Fatalf("incremental vs full reach parity mismatch:\n inc=%+v\nfull=%+v", gotInc, gotFull)
+	}
+}
+
+func TestRebuildCodeGraphReachIndex_StreamingFallbackRejectsOversizedPartitionMismatch(t *testing.T) {
+	prevBudget := reachTransientGraphBudget
+	reachTransientGraphBudget = 1
+	t.Cleanup(func() { reachTransientGraphBudget = prevBudget })
+
+	t.Run("same_record_after_cache_cutoff", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		const total = reachEdgeCacheMaxEdgesPerPart + 16
+		edges := make([]NativeCodeGraphEdge, 0, total)
+		for i := 0; i < total; i++ {
+			caller := fmt.Sprintf("Caller%04d", i)
+			callerQual := "pkg." + caller
+			if i == reachEdgeCacheMaxEdgesPerPart+5 {
+				// Bare-name mismatch placed strictly AFTER the 2,048-edge cache
+				// cutoff inside the SAME parent reverse record.
+				callerQual = "pkg.DifferentBareName"
+			}
+			edges = append(edges, NativeCodeGraphEdge{
+				CallerName: caller, CallerLower: strings.ToLower(caller), CallerQualifiedName: callerQual, CallerKind: "func",
+				CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "pkg.Hub",
+				Lang: "go", Path: "pkg/big.go", TopDir: "pkg", ParentID: "file:pkg/big.go", Line: i + 1,
+			})
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:pkg/big.go": edges}, nil, nil); err != nil {
+			t.Fatalf("seed big.go: %v", err)
+		}
+		if err := st.MarkNativeCodeGraphReadyOnly(); err != nil {
+			t.Fatalf("MarkNativeCodeGraphReadyOnly: %v", err)
+		}
+		if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
+			t.Fatalf("streaming rebuild: %v", err)
+		}
+		if _, incSafe := readReachMetaIncSafe(t, st); incSafe {
+			t.Fatalf("expected incSafe=false when bare-name mismatch occurs past cache cutoff in same record")
+		}
+	})
+
+	t.Run("subsequent_record_after_cache_cutoff", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		const files = 24
+		const perFile = 100 // 2,400 clean edges > reachEdgeCacheMaxEdgesPerPart (2,048)
+		byParent := make(map[string][]NativeCodeGraphEdge, files+1)
+		for f := 0; f < files; f++ {
+			path := fmt.Sprintf("pkg/p_%02d.go", f)
+			pid := "file:" + path
+			list := make([]NativeCodeGraphEdge, 0, perFile)
+			for i := 0; i < perFile; i++ {
+				caller := fmt.Sprintf("C_%02d_%02d", f, i)
+				list = append(list, NativeCodeGraphEdge{
+					CallerName: caller, CallerLower: strings.ToLower(caller), CallerQualifiedName: "pkg." + caller, CallerKind: "func",
+					CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "pkg.Hub",
+					Lang: "go", Path: path, TopDir: "pkg", ParentID: pid, Line: i + 1,
+				})
+			}
+			byParent[pid] = list
+		}
+		// Subsequent parent record sorting after p_23.go in the same oversized
+		// partition carrying a bare-name mismatch.
+		byParent["file:pkg/z_mismatch.go"] = []NativeCodeGraphEdge{{
+			CallerName: "LateAlias", CallerLower: "latealias", CallerQualifiedName: "pkg.OtherSym", CallerKind: "func",
+			CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "pkg.Hub",
+			Lang: "go", Path: "pkg/z_mismatch.go", TopDir: "pkg", ParentID: "file:pkg/z_mismatch.go", Line: 1,
+		}}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(byParent, nil, nil); err != nil {
+			t.Fatalf("seed multi-file oversized partition: %v", err)
+		}
+		if err := st.MarkNativeCodeGraphReadyOnly(); err != nil {
+			t.Fatalf("MarkNativeCodeGraphReadyOnly: %v", err)
+		}
+		if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
+			t.Fatalf("streaming rebuild: %v", err)
+		}
+		if _, incSafe := readReachMetaIncSafe(t, st); incSafe {
+			t.Fatalf("expected incSafe=false when bare-name mismatch occurs in subsequent record of oversized partition")
+		}
+	})
+}
+
+func TestRebuildCodeGraphReachIndex_StreamingFallbackRejectsMalformedRevKey(t *testing.T) {
+	prevBudget := reachTransientGraphBudget
+	reachTransientGraphBudget = 1
+	t.Cleanup(func() { reachTransientGraphBudget = prevBudget })
+
+	t.Run("alongside_valid_callees", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:pkg/a.go": {{
+				CallerName: "A", CallerLower: "a", CallerQualifiedName: "A", CallerKind: "func",
+				CalleeName: "B", CalleeLower: "b", CalleeQualifiedName: "B",
+				Lang: "go", Path: "pkg/a.go", TopDir: "pkg", ParentID: "file:pkg/a.go", Line: 1,
+			}},
+		}, nil, nil); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		// Inject a malformed reverse adjacency key (bad testByte '2').
+		malformedID := []byte{'r', nativeCGSep, 'b', nativeCGSep, '2', nativeCGSep, 'p'}
+		if err := st.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(
+			[][]byte{malformedID},
+			[][]byte{wrapBSONBinary([]byte{nativeCGVersion, 0})},
+		); err != nil {
+			t.Fatalf("inject malformed r key: %v", err)
+		}
+		if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
+			t.Fatalf("streaming rebuild: %v", err)
+		}
+		if _, incSafe := readReachMetaIncSafe(t, st); incSafe {
+			t.Fatalf("expected incSafe=false when malformed r\\x1f key is present alongside valid callees")
+		}
+	})
+
+	t.Run("only_malformed_key_zero_valid_seeds", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		// Inject ONLY a malformed reverse adjacency key (no second separator) so
+		// discoverNextCalleeBatchLocked returns len(seeds) == 0 with batchMismatch == true.
+		malformedID := []byte{'r', nativeCGSep, 'b', 'a', 'd'}
+		if err := st.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(
+			[][]byte{malformedID},
+			[][]byte{wrapBSONBinary([]byte{nativeCGVersion, 0})},
+		); err != nil {
+			t.Fatalf("inject malformed r key: %v", err)
+		}
+		if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
+			t.Fatalf("streaming rebuild: %v", err)
+		}
+		if _, incSafe := readReachMetaIncSafe(t, st); incSafe {
+			t.Fatalf("expected incSafe=false when only a malformed r\\x1f key exists (len(seeds) == 0)")
 		}
 	})
 }
