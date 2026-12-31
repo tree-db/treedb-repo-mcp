@@ -1,0 +1,785 @@
+package autoreview
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+)
+
+func TestCodexFollowUp_TwoStageDelta_TempHomeAndCleanup(t *testing.T) {
+	tmp := t.TempDir()
+	realHome := filepath.Join(tmp, "real-home")
+	realCodexDir := filepath.Join(realHome, ".codex")
+	if err := os.MkdirAll(realCodexDir, 0o700); err != nil {
+		t.Fatalf("mkdir real .codex: %v", err)
+	}
+	authPath := filepath.Join(realCodexDir, "auth.json")
+	if err := os.WriteFile(authPath, []byte(`{"token":"fake-codex-oauth"}`), 0o600); err != nil {
+		t.Fatalf("write auth.json: %v", err)
+	}
+	// config.toml exists but should NOT be symlinked when -p/--profile is not set.
+	if err := os.WriteFile(filepath.Join(realCodexDir, "config.toml"), []byte("model = \"o3\"\n"), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+
+	counterFile := filepath.Join(tmp, "count.txt")
+	logFile := filepath.Join(tmp, "calls.log")
+	codexHomeRecord := filepath.Join(tmp, "codex_home.txt")
+	fakeCodex := filepath.Join(tmp, "fake-codex")
+
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+n=0
+if [ -f %q ]; then
+  n=$(cat %q)
+fi
+n=$((n + 1))
+printf '%%s\n' "$n" > %q
+STDIN_DATA="$(cat)"
+{
+  printf '=== CALL %%s ===\n' "$n"
+  printf 'CODEX_HOME=%%s\n' "${CODEX_HOME:-<unset>}"
+  if [ -n "${CODEX_HOME:-}" ]; then
+    if [ -L "$CODEX_HOME/auth.json" ]; then
+      printf 'AUTH_LINK=yes\n'
+    else
+      printf 'AUTH_LINK=no\n'
+    fi
+    if [ -e "$CODEX_HOME/config.toml" ]; then
+      printf 'CONFIG_EXISTS=yes\n'
+    else
+      printf 'CONFIG_EXISTS=no\n'
+    fi
+  fi
+  for a in "$@"; do
+    printf 'ARG=%%s\n' "$a"
+  done
+  printf 'STDIN_BEGIN\n%%s\nSTDIN_END\n' "$STDIN_DATA"
+} >> %q
+if [ "$n" -eq 1 ]; then
+  printf '%%s\n' "${CODEX_HOME:-}" > %q
+  cat <<'EOF'
+{"type":"thread.started","thread_id":"019c1234-5678-7abc-def0-123456789abc"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"i1","type":"mcp_tool_call","server":"treedb","tool":"review_context"}}
+{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"{\"summary\":\"Initial two findings.\",\"findings\":[{\"path\":\"a.go\",\"line\":10,\"severity\":\"high\",\"category\":\"bug\",\"title\":\"Real bug\",\"body\":\"Initial bug body\"},{\"path\":\"b.go\",\"line\":20,\"severity\":\"medium\",\"category\":\"bug\",\"title\":\"False positive\",\"body\":\"Turns out safe\"}]}"}}
+{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":120}}
+EOF
+elif [ "$n" -eq 2 ]; then
+  cat <<'EOF'
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"i3","type":"mcp_tool_call","server":"treedb","tool":"get_file_context"}}
+{"type":"item.completed","item":{"id":"i4","type":"agent_message","text":"{\"remove\":[{\"id\":\"f2\",\"reason\":\"guarded by nil check\"}],\"review_confirmed\":false}"}}
+{"type":"turn.completed","usage":{"input_tokens":1500,"cached_input_tokens":950,"output_tokens":60}}
+EOF
+elif [ "$n" -eq 3 ]; then
+  cat <<'EOF'
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"i5","type":"mcp_tool_call","server":"treedb","tool":"code_graph"}}
+{"type":"item.completed","item":{"id":"i6","type":"agent_message","text":"{\"add\":[{\"path\":\"caller.go\",\"line\":42,\"severity\":\"high\",\"category\":\"api\",\"title\":\"Broken caller contract\",\"body\":\"Caller expects non-nil slice\"}],\"review_confirmed\":true,\"summary\":\"Confirmed 1 initial bug and 1 cross-file bug.\"}"}}
+{"type":"turn.completed","usage":{"input_tokens":1800,"cached_input_tokens":1400,"output_tokens":90}}
+EOF
+fi
+`, counterFile, counterFile, counterFile, logFile, codexHomeRecord)
+	if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake codex: %v", err)
+	}
+
+	r := &CLIRunner{
+		Runner:            config.AutoReviewRunnerCodex,
+		Bin:               fakeCodex,
+		Model:             "gpt-6.3-astra",
+		Effort:            "medium",
+		MaxFollowupRounds: 2,
+		MCPBaseURL:        "http://127.0.0.1:1/mcp",
+		MCPProfile:        "review",
+		MCPAuthHeader:     "Bearer test-secret",
+		RealHome:          realHome,
+		Env: []string{
+			"PATH=/usr/bin:/bin",
+			"HOME=" + realHome,
+			"OPENAI_API_KEY=sk-test",
+		},
+		Timeout: 15 * time.Second,
+	}
+
+	out, err := r.Review(context.Background(), ReviewRequest{
+		Repo:     "tree-db/treedb-repo-mcp",
+		PRNumber: 1121,
+		BaseSHA:  strings.Repeat("1", 40),
+		HeadSHA:  strings.Repeat("2", 40),
+		Diff:     "diff --git a/a.go b/a.go\n",
+	})
+	if err != nil {
+		t.Fatalf("Review failed: %v", err)
+	}
+
+	if len(out.Findings) != 2 {
+		t.Fatalf("len(Findings) = %d, want 2: %+v", len(out.Findings), out.Findings)
+	}
+	if out.Findings[0].Path != "a.go" || out.Findings[1].Path != "caller.go" {
+		t.Fatalf("unexpected findings: %+v", out.Findings)
+	}
+	if out.RemovedCount != 1 {
+		t.Fatalf("RemovedCount = %d, want 1", out.RemovedCount)
+	}
+	if out.FollowupRounds != 2 {
+		t.Fatalf("FollowupRounds = %d, want 2", out.FollowupRounds)
+	}
+	if out.Summary != "Confirmed 1 initial bug and 1 cross-file bug." {
+		t.Fatalf("Summary = %q", out.Summary)
+	}
+	// Verify telemetry accumulation across initial + confirm + cross_file without double-counting CacheReadTokens.
+	if out.InputTokens != 4300 {
+		t.Fatalf("InputTokens = %d, want 4300", out.InputTokens)
+	}
+	if out.CacheReadTokens != 2550 {
+		t.Fatalf("CacheReadTokens = %d, want 2550", out.CacheReadTokens)
+	}
+	if out.OutputTokens != 270 {
+		t.Fatalf("OutputTokens = %d, want 270", out.OutputTokens)
+	}
+	if out.Turns != 3 {
+		t.Fatalf("Turns = %d, want 3", out.Turns)
+	}
+	if out.ToolCalls != 3 {
+		t.Fatalf("ToolCalls = %d, want 3", out.ToolCalls)
+	}
+
+	// Verify temp CODEX_HOME was created, isolated from realCodexDir, and cleaned up after Review returned.
+	recordedHomeBytes, err := os.ReadFile(codexHomeRecord)
+	if err != nil {
+		t.Fatalf("read recorded CODEX_HOME: %v", err)
+	}
+	recordedHome := strings.TrimSpace(string(recordedHomeBytes))
+	if recordedHome == "" || recordedHome == realCodexDir {
+		t.Fatalf("expected isolated temp CODEX_HOME, got %q", recordedHome)
+	}
+	if _, statErr := os.Stat(recordedHome); !os.IsNotExist(statErr) {
+		t.Fatalf("expected temp CODEX_HOME %q to be removed after Review, stat err=%v", recordedHome, statErr)
+	}
+
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read calls.log: %v", err)
+	}
+	logText := string(rawLog)
+	call1, rest, ok := strings.Cut(logText, "=== CALL 2 ===")
+	if !ok {
+		t.Fatalf("expected 3 calls in log:\n%s", logText)
+	}
+	call2, call3, ok := strings.Cut(rest, "=== CALL 3 ===")
+	if !ok {
+		t.Fatalf("expected CALL 3 in log:\n%s", logText)
+	}
+
+	// Call 1 assertions: no --ephemeral, symlinked auth.json, no config.toml symlink.
+	if strings.Contains(call1, "ARG=--ephemeral\n") {
+		t.Fatalf("initial call with MaxFollowupRounds>0 must omit --ephemeral:\n%s", call1)
+	}
+	if !strings.Contains(call1, "AUTH_LINK=yes\n") {
+		t.Fatalf("expected auth.json symlink in temp CODEX_HOME:\n%s", call1)
+	}
+	if !strings.Contains(call1, "CONFIG_EXISTS=no\n") {
+		t.Fatalf("expected config.toml NOT symlinked when -p/--profile is unset:\n%s", call1)
+	}
+
+	// Call 2 assertions: exec resume, -c sandbox_mode="read-only", thread_id, confirm prompt on stdin, same CODEX_HOME.
+	for _, want := range []string{
+		"CODEX_HOME=" + recordedHome + "\n",
+		"ARG=exec\nARG=resume\nARG=--json\nARG=--skip-git-repo-check\n",
+		"ARG=--ignore-user-config\n",
+		"ARG=-c\nARG=sandbox_mode=\"read-only\"\n",
+		"ARG=--\nARG=019c1234-5678-7abc-def0-123456789abc\nARG=-\n",
+		"Stage: confirm",
+		"f1: a.go:10 [high] Real bug",
+		"f2: b.go:20 [medium] False positive",
+	} {
+		if !strings.Contains(call2, want) {
+			t.Fatalf("call 2 missing %q:\n%s", want, call2)
+		}
+	}
+
+	// Call 3 assertions: Stage: cross_file with f2 already removed from compact index.
+	if !strings.Contains(call3, "Stage: cross_file") {
+		t.Fatalf("call 3 missing Stage: cross_file:\n%s", call3)
+	}
+	if strings.Contains(call3, "f2:") {
+		t.Fatalf("call 3 compact index should not include removed f2:\n%s", call3)
+	}
+}
+
+func TestCodexFollowUp_EarlyStopOnReviewConfirmed(t *testing.T) {
+	tmp := t.TempDir()
+	counterFile := filepath.Join(tmp, "count.txt")
+	fakeCodex := filepath.Join(tmp, "fake-codex-early")
+	script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n + 1))
+printf '%%s\n' "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  cat <<'EOF'
+{"type":"thread.started","thread_id":"th_early_1"}
+{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"{\"summary\":\"Clean initial.\",\"findings\":[]}"}}
+{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":40}}
+EOF
+else
+  cat <<'EOF'
+{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"{\"review_confirmed\":true}"}}
+{"type":"turn.completed","usage":{"input_tokens":600,"cached_input_tokens":450,"output_tokens":20}}
+EOF
+fi
+`, counterFile, counterFile, counterFile)
+	if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake codex: %v", err)
+	}
+
+	r := &CLIRunner{
+		Runner:            config.AutoReviewRunnerCodex,
+		Bin:               fakeCodex,
+		MaxFollowupRounds: 2,
+		RealHome:          tmp,
+		Timeout:           10 * time.Second,
+	}
+	out, err := r.Review(context.Background(), ReviewRequest{
+		Repo:     "tree-db/treedb-repo-mcp",
+		PRNumber: 1121,
+		BaseSHA:  strings.Repeat("a", 40),
+		HeadSHA:  strings.Repeat("b", 40),
+	})
+	if err != nil {
+		t.Fatalf("Review failed: %v", err)
+	}
+	if out.FollowupRounds != 1 {
+		t.Fatalf("FollowupRounds = %d, want 1 (early stop on review_confirmed:true)", out.FollowupRounds)
+	}
+	rawCount, _ := os.ReadFile(counterFile)
+	if strings.TrimSpace(string(rawCount)) != "2" {
+		t.Fatalf("expected 2 total calls (initial + confirm), got %q", strings.TrimSpace(string(rawCount)))
+	}
+}
+
+func TestCodexFollowUp_GracefulDegradation(t *testing.T) {
+	t.Run("missing_thread_id", func(t *testing.T) {
+		tmp := t.TempDir()
+		counterFile := filepath.Join(tmp, "count.txt")
+		fakeCodex := filepath.Join(tmp, "fake-codex-nothread")
+		script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n + 1))
+printf '%%s\n' "$n" > %q
+cat >/dev/null
+cat <<'EOF'
+{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"{\"summary\":\"No thread id.\",\"findings\":[{\"path\":\"a.go\",\"line\":5,\"severity\":\"high\",\"title\":\"Bug\",\"body\":\"desc\"}]}"}}
+{"type":"turn.completed","usage":{"input_tokens":300,"output_tokens":30}}
+EOF
+`, counterFile, counterFile, counterFile)
+		if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+			t.Fatalf("write script: %v", err)
+		}
+		var logs []string
+		r := &CLIRunner{
+			Runner:            config.AutoReviewRunnerCodex,
+			Bin:               fakeCodex,
+			MaxFollowupRounds: 2,
+			RealHome:          tmp,
+			Logf:              func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+			Timeout:           10 * time.Second,
+		}
+		out, err := r.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 1})
+		if err != nil {
+			t.Fatalf("expected clean fallback on missing thread_id, got: %v", err)
+		}
+		if len(out.Findings) != 1 || out.FollowupRounds != 0 {
+			t.Fatalf("unexpected output: findings=%d rounds=%d", len(out.Findings), out.FollowupRounds)
+		}
+		rawCount, _ := os.ReadFile(counterFile)
+		if strings.TrimSpace(string(rawCount)) != "1" {
+			t.Fatalf("expected only 1 call when thread_id missing, got %q", strings.TrimSpace(string(rawCount)))
+		}
+		if len(logs) == 0 {
+			t.Fatalf("expected warning log when thread_id missing")
+		}
+	})
+
+	t.Run("invalid_delta_json_on_round_1", func(t *testing.T) {
+		tmp := t.TempDir()
+		counterFile := filepath.Join(tmp, "count.txt")
+		fakeCodex := filepath.Join(tmp, "fake-codex-baddelta")
+		script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n + 1))
+printf '%%s\n' "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  cat <<'EOF'
+{"type":"thread.started","thread_id":"th_bad_delta"}
+{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"{\"summary\":\"Initial.\",\"findings\":[{\"path\":\"a.go\",\"line\":5,\"severity\":\"high\",\"title\":\"Bug\",\"body\":\"desc\"}]}"}}
+{"type":"turn.completed","usage":{"input_tokens":300,"output_tokens":30}}
+EOF
+else
+  cat <<'EOF'
+{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"not valid delta json at all"}}
+{"type":"turn.completed","usage":{"input_tokens":400,"cached_input_tokens":200,"output_tokens":15}}
+EOF
+fi
+`, counterFile, counterFile, counterFile)
+		if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+			t.Fatalf("write script: %v", err)
+		}
+		r := &CLIRunner{
+			Runner:            config.AutoReviewRunnerCodex,
+			Bin:               fakeCodex,
+			MaxFollowupRounds: 2,
+			RealHome:          tmp,
+			Timeout:           10 * time.Second,
+		}
+		out, err := r.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 2})
+		if err != nil {
+			t.Fatalf("expected graceful degradation on invalid delta JSON, got: %v", err)
+		}
+		if len(out.Findings) != 1 || out.Findings[0].Path != "a.go" {
+			t.Fatalf("expected initial findings preserved, got: %+v", out.Findings)
+		}
+		if out.InputTokens != 700 || out.CacheReadTokens != 200 || out.OutputTokens != 45 {
+			t.Fatalf("expected round 1 telemetry accumulated despite invalid delta, got in=%d cache=%d out=%d",
+				out.InputTokens, out.CacheReadTokens, out.OutputTokens)
+		}
+	})
+
+	t.Run("deadline_timeout_on_round_1_with_citation_verification", func(t *testing.T) {
+		tmp := t.TempDir()
+		fx := newTestGitFixture(t, 48)
+		if err := FetchPRHead(context.Background(), fx.MirrorDir, 48, fx.BaseSHA, fx.HeadSHA); err != nil {
+			t.Fatalf("FetchPRHead: %v", err)
+		}
+		counterFile := filepath.Join(tmp, "count.txt")
+		readyFile := filepath.Join(tmp, "ready")
+		fakeCodex := filepath.Join(tmp, "fake-codex-hang")
+		script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n + 1))
+printf '%%s\n' "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  cat <<'EOF'
+{"type":"thread.started","thread_id":"th_hang_1"}
+{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"{\"summary\":\"Initial valid finding.\",\"findings\":[{\"path\":\"added.go\",\"line\":3,\"severity\":\"medium\",\"title\":\"Sample\",\"body\":\"Valid finding at head.\"}]}"}}
+{"type":"turn.completed","usage":{"input_tokens":400,"output_tokens":40}}
+EOF
+else
+  : > %q
+  sleep 30
+fi
+`, counterFile, counterFile, counterFile, readyFile)
+		if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+			t.Fatalf("write script: %v", err)
+		}
+		r := &CLIRunner{
+			Runner:            config.AutoReviewRunnerCodex,
+			Bin:               fakeCodex,
+			MaxFollowupRounds: 1,
+			RealHome:          tmp,
+			Timeout:           30 * time.Second,
+		}
+		hangCtx, hangCancel := deadlineOnMarkerFile(t, readyFile)
+		defer hangCancel()
+		out, err := r.Review(hangCtx, ReviewRequest{
+			Repo:     "tree-db/demo",
+			RepoDir:  fx.MirrorDir,
+			PRNumber: 48,
+			BaseSHA:  fx.BaseSHA,
+			HeadSHA:  fx.HeadSHA,
+		})
+		if err != nil {
+			t.Fatalf("expected follow-up deadline to keep & verify initial finding, got: %v", err)
+		}
+		if _, statErr := os.Stat(readyFile); statErr != nil {
+			t.Fatalf("expected round 1 to reach ready marker before deadline: %v", statErr)
+		}
+		if len(out.Findings) != 1 || out.Findings[0].Path != "added.go" {
+			t.Fatalf("expected verified added.go finding after follow-up deadline, got: %+v", out.Findings)
+		}
+	})
+
+	t.Run("nonzero_exit_non_quota_keeps_initial_findings", func(t *testing.T) {
+		tmp := t.TempDir()
+		counterFile := filepath.Join(tmp, "count.txt")
+		fakeCodex := filepath.Join(tmp, "fake-codex-exit1")
+		script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n + 1))
+printf '%%s\n' "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  cat <<'EOF'
+{"type":"thread.started","thread_id":"th_exit_1"}
+{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"{\"summary\":\"Initial.\",\"findings\":[{\"path\":\"a.go\",\"line\":5,\"severity\":\"high\",\"title\":\"Bug\",\"body\":\"desc\"}]}"}}
+{"type":"turn.completed","usage":{"input_tokens":300,"output_tokens":30}}
+EOF
+else
+  echo "transient network disconnect" >&2
+  exit 1
+fi
+`, counterFile, counterFile, counterFile)
+		if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+			t.Fatalf("write script: %v", err)
+		}
+		r := &CLIRunner{
+			Runner:            config.AutoReviewRunnerCodex,
+			Bin:               fakeCodex,
+			MaxFollowupRounds: 1,
+			RealHome:          tmp,
+			Timeout:           10 * time.Second,
+		}
+		out, err := r.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 3})
+		if err != nil {
+			t.Fatalf("expected graceful degradation on non-quota exit, got: %v", err)
+		}
+		if len(out.Findings) != 1 || out.Findings[0].Path != "a.go" {
+			t.Fatalf("expected initial finding preserved, got: %+v", out.Findings)
+		}
+	})
+}
+
+func TestCodexFollowUp_QuotaExhaustionTripsCircuitBreaker(t *testing.T) {
+	for _, runnerKind := range []string{config.AutoReviewRunnerCodex, config.AutoReviewRunnerCodexAlpha} {
+		t.Run(runnerKind, func(t *testing.T) {
+			tmp := t.TempDir()
+			counterFile := filepath.Join(tmp, "count.txt")
+			fakeCodex := filepath.Join(tmp, "fake-codex-quota")
+			script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n + 1))
+printf '%%s\n' "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  cat <<'EOF'
+{"type":"thread.started","thread_id":"th_quota_1"}
+{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"{\"summary\":\"Initial.\",\"findings\":[]}"}}
+{"type":"turn.completed","usage":{"input_tokens":300,"output_tokens":30}}
+EOF
+else
+  printf '%%s\n' '{"type":"turn.failed","error":{"message":"You hit your usage limit"}}'
+  exit 1
+fi
+`, counterFile, counterFile, counterFile)
+			if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+				t.Fatalf("write script: %v", err)
+			}
+			r := &CLIRunner{
+				Runner:            runnerKind,
+				Bin:               fakeCodex,
+				MaxFollowupRounds: 1,
+				RealHome:          tmp,
+				Timeout:           10 * time.Second,
+			}
+			_, err := r.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 4})
+			if err == nil {
+				t.Fatalf("expected quota error from follow-up round 1")
+			}
+			if !IsProviderQuotaExhaustedError(err) {
+				t.Fatalf("expected IsProviderQuotaExhaustedError(err)==true, got false for: %v", err)
+			}
+		})
+	}
+}
+
+func TestCodexFollowUp_ContextCanceledReturnsImmediately(t *testing.T) {
+	tmp := t.TempDir()
+	counterFile := filepath.Join(tmp, "count.txt")
+	readyFile := filepath.Join(tmp, "ready")
+	fakeCodex := filepath.Join(tmp, "fake-codex-cancel")
+	script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n + 1))
+printf '%%s\n' "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  cat <<'EOF'
+{"type":"thread.started","thread_id":"th_cancel_1"}
+{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"{\"summary\":\"Initial.\",\"findings\":[]}"}}
+{"type":"turn.completed","usage":{"input_tokens":200,"output_tokens":20}}
+EOF
+else
+  : > %q
+  sleep 30
+fi
+`, counterFile, counterFile, counterFile, readyFile)
+	if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(readyFile); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	r := &CLIRunner{
+		Runner:            config.AutoReviewRunnerCodex,
+		Bin:               fakeCodex,
+		MaxFollowupRounds: 1,
+		RealHome:          tmp,
+		Timeout:           30 * time.Second,
+	}
+	_, err := r.Review(ctx, ReviewRequest{Repo: "tree-db/demo", PRNumber: 5})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got: %v", err)
+	}
+}
+
+func TestCodexFollowUp_ZeroMaxFollowupPreservesEphemeral(t *testing.T) {
+	h, ok := LookupHarness(config.AutoReviewRunnerCodex)
+	if !ok {
+		t.Fatal("missing codex harness")
+	}
+	cmd, err := h.BuildCommand(&CLIRunner{
+		Runner:            config.AutoReviewRunnerCodex,
+		MaxFollowupRounds: 0,
+		Model:             "gpt-6.3-astra",
+	}, ReviewRequest{}, "prompt", "http://127.0.0.1:7337/mcp?profile=review")
+	if err != nil {
+		t.Fatalf("BuildCommand: %v", err)
+	}
+	if !sliceContainsExact(cmd.Args, "--ephemeral") {
+		t.Fatalf("expected --ephemeral when MaxFollowupRounds==0, got args=%v", cmd.Args)
+	}
+	if cmd.CleanupDir != "" {
+		t.Fatalf("expected no CleanupDir when MaxFollowupRounds==0, got %q", cmd.CleanupDir)
+	}
+	if _, hasCodexHome := cmd.ExtraEnv["CODEX_HOME"]; hasCodexHome {
+		t.Fatalf("expected no CODEX_HOME override when MaxFollowupRounds==0, got ExtraEnv=%v", cmd.ExtraEnv)
+	}
+}
+
+func TestBuildCodexFollowUpCommand_FlagTranslationAndProfiles(t *testing.T) {
+	// 1. -s / --sandbox in execExtra converted to -c sandbox_mode=<quoted>; --no-daemon hoisted.
+	cmd1 := buildCodexFollowUpCommand(&CLIRunner{
+		Runner:        config.AutoReviewRunnerCodex,
+		Model:         "gpt-6.3-astra",
+		Effort:        "max",
+		MCPAuthHeader: "Bearer tok-123",
+		Args:          []string{"--no-daemon", "-s", "workspace-write", "--color", "never"},
+	}, config.AutoReviewRunnerCodex, "http://127.0.0.1:7337/mcp?profile=review", "th_abc", "delta prompt")
+
+	wantPrefix := []string{"--no-daemon", "exec", "resume", "--json", "--skip-git-repo-check", "--ignore-user-config"}
+	if len(cmd1.Args) < len(wantPrefix) {
+		t.Fatalf("unexpected short args: %v", cmd1.Args)
+	}
+	for i, w := range wantPrefix {
+		if cmd1.Args[i] != w {
+			t.Fatalf("args[%d] = %q, want %q; full args=%v", i, cmd1.Args[i], w, cmd1.Args)
+		}
+	}
+	for _, a := range cmd1.Args {
+		if a == "-s" || a == "--sandbox" || strings.HasPrefix(a, "-s=") || strings.HasPrefix(a, "--sandbox=") {
+			t.Fatalf("resume args must not contain -s/--sandbox: %v", cmd1.Args)
+		}
+	}
+	foundConvertedSandbox := false
+	foundEffort := false
+	for i := 0; i < len(cmd1.Args)-1; i++ {
+		if cmd1.Args[i] == "-c" && cmd1.Args[i+1] == `sandbox_mode="workspace-write"` {
+			foundConvertedSandbox = true
+		}
+		if cmd1.Args[i] == "-c" && cmd1.Args[i+1] == `model_reasoning_effort="xhigh"` {
+			foundEffort = true
+		}
+		if cmd1.Args[i] == "-c" && cmd1.Args[i+1] == `sandbox_mode="read-only"` {
+			t.Fatalf("must not emit default read-only sandbox when overridden: %v", cmd1.Args)
+		}
+	}
+	if !foundConvertedSandbox {
+		t.Fatalf("expected converted -c sandbox_mode=\"workspace-write\" in args=%v", cmd1.Args)
+	}
+	if !foundEffort {
+		t.Fatalf("expected -c model_reasoning_effort=\"xhigh\" in args=%v", cmd1.Args)
+	}
+	if len(cmd1.Args) < 3 || cmd1.Args[len(cmd1.Args)-3] != "--" || cmd1.Args[len(cmd1.Args)-2] != "th_abc" || cmd1.Args[len(cmd1.Args)-1] != "-" {
+		t.Fatalf("expected trailing [-- th_abc -], got args=%v", cmd1.Args)
+	}
+	if string(cmd1.StdinData) != "delta prompt" {
+		t.Fatalf("StdinData = %q, want %q", string(cmd1.StdinData), "delta prompt")
+	}
+
+	// 2. codex-alpha preserves default npx prefix + --dangerously-bypass-approvals-and-sandbox + single "--".
+	cmdAlpha := buildCodexFollowUpCommand(&CLIRunner{
+		Runner: config.AutoReviewRunnerCodexAlpha,
+		Args:   []string{"--dangerously-bypass-approvals-and-sandbox", "--"},
+	}, config.AutoReviewRunnerCodexAlpha, "http://127.0.0.1:7337/mcp", "th_alpha", "follow")
+	if cmdAlpha.Bin != "npx" {
+		t.Fatalf("codex-alpha Bin = %q, want npx", cmdAlpha.Bin)
+	}
+	if !strings.HasPrefix(strings.Join(cmdAlpha.Args, " "), "--yes @openai/codex@alpha --no-daemon exec resume --json --skip-git-repo-check") {
+		t.Fatalf("unexpected codex-alpha resume prefix: %v", cmdAlpha.Args)
+	}
+	if !sliceContainsExact(cmdAlpha.Args, "--dangerously-bypass-approvals-and-sandbox") {
+		t.Fatalf("expected --dangerously-bypass-approvals-and-sandbox preserved: %v", cmdAlpha.Args)
+	}
+	dashCount := 0
+	for _, a := range cmdAlpha.Args {
+		if a == "--" {
+			dashCount++
+		}
+		if a == `sandbox_mode="read-only"` {
+			t.Fatalf("must not emit default sandbox_mode when --dangerously-bypass-approvals-and-sandbox is set: %v", cmdAlpha.Args)
+		}
+	}
+	if dashCount != 1 {
+		t.Fatalf("expected exactly one '--', got %d in args=%v", dashCount, cmdAlpha.Args)
+	}
+
+	// 3. --sandbox=read-only and -s=danger-full-access forms convert cleanly.
+	for _, flag := range []string{"--sandbox=read-only", "-s=danger-full-access"} {
+		wantVal := strings.SplitN(flag, "=", 2)[1]
+		c := buildCodexFollowUpCommand(&CLIRunner{
+			Runner: config.AutoReviewRunnerCodex,
+			Args:   []string{flag},
+		}, config.AutoReviewRunnerCodex, "", "th_eq", "p")
+		found := false
+		for i := 0; i < len(c.Args)-1; i++ {
+			if c.Args[i] == "-c" && c.Args[i+1] == fmt.Sprintf("sandbox_mode=%q", wantVal) {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("flag %q did not convert to -c sandbox_mode=%q: %v", flag, wantVal, c.Args)
+		}
+	}
+
+	// 4. Profile flag symlinks config.toml, omits --ignore-user-config, and hoists -p before exec resume.
+	realHome := t.TempDir()
+	realCodex := filepath.Join(realHome, ".codex")
+	if err := os.MkdirAll(realCodex, 0o700); err != nil {
+		t.Fatalf("mkdir .codex: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realCodex, "auth.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("write auth.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realCodex, "config.toml"), []byte("model = \"gpt-6.3-astra\"\n"), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+	h, _ := LookupHarness(config.AutoReviewRunnerCodex)
+	profRunner := &CLIRunner{
+		Runner:            config.AutoReviewRunnerCodex,
+		MaxFollowupRounds: 1,
+		Args:              []string{"-p", "work"},
+		RealHome:          realHome,
+	}
+	initCmd, err := h.BuildCommand(profRunner, ReviewRequest{}, "init", "")
+	if err != nil {
+		t.Fatalf("BuildCommand profile: %v", err)
+	}
+	defer os.RemoveAll(initCmd.CleanupDir)
+	if sliceContainsExact(initCmd.Args, "--ignore-user-config") {
+		t.Fatalf("expected --ignore-user-config omitted when -p is set: %v", initCmd.Args)
+	}
+	if fi, err := os.Lstat(filepath.Join(initCmd.CleanupDir, "config.toml")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected config.toml symlink in temp CODEX_HOME when -p is set, fi=%v err=%v", fi, err)
+	}
+	if fi, err := os.Stat(initCmd.CleanupDir); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("expected temp CODEX_HOME mode 0700, got %o (err=%v)", fi.Mode().Perm(), err)
+	}
+	fuProf := buildCodexFollowUpCommand(profRunner, config.AutoReviewRunnerCodex, "", "th_prof", "fu")
+	if sliceContainsExact(fuProf.Args, "--ignore-user-config") {
+		t.Fatalf("expected --ignore-user-config omitted on resume when -p is set: %v", fuProf.Args)
+	}
+	pIdx, execIdx := -1, -1
+	for i, a := range fuProf.Args {
+		if a == "-p" {
+			pIdx = i
+		}
+		if a == "exec" {
+			execIdx = i
+		}
+	}
+	if pIdx < 0 || execIdx < 0 || pIdx >= execIdx {
+		t.Fatalf("expected -p hoisted before exec resume, got args=%v", fuProf.Args)
+	}
+}
+
+func TestCodexFollowUp_SummaryRegenerationOnMutations(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		round0      string
+		round1      string
+		wantSummary string
+		wantCount   int
+	}{
+		{
+			name:        "remove_only_finding",
+			round0:      `{"summary":"Found one bug.","findings":[{"path":"a.go","line":1,"severity":"high","title":"Bug","body":"desc"}]}`,
+			round1:      `{"remove":[{"id":"f1","reason":"false positive"}],"review_confirmed":true}`,
+			wantSummary: "No actionable defects found.",
+			wantCount:   0,
+		},
+		{
+			name:        "add_to_clean",
+			round0:      `{"summary":"Initial clean.","findings":[]}`,
+			round1:      `{"add":[{"path":"b.go","line":2,"severity":"high","title":"Bug","body":"desc"}],"review_confirmed":true}`,
+			wantSummary: "Review found 1 actionable finding(s).",
+			wantCount:   1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			cnt := filepath.Join(tmp, "cnt.txt")
+			bin := filepath.Join(tmp, "fake-codex")
+			r0Esc := strings.ReplaceAll(tc.round0, `"`, `\"`)
+			r1Esc := strings.ReplaceAll(tc.round1, `"`, `\"`)
+			script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n + 1))
+printf '%%s\n' "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  printf '%%s\n' '{"type":"thread.started","thread_id":"th_sum"}'
+  printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}'
+  printf '%%s\n' '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":10}}'
+else
+  printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}'
+  printf '%%s\n' '{"type":"turn.completed","usage":{"input_tokens":120,"cached_input_tokens":80,"output_tokens":15}}'
+fi
+`, cnt, cnt, cnt, r0Esc, r1Esc)
+			if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+				t.Fatalf("write script: %v", err)
+			}
+			r := &CLIRunner{
+				Runner:            config.AutoReviewRunnerCodex,
+				Bin:               bin,
+				MaxFollowupRounds: 1,
+				RealHome:          tmp,
+				Timeout:           10 * time.Second,
+			}
+			out, err := r.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 10})
+			if err != nil {
+				t.Fatalf("Review failed: %v", err)
+			}
+			if out.Summary != tc.wantSummary || len(out.Findings) != tc.wantCount {
+				t.Fatalf("got summary=%q count=%d, want summary=%q count=%d", out.Summary, len(out.Findings), tc.wantSummary, tc.wantCount)
+			}
+		})
+	}
+}

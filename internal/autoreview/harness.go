@@ -170,105 +170,70 @@ func (codexHarness) AllowedEnvKeys() []string {
 }
 
 func (c codexHarness) BuildCommand(r *CLIRunner, _ ReviewRequest, prompt, mcpURL string) (harnessCommand, error) {
-	bin := strings.TrimSpace(r.Bin)
-	if bin == "" {
-		bin = c.defaultBin
-	}
-	var preExec []string
-	if len(r.PrefixArgs) > 0 {
-		preExec = append(preExec, r.PrefixArgs...)
-	} else if len(c.defaultPrefix) > 0 {
-		preExec = append(preExec, c.defaultPrefix...)
-	}
+	opts := parseCodexCommandOptions(c, r)
 
-	// Hoist top-level codex flags (such as --no-daemon) ahead of `exec` because
-	// codex-cli rejects `--no-daemon` when placed after the `exec` subcommand.
-	hasNoDaemon := sliceContainsExact(preExec, "--no-daemon")
-	execExtra := make([]string, 0, len(r.Args))
-	hasSandboxOverride := false
-	hasIgnoreUserConfig := false
-	hasProfile := false
-	scanCodexFlags := func(arg string) {
-		switch {
-		case arg == "--dangerously-bypass-approvals-and-sandbox" ||
-			arg == "-s" || arg == "--sandbox" ||
-			strings.HasPrefix(arg, "--sandbox=") || strings.HasPrefix(arg, "-s="):
-			hasSandboxOverride = true
-		case arg == "--ignore-user-config":
-			hasIgnoreUserConfig = true
-		case arg == "-p" || arg == "--profile" || strings.HasPrefix(arg, "--profile="):
-			hasProfile = true
-		}
+	args := make([]string, 0, len(opts.preExec)+len(opts.execExtra)+16)
+	args = append(args, opts.preExec...)
+	if r.MaxFollowupRounds > 0 {
+		args = append(args, "exec", "--json", "--skip-git-repo-check")
+	} else {
+		args = append(args, "exec", "--json", "--ephemeral", "--skip-git-repo-check")
 	}
-	// Scan preExec only after any package-runner launcher options (e.g. `npx --yes -p @openai/codex@alpha codex`)
-	// so package-runner `-p <pkg>` is never mistaken for Codex's `-p <profile>` flag.
-	preScanStart := 0
-	baseBin := strings.ToLower(filepath.Base(bin))
-	if baseBin == "npx" || baseBin == "pnpx" || baseBin == "bunx" {
-		for i := 0; i < len(preExec); i++ {
-			a := preExec[i]
-			if a == "-p" || a == "--package" {
-				i++
-				continue
-			}
-			if strings.HasPrefix(a, "-") {
-				continue
-			}
-			preScanStart = i + 1
-			break
-		}
-	}
-	for i := preScanStart; i < len(preExec); i++ {
-		scanCodexFlags(preExec[i])
-	}
-	for _, arg := range r.Args {
-		if arg == "--no-daemon" {
-			if !hasNoDaemon {
-				preExec = append(preExec, "--no-daemon")
-				hasNoDaemon = true
-			}
-			continue
-		}
-		scanCodexFlags(arg)
-		execExtra = append(execExtra, arg)
-	}
-
-	args := make([]string, 0, len(preExec)+len(execExtra)+16)
-	args = append(args, preExec...)
-	args = append(args, "exec", "--json", "--ephemeral", "--skip-git-repo-check")
-	if !hasIgnoreUserConfig && !hasProfile {
+	if !opts.hasIgnoreUserConfig && !opts.hasProfile {
 		args = append(args, "--ignore-user-config")
 	}
-	if !hasSandboxOverride {
+	if !opts.hasSandboxOverride {
 		args = append(args, "-s", "read-only")
 	}
-	var extraEnv map[string]string
+	var (
+		extraEnv   map[string]string
+		cleanupDir string
+	)
+	if r.MaxFollowupRounds > 0 {
+		baseEnv := r.Env
+		if baseEnv == nil {
+			baseEnv = os.Environ()
+		}
+		tempCodexHome, err := r.prepareCodexTempHome(baseEnv, opts.hasProfile, opts.profiles...)
+		if err != nil {
+			return harnessCommand{}, err
+		}
+		cleanupDir = tempCodexHome
+		extraEnv = map[string]string{"CODEX_HOME": tempCodexHome}
+	}
 	if mcpURL != "" {
 		args = append(args, "-c", fmt.Sprintf("mcp_servers.treedb.url=%s", strconv.Quote(mcpURL)))
 		authArgs, authEnv := codexMCPAuthArgsAndEnv(r.MCPAuthHeader)
 		args = append(args, authArgs...)
 		if len(authEnv) > 0 {
-			extraEnv = authEnv
+			if extraEnv == nil {
+				extraEnv = authEnv
+			} else {
+				for k, v := range authEnv {
+					extraEnv[k] = v
+				}
+			}
 		}
 	}
 	if m := strings.TrimSpace(r.Model); m != "" {
 		args = append(args, "--model", m)
 	}
 	if eff := normalizeCodexEffort(r.Effort); eff != "" &&
-		!hasCodexConfigKey(preExec[preScanStart:], "model_reasoning_effort") &&
-		!hasCodexConfigKey(execExtra, "model_reasoning_effort") {
+		!hasCodexConfigKey(opts.preExec[opts.preScanStart:], "model_reasoning_effort") &&
+		!hasCodexConfigKey(opts.execExtra, "model_reasoning_effort") {
 		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%s", strconv.Quote(eff)))
 	}
-	args = append(args, execExtra...)
-	if !sliceContainsExact(execExtra, "--") {
+	args = append(args, opts.execExtra...)
+	if !sliceContainsExact(opts.execExtra, "--") {
 		args = append(args, "--")
 	}
 	args = append(args, "-")
 	return harnessCommand{
-		Bin:       bin,
-		Args:      args,
-		StdinData: []byte(prompt),
-		ExtraEnv:  extraEnv,
+		Bin:        opts.bin,
+		Args:       args,
+		StdinData:  []byte(prompt),
+		ExtraEnv:   extraEnv,
+		CleanupDir: cleanupDir,
 	}, nil
 }
 

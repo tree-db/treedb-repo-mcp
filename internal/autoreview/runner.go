@@ -793,13 +793,18 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 		if err != nil {
 			return out, err
 		}
+	} else if isCodexRunner(kind) && r.MaxFollowupRounds > 0 {
+		out, err = runCodexFollowUpRounds(ctx, runCtx, r, kind, req, mcpURL, env, out)
+		if err != nil {
+			return out, err
+		}
 	}
 
 	// Verify every finding's (path, line) against actual head_sha files when RepoDir is available.
 	if strings.TrimSpace(req.RepoDir) != "" && IsValidCommitSHA(req.HeadSHA) {
 		verifyCtx := ctx
 		var verifyCancel context.CancelFunc
-		if kind == config.AutoReviewRunnerPi && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		if (kind == config.AutoReviewRunnerPi || isCodexRunner(kind)) && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return ReviewOutput{}, ctx.Err()
 			}
