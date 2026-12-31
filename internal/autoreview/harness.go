@@ -169,8 +169,11 @@ func (codexHarness) AllowedEnvKeys() []string {
 	}
 }
 
-func (c codexHarness) BuildCommand(r *CLIRunner, _ ReviewRequest, prompt, mcpURL string) (harnessCommand, error) {
+func (c codexHarness) BuildCommand(r *CLIRunner, req ReviewRequest, prompt, mcpURL string) (harnessCommand, error) {
 	opts := parseCodexCommandOptions(c, r)
+	if r.MaxFollowupRounds > 0 && opts.hasEphemeral {
+		return harnessCommand{}, errors.New("autoreview: codex runner_args must not include --ephemeral when max_followup_rounds > 0")
+	}
 
 	args := make([]string, 0, len(opts.preExec)+len(opts.execExtra)+16)
 	args = append(args, opts.preExec...)
@@ -194,7 +197,7 @@ func (c codexHarness) BuildCommand(r *CLIRunner, _ ReviewRequest, prompt, mcpURL
 		if baseEnv == nil {
 			baseEnv = os.Environ()
 		}
-		tempCodexHome, err := r.prepareCodexTempHome(baseEnv, opts.hasProfile, opts.profiles...)
+		tempCodexHome, err := r.prepareCodexTempHome(baseEnv, req.RepoDir, opts.hasProfile, opts.profiles...)
 		if err != nil {
 			return harnessCommand{}, err
 		}

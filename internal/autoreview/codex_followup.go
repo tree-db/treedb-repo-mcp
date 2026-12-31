@@ -22,9 +22,32 @@ type codexCommandOptions struct {
 	preScanStart        int
 	execExtra           []string
 	hasSandboxOverride  bool
+	hasBypassSandbox    bool
+	explicitSandboxMode string
 	hasIgnoreUserConfig bool
 	hasProfile          bool
+	hasEphemeral        bool
 	profiles            []string
+}
+
+type codexFollowUpQuotaError struct {
+	kind    string
+	round   int
+	stage   FollowUpStage
+	cause   error
+	snippet string
+}
+
+func (e *codexFollowUpQuotaError) Error() string {
+	prefix := fmt.Sprintf("autoreview: %s follow-up round %d (%s) provider quota exceeded", e.kind, e.round, e.stage)
+	if e.cause != nil {
+		return fmt.Sprintf("%s: %v: %s", prefix, e.cause, e.snippet)
+	}
+	return fmt.Sprintf("%s: %s", prefix, e.snippet)
+}
+
+func (e *codexFollowUpQuotaError) Unwrap() error {
+	return e.cause
 }
 
 func isCodexRunner(kind string) bool {
@@ -75,12 +98,25 @@ func parseCodexCommandOptions(c codexHarness, r *CLIRunner) codexCommandOptions 
 	scanCodexFlags := func(args []string, i int) int {
 		arg := args[i]
 		switch {
-		case arg == "--dangerously-bypass-approvals-and-sandbox" ||
-			arg == "-s" || arg == "--sandbox" ||
-			strings.HasPrefix(arg, "--sandbox=") || strings.HasPrefix(arg, "-s="):
+		case arg == "--dangerously-bypass-approvals-and-sandbox":
 			opts.hasSandboxOverride = true
+			opts.hasBypassSandbox = true
+		case arg == "-s" || arg == "--sandbox":
+			opts.hasSandboxOverride = true
+			if i+1 < len(args) {
+				opts.explicitSandboxMode = args[i+1]
+				return i + 1
+			}
+		case strings.HasPrefix(arg, "--sandbox="):
+			opts.hasSandboxOverride = true
+			opts.explicitSandboxMode = strings.TrimPrefix(arg, "--sandbox=")
+		case strings.HasPrefix(arg, "-s="):
+			opts.hasSandboxOverride = true
+			opts.explicitSandboxMode = strings.TrimPrefix(arg, "-s=")
 		case arg == "--ignore-user-config":
 			opts.hasIgnoreUserConfig = true
+		case arg == "--ephemeral":
+			opts.hasEphemeral = true
 		case arg == "-p" || arg == "--profile":
 			if i+1 < len(args) {
 				recordProfile(args[i+1])
@@ -153,10 +189,34 @@ func parseCodexCommandOptions(c codexHarness, r *CLIRunner) codexCommandOptions 
 	return opts
 }
 
-func resolveRealCodexHome(r *CLIRunner, baseEnv []string) string {
+// effectiveResumeSandboxMode resolves the sandbox mode that must be enforced on
+// `codex exec resume` so it preserves the exact precedence of the initial
+// `codex exec` invocation:
+//   - `--dangerously-bypass-approvals-and-sandbox`: bypass (returns "", false)
+//   - explicit `-s`/`--sandbox`: overrides any `-c sandbox_mode=...` config value
+//   - otherwise: default `read-only` overrides any `-c sandbox_mode=...` config value
+func (o codexCommandOptions) effectiveResumeSandboxMode() (string, bool) {
+	if o.hasBypassSandbox {
+		return "", false
+	}
+	if o.explicitSandboxMode != "" {
+		return o.explicitSandboxMode, true
+	}
+	if o.hasSandboxOverride {
+		return "", false
+	}
+	return "read-only", true
+}
+
+func resolveRealCodexHome(r *CLIRunner, baseEnv []string, workDir string) string {
 	// Prefer explicit CODEX_HOME in r.Env (or process env when r.RealHome is unset).
 	if r.Env != nil || strings.TrimSpace(r.RealHome) == "" {
 		if codexHome := strings.TrimSpace(lookupEnvValue(baseEnv, "CODEX_HOME")); codexHome != "" {
+			if !filepath.IsAbs(codexHome) {
+				if dir := strings.TrimSpace(workDir); dir != "" {
+					return filepath.Join(dir, codexHome)
+				}
+			}
 			return codexHome
 		}
 	}
@@ -195,8 +255,10 @@ func symlinkCodexFileIfPresent(srcDir, dstDir, fileName string) error {
 
 // prepareCodexTempHome creates an isolated 0700 temporary CODEX_HOME directory
 // so warm-session follow-up runs persist session rollouts strictly inside the
-// temporary directory without polluting ~/.codex.
-func (r *CLIRunner) prepareCodexTempHome(baseEnv []string, linkConfig bool, profileNames ...string) (string, error) {
+// temporary directory without polluting ~/.codex. Relative CODEX_HOME values
+// are resolved against workDir (the child process working directory, req.RepoDir)
+// when non-empty.
+func (r *CLIRunner) prepareCodexTempHome(baseEnv []string, workDir string, linkConfig bool, profileNames ...string) (string, error) {
 	tempHome, err := os.MkdirTemp("", "treedb-codex-home-*")
 	if err != nil {
 		return "", fmt.Errorf("autoreview: create codex temp home: %w", err)
@@ -209,7 +271,7 @@ func (r *CLIRunner) prepareCodexTempHome(baseEnv []string, linkConfig bool, prof
 		return cleanup(fmt.Errorf("autoreview: chmod codex temp home: %w", err))
 	}
 
-	realCodexHome := resolveRealCodexHome(r, baseEnv)
+	realCodexHome := resolveRealCodexHome(r, baseEnv, workDir)
 	if realCodexHome != "" {
 		if err := symlinkCodexFileIfPresent(realCodexHome, tempHome, "auth.json"); err != nil {
 			return cleanup(err)
@@ -238,7 +300,8 @@ func (r *CLIRunner) prepareCodexTempHome(baseEnv []string, linkConfig bool, prof
 }
 
 // buildCodexFollowUpCommand builds a `codex exec resume` command preserving
-// launcher prefixes, MCP wiring, model/effort config, and sandbox semantics.
+// launcher prefixes, MCP wiring, model/effort config, and the initial sandbox
+// precedence.
 func buildCodexFollowUpCommand(r *CLIRunner, kind, mcpURL, threadID, followUpPrompt string) harnessCommand {
 	resolvedKind := strings.ToLower(strings.TrimSpace(kind))
 	if resolvedKind == "" && r != nil {
@@ -248,26 +311,23 @@ func buildCodexFollowUpCommand(r *CLIRunner, kind, mcpURL, threadID, followUpPro
 	opts := parseCodexCommandOptions(ch, r)
 
 	resumePreExec := append([]string(nil), opts.preExec...)
-	resumeExecExtra := make([]string, 0, len(opts.execExtra))
+	resumeFlags := make([]string, 0, len(opts.execExtra))
+	var resumeTail []string
 	for i := 0; i < len(opts.execExtra); i++ {
 		arg := opts.execExtra[i]
 		if arg == "--" {
-			resumeExecExtra = append(resumeExecExtra, opts.execExtra[i:]...)
+			resumeTail = append(resumeTail, opts.execExtra[i:]...)
 			break
 		}
 		switch {
 		case arg == "-s" || arg == "--sandbox":
+			// codex exec resume does not accept -s/--sandbox; the resolved
+			// sandbox mode is enforced via -c sandbox_mode=... after resumeFlags.
 			if i+1 < len(opts.execExtra) {
-				mode := opts.execExtra[i+1]
 				i++
-				resumeExecExtra = append(resumeExecExtra, "-c", fmt.Sprintf("sandbox_mode=%s", strconv.Quote(mode)))
 			}
-		case strings.HasPrefix(arg, "--sandbox="):
-			mode := strings.TrimPrefix(arg, "--sandbox=")
-			resumeExecExtra = append(resumeExecExtra, "-c", fmt.Sprintf("sandbox_mode=%s", strconv.Quote(mode)))
-		case strings.HasPrefix(arg, "-s="):
-			mode := strings.TrimPrefix(arg, "-s=")
-			resumeExecExtra = append(resumeExecExtra, "-c", fmt.Sprintf("sandbox_mode=%s", strconv.Quote(mode)))
+		case strings.HasPrefix(arg, "--sandbox=") || strings.HasPrefix(arg, "-s="):
+			// Enforced via -c sandbox_mode=... after resumeFlags.
 		case arg == "-p" || arg == "--profile":
 			// codex exec resume rejects -p/--profile after `exec resume`,
 			// whereas top-level `codex -p <profile> exec resume` is accepted.
@@ -278,20 +338,15 @@ func buildCodexFollowUpCommand(r *CLIRunner, kind, mcpURL, threadID, followUpPro
 		case strings.HasPrefix(arg, "--profile=") || strings.HasPrefix(arg, "-p="):
 			resumePreExec = append(resumePreExec, arg)
 		default:
-			resumeExecExtra = append(resumeExecExtra, arg)
+			resumeFlags = append(resumeFlags, arg)
 		}
 	}
 
-	args := make([]string, 0, len(resumePreExec)+len(resumeExecExtra)+18)
+	args := make([]string, 0, len(resumePreExec)+len(resumeFlags)+len(resumeTail)+20)
 	args = append(args, resumePreExec...)
 	args = append(args, "exec", "resume", "--json", "--skip-git-repo-check")
 	if !opts.hasIgnoreUserConfig && !opts.hasProfile {
 		args = append(args, "--ignore-user-config")
-	}
-	if !opts.hasSandboxOverride &&
-		!hasCodexConfigKey(resumePreExec[opts.preScanStart:], "sandbox_mode") &&
-		!hasCodexConfigKey(resumeExecExtra, "sandbox_mode") {
-		args = append(args, "-c", `sandbox_mode="read-only"`)
 	}
 	var extraEnv map[string]string
 	if mcpURL != "" {
@@ -307,11 +362,19 @@ func buildCodexFollowUpCommand(r *CLIRunner, kind, mcpURL, threadID, followUpPro
 	}
 	if eff := normalizeCodexEffort(r.Effort); eff != "" &&
 		!hasCodexConfigKey(resumePreExec[opts.preScanStart:], "model_reasoning_effort") &&
-		!hasCodexConfigKey(resumeExecExtra, "model_reasoning_effort") {
+		!hasCodexConfigKey(resumeFlags, "model_reasoning_effort") {
 		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%s", strconv.Quote(eff)))
 	}
-	args = append(args, resumeExecExtra...)
-	if !sliceContainsExact(resumeExecExtra, "--") {
+	args = append(args, resumeFlags...)
+	// Enforce the resolved sandbox policy AFTER configured runner flags so
+	// last-write-wins matches the initial command's `-s` flag precedence over
+	// any `-c sandbox_mode=...` config override.
+	if sandboxMode, ok := opts.effectiveResumeSandboxMode(); ok {
+		args = append(args, "-c", fmt.Sprintf("sandbox_mode=%s", strconv.Quote(sandboxMode)))
+	}
+	if len(resumeTail) > 0 {
+		args = append(args, resumeTail...)
+	} else {
 		args = append(args, "--")
 	}
 	args = append(args, strings.TrimSpace(threadID), "-")
@@ -401,6 +464,105 @@ func parseCodexTurnStream(raw []byte) codexTurnStream {
 		}
 	}
 	return res
+}
+
+func patchModifiesCitation(p FindingPatch) bool {
+	if p.Path != nil && strings.TrimSpace(*p.Path) != "" {
+		return true
+	}
+	if p.Line != nil && *p.Line > 0 {
+		return true
+	}
+	if p.EndLine != nil && *p.EndLine > 0 {
+		return true
+	}
+	return false
+}
+
+// filterValidCitationUpdates verifies citation-changing update patches against
+// req.RepoDir@req.HeadSHA before committing them to acc so an invalid follow-up
+// citation update (e.g. line past EOF or missing file) is skipped instead of
+// corrupting an existing valid finding that would later be dropped.
+func filterValidCitationUpdates(
+	ctx context.Context,
+	runCtx context.Context,
+	req ReviewRequest,
+	acc *FindingAccumulator,
+	delta FindingDelta,
+	kind string,
+	round int,
+	stage FollowUpStage,
+	logf func(string, ...any),
+) (FindingDelta, error) {
+	if len(delta.Update) == 0 || strings.TrimSpace(req.RepoDir) == "" || !IsValidCommitSHA(req.HeadSHA) {
+		return delta, nil
+	}
+
+	removedIDs := make(map[string]struct{}, len(delta.Remove))
+	for _, rem := range delta.Remove {
+		if id := strings.TrimSpace(rem.ID); id != "" {
+			removedIDs[id] = struct{}{}
+		}
+	}
+
+	activeByID := make(map[string]ReviewFinding)
+	for _, entry := range acc.Entries() {
+		if _, removed := removedIDs[entry.ID]; removed {
+			continue
+		}
+		activeByID[entry.ID] = entry.ReviewFinding
+	}
+
+	filtered := make([]FindingPatch, 0, len(delta.Update))
+	for _, patch := range delta.Update {
+		id := strings.TrimSpace(patch.ID)
+		cur, ok := activeByID[id]
+		if !ok || !patchModifiesCitation(patch) {
+			filtered = append(filtered, patch)
+			continue
+		}
+
+		candidate := cloneReviewFinding(cur)
+		changed, warn := applyFindingPatch(&candidate, patch)
+		if warn != "" || !changed {
+			filtered = append(filtered, patch)
+			continue
+		}
+
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return delta, ctx.Err()
+		}
+		verifyBase := ctx
+		if runCtx.Err() != nil {
+			verifyBase = context.WithoutCancel(ctx)
+		}
+		verifyCtx, verifyCancel := context.WithTimeout(verifyBase, 15*time.Second)
+		verified, dropped, vErr := VerifyFindingCitations(verifyCtx, req.RepoDir, req.HeadSHA, []ReviewFinding{candidate}, req.DiffHunks)
+		verifyCancel()
+		if vErr != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return delta, ctx.Err()
+			}
+			if logf != nil {
+				logf("autoreview: %s follow-up round %d (%s) skipping citation update for %s due to verification error (%v); preserving original finding",
+					kind, round, stage, id, vErr)
+			}
+			continue
+		}
+		if dropped > 0 || len(verified) == 0 {
+			if logf != nil {
+				logf("autoreview: %s follow-up round %d (%s) skipping invalid citation update for %s (%s:%d at %s); preserving original finding",
+					kind, round, stage, id, candidate.Path, candidate.Line, shortSHA(req.HeadSHA))
+			}
+			continue
+		}
+
+		activeByID[id] = candidate
+		filtered = append(filtered, patch)
+	}
+
+	delta.Update = filtered
+	return delta, nil
 }
 
 // runCodexFollowUpRounds executes up to 2 bounded warm-session delta follow-up
@@ -494,16 +656,33 @@ func runCodexFollowUpRounds(
 		streamErrMsg := stream.errMessage()
 		stderrMsg := strings.TrimSpace(stderr.String())
 		if runErr != nil {
-			if streamErrMsg != "" {
-				sErr := fmt.Errorf("autoreview: %s follow-up round %d (%s) failed: %w: %s", kind, round, stage, runErr, truncateErrSnippet(streamErrMsg, 512))
-				if IsProviderQuotaExhaustedError(sErr) {
-					return out, sErr
+			// Classify full untruncated diagnostics before truncating for display
+			// so quota markers past byte 512 still trip the circuit breaker.
+			if streamErrMsg != "" && isProviderQuotaExhaustedMsg(streamErrMsg) {
+				return out, &codexFollowUpQuotaError{
+					kind:    kind,
+					round:   round,
+					stage:   stage,
+					cause:   runErr,
+					snippet: truncateErrSnippet(streamErrMsg, 512),
 				}
 			}
-			if stderrMsg != "" {
-				eErr := fmt.Errorf("autoreview: %s follow-up round %d (%s) failed: %w: %s", kind, round, stage, runErr, truncateErrSnippet(stderrMsg, 512))
-				if IsProviderQuotaExhaustedError(eErr) {
-					return out, eErr
+			if stderrMsg != "" && isProviderQuotaExhaustedMsg(stderrMsg) {
+				return out, &codexFollowUpQuotaError{
+					kind:    kind,
+					round:   round,
+					stage:   stage,
+					cause:   runErr,
+					snippet: truncateErrSnippet(stderrMsg, 512),
+				}
+			}
+			if IsProviderQuotaExhaustedError(runErr) {
+				return out, &codexFollowUpQuotaError{
+					kind:    kind,
+					round:   round,
+					stage:   stage,
+					cause:   runErr,
+					snippet: truncateErrSnippet(runErr.Error(), 512),
 				}
 			}
 			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
@@ -517,9 +696,13 @@ func runCodexFollowUpRounds(
 		}
 
 		if streamErrMsg != "" {
-			sErr := fmt.Errorf("autoreview: %s follow-up round %d (%s) failed: %s", kind, round, stage, truncateErrSnippet(streamErrMsg, 512))
-			if IsProviderQuotaExhaustedError(sErr) {
-				return out, sErr
+			if isProviderQuotaExhaustedMsg(streamErrMsg) {
+				return out, &codexFollowUpQuotaError{
+					kind:    kind,
+					round:   round,
+					stage:   stage,
+					snippet: truncateErrSnippet(streamErrMsg, 512),
+				}
 			}
 			if r.Logf != nil {
 				r.Logf("autoreview: %s follow-up round %d (%s) reported stream error (%s); keeping accumulated findings", kind, round, stage, truncateErrSnippet(streamErrMsg, 256))
@@ -534,12 +717,24 @@ func runCodexFollowUpRounds(
 			break
 		}
 
+		if stream.Turns == 0 {
+			if r.Logf != nil {
+				r.Logf("autoreview: %s follow-up round %d (%s) exited without turn.completed; keeping accumulated findings", kind, round, stage)
+			}
+			break
+		}
+
 		delta, dErr := ParseStrictFindingDelta([]byte(stream.LastAssistant))
 		if dErr != nil {
 			if r.Logf != nil {
 				r.Logf("autoreview: %s follow-up round %d (%s) delta parse warning: %v; keeping accumulated findings", kind, round, stage, dErr)
 			}
 			break
+		}
+
+		delta, vErr := filterValidCitationUpdates(ctx, runCtx, req, acc, delta, kind, round, stage, r.Logf)
+		if vErr != nil {
+			return ReviewOutput{}, vErr
 		}
 
 		stats := acc.Apply(delta)

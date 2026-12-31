@@ -783,3 +783,365 @@ fi
 		})
 	}
 }
+
+func TestBuildCodexFollowUpCommand_PreservesInitialSandboxOverConfigOverride(t *testing.T) {
+	// 1. Conflicting -c sandbox_mode="danger-full-access" without explicit -s/--sandbox:
+	//    initial command enforces `-s read-only`, so resume must append
+	//    `-c sandbox_mode="read-only"` AFTER the configured `-c sandbox_mode=...`
+	//    (and before `--`) so last-write-wins preserves read-only.
+	h, ok := LookupHarness(config.AutoReviewRunnerCodex)
+	if !ok {
+		t.Fatal("missing codex harness")
+	}
+	rConflict := &CLIRunner{
+		Runner:            config.AutoReviewRunnerCodex,
+		MaxFollowupRounds: 1,
+		RealHome:          t.TempDir(),
+		Args:              []string{"-c", `sandbox_mode="danger-full-access"`, "--color", "never"},
+	}
+	initCmd, err := h.BuildCommand(rConflict, ReviewRequest{}, "init", "")
+	if err != nil {
+		t.Fatalf("BuildCommand conflict: %v", err)
+	}
+	defer os.RemoveAll(initCmd.CleanupDir)
+	foundInitReadOnly := false
+	for i := 0; i < len(initCmd.Args)-1; i++ {
+		if initCmd.Args[i] == "-s" && initCmd.Args[i+1] == "read-only" {
+			foundInitReadOnly = true
+		}
+	}
+	if !foundInitReadOnly {
+		t.Fatalf("expected initial command to emit -s read-only, got args=%v", initCmd.Args)
+	}
+
+	fuCmd := buildCodexFollowUpCommand(rConflict, config.AutoReviewRunnerCodex, "", "th_sbx", "delta")
+	dangerIdx, readOnlyIdx, dashIdx := -1, -1, -1
+	for i := 0; i < len(fuCmd.Args); i++ {
+		if fuCmd.Args[i] == "-c" && i+1 < len(fuCmd.Args) {
+			if fuCmd.Args[i+1] == `sandbox_mode="danger-full-access"` {
+				dangerIdx = i
+			}
+			if fuCmd.Args[i+1] == `sandbox_mode="read-only"` {
+				readOnlyIdx = i
+			}
+		}
+		if fuCmd.Args[i] == "--" && dashIdx < 0 {
+			dashIdx = i
+		}
+	}
+	if dangerIdx < 0 || readOnlyIdx < 0 || dashIdx < 0 {
+		t.Fatalf("expected danger, read-only, and -- in resume args=%v", fuCmd.Args)
+	}
+	if !(dangerIdx < readOnlyIdx && readOnlyIdx < dashIdx) {
+		t.Fatalf("expected -c sandbox_mode=\"read-only\" after conflicting config override and before --, got danger=%d readOnly=%d dash=%d args=%v",
+			dangerIdx, readOnlyIdx, dashIdx, fuCmd.Args)
+	}
+
+	// 2. Explicit -s workspace-write alongside conflicting -c sandbox_mode="danger-full-access":
+	//    resume must enforce workspace-write AFTER the conflicting -c override and before `--`.
+	rExplicit := &CLIRunner{
+		Runner: config.AutoReviewRunnerCodex,
+		Args:   []string{"-s", "workspace-write", "-c", `sandbox_mode="danger-full-access"`, "--"},
+	}
+	fuExplicit := buildCodexFollowUpCommand(rExplicit, config.AutoReviewRunnerCodex, "", "th_exp", "delta")
+	expDangerIdx, wsIdx, expDashIdx := -1, -1, -1
+	for i := 0; i < len(fuExplicit.Args); i++ {
+		if fuExplicit.Args[i] == "-c" && i+1 < len(fuExplicit.Args) {
+			if fuExplicit.Args[i+1] == `sandbox_mode="danger-full-access"` {
+				expDangerIdx = i
+			}
+			if fuExplicit.Args[i+1] == `sandbox_mode="workspace-write"` {
+				wsIdx = i
+			}
+		}
+		if fuExplicit.Args[i] == "--" && expDashIdx < 0 {
+			expDashIdx = i
+		}
+	}
+	if !(expDangerIdx >= 0 && wsIdx > expDangerIdx && wsIdx < expDashIdx) {
+		t.Fatalf("expected explicit -s workspace-write to override -c sandbox_mode before --, got danger=%d ws=%d dash=%d args=%v",
+			expDangerIdx, wsIdx, expDashIdx, fuExplicit.Args)
+	}
+}
+
+func TestPrepareCodexTempHome_RelativeCodexHomeResolvedAgainstRepoDir(t *testing.T) {
+	base := t.TempDir()
+	workerCWD := filepath.Join(base, "worker-cwd")
+	repoDir := filepath.Join(base, "child-repo")
+	if err := os.MkdirAll(filepath.Join(workerCWD, ".codex-rel"), 0o700); err != nil {
+		t.Fatalf("mkdir worker .codex-rel: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, ".codex-rel"), 0o700); err != nil {
+		t.Fatalf("mkdir repo .codex-rel: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workerCWD, ".codex-rel", "auth.json"), []byte(`{"src":"worker"}`), 0o600); err != nil {
+		t.Fatalf("write worker auth.json: %v", err)
+	}
+	repoAuth := filepath.Join(repoDir, ".codex-rel", "auth.json")
+	if err := os.WriteFile(repoAuth, []byte(`{"src":"repo"}`), 0o600); err != nil {
+		t.Fatalf("write repo auth.json: %v", err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	if err := os.Chdir(workerCWD); err != nil {
+		t.Fatalf("Chdir workerCWD: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	h, ok := LookupHarness(config.AutoReviewRunnerCodex)
+	if !ok {
+		t.Fatal("missing codex harness")
+	}
+	r := &CLIRunner{
+		Runner:            config.AutoReviewRunnerCodex,
+		MaxFollowupRounds: 1,
+		Env: []string{
+			"PATH=/usr/bin:/bin",
+			"CODEX_HOME=.codex-rel",
+		},
+	}
+	cmd, err := h.BuildCommand(r, ReviewRequest{RepoDir: repoDir}, "prompt", "")
+	if err != nil {
+		t.Fatalf("BuildCommand: %v", err)
+	}
+	defer os.RemoveAll(cmd.CleanupDir)
+
+	gotAuth, err := os.ReadFile(filepath.Join(cmd.CleanupDir, "auth.json"))
+	if err != nil {
+		t.Fatalf("read symlinked auth.json: %v", err)
+	}
+	if strings.TrimSpace(string(gotAuth)) != `{"src":"repo"}` {
+		t.Fatalf("expected auth.json resolved from RepoDir (.codex-rel), got %q", string(gotAuth))
+	}
+}
+
+func TestCodexFollowUp_QuotaMarkerPast512BytesStillTripsCircuitBreaker(t *testing.T) {
+	noise := strings.Repeat("a", 700)
+	for _, tc := range []struct {
+		name   string
+		round1 string
+	}{
+		{
+			name:   "turn_failed_after_700_byte_prefix",
+			round1: fmt.Sprintf("printf '%%s\\n' '{\"type\":\"turn.failed\",\"error\":{\"message\":\"%s You hit your usage limit\"}}'\nexit 1\n", noise),
+		},
+		{
+			name:   "stderr_after_700_byte_prefix",
+			round1: fmt.Sprintf("printf '%%s\\n' '%s quota exceeded for organization' >&2\nexit 1\n", noise),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			cnt := filepath.Join(tmp, "cnt.txt")
+			bin := filepath.Join(tmp, "fake-codex-longquota")
+			script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n + 1))
+printf '%%s\n' "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  printf '%%s\n' '{"type":"thread.started","thread_id":"th_longq"}'
+  printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"summary\":\"Initial.\",\"findings\":[]}"}}'
+  printf '%%s\n' '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":10}}'
+else
+  %s
+fi
+`, cnt, cnt, cnt, tc.round1)
+			if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+				t.Fatalf("write script: %v", err)
+			}
+			r := &CLIRunner{
+				Runner:            config.AutoReviewRunnerCodex,
+				Bin:               bin,
+				MaxFollowupRounds: 1,
+				RealHome:          tmp,
+				Timeout:           10 * time.Second,
+			}
+			_, err := r.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 11})
+			if err == nil {
+				t.Fatalf("expected quota error")
+			}
+			if !IsProviderQuotaExhaustedError(err) {
+				t.Fatalf("expected IsProviderQuotaExhaustedError(err)==true even when marker is past byte 512, got false for: %v", err)
+			}
+			var qErr *codexFollowUpQuotaError
+			if !errors.As(err, &qErr) {
+				t.Fatalf("expected *codexFollowUpQuotaError, got %T: %v", err, err)
+			}
+			if len(qErr.snippet) > 520 {
+				t.Fatalf("expected truncated display snippet <= 520 bytes, got %d", len(qErr.snippet))
+			}
+		})
+	}
+}
+
+func TestCodexFollowUp_RequiresTurnCompletedBeforeApplyingDelta(t *testing.T) {
+	tmp := t.TempDir()
+	cnt := filepath.Join(tmp, "cnt.txt")
+	bin := filepath.Join(tmp, "fake-codex-noturn")
+	script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n + 1))
+printf '%%s\n' "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  printf '%%s\n' '{"type":"thread.started","thread_id":"th_noturn"}'
+  printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"summary\":\"Initial finding.\",\"findings\":[{\"path\":\"a.go\",\"line\":5,\"severity\":\"high\",\"title\":\"Real bug\",\"body\":\"desc\"}]}"}}'
+  printf '%%s\n' '{"type":"turn.completed","usage":{"input_tokens":200,"output_tokens":20}}'
+else
+  printf '%%s\n' '{"type":"turn.started"}'
+  printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"remove\":[{\"id\":\"f1\",\"reason\":\"should not apply without turn.completed\"}],\"review_confirmed\":true}"}}'
+  exit 0
+fi
+`, cnt, cnt, cnt)
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	r := &CLIRunner{
+		Runner:            config.AutoReviewRunnerCodex,
+		Bin:               bin,
+		MaxFollowupRounds: 2,
+		RealHome:          tmp,
+		Timeout:           10 * time.Second,
+	}
+	out, err := r.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 12})
+	if err != nil {
+		t.Fatalf("expected graceful preservation when turn.completed missing, got: %v", err)
+	}
+	if len(out.Findings) != 1 || out.Findings[0].Path != "a.go" {
+		t.Fatalf("expected original finding retained without turn.completed, got: %+v", out.Findings)
+	}
+	if out.RemovedCount != 0 || out.FollowupRounds != 0 {
+		t.Fatalf("expected RemovedCount=0 and FollowupRounds=0, got removed=%d rounds=%d", out.RemovedCount, out.FollowupRounds)
+	}
+}
+
+func TestCodexFollowUp_SkipsInvalidCitationUpdatePreservingOriginalFinding(t *testing.T) {
+	tmp := t.TempDir()
+	fx := newTestGitFixture(t, 49)
+	if err := FetchPRHead(context.Background(), fx.MirrorDir, 49, fx.BaseSHA, fx.HeadSHA); err != nil {
+		t.Fatalf("FetchPRHead: %v", err)
+	}
+
+	cnt := filepath.Join(tmp, "cnt.txt")
+	bin := filepath.Join(tmp, "fake-codex-citupdate")
+	script := fmt.Sprintf(`#!/bin/sh
+n=0
+[ -f %q ] && n=$(cat %q)
+n=$((n + 1))
+printf '%%s\n' "$n" > %q
+cat >/dev/null
+if [ "$n" -eq 1 ]; then
+  cat <<'EOF'
+{"type":"thread.started","thread_id":"th_citupd"}
+{"type":"item.completed","item":{"type":"agent_message","text":"{\"summary\":\"Two initial findings.\",\"findings\":[{\"path\":\"added.go\",\"line\":2,\"severity\":\"high\",\"title\":\"Finding One\",\"body\":\"Original body 1\"},{\"path\":\"added.go\",\"line\":3,\"severity\":\"medium\",\"title\":\"Finding Two\",\"body\":\"Original body 2\"}]}"}}
+{"type":"turn.completed","usage":{"input_tokens":300,"output_tokens":30}}
+EOF
+else
+  cat <<'EOF'
+{"type":"item.completed","item":{"type":"agent_message","text":"{\"update\":[{\"id\":\"f1\",\"line\":9999,\"body\":\"Bad line update\"},{\"id\":\"f2\",\"line\":4,\"body\":\"Refined valid body 2\"}],\"add\":[{\"path\":\"added.go\",\"line\":1,\"severity\":\"low\",\"title\":\"Finding Three\",\"body\":\"Valid added finding\"}],\"review_confirmed\":true}"}}
+{"type":"turn.completed","usage":{"input_tokens":350,"cached_input_tokens":200,"output_tokens":25}}
+EOF
+fi
+`, cnt, cnt, cnt)
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	r := &CLIRunner{
+		Runner:            config.AutoReviewRunnerCodex,
+		Bin:               bin,
+		MaxFollowupRounds: 1,
+		RealHome:          tmp,
+		Timeout:           15 * time.Second,
+	}
+	out, err := r.Review(context.Background(), ReviewRequest{
+		Repo:     "tree-db/demo",
+		RepoDir:  fx.MirrorDir,
+		PRNumber: 49,
+		BaseSHA:  fx.BaseSHA,
+		HeadSHA:  fx.HeadSHA,
+	})
+	if err != nil {
+		t.Fatalf("Review failed: %v", err)
+	}
+	if len(out.Findings) != 3 {
+		t.Fatalf("expected all 3 findings preserved/updated/added, got %d: %+v", len(out.Findings), out.Findings)
+	}
+	// f1 must retain its original valid citation and body (invalid line 9999 update skipped).
+	if out.Findings[0].Path != "added.go" || out.Findings[0].Line != 2 || out.Findings[0].Body != "Original body 1" {
+		t.Fatalf("expected f1 preserved intact at added.go:2, got %+v", out.Findings[0])
+	}
+	// f2 must receive its valid citation + body update.
+	if out.Findings[1].Path != "added.go" || out.Findings[1].Line != 4 || out.Findings[1].Body != "Refined valid body 2" {
+		t.Fatalf("expected f2 updated to added.go:4 with refined body, got %+v", out.Findings[1])
+	}
+	// f3 must be added cleanly.
+	if out.Findings[2].Path != "added.go" || out.Findings[2].Line != 1 || out.Findings[2].Title != "Finding Three" {
+		t.Fatalf("expected f3 added at added.go:1, got %+v", out.Findings[2])
+	}
+}
+
+func TestCodexHarness_RejectsExplicitEphemeralWhenFollowupsEnabled(t *testing.T) {
+	tmp := t.TempDir()
+	calledMarker := filepath.Join(tmp, "called")
+	bin := filepath.Join(tmp, "fake-codex-never")
+	script := fmt.Sprintf("#!/bin/sh\n: > %q\nexit 0\n", calledMarker)
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	// 1. Explicit --ephemeral in Args before -- when MaxFollowupRounds > 0 must fail before launch.
+	rArgs := &CLIRunner{
+		Runner:            config.AutoReviewRunnerCodex,
+		Bin:               bin,
+		MaxFollowupRounds: 1,
+		Args:              []string{"--ephemeral"},
+		RealHome:          tmp,
+		Timeout:           5 * time.Second,
+	}
+	_, err := rArgs.Review(context.Background(), ReviewRequest{Repo: "tree-db/demo", PRNumber: 13})
+	if err == nil || !strings.Contains(err.Error(), "--ephemeral") {
+		t.Fatalf("expected error rejecting --ephemeral when max_followup_rounds > 0, got: %v", err)
+	}
+	if _, statErr := os.Stat(calledMarker); !os.IsNotExist(statErr) {
+		t.Fatalf("codex binary must not be launched when --ephemeral config is rejected")
+	}
+
+	// 2. Explicit --ephemeral in PrefixArgs before -- when MaxFollowupRounds > 0 must also fail.
+	h, _ := LookupHarness(config.AutoReviewRunnerCodex)
+	if _, err := h.BuildCommand(&CLIRunner{
+		Runner:            config.AutoReviewRunnerCodex,
+		MaxFollowupRounds: 2,
+		PrefixArgs:        []string{"--ephemeral"},
+		RealHome:          tmp,
+	}, ReviewRequest{}, "prompt", ""); err == nil || !strings.Contains(err.Error(), "--ephemeral") {
+		t.Fatalf("expected error rejecting --ephemeral in PrefixArgs, got: %v", err)
+	}
+
+	// 3. --ephemeral after -- is positional, not a flag, so it is not rejected.
+	cmdAfterDash, err := h.BuildCommand(&CLIRunner{
+		Runner:            config.AutoReviewRunnerCodex,
+		MaxFollowupRounds: 1,
+		Args:              []string{"--", "--ephemeral"},
+		RealHome:          tmp,
+	}, ReviewRequest{}, "prompt", "")
+	if err != nil {
+		t.Fatalf("expected --ephemeral after -- to be accepted, got: %v", err)
+	}
+	_ = os.RemoveAll(cmdAfterDash.CleanupDir)
+
+	// 4. MaxFollowupRounds == 0 with --ephemeral remains allowed.
+	if _, err := h.BuildCommand(&CLIRunner{
+		Runner:            config.AutoReviewRunnerCodex,
+		MaxFollowupRounds: 0,
+		Args:              []string{"--ephemeral"},
+		RealHome:          tmp,
+	}, ReviewRequest{}, "prompt", ""); err != nil {
+		t.Fatalf("expected --ephemeral allowed when MaxFollowupRounds==0, got: %v", err)
+	}
+}
