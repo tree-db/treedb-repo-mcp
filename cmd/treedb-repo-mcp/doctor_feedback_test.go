@@ -423,6 +423,97 @@ func TestDoctor_AutoReviewPreflightChecks(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("mtls_require_client_cert_fails_auto_review_http_even_when_http_addr_set", func(t *testing.T) {
+		home := t.TempDir()
+		cfgPath := filepath.Join(home, "repos.toml")
+		if err := config.SaveRegistry(cfgPath, config.RegistryConfig{
+			HTTPAddr: "127.0.0.1:17337",
+			TLS: &config.TLSConfig{
+				CertFile:          filepath.Join(home, "server.crt"),
+				KeyFile:           filepath.Join(home, "server.key"),
+				ClientCAFile:      filepath.Join(home, "ca.crt"),
+				RequireClientCert: true,
+			},
+			AutoReview: &config.AutoReviewConfig{
+				Enabled:   true,
+				Runner:    "codex",
+				Allowlist: []string{"acme/app"},
+			},
+			Repos: []config.RepoEntry{{Name: "acme/app", Path: home}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		env := autoreview.PreflightEnv{
+			HomeDir: home,
+			LookupEnv: func(k string) (string, bool) {
+				if k == "OPENAI_API_KEY" {
+					return "sk-test-mtls", true
+				}
+				return "", false
+			},
+			LookPath: func(bin string) (string, error) {
+				if bin == "codex" {
+					return "/usr/local/bin/codex", nil
+				}
+				return "", errors.New("not found")
+			},
+			Stat: os.Stat,
+		}
+		rep := buildDoctorReportWithEnv(home, cfgPath, env)
+		if !rep.HasFailures {
+			t.Fatalf("expected HasFailures=true when tls.require_client_cert=true with auto_review enabled, got %+v", rep)
+		}
+		httpChk, ok := findDoctorCheck(rep, "auto_review_http")
+		if !ok || httpChk.Status != "fail" || !strings.Contains(httpChk.Summary, "require_client_cert") {
+			t.Fatalf("expected auto_review_http status=fail citing require_client_cert, got ok=%v check=%+v", ok, httpChk)
+		}
+	})
+
+	t.Run("pi_openai_codex_warns_without_auth_json_and_relative_bin_warns_unverified", func(t *testing.T) {
+		home := t.TempDir()
+		cfgPath := filepath.Join(home, "repos.toml")
+		if err := config.SaveRegistry(cfgPath, config.RegistryConfig{
+			HTTPAddr: "127.0.0.1:17337",
+			AutoReview: &config.AutoReviewConfig{
+				Enabled:        true,
+				Runner:         "pi",
+				RunnerBin:      "./bin/pi-review",
+				RunnerProvider: "openai-codex",
+				Allowlist:      []string{"acme/app"},
+			},
+			Repos: []config.RepoEntry{{Name: "acme/app", Path: home}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		env := autoreview.PreflightEnv{
+			HomeDir: home,
+			LookupEnv: func(k string) (string, bool) {
+				if k == "OPENAI_API_KEY" {
+					return "sk-test-ignored-by-openai-codex", true
+				}
+				return "", false
+			},
+			LookPath: func(string) (string, error) {
+				return "", errors.New("not found")
+			},
+			Stat: os.Stat,
+		}
+		rep := buildDoctorReportWithEnv(home, cfgPath, env)
+		if rep.HasFailures {
+			t.Fatalf("expected unverified relative runner_bin to warn (not fail), got %+v", rep)
+		}
+		runnerChk, ok := findDoctorCheck(rep, "auto_review_runner")
+		if !ok || runnerChk.Status != "warn" || !strings.Contains(runnerChk.Summary, "unverified") {
+			t.Fatalf("expected auto_review_runner=warn unverified for ./bin/pi-review, got ok=%v check=%+v", ok, runnerChk)
+		}
+		authChk, ok := findDoctorCheck(rep, "auto_review_auth")
+		if !ok || authChk.Status != "warn" || !strings.Contains(authChk.Remediation, "openai-codex") {
+			t.Fatalf("expected auto_review_auth=warn for pi/openai-codex without auth.json, got ok=%v check=%+v", ok, authChk)
+		}
+	})
 }
 
 func TestSetupCodexCodeReviewHint(t *testing.T) {

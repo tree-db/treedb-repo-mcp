@@ -38,6 +38,8 @@ type AutoReviewPreflight struct {
 	Enabled        bool              `json:"enabled"`
 	HTTPAddrSet    bool              `json:"http_addr_set"`
 	HTTPWarning    string            `json:"http_warning,omitempty"`
+	HTTPBlocked    bool              `json:"http_blocked,omitempty"`
+	HTTPError      string            `json:"http_error,omitempty"`
 	ActiveRunner   RunnerReadiness   `json:"active_runner"`
 	Runners        []RunnerReadiness `json:"runners"`
 	ConfigWarnings []string          `json:"config_warnings,omitempty"`
@@ -182,16 +184,77 @@ func resolveClaudeConfigDir(env PreflightEnv) string {
 	return filepath.Join(env.HomeDir, ".claude")
 }
 
+func hasLeadingTilde(p string) bool {
+	return p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`)
+}
+
+func hasPathSeparator(p string) bool {
+	return strings.ContainsRune(p, '/') || strings.ContainsRune(p, os.PathSeparator)
+}
+
+// IsRelativeRunnerBin reports whether bin is a relative path with a directory
+// separator (e.g. "./bin/review" or "tools/rev"), excluding unexpanded "~/"
+// paths. CLIRunner executes relative binaries against each review repository's
+// working directory rather than doctor's cwd.
+func IsRelativeRunnerBin(bin string) bool {
+	b := strings.TrimSpace(bin)
+	if b == "" || hasLeadingTilde(b) {
+		return false
+	}
+	return hasPathSeparator(b) && !filepath.IsAbs(b)
+}
+
+// piAPIKeyEnvKeysForProvider mirrors hasPiAPIKeyForProvider in pi_harness.go so
+// preflight applies the exact same provider-specific credential requirements.
+func piAPIKeyEnvKeysForProvider(provider string) []string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "openai-codex":
+		// OAuth-only provider: always requires auth.json.
+		return nil
+	case "openai":
+		return []string{"OPENAI_API_KEY"}
+	case "openrouter":
+		return []string{"OPENROUTER_API_KEY"}
+	case "anthropic":
+		return []string{"ANTHROPIC_API_KEY"}
+	case "mistral":
+		return []string{"MISTRAL_API_KEY"}
+	case "google", "gemini":
+		return []string{"GEMINI_API_KEY"}
+	case "xai":
+		return []string{"XAI_API_KEY"}
+	case "":
+		return []string{
+			"OPENAI_API_KEY",
+			"OPENROUTER_API_KEY",
+			"ANTHROPIC_API_KEY",
+			"MISTRAL_API_KEY",
+			"GEMINI_API_KEY",
+			"XAI_API_KEY",
+		}
+	default:
+		return nil
+	}
+}
+
 // InspectRunnerReadiness checks binary availability and strictly non-secret
 // authentication indicators for the requested auto-review CLI runner.
 // It NEVER reads, parses, logs, or returns any credential file contents or
 // environment variable values.
 func InspectRunnerReadiness(runner, runnerBin string, env PreflightEnv) RunnerReadiness {
+	return InspectRunnerReadinessWithProvider(runner, runnerBin, "", env)
+}
+
+// InspectRunnerReadinessWithProvider checks binary availability and strictly
+// non-secret authentication indicators for the requested auto-review CLI runner,
+// applying provider-specific credential rules (e.g. Pi runner_provider).
+func InspectRunnerReadinessWithProvider(runner, runnerBin, provider string, env PreflightEnv) RunnerReadiness {
 	normEnv := env.normalized()
 	kind := strings.ToLower(strings.TrimSpace(runner))
 	if kind == "" {
 		kind = config.DefaultAutoReviewRunner
 	}
+	normProvider := strings.ToLower(strings.TrimSpace(provider))
 
 	customBin := strings.TrimSpace(runnerBin)
 	bin := customBin
@@ -200,9 +263,10 @@ func InspectRunnerReadiness(runner, runnerBin string, env PreflightEnv) RunnerRe
 	}
 
 	binaryFound := false
-	if bin != "" {
-		lookupTarget := expandPreflightHomePath(bin, normEnv.HomeDir)
-		if _, err := normEnv.LookPath(lookupTarget); err == nil {
+	// Match CLIRunner.Review / exec.CommandContext semantics: never expand "~/"
+	// on binary paths, and probe raw bin via LookPath directly.
+	if bin != "" && !hasLeadingTilde(bin) {
+		if _, err := normEnv.LookPath(bin); err == nil {
 			binaryFound = true
 		}
 	}
@@ -225,26 +289,21 @@ func InspectRunnerReadiness(runner, runnerBin string, env PreflightEnv) RunnerRe
 			res.AuthSource = "env:" + envKey
 		}
 		res.Ready = res.BinaryFound && res.AuthReady
-		res.Hint = buildRunnerHint(kind, bin, customBin != "", res.BinaryFound, res.AuthReady)
+		res.Hint = buildRunnerHint(kind, bin, normProvider, customBin != "", res.BinaryFound, res.AuthReady)
 
 	case config.AutoReviewRunnerPi:
 		piDir := resolvePiAgentDir(normEnv)
 		if piDir != "" && statNonEmptyFile(normEnv.Stat, filepath.Join(piDir, "auth.json")) {
 			res.AuthReady = true
 			res.AuthSource = "pi_auth_file"
-		} else if envKey, ok := firstNonEmptyEnv(normEnv.LookupEnv,
-			"OPENAI_API_KEY",
-			"OPENROUTER_API_KEY",
-			"ANTHROPIC_API_KEY",
-			"MISTRAL_API_KEY",
-			"GEMINI_API_KEY",
-			"XAI_API_KEY",
-		); ok {
-			res.AuthReady = true
-			res.AuthSource = "env:" + envKey
+		} else if allowedKeys := piAPIKeyEnvKeysForProvider(normProvider); len(allowedKeys) > 0 {
+			if envKey, ok := firstNonEmptyEnv(normEnv.LookupEnv, allowedKeys...); ok {
+				res.AuthReady = true
+				res.AuthSource = "env:" + envKey
+			}
 		}
 		res.Ready = res.BinaryFound && res.AuthReady
-		res.Hint = buildRunnerHint(kind, bin, customBin != "", res.BinaryFound, res.AuthReady)
+		res.Hint = buildRunnerHint(kind, bin, normProvider, customBin != "", res.BinaryFound, res.AuthReady)
 
 	case config.AutoReviewRunnerClaude:
 		claudeDir := resolveClaudeConfigDir(normEnv)
@@ -260,7 +319,7 @@ func InspectRunnerReadiness(runner, runnerBin string, env PreflightEnv) RunnerRe
 			res.AuthSource = "env:" + envKey
 		}
 		res.Ready = res.BinaryFound && res.AuthReady
-		res.Hint = buildRunnerHint(kind, bin, customBin != "", res.BinaryFound, res.AuthReady)
+		res.Hint = buildRunnerHint(kind, bin, normProvider, customBin != "", res.BinaryFound, res.AuthReady)
 
 	case config.AutoReviewRunnerGemini:
 		if normEnv.HomeDir != "" && statNonEmptyFile(normEnv.Stat, filepath.Join(normEnv.HomeDir, ".gemini", "oauth_creds.json")) {
@@ -271,7 +330,7 @@ func InspectRunnerReadiness(runner, runnerBin string, env PreflightEnv) RunnerRe
 			res.AuthSource = "env:" + envKey
 		}
 		res.Ready = res.BinaryFound && res.AuthReady
-		res.Hint = buildRunnerHint(kind, bin, customBin != "", res.BinaryFound, res.AuthReady)
+		res.Hint = buildRunnerHint(kind, bin, normProvider, customBin != "", res.BinaryFound, res.AuthReady)
 
 	case config.AutoReviewRunnerOpenCode:
 		if envKey, ok := firstNonEmptyEnv(normEnv.LookupEnv,
@@ -284,7 +343,7 @@ func InspectRunnerReadiness(runner, runnerBin string, env PreflightEnv) RunnerRe
 			res.AuthSource = "env:" + envKey
 		}
 		res.Ready = res.BinaryFound && res.AuthReady
-		res.Hint = buildRunnerHint(kind, bin, customBin != "", res.BinaryFound, res.AuthReady)
+		res.Hint = buildRunnerHint(kind, bin, normProvider, customBin != "", res.BinaryFound, res.AuthReady)
 
 	case config.AutoReviewRunnerAgy:
 		if normEnv.HomeDir != "" && statExistsDirOrNonEmptyFile(normEnv.Stat, filepath.Join(normEnv.HomeDir, ".gemini", "antigravity-cli")) {
@@ -295,7 +354,7 @@ func InspectRunnerReadiness(runner, runnerBin string, env PreflightEnv) RunnerRe
 			res.AuthSource = "env:" + envKey
 		}
 		res.Ready = res.BinaryFound && res.AuthReady
-		res.Hint = buildRunnerHint(kind, bin, customBin != "", res.BinaryFound, res.AuthReady)
+		res.Hint = buildRunnerHint(kind, bin, normProvider, customBin != "", res.BinaryFound, res.AuthReady)
 
 	case config.AutoReviewRunnerCommand:
 		res.AuthReady = true
@@ -304,7 +363,7 @@ func InspectRunnerReadiness(runner, runnerBin string, env PreflightEnv) RunnerRe
 		if bin == "" {
 			res.Hint = `Set auto_review.runner_bin when runner = "command"`
 		} else if !res.BinaryFound {
-			res.Hint = fmt.Sprintf("Custom runner binary %q not found on PATH; install it or update auto_review.runner_bin", bin)
+			res.Hint = buildMissingCustomBinHint(bin)
 		}
 
 	default:
@@ -315,14 +374,24 @@ func InspectRunnerReadiness(runner, runnerBin string, env PreflightEnv) RunnerRe
 	return res
 }
 
-func buildRunnerHint(kind, bin string, customBin, binaryFound, authReady bool) string {
+func buildMissingCustomBinHint(bin string) string {
+	if hasLeadingTilde(bin) {
+		return fmt.Sprintf("Configured runner_bin %q uses '~' which is not expanded by exec; set an absolute path in auto_review.runner_bin", bin)
+	}
+	if IsRelativeRunnerBin(bin) {
+		return fmt.Sprintf("Configured runner_bin %q is a relative path resolved against each review repository at runtime and cannot be verified here; use an absolute path or a binary on PATH in auto_review.runner_bin", bin)
+	}
+	return fmt.Sprintf("Configured runner_bin %q not found on PATH; install it or update auto_review.runner_bin", bin)
+}
+
+func buildRunnerHint(kind, bin, provider string, customBin, binaryFound, authReady bool) string {
 	if binaryFound && authReady {
 		return ""
 	}
 	var binHint string
 	if !binaryFound {
 		if customBin {
-			binHint = fmt.Sprintf("Configured runner_bin %q not found on PATH; install it or update auto_review.runner_bin", bin)
+			binHint = buildMissingCustomBinHint(bin)
 		} else {
 			switch kind {
 			case config.AutoReviewRunnerCodex:
@@ -348,7 +417,17 @@ func buildRunnerHint(kind, bin string, customBin, binaryFound, authReady bool) s
 		case config.AutoReviewRunnerCodex, config.AutoReviewRunnerCodexAlpha:
 			authHint = "Run 'codex login' (ChatGPT subscription) or export OPENAI_API_KEY"
 		case config.AutoReviewRunnerPi:
-			authHint = "Run 'pi' to sign in (~/.pi/agent/auth.json) or export a provider API key (OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY)"
+			if provider == "openai-codex" {
+				authHint = `Run 'pi' to sign in (~/.pi/agent/auth.json); provider "openai-codex" is OAuth-only and requires auth.json`
+			} else if provider != "" {
+				if keys := piAPIKeyEnvKeysForProvider(provider); len(keys) > 0 {
+					authHint = fmt.Sprintf("Run 'pi' to sign in (~/.pi/agent/auth.json) or export %s for provider %q", strings.Join(keys, " / "), provider)
+				} else {
+					authHint = fmt.Sprintf("Run 'pi' to sign in (~/.pi/agent/auth.json) for provider %q", provider)
+				}
+			} else {
+				authHint = "Run 'pi' to sign in (~/.pi/agent/auth.json) or export a provider API key (OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY)"
+			}
 		case config.AutoReviewRunnerClaude:
 			authHint = "Run 'claude login' or export ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN"
 		case config.AutoReviewRunnerGemini:
@@ -370,26 +449,31 @@ func buildRunnerHint(kind, bin string, customBin, binaryFound, authReady bool) s
 
 // InspectAllRunnersReadiness returns deterministic priority-ordered readiness
 // for all built-in interactive runners (codex, pi, claude, gemini, opencode,
-// agy, codex-alpha), applying activeCfg.RunnerBin to the active runner.
+// agy, codex-alpha), applying activeCfg.RunnerBin and activeCfg.RunnerProvider
+// to the active runner.
 func InspectAllRunnersReadiness(env PreflightEnv, activeCfg *config.AutoReviewConfig) []RunnerReadiness {
 	normEnv := env.normalized()
 	activeRunner := ""
 	activeBin := ""
+	activeProvider := ""
 	if activeCfg != nil {
 		activeRunner = activeCfg.EffectiveRunner()
 		activeBin = strings.TrimSpace(activeCfg.RunnerBin)
+		activeProvider = strings.TrimSpace(activeCfg.RunnerProvider)
 	}
 
 	out := make([]RunnerReadiness, 0, len(preflightRunnerOrder)+1)
 	for _, kind := range preflightRunnerOrder {
 		bin := ""
+		prov := ""
 		if kind == activeRunner {
 			bin = activeBin
+			prov = activeProvider
 		}
-		out = append(out, InspectRunnerReadiness(kind, bin, normEnv))
+		out = append(out, InspectRunnerReadinessWithProvider(kind, bin, prov, normEnv))
 	}
 	if activeRunner == config.AutoReviewRunnerCommand {
-		out = append(out, InspectRunnerReadiness(activeRunner, activeBin, normEnv))
+		out = append(out, InspectRunnerReadinessWithProvider(activeRunner, activeBin, "", normEnv))
 	}
 	return out
 }
@@ -405,25 +489,36 @@ func InspectAutoReviewPreflight(reg *config.RegistryConfig, env PreflightEnv) Au
 
 	enabled := activeCfg != nil && activeCfg.Enabled
 	httpAddrSet := reg != nil && strings.TrimSpace(reg.HTTPAddr) != ""
+	httpBlocked := enabled && reg != nil && reg.TLS != nil && reg.TLS.RequireClientCert
+	httpError := ""
+	if httpBlocked {
+		httpError = "auto_review cannot connect to loopback MCP when tls.require_client_cert = true (auto-review will be disabled at daemon startup)"
+	}
 	httpWarning := ""
-	if enabled && !httpAddrSet {
+	if enabled && !httpBlocked && !httpAddrSet {
 		httpWarning = `http_addr is not set in repos.toml; set http_addr = "127.0.0.1:7337" or pass --http 127.0.0.1:7337 when starting the daemon`
 	}
 
 	activeKind := config.DefaultAutoReviewRunner
 	activeBin := ""
+	activeProvider := ""
 	if activeCfg != nil {
 		activeKind = activeCfg.EffectiveRunner()
 		activeBin = strings.TrimSpace(activeCfg.RunnerBin)
+		activeProvider = strings.TrimSpace(activeCfg.RunnerProvider)
 	}
-	activeReadiness := InspectRunnerReadiness(activeKind, activeBin, normEnv)
+	activeReadiness := InspectRunnerReadinessWithProvider(activeKind, activeBin, activeProvider, normEnv)
 	allRunners := InspectAllRunnersReadiness(normEnv, activeCfg)
 
 	var configWarnings []string
 	if activeCfg != nil {
-		if prov := strings.TrimSpace(activeCfg.RunnerProvider); prov != "" && activeKind != config.AutoReviewRunnerPi {
+		if activeProvider != "" && activeKind != config.AutoReviewRunnerPi {
 			configWarnings = append(configWarnings,
-				fmt.Sprintf("runner_provider=%q is set with runner=%q, which ignores runner_provider (only runner=\"pi\" uses runner_provider)", prov, activeKind))
+				fmt.Sprintf("runner_provider=%q is set with runner=%q, which ignores runner_provider (only runner=\"pi\" uses runner_provider)", activeProvider, activeKind))
+		}
+		if IsRelativeRunnerBin(activeBin) {
+			configWarnings = append(configWarnings,
+				fmt.Sprintf("runner_bin=%q is a relative path resolved against each review repository working directory at runtime; prefer an absolute path or binary on PATH", activeBin))
 		}
 		if activeCfg.EffectiveOrgDiscovery() && (reg == nil || !reg.AllowRepoAdmin) {
 			configWarnings = append(configWarnings,
@@ -435,9 +530,11 @@ func InspectAutoReviewPreflight(reg *config.RegistryConfig, env PreflightEnv) Au
 		Enabled:        enabled,
 		HTTPAddrSet:    httpAddrSet,
 		HTTPWarning:    httpWarning,
+		HTTPBlocked:    httpBlocked,
+		HTTPError:      httpError,
 		ActiveRunner:   activeReadiness,
 		Runners:        allRunners,
 		ConfigWarnings: configWarnings,
-		Ready:          activeReadiness.Ready,
+		Ready:          activeReadiness.Ready && !httpBlocked,
 	}
 }

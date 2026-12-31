@@ -377,3 +377,158 @@ func TestPreflight_InspectAutoReviewPreflight_WarningsAndNoSecretLeak(t *testing
 		t.Fatalf("expected org_discovery warning when explicit org_discovery=true without allow_repo_admin, got %v", pfExplicitOrg.ConfigWarnings)
 	}
 }
+
+func TestInspectRunnerReadiness_PiProviderCredentials(t *testing.T) {
+	home := "/fake/home"
+
+	t.Run("openai_codex_is_oauth_only_rejects_OPENAI_API_KEY_without_auth_json", func(t *testing.T) {
+		env := makeTestPreflightEnv(
+			home,
+			map[string]string{"OPENAI_API_KEY": "sk-openai-only-secret"},
+			map[string]string{"pi": "/usr/local/bin/pi"},
+			nil,
+		)
+		got := InspectRunnerReadinessWithProvider("pi", "", "openai-codex", env)
+		if got.AuthReady || got.Ready || got.AuthSource != "missing" {
+			t.Fatalf("expected openai-codex without auth.json to require OAuth, got %+v", got)
+		}
+		if !strings.Contains(got.Hint, "openai-codex") || !strings.Contains(got.Hint, "auth.json") {
+			t.Fatalf("expected actionable openai-codex OAuth hint, got %q", got.Hint)
+		}
+
+		// With auth.json present, openai-codex is ready.
+		envWithAuth := makeTestPreflightEnv(
+			home,
+			map[string]string{"OPENAI_API_KEY": "sk-openai-only-secret"},
+			map[string]string{"pi": "/usr/local/bin/pi"},
+			map[string]fakeFileInfo{
+				filepath.Join(home, ".pi", "agent", "auth.json"): {name: "auth.json", size: 64},
+			},
+		)
+		gotReady := InspectRunnerReadinessWithProvider("pi", "", "openai-codex", envWithAuth)
+		if !gotReady.AuthReady || !gotReady.Ready || gotReady.AuthSource != "pi_auth_file" {
+			t.Fatalf("expected openai-codex with auth.json ready, got %+v", gotReady)
+		}
+	})
+
+	t.Run("explicit_provider_rejects_unrelated_api_key_and_accepts_matching_key", func(t *testing.T) {
+		envWrong := makeTestPreflightEnv(
+			home,
+			map[string]string{"OPENAI_API_KEY": "sk-openai-secret"},
+			map[string]string{"pi": "/usr/local/bin/pi"},
+			nil,
+		)
+		gotWrong := InspectRunnerReadinessWithProvider("pi", "", "anthropic", envWrong)
+		if gotWrong.AuthReady || gotWrong.Ready || gotWrong.AuthSource != "missing" {
+			t.Fatalf("expected anthropic provider to reject OPENAI_API_KEY, got %+v", gotWrong)
+		}
+		if !strings.Contains(gotWrong.Hint, "ANTHROPIC_API_KEY") {
+			t.Fatalf("expected ANTHROPIC_API_KEY in hint, got %q", gotWrong.Hint)
+		}
+
+		envRight := makeTestPreflightEnv(
+			home,
+			map[string]string{"ANTHROPIC_API_KEY": "sk-ant-secret"},
+			map[string]string{"pi": "/usr/local/bin/pi"},
+			nil,
+		)
+		gotRight := InspectRunnerReadinessWithProvider("pi", "", "anthropic", envRight)
+		if !gotRight.AuthReady || !gotRight.Ready || gotRight.AuthSource != "env:ANTHROPIC_API_KEY" {
+			t.Fatalf("expected anthropic provider with ANTHROPIC_API_KEY ready, got %+v", gotRight)
+		}
+
+		// InspectAutoReviewPreflight and InspectAllRunnersReadiness must propagate RunnerProvider.
+		reg := &config.RegistryConfig{
+			HTTPAddr: "127.0.0.1:7337",
+			AutoReview: &config.AutoReviewConfig{
+				Enabled:        true,
+				Runner:         "pi",
+				RunnerProvider: "openai-codex",
+			},
+		}
+		pf := InspectAutoReviewPreflight(reg, envWrong)
+		if pf.ActiveRunner.AuthReady || pf.ActiveRunner.Ready || pf.Ready {
+			t.Fatalf("expected preflight active pi/openai-codex runner to be unready without auth.json, got %+v", pf.ActiveRunner)
+		}
+		for _, rr := range pf.Runners {
+			if rr.Runner == "pi" && (rr.AuthReady || rr.Ready) {
+				t.Fatalf("expected InspectAllRunnersReadiness pi entry to respect active RunnerProvider, got %+v", rr)
+			}
+		}
+	})
+}
+
+func TestPreflight_BinaryPathSemanticsAndMTLSBlocker(t *testing.T) {
+	home := "/fake/home"
+
+	t.Run("tilde_runner_bin_is_not_expanded_and_fails_probe", func(t *testing.T) {
+		env := makeTestPreflightEnv(
+			home,
+			map[string]string{"OPENAI_API_KEY": "sk-secret"},
+			map[string]string{
+				filepath.Join(home, "bin", "pi"): filepath.Join(home, "bin", "pi"),
+			},
+			nil,
+		)
+		got := InspectRunnerReadiness("pi", "~/bin/pi", env)
+		if got.BinaryFound || got.Ready {
+			t.Fatalf("expected unexpanded ~/bin/pi NOT to be approved, got %+v", got)
+		}
+		if !strings.Contains(got.Hint, "absolute path") {
+			t.Fatalf("expected absolute path hint for ~/bin/pi, got %q", got.Hint)
+		}
+	})
+
+	t.Run("relative_runner_bin_reports_unverified_hint_and_config_warning", func(t *testing.T) {
+		env := makeTestPreflightEnv(home, nil, nil, nil)
+		got := InspectRunnerReadiness("command", "./bin/review", env)
+		if got.BinaryFound || got.Ready || !IsRelativeRunnerBin(got.Binary) {
+			t.Fatalf("expected unverified relative binary ./bin/review, got %+v", got)
+		}
+		if !strings.Contains(got.Hint, "relative path") || !strings.Contains(got.Hint, "absolute path") {
+			t.Fatalf("expected relative-path recommendation hint, got %q", got.Hint)
+		}
+
+		pf := InspectAutoReviewPreflight(&config.RegistryConfig{
+			HTTPAddr: "127.0.0.1:7337",
+			AutoReview: &config.AutoReviewConfig{
+				Enabled:   true,
+				Runner:    "command",
+				RunnerBin: "./bin/review",
+			},
+		}, env)
+		if !strings.Contains(strings.Join(pf.ConfigWarnings, "\n"), "relative path") {
+			t.Fatalf("expected config warning for relative runner_bin, got %v", pf.ConfigWarnings)
+		}
+	})
+
+	t.Run("mtls_require_client_cert_blocks_auto_review", func(t *testing.T) {
+		env := makeTestPreflightEnv(
+			home,
+			map[string]string{"OPENAI_API_KEY": "sk-secret"},
+			map[string]string{"codex": "/usr/local/bin/codex"},
+			nil,
+		)
+		reg := &config.RegistryConfig{
+			HTTPAddr: "127.0.0.1:7337",
+			TLS: &config.TLSConfig{
+				CertFile:          "/etc/treedb/server.crt",
+				KeyFile:           "/etc/treedb/server.key",
+				ClientCAFile:      "/etc/treedb/ca.crt",
+				RequireClientCert: true,
+			},
+			AutoReview: &config.AutoReviewConfig{
+				Enabled:   true,
+				Runner:    "codex",
+				Allowlist: []string{"acme/app"},
+			},
+		}
+		pf := InspectAutoReviewPreflight(reg, env)
+		if !pf.HTTPBlocked || pf.HTTPError == "" || pf.Ready {
+			t.Fatalf("expected mTLS RequireClientCert to mark HTTPBlocked=true and Ready=false, got %+v", pf)
+		}
+		if !strings.Contains(pf.HTTPError, "require_client_cert") {
+			t.Fatalf("expected HTTPError to mention require_client_cert, got %q", pf.HTTPError)
+		}
+	})
+}

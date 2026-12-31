@@ -218,7 +218,14 @@ func buildDoctorReportWithEnv(home, cfgPath string, env autoreview.PreflightEnv)
 		}
 
 		pf := autoreview.InspectAutoReviewPreflight(&reg, env)
-		if pf.HTTPAddrSet {
+		if pf.HTTPBlocked {
+			add(doctorCheck{
+				Name:        "auto_review_http",
+				Status:      "fail",
+				Summary:     pf.HTTPError,
+				Remediation: "Set tls.require_client_cert = false in repos.toml (or run a separate listener without mTLS for auto_review)",
+			})
+		} else if pf.HTTPAddrSet {
 			add(doctorCheck{
 				Name:    "auto_review_http",
 				Status:  "ok",
@@ -235,16 +242,25 @@ func buildDoctorReportWithEnv(home, cfgPath string, env autoreview.PreflightEnv)
 
 		ar := pf.ActiveRunner
 		if !ar.BinaryFound {
-			summary := fmt.Sprintf("runner %q binary %q not found on PATH", ar.Runner, ar.Binary)
-			if ar.Binary == "" {
-				summary = fmt.Sprintf("runner %q has no binary configured", ar.Runner)
+			if autoreview.IsRelativeRunnerBin(ar.Binary) {
+				add(doctorCheck{
+					Name:        "auto_review_runner",
+					Status:      "warn",
+					Summary:     fmt.Sprintf("runner %q uses relative runner_bin %q (unverified from current working directory)", ar.Runner, ar.Binary),
+					Remediation: ar.Hint,
+				})
+			} else {
+				summary := fmt.Sprintf("runner %q binary %q not found on PATH", ar.Runner, ar.Binary)
+				if ar.Binary == "" {
+					summary = fmt.Sprintf("runner %q has no binary configured", ar.Runner)
+				}
+				add(doctorCheck{
+					Name:        "auto_review_runner",
+					Status:      "fail",
+					Summary:     summary,
+					Remediation: ar.Hint,
+				})
 			}
-			add(doctorCheck{
-				Name:        "auto_review_runner",
-				Status:      "fail",
-				Summary:     summary,
-				Remediation: ar.Hint,
-			})
 		} else {
 			add(doctorCheck{
 				Name:    "auto_review_runner",
