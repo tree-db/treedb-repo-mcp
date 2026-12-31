@@ -1627,9 +1627,12 @@ func TestDashboardAutoReviewsCheckHeadAndHealth(t *testing.T) {
 		HeadSHA            string `json:"head_sha"`
 		LatestReviewedSHA  string `json:"latest_reviewed_sha"`
 		LatestReviewStatus string `json:"latest_review_status"`
+		HeadStatus         string `json:"head_status"`
 		QueuedPosition     int    `json:"queued_position"`
 		Running            bool   `json:"running"`
 		UpToDate           bool   `json:"up_to_date"`
+		DeferredRetry      bool   `json:"deferred_retry"`
+		WaitReason         string `json:"wait_reason"`
 	}
 	getCheckHead := func(repo string, pr int) (int, checkHeadResp) {
 		t.Helper()
@@ -1666,14 +1669,14 @@ func TestDashboardAutoReviewsCheckHeadAndHealth(t *testing.T) {
 	if code != http.StatusOK || r14.UpToDate || r14.HeadSHA != sha14New || r14.LatestReviewedSHA != sha14Old || r14.LatestReviewStatus != autoreview.StatusCompleted {
 		t.Fatalf("PR #14 (stale) got code=%d resp=%+v", code, r14)
 	}
-	// failed and generic skipped must NOT be marked up_to_date.
+	// failed and generic skipped must NOT be marked up_to_date or mislabeled as latest_reviewed_sha.
 	code, r15 := getCheckHead("tree-db/demo", 15)
-	if code != http.StatusOK || r15.UpToDate || r15.LatestReviewStatus != autoreview.StatusFailed {
-		t.Fatalf("PR #15 (failed) got code=%d resp=%+v, want up_to_date=false", code, r15)
+	if code != http.StatusOK || r15.UpToDate || r15.HeadStatus != autoreview.StatusFailed || r15.LatestReviewedSHA != "" || r15.LatestReviewStatus != "" {
+		t.Fatalf("PR #15 (failed) got code=%d resp=%+v, want up_to_date=false head_status=failed latest_reviewed_sha=\"\"", code, r15)
 	}
 	code, r16 := getCheckHead("tree-db/demo", 16)
-	if code != http.StatusOK || r16.UpToDate || r16.LatestReviewStatus != autoreview.StatusSkipped {
-		t.Fatalf("PR #16 (skipped) got code=%d resp=%+v, want up_to_date=false", code, r16)
+	if code != http.StatusOK || r16.UpToDate || r16.HeadStatus != autoreview.StatusSkipped || r16.LatestReviewedSHA != "" || r16.LatestReviewStatus != "" {
+		t.Fatalf("PR #16 (skipped) got code=%d resp=%+v, want up_to_date=false head_status=skipped latest_reviewed_sha=\"\"", code, r16)
 	}
 	// Running & queued flags.
 	code, r17 := getCheckHead("tree-db/demo", 17)

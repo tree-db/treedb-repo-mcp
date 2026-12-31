@@ -904,34 +904,9 @@ func (h *Handler) computeAutoReviewCompletedPerHour(now time.Time) int {
 	if st == nil {
 		return 0
 	}
-	cutoff := now.Add(-time.Hour).Unix()
-	// ListFilter.SinceUnix filters created_at, not completed_at, so fetch a
-	// bounded recent window with buffer and filter in-memory.
-	sinceBuf := now.Add(-25 * time.Hour).Unix()
-	if sinceBuf < 0 {
-		sinceBuf = 0
-	}
-	recs, _, err := listAutoReviewsPage(st, autoreview.ListFilter{
-		SinceUnix: sinceBuf,
-		Limit:     1000,
-	})
+	count, err := st.CountCompletedSince(now.Add(-time.Hour))
 	if err != nil {
 		return 0
-	}
-	count := 0
-	for _, rec := range recs {
-		switch strings.ToLower(strings.TrimSpace(rec.Status)) {
-		case autoreview.StatusCompleted, autoreview.StatusShadow, autoreview.StatusDryRun:
-		default:
-			continue
-		}
-		ts := rec.CompletedAt
-		if ts <= 0 {
-			ts = rec.UpdatedAt
-		}
-		if ts >= cutoff {
-			count++
-		}
 	}
 	return count
 }
@@ -1031,20 +1006,33 @@ func (h *Handler) handleAutoReviewsCheckHead(w http.ResponseWriter, r *http.Requ
 	var (
 		latestReviewedSHA  string
 		latestReviewStatus string
+		headStatus         string
 		upToDate           bool
 		queuedPosition     int
 		running            bool
+		deferredRetry      bool
+		waitReason         string
+		deferredUntil      int64
 	)
 	if st := h.md.AutoReviewStore(); st != nil {
 		if recs, _, lErr := listAutoReviewsPage(st, autoreview.ListFilter{
 			Repo:     normRepo,
 			PRNumber: prNum,
 		}); lErr == nil && len(recs) > 0 {
-			latestReviewedSHA = recs[0].HeadSHA
-			latestReviewStatus = recs[0].Status
 			for _, rec := range recs {
-				if strings.EqualFold(rec.HeadSHA, head.HeadSHA) && isAutoReviewHeadUpToDateStatus(rec.Status) {
-					upToDate = true
+				if latestReviewedSHA == "" && isAutoReviewHeadUpToDateStatus(rec.Status) {
+					latestReviewedSHA = rec.HeadSHA
+					latestReviewStatus = rec.Status
+				}
+				if strings.EqualFold(rec.HeadSHA, head.HeadSHA) {
+					if headStatus == "" {
+						headStatus = rec.Status
+					}
+					if isAutoReviewHeadUpToDateStatus(rec.Status) {
+						upToDate = true
+					}
+				}
+				if latestReviewedSHA != "" && upToDate && headStatus != "" {
 					break
 				}
 			}
@@ -1058,17 +1046,27 @@ func (h *Handler) handleAutoReviewsCheckHead(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	for _, entry := range snap.Queued {
-		reason := strings.ToLower(strings.TrimSpace(entry.WaitReason))
-		if reason == "retry_backoff" || reason == "retry_timer_capacity" || entry.Position <= 0 {
+		if !strings.EqualFold(entry.Repo, normRepo) || entry.PRNumber != prNum || !strings.EqualFold(entry.HeadSHA, head.HeadSHA) {
 			continue
 		}
-		if strings.EqualFold(entry.Repo, normRepo) && entry.PRNumber == prNum && strings.EqualFold(entry.HeadSHA, head.HeadSHA) {
-			queuedPosition = entry.Position
-			break
+		reason := strings.ToLower(strings.TrimSpace(entry.WaitReason))
+		if reason == "retry_backoff" || reason == "retry_timer_capacity" || entry.DeferredUntil > 0 {
+			deferredRetry = true
+			waitReason = entry.WaitReason
+			deferredUntil = entry.DeferredUntil
+			continue
 		}
+		if entry.Position <= 0 {
+			continue
+		}
+		deferredRetry = false
+		deferredUntil = 0
+		queuedPosition = entry.Position
+		waitReason = entry.WaitReason
+		break
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"repo":                 head.Repo,
 		"pr":                   head.PR,
 		"pr_state":             head.PRState,
@@ -1078,7 +1076,20 @@ func (h *Handler) handleAutoReviewsCheckHead(w http.ResponseWriter, r *http.Requ
 		"queued_position":      queuedPosition,
 		"running":              running,
 		"up_to_date":           upToDate,
-	})
+	}
+	if headStatus != "" {
+		resp["head_status"] = headStatus
+	}
+	if deferredRetry {
+		resp["deferred_retry"] = true
+	}
+	if waitReason != "" {
+		resp["wait_reason"] = waitReason
+	}
+	if deferredUntil > 0 {
+		resp["deferred_until"] = deferredUntil
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) handleAutoReviewsQueueMoveTop(w http.ResponseWriter, r *http.Request) {

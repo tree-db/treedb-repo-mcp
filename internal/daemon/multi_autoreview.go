@@ -1399,6 +1399,9 @@ func (m *MultiDaemon) CheckAutoReviewPRHead(ctx context.Context, rawRepo string,
 		if status == http.StatusNotFound {
 			return AutoReviewPRHeadStatus{}, http.StatusNotFound, fmt.Errorf("%w: %s#%d", ErrAutoReviewPRNotFound, normRepo, prNumber)
 		}
+		if status >= 200 && status < 300 {
+			return AutoReviewPRHeadStatus{}, http.StatusBadGateway, err
+		}
 		if status <= 0 || status >= 500 || status == http.StatusServiceUnavailable {
 			return AutoReviewPRHeadStatus{}, http.StatusServiceUnavailable, err
 		}

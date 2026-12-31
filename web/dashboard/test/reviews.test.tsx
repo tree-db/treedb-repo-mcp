@@ -1389,6 +1389,98 @@ describe('queue helpers and UI (#1082)', () => {
     await press($('[data-action="long-wait-move-top"]'));
     expect(api.post).toHaveBeenCalledWith('/api/auto-reviews/queue/move-top', { id: 'q-slow' });
   });
+
+  test('renders Parked & Sync Pending section with Cancel enabled only for parked rows (#1093)', async () => {
+    api.get.mockImplementation(async (url: string) => {
+      if (url === '/api/auto-reviews/queue') {
+        return queueSnapshot({
+          parked: [{
+            id: 'q-parked',
+            repo: 'tree-db/treedb',
+            pr_number: 801,
+            head_sha: 'aaaa11112222',
+            position: 0,
+            wait_reason: 'credentials_blocked',
+          }],
+          indeterminate: [{
+            id: 'q-indet',
+            repo: 'tree-db/treedb',
+            pr_number: 802,
+            head_sha: 'bbbb33334444',
+            position: 0,
+            wait_reason: 'store_sync_indeterminate',
+          }],
+        });
+      }
+      return { enabled: true, queued_total: 0, items: [], total: 0 };
+    });
+    api.post.mockResolvedValueOnce({ ok: true });
+    await page.refresh(at({ overview: { allow_repo_admin: true }, params: {} }));
+    await press($('[data-queue-chip]'));
+    await tick();
+
+    const attn = $('[data-queue-attention-table]');
+    expect(attn.textContent).toContain('tree-db/treedb#801');
+    expect(attn.textContent).toContain('Parked');
+    expect(attn.textContent).toContain('tree-db/treedb#802');
+    expect(attn.textContent).toContain('Sync pending');
+    expect($<HTMLButtonElement>('[data-queue-attention-id="q-parked"] [data-action="queue-cancel"]').disabled).toBe(false);
+    expect($<HTMLButtonElement>('[data-queue-attention-id="q-indet"] [data-action="queue-cancel"]').disabled).toBe(true);
+    await press($('[data-queue-attention-id="q-parked"] [data-action="queue-cancel"]'));
+    expect(api.post).toHaveBeenCalledWith('/api/auto-reviews/queue/cancel', { id: 'q-parked' });
+  });
+
+  test('Check HEAD distinguishes deferred_retry and routes failed HEAD to force retry (#1093)', async () => {
+    let mode: 'deferred' | 'failed' = 'deferred';
+    api.get.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/auto-reviews/check-head?')) {
+        if (mode === 'deferred') {
+          return {
+            repo: 'tree-db/treedb',
+            pr: 901,
+            pr_state: 'open',
+            head_sha: 'cccc55556666',
+            queued_position: 0,
+            running: false,
+            up_to_date: false,
+            deferred_retry: true,
+            wait_reason: 'retry_backoff',
+          };
+        }
+        return {
+          repo: 'tree-db/treedb',
+          pr: 901,
+          pr_state: 'open',
+          head_sha: 'cccc55556666',
+          head_status: 'failed',
+          latest_reviewed_sha: 'dddd77778888',
+          latest_review_status: 'completed',
+          queued_position: 0,
+          running: false,
+          up_to_date: false,
+        };
+      }
+      if (url === '/api/auto-reviews/queue') return queueSnapshot();
+      return { enabled: true, items: [], total: 0, queue_matches: [] };
+    });
+
+    await page.refresh(at({ overview: { allow_repo_admin: true }, search: 'tree-db/treedb#901', params: {} }));
+    await tick();
+    await press($('[data-action="check-head"]'));
+    await tick();
+    expect($('[data-check-head-status="info"]').textContent).toBe('Retry scheduled (retry backoff) for HEAD cccc5555');
+    expect(t.root().querySelector('[data-action="queue-head"]')).toBeNull();
+
+    mode = 'failed';
+    await press($('[data-action="check-head"]'));
+    await tick();
+    expect($('[data-check-head-status="warn"]').textContent).toBe('HEAD cccc5555 failed (last reviewed dddd7777)');
+    expect($('[data-action="queue-head"]').textContent).toBe('Retry HEAD');
+    api.post.mockResolvedValueOnce({ id: 'q-901', status: 'queued', repo: 'tree-db/treedb', pr: 901, position: 2 });
+    await press($('[data-action="queue-head"]'));
+    await tick();
+    expect(api.post).toHaveBeenCalledWith('/api/auto-reviews/run', { repo: 'tree-db/treedb', pr: 901, force: true });
+  });
 });
 
 describe('Configure & Runner Setup panel (#1122)', () => {

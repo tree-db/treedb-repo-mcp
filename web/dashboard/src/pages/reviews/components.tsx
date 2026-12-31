@@ -46,8 +46,8 @@ export function CheckHeadControl({
   admin: boolean;
   busy?: boolean;
   onCheck: (repo: string, pr: number) => void;
-  onQueueHead: (repo: string, pr: number) => void;
-  onQueueHeadMoveTop: (repo: string, pr: number) => void;
+  onQueueHead: (repo: string, pr: number, force?: boolean) => void;
+  onQueueHeadMoveTop: (repo: string, pr: number, force?: boolean) => void;
 }) {
   const { label } = pullRequest(repo, pr);
   const desc = entry?.result ? describeCheckHead(entry.result) : null;
@@ -75,7 +75,7 @@ export function CheckHeadControl({
       {prState && (
         <span className="badge" data-check-head-state={prState}>{prState}</span>
       )}
-      {desc?.needsReview && (
+      {(desc?.needsReview || desc?.needsRetry) && (
         <>
           <button
             type="button"
@@ -84,10 +84,12 @@ export function CheckHeadControl({
             data-repo={repo}
             data-pr={String(pr)}
             disabled={!admin || busy}
-            title={admin ? `Queue auto-review for HEAD of ${label}` : ADMIN_DISABLED_TIP}
-            onClick={() => onQueueHead(repo, pr)}
+            title={admin
+              ? (desc.needsRetry ? `Force retry auto-review for HEAD of ${label}` : `Queue auto-review for HEAD of ${label}`)
+              : ADMIN_DISABLED_TIP}
+            onClick={() => onQueueHead(repo, pr, Boolean(desc.needsRetry))}
           >
-            Queue HEAD
+            {desc.needsRetry ? 'Retry HEAD' : 'Queue HEAD'}
           </button>
           <button
             type="button"
@@ -96,10 +98,12 @@ export function CheckHeadControl({
             data-repo={repo}
             data-pr={String(pr)}
             disabled={!admin || busy}
-            title={admin ? `Queue HEAD of ${label} and pin to top of queue` : ADMIN_DISABLED_TIP}
-            onClick={() => onQueueHeadMoveTop(repo, pr)}
+            title={admin
+              ? (desc.needsRetry ? `Force retry HEAD of ${label} and pin to top of queue` : `Queue HEAD of ${label} and pin to top of queue`)
+              : ADMIN_DISABLED_TIP}
+            onClick={() => onQueueHeadMoveTop(repo, pr, Boolean(desc.needsRetry))}
           >
-            Queue &amp; Move to Top
+            {desc.needsRetry ? 'Retry & Move to Top' : 'Queue & Move to Top'}
           </button>
         </>
       )}
@@ -400,8 +404,8 @@ export function ReviewDetail({
   checkHeadEntry?: CheckHeadEntry;
   checkHeadBusy?: boolean;
   onCheckHead?: (repo: string, pr: number) => void;
-  onQueueHead?: (repo: string, pr: number) => void;
-  onQueueHeadMoveTop?: (repo: string, pr: number) => void;
+  onQueueHead?: (repo: string, pr: number, force?: boolean) => void;
+  onQueueHeadMoveTop?: (repo: string, pr: number, force?: boolean) => void;
 }) {
   const { label, href } = pullRequest(r.repo, r.pr_number);
   const prHref = safeHttpUrl(r.pr_url) || href;
@@ -552,8 +556,8 @@ export function ReviewsTable({
   checkHeadByKey?: Record<string, CheckHeadEntry>;
   checkHeadBusyKey?: string;
   onCheckHead?: (repo: string, pr: number) => void;
-  onQueueHead?: (repo: string, pr: number) => void;
-  onQueueHeadMoveTop?: (repo: string, pr: number) => void;
+  onQueueHead?: (repo: string, pr: number, force?: boolean) => void;
+  onQueueHeadMoveTop?: (repo: string, pr: number, force?: boolean) => void;
 }) {
   const names = namesOf(reviews, (r) => r.id);
   const colCount = expandable ? 9 : 8;

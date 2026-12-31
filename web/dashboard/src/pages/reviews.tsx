@@ -425,13 +425,14 @@ function ReviewsContent({
     }
   }, [frame.api, here]);
 
-  const queueHead = useCallback(async (repo: string, pr: number, moveTopAfter: boolean) => {
+  const queueHead = useCallback(async (repo: string, pr: number, moveTopAfter: boolean, force = false) => {
     const key = checkHeadKey(repo, pr);
     if (!admin || queueBusyRef.current) return;
     queueBusyRef.current = key;
     setQueueBusyId(key);
     try {
-      const answer = await frame.api.post('/api/auto-reviews/run', { repo, pr });
+      const body = force ? { repo, pr, force: true } : { repo, pr };
+      const answer = await frame.api.post('/api/auto-reviews/run', body);
       if (!here.current) return;
       const statusLow = String(answer?.status || '').trim().toLowerCase();
       const queueId = String(answer?.id || answer?.queue_id || '').trim();
@@ -891,8 +892,8 @@ function ReviewsContent({
                 admin={admin}
                 busy={Boolean(queueBusyId)}
                 onCheck={(r, p) => void checkHead(r, p)}
-                onQueueHead={(r, p) => void queueHead(r, p, false)}
-                onQueueHeadMoveTop={(r, p) => void queueHead(r, p, true)}
+                onQueueHead={(r, p, force) => void queueHead(r, p, false, force)}
+                onQueueHeadMoveTop={(r, p, force) => void queueHead(r, p, true, force)}
               />
             )}
           </div>
@@ -926,8 +927,8 @@ function ReviewsContent({
                 admin={admin}
                 busy={Boolean(queueBusyId)}
                 onCheck={(r, p) => void checkHead(r, p)}
-                onQueueHead={(r, p) => void queueHead(r, p, false)}
-                onQueueHeadMoveTop={(r, p) => void queueHead(r, p, true)}
+                onQueueHead={(r, p, force) => void queueHead(r, p, false, force)}
+                onQueueHeadMoveTop={(r, p, force) => void queueHead(r, p, true, force)}
               />
             )}
           </div>
@@ -942,8 +943,8 @@ function ReviewsContent({
                 admin={admin}
                 busy={Boolean(queueBusyId)}
                 onCheck={(r, p) => void checkHead(r, p)}
-                onQueueHead={(r, p) => void queueHead(r, p, false)}
-                onQueueHeadMoveTop={(r, p) => void queueHead(r, p, true)}
+                onQueueHead={(r, p, force) => void queueHead(r, p, false, force)}
+                onQueueHeadMoveTop={(r, p, force) => void queueHead(r, p, true, force)}
               />
             )}
           </div>
