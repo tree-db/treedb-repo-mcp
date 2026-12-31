@@ -721,6 +721,11 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			return failOut, fmt.Errorf("autoreview: %s runner timed out after %s: %w", kind, timeout, runCtx.Err())
 		}
+		if kind == config.AutoReviewRunnerCodex || kind == config.AutoReviewRunnerCodexAlpha {
+			if streamMsg := extractCodexStreamError(stdout.buf.Bytes()); streamMsg != "" {
+				return failOut, fmt.Errorf("autoreview: %s runner failed: %w: %s", kind, runErr, truncateErrSnippet(streamMsg, 512))
+			}
+		}
 		if errText != "" {
 			return failOut, fmt.Errorf("autoreview: %s runner failed: %w: %s", kind, runErr, truncateErrSnippet(errText, 512))
 		}
@@ -920,15 +925,18 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 	// 2. Parse stream-json NDJSON lines (agy event=="result", claude type=="result",
 	// codex type=="item.completed"/"turn.completed"/"turn.failed"/"error").
 	var (
-		hasResultEvent    bool
-		resultEnv         parsedEnvelope
-		lastAssistant     string
-		anyJSONLine       bool
-		codexInputTokens  int64
-		codexOutputTokens int64
-		codexModel        string
-		turnFailedErr     string
-		streamErr         string
+		hasResultEvent       bool
+		resultEnv            parsedEnvelope
+		lastAssistant        string
+		anyJSONLine          bool
+		codexInputTokens     int64
+		codexOutputTokens    int64
+		codexCacheReadTokens int64
+		codexTurns           int
+		codexToolCalls       int
+		codexModel           string
+		turnFailedErr        string
+		streamErr            string
 	)
 	for _, line := range bytes.Split(trimmed, []byte{'\n'}) {
 		line = bytes.TrimSpace(line)
@@ -952,12 +960,19 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 				streamErr = ""
 				codexInputTokens += env.inputTokens
 				codexOutputTokens += env.outputTokens
+				codexCacheReadTokens += env.cacheReadTokens
+				codexTurns++
 				if env.model != "" && codexModel == "" {
 					codexModel = env.model
+				}
+			} else if env.typ == "item.completed" {
+				if env.itemType == "mcp_tool_call" {
+					codexToolCalls++
 				}
 			} else if env.typ == "step_finish" {
 				codexInputTokens += env.inputTokens
 				codexOutputTokens += env.outputTokens
+				codexCacheReadTokens += env.cacheReadTokens
 				if env.model != "" && codexModel == "" {
 					codexModel = env.model
 				}
@@ -1006,6 +1021,7 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 		}
 		out.InputTokens = resultEnv.inputTokens
 		out.OutputTokens = resultEnv.outputTokens
+		out.CacheReadTokens = resultEnv.cacheReadTokens
 		out.DurationMs = resultEnv.durationMs
 		out.Model = resultEnv.model
 		out.RawOutput = string(trimmed)
@@ -1024,6 +1040,9 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 			if err == nil {
 				out.InputTokens = codexInputTokens
 				out.OutputTokens = codexOutputTokens
+				out.CacheReadTokens = codexCacheReadTokens
+				out.Turns = codexTurns
+				out.ToolCalls = codexToolCalls
 				if codexModel != "" {
 					out.Model = codexModel
 				}
@@ -1046,20 +1065,94 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 	return ReviewOutput{}, errors.New("could not extract review JSON object from runner output")
 }
 
+// extractCodexThreadID scans Codex NDJSON output for the thread_id emitted on
+// a thread.started event.
+func extractCodexThreadID(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	for _, line := range bytes.Split(trimmed, []byte{'\n'}) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' || !jsoncodec.Valid(line) {
+			continue
+		}
+		env, err := decodeEnvelopeMeta(line)
+		if err != nil {
+			continue
+		}
+		if env.typ == "thread.started" {
+			if id := strings.TrimSpace(env.threadID); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+// extractCodexStreamError extracts the highest-precedence structured error
+// message from Codex NDJSON stdout using the same precedence as
+// ParseRunnerOutput: turn.failed takes precedence over error, and any
+// subsequent turn.completed clears earlier transient error notices.
+func extractCodexStreamError(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var (
+		turnFailedErr string
+		streamErr     string
+	)
+	for _, line := range bytes.Split(trimmed, []byte{'\n'}) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' || !jsoncodec.Valid(line) {
+			continue
+		}
+		env, err := decodeEnvelopeMeta(line)
+		if err != nil {
+			continue
+		}
+		switch env.typ {
+		case "turn.completed":
+			// A completed turn clears any earlier transient reconnect/retry error notice.
+			streamErr = ""
+		case "turn.failed":
+			if msg := strings.TrimSpace(env.errMsg); msg != "" {
+				turnFailedErr = msg
+			} else {
+				turnFailedErr = "runner reported turn.failed"
+			}
+		case "error":
+			if msg := strings.TrimSpace(env.errMsg); msg != "" {
+				streamErr = msg
+			} else {
+				streamErr = "runner reported error"
+			}
+		}
+	}
+	if turnFailedErr != "" {
+		return turnFailedErr
+	}
+	return streamErr
+}
+
 type parsedEnvelope struct {
-	event         string
-	typ           string
-	isError       bool
-	errMsg        string
-	resultText    string
-	resultRawObj  []byte
-	assistantText string
-	inputTokens   int64
-	outputTokens  int64
-	durationMs    int64
-	model         string
-	hasFindings   bool
-	hasSummary    bool
+	event           string
+	typ             string
+	isError         bool
+	errMsg          string
+	resultText      string
+	resultRawObj    []byte
+	assistantText   string
+	threadID        string
+	itemType        string
+	inputTokens     int64
+	outputTokens    int64
+	cacheReadTokens int64
+	durationMs      int64
+	model           string
+	hasFindings     bool
+	hasSummary      bool
 }
 
 func parseEnvelopeOrDirectJSON(data []byte) (ReviewOutput, bool, error) {
@@ -1094,6 +1187,7 @@ func parseEnvelopeOrDirectJSON(data []byte) (ReviewOutput, bool, error) {
 		}
 		out.InputTokens = env.inputTokens
 		out.OutputTokens = env.outputTokens
+		out.CacheReadTokens = env.cacheReadTokens
 		out.DurationMs = env.durationMs
 		out.Model = env.model
 		return out, true, nil
@@ -1107,6 +1201,7 @@ func parseEnvelopeOrDirectJSON(data []byte) (ReviewOutput, bool, error) {
 		}
 		out.InputTokens = env.inputTokens
 		out.OutputTokens = env.outputTokens
+		out.CacheReadTokens = env.cacheReadTokens
 		out.DurationMs = env.durationMs
 		out.Model = env.model
 		return out, true, nil
@@ -1128,6 +1223,10 @@ func decodeEnvelopeMeta(data []byte) (parsedEnvelope, error) {
 		case "type":
 			if dt == jsonparser.String {
 				env.typ, fErr = jsoncodec.String(val, dt, &scratch)
+			}
+		case "thread_id":
+			if dt == jsonparser.String {
+				env.threadID, fErr = jsoncodec.String(val, dt, &scratch)
 			}
 		case "is_error":
 			if dt == jsonparser.Boolean {
@@ -1157,6 +1256,10 @@ func decodeEnvelopeMeta(data []byte) (parsedEnvelope, error) {
 		case "output_tokens":
 			if dt == jsonparser.Number {
 				env.outputTokens, fErr = jsoncodec.Int64(val, dt)
+			}
+		case "cache_read_tokens":
+			if dt == jsonparser.Number {
+				env.cacheReadTokens, fErr = jsoncodec.Int64(val, dt)
 			}
 		case "findings":
 			env.hasFindings = true
@@ -1200,7 +1303,11 @@ func decodeEnvelopeMeta(data []byte) (parsedEnvelope, error) {
 			}
 		case "item":
 			if dt == jsonparser.Object {
-				if txt := extractCodexItemAgentText(val); txt != "" {
+				itemType, txt := extractCodexItem(val)
+				if itemType != "" {
+					env.itemType = itemType
+				}
+				if txt != "" {
 					env.assistantText = txt
 				}
 			}
@@ -1219,12 +1326,15 @@ func decodeEnvelopeMeta(data []byte) (parsedEnvelope, error) {
 			}
 		case "usage", "stats":
 			if dt == jsonparser.Object {
-				inTok, outTok, durMs, mdl := decodeUsageObject(val)
+				inTok, outTok, cacheReadTok, durMs, mdl := decodeUsageObject(val)
 				if inTok > 0 {
 					env.inputTokens = inTok
 				}
 				if outTok > 0 {
 					env.outputTokens = outTok
+				}
+				if cacheReadTok > 0 {
+					env.cacheReadTokens = cacheReadTok
 				}
 				if durMs > 0 && env.durationMs == 0 {
 					env.durationMs = durMs
@@ -1248,9 +1358,9 @@ func decodeEnvelopeMeta(data []byte) (parsedEnvelope, error) {
 	return env, err
 }
 
-func decodeUsageObject(data []byte) (inputTokens, outputTokens, durationMs int64, model string) {
+func decodeUsageObject(data []byte) (inputTokens, outputTokens, cacheReadTokens, durationMs int64, model string) {
 	var scratch []byte
-	var baseIn, cacheCreateIn, cacheReadIn int64
+	var baseIn, cacheCreateIn, cacheReadIn, codexCachedIn int64
 	_ = jsoncodec.DecodeObject(data, func(key, val []byte, dt jsonparser.ValueType) error {
 		switch string(key) {
 		case "input_tokens", "prompt_tokens":
@@ -1269,6 +1379,12 @@ func decodeUsageObject(data []byte) (inputTokens, outputTokens, durationMs int64
 			if dt == jsonparser.Number {
 				if v, err := jsoncodec.Int64(val, dt); err == nil {
 					cacheReadIn = v
+				}
+			}
+		case "cached_input_tokens":
+			if dt == jsonparser.Number {
+				if v, err := jsoncodec.Int64(val, dt); err == nil {
+					codexCachedIn = v
 				}
 			}
 		case "output_tokens", "completion_tokens":
@@ -1293,7 +1409,8 @@ func decodeUsageObject(data []byte) (inputTokens, outputTokens, durationMs int64
 		return nil
 	})
 	inputTokens = baseIn + cacheCreateIn + cacheReadIn
-	return inputTokens, outputTokens, durationMs, model
+	cacheReadTokens = cacheReadIn + codexCachedIn
+	return inputTokens, outputTokens, cacheReadTokens, durationMs, model
 }
 
 func extractAssistantMessageText(msgObj []byte) string {
@@ -1338,8 +1455,8 @@ func extractAssistantMessageText(msgObj []byte) string {
 	return strings.Join(parts, "\n")
 }
 
-func extractCodexItemAgentText(itemObj []byte) string {
-	var itemType, itemText string
+func extractCodexItem(itemObj []byte) (itemType, agentText string) {
+	var itemText string
 	var scratch []byte
 	_ = jsoncodec.DecodeObject(itemObj, func(key, val []byte, dt jsonparser.ValueType) error {
 		switch string(key) {
@@ -1355,9 +1472,9 @@ func extractCodexItemAgentText(itemObj []byte) string {
 		return nil
 	})
 	if (itemType == "agent_message" || itemType == "message") && itemText != "" {
-		return itemText
+		agentText = itemText
 	}
-	return ""
+	return itemType, agentText
 }
 
 func extractOpenCodePart(partObj []byte) (text string, inputTokens, outputTokens int64) {

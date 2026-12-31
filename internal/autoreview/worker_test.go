@@ -463,16 +463,18 @@ printf '%%s\n' '{"type":"result","subtype":"success","result":"%sjson\n{\"summar
 		t.Fatalf("claude --allowedTools must not allow broad Bash(git *)")
 	}
 
-	// Fake codex script: verifies -s read-only, -c mcp_servers.treedb.url="...", and allowlisted env.
+	// Fake codex script: verifies -s read-only, -c mcp_servers.treedb.url="...", stdin delivery, and allowlisted env.
 	codexScript := filepath.Join(t.TempDir(), "fake-codex.sh")
 	codexInspect := filepath.Join(t.TempDir(), "codex-inspect.txt")
 	codexBody := fmt.Sprintf(`#!/bin/sh
 set -eu
+STDIN_PROMPT="$(cat)"
 {
   echo "GITHUB_TOKEN=${GITHUB_TOKEN:-<unset>}"
   echo "AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-<unset>}"
   echo "ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-<unset>}"
   echo "OPENAI_API_KEY=${OPENAI_API_KEY:-<unset>}"
+  echo "STDIN_HAS_REPO=$(printf '%%s' "$STDIN_PROMPT" | grep -c 'tree-db/demo' || true)"
   echo "ARGS=$*"
 } > %q
 printf '%%s\n' '{"summary":"Codex clean.","findings":[]}'
@@ -512,7 +514,8 @@ printf '%%s\n' '{"summary":"Codex clean.","findings":[]}'
 		"AWS_SECRET_ACCESS_KEY=<unset>",
 		"ANTHROPIC_API_KEY=<unset>",
 		"OPENAI_API_KEY=sk-openai-only",
-		`exec --json --ephemeral --skip-git-repo-check --ignore-user-config -s read-only -c mcp_servers.treedb.url="http://127.0.0.1:7337/mcp?profile=review"`,
+		"STDIN_HAS_REPO=1",
+		`exec --json --ephemeral --skip-git-repo-check --ignore-user-config -s read-only -c mcp_servers.treedb.url="http://127.0.0.1:7337/mcp?profile=review" -- -`,
 	} {
 		if !strings.Contains(cxInspect, want) {
 			t.Fatalf("codex inspect missing %q;\nfull inspect:\n%s", want, cxInspect)
