@@ -70,6 +70,8 @@ export function ActiveQueuePanel({
 }: ActiveQueuePanelProps) {
   const running = snapshot?.running || [];
   const queued = snapshot?.queued || [];
+  const parked = snapshot?.parked || [];
+  const indeterminate = snapshot?.indeterminate || [];
   const counts = snapshot?.counts;
   const fallbackCounts = extractQueueCounts(summary);
   const runningCount = snapshot
@@ -470,6 +472,69 @@ export function ActiveQueuePanel({
                 </TableArea>
               )}
             </div>
+
+            {(parked.length > 0 || indeterminate.length > 0) && (
+              <div className="reviews-queue-section" data-queue-section="attention">
+                <div className="reviews-queue-subhead">
+                  <h3 className="reviews-queue-subtitle">Parked &amp; Sync Pending</h3>
+                  <span className="badge badge-warn tabular">{parked.length + indeterminate.length}</span>
+                </div>
+                <TableArea label="Parked and sync-pending auto-reviews" className="reviews-queue-table-wrap">
+                  <table className="data-table reviews-queue-table" data-queue-attention-table="">
+                    <thead>
+                      <tr>
+                        <th scope="col">State</th>
+                        <th scope="col">Repo / PR</th>
+                        <th scope="col">Head SHA</th>
+                        <th scope="col">Reason</th>
+                        <th scope="col">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {[
+                        ...parked.map((item) => ({ item, kind: 'parked' as const })),
+                        ...indeterminate.map((item) => ({ item, kind: 'indeterminate' as const })),
+                      ].map(({ item, kind }) => {
+                        const { label, href } = pullRequest(item.repo, item.pr_number);
+                        const prHref = safeHttpUrl(item.pr_url) || href;
+                        const reasonText = formatWaitReason(item.wait_reason) || (kind === 'parked' ? 'credentials blocked' : 'sync indeterminate');
+                        return (
+                          <tr key={`${kind}:${item.id}`} data-queue-attention-id={item.id}>
+                            <td>
+                              <span className="badge badge-warn">{kind === 'parked' ? 'Parked' : 'Sync pending'}</span>
+                            </td>
+                            <td>
+                              {prHref ? (
+                                <a className="pr-link ref-link mono" href={prHref} target="_blank" rel="noreferrer noopener">{label}</a>
+                              ) : (
+                                <span className="ref-text mono">{label}</span>
+                              )}
+                            </td>
+                            <td className="mono">{(item.head_sha || '').slice(0, 8) || '—'}</td>
+                            <td><span className="badge badge-info reviews-wait-pill">{reasonText}</span></td>
+                            <td>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                data-action="queue-cancel"
+                                data-queue-id={item.id}
+                                disabled={!admin || anyBusy || kind !== 'parked'}
+                                title={!admin
+                                  ? ADMIN_DISABLED_TIP
+                                  : (kind === 'parked' ? `Cancel parked review for ${label}` : 'Sync-indeterminate entries require reconciliation')}
+                                onClick={() => onCancel(item)}
+                              >
+                                Cancel
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </TableArea>
+              </div>
+            )}
           </>
         )}
       </div>

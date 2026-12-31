@@ -93,9 +93,13 @@ export interface CheckHeadResponse {
   head_sha: string;
   latest_reviewed_sha?: string;
   latest_review_status?: string;
+  head_status?: string;
   queued_position: number;
   running: boolean;
   up_to_date: boolean;
+  deferred_retry?: boolean;
+  wait_reason?: string;
+  deferred_until?: string | number;
 }
 
 export const LONG_WAIT_THRESHOLD_MS = 15 * 60 * 1000;
@@ -617,6 +621,7 @@ export function describeCheckHead(res: CheckHeadResponse): {
   tone: 'ok' | 'info' | 'warn';
   text: string;
   needsReview: boolean;
+  needsRetry?: boolean;
 } {
   const headShort = (res.head_sha || '').slice(0, 8) || 'unknown';
   const prevShort = (res.latest_reviewed_sha || '').slice(0, 8);
@@ -629,9 +634,23 @@ export function describeCheckHead(res: CheckHeadResponse): {
   if (res.queued_position > 0) {
     return { tone: 'info', text: `Queued at #${res.queued_position} for HEAD ${headShort}`, needsReview: false };
   }
+  if (res.deferred_retry) {
+    const reason = formatWaitReason(res.wait_reason) || 'retry backoff';
+    return { tone: 'info', text: `Retry scheduled (${reason}) for HEAD ${headShort}`, needsReview: false };
+  }
   const state = String(res.pr_state || '').trim().toLowerCase();
   if (state === 'merged' || state === 'closed') {
     return { tone: 'info', text: `PR is ${state} (HEAD ${headShort})`, needsReview: false };
+  }
+  const headStatus = String(res.head_status || '').trim().toLowerCase();
+  if (headStatus === 'failed' || headStatus === 'skipped') {
+    const prevPart = prevShort ? ` (last reviewed ${prevShort})` : '';
+    return {
+      tone: 'warn',
+      text: `HEAD ${headShort} ${headStatus}${prevPart}`,
+      needsReview: false,
+      needsRetry: true,
+    };
   }
   const prevPart = prevShort ? ` (last reviewed ${prevShort})` : '';
   return {
