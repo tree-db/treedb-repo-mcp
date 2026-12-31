@@ -1644,3 +1644,267 @@ func TestIncrementalCodeGraphReach_YieldsRLockAndAbortsOnConcurrentMutation(t *t
 		}
 	})
 }
+
+func TestIncrementalCodeGraphReach_YieldsMidSingleHighDegreeSymbol(t *testing.T) {
+	// Build a single high-degree symbol ("MegaSym") spread across 20 parent files
+	// in BOTH forward (20 files * 4 outgoing callees = 80 forward edges) and
+	// reverse (20 files * 4 incoming callers = 80 reverse edges) directions,
+	// with reachIncrementalRLockYieldEdges = 16 so yields MUST occur multiple
+	// times strictly inside the single symbol's forward scan AND single symbol's
+	// reverse scan.
+	buildHighDegreeStore := func(t *testing.T) (*Store, []string) {
+		t.Helper()
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		byParent := make(map[string][]NativeCodeGraphEdge, 44)
+		symbols := []string{"megasym"}
+
+		// 20 parent files with MegaSym calling 4 outgoing targets each (80 forward edges).
+		for f := 0; f < 20; f++ {
+			path := fmt.Sprintf("pkg/fwd/f_%02d.go", f)
+			pid := "file:" + path
+			edges := make([]NativeCodeGraphEdge, 0, 4)
+			for j := 0; j < 4; j++ {
+				callee := fmt.Sprintf("Out_%02d_%d", f, j)
+				calleeLower := strings.ToLower(callee)
+				symbols = append(symbols, calleeLower)
+				edges = append(edges, NativeCodeGraphEdge{
+					CallerName: "MegaSym", CallerLower: "megasym", CallerQualifiedName: "pkg.MegaSym", CallerKind: "func",
+					CalleeName: callee, CalleeLower: calleeLower, CalleeQualifiedName: "pkg." + callee,
+					Lang: "go", Path: path, TopDir: "pkg", ParentID: pid, Line: j + 1,
+				})
+			}
+			byParent[pid] = edges
+		}
+		// 20 parent files with 4 incoming callers each calling MegaSym (80 reverse edges).
+		for f := 0; f < 20; f++ {
+			path := fmt.Sprintf("pkg/rev/r_%02d.go", f)
+			pid := "file:" + path
+			edges := make([]NativeCodeGraphEdge, 0, 4)
+			for j := 0; j < 4; j++ {
+				caller := fmt.Sprintf("In_%02d_%d", f, j)
+				edges = append(edges, NativeCodeGraphEdge{
+					CallerName: caller, CallerLower: strings.ToLower(caller), CallerQualifiedName: "pkg." + caller, CallerKind: "func",
+					CalleeName: "MegaSym", CalleeLower: "megasym", CalleeQualifiedName: "pkg.MegaSym",
+					Lang: "go", Path: path, TopDir: "pkg", ParentID: pid, Line: j + 1,
+				})
+			}
+			byParent[pid] = edges
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(byParent, nil, nil); err != nil {
+			t.Fatalf("seed high-degree graph: %v", err)
+		}
+		if err := st.MarkNativeCodeGraphReady(); err != nil {
+			t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+		}
+		return st, symbols
+	}
+
+	t.Run("mid_symbol_forward_and_reverse_yields_with_exact_parity", func(t *testing.T) {
+		prevItems := reachIncrementalRLockYieldItems
+		prevEdges := reachIncrementalRLockYieldEdges
+		reachIncrementalRLockYieldItems = 10000 // ensure yields come purely from mid-symbol edge threshold
+		reachIncrementalRLockYieldEdges = 16
+		t.Cleanup(func() {
+			reachIncrementalRLockYieldItems = prevItems
+			reachIncrementalRLockYieldEdges = prevEdges
+			reachIncrementalRLockYieldHook.Store(nil)
+		})
+
+		st, symbols := buildHighDegreeStore(t)
+
+		// 1. Directly verify multiple yields inside a single symbol's forward scan
+		//    and a single symbol's reverse scan using scanCalleesWithBudget / scanSortedCallersLocked.
+		var fwdYields, revYields atomic.Int64
+		st.codeGraphMu.RLock()
+		view := &NativeGraphView{col: st.CodeGraphAdj}
+		fwdBudget := &reachScanBudget{
+			ctx:        context.Background(),
+			max:        reachIncrementalMaxScannedEdges,
+			yieldEvery: 16,
+			yieldFn: func() (bool, error) {
+				fwdYields.Add(1)
+				st.codeGraphMu.RUnlock()
+				st.codeGraphMu.RLock()
+				return false, nil
+			},
+		}
+		fwdSeen := 0
+		if err := view.scanCalleesWithBudget("megasym", nil, fwdBudget, func(e NativeCodeGraphEdge) bool {
+			if !fwdBudget.charge() {
+				return false
+			}
+			fwdSeen++
+			return true
+		}); err != nil {
+			st.codeGraphMu.RUnlock()
+			t.Fatalf("scanCalleesWithBudget(megasym): %v", err)
+		}
+		if fwdSeen != 80 || fwdYields.Load() < 4 {
+			st.codeGraphMu.RUnlock()
+			t.Fatalf("expected 80 forward edges with >=4 mid-symbol yields, got edges=%d yields=%d", fwdSeen, fwdYields.Load())
+		}
+
+		revBudget := &reachScanBudget{
+			ctx:        context.Background(),
+			max:        reachIncrementalMaxScannedEdges,
+			yieldEvery: 16,
+			yieldFn: func() (bool, error) {
+				revYields.Add(1)
+				st.codeGraphMu.RUnlock()
+				st.codeGraphMu.RLock()
+				return false, nil
+			},
+		}
+		var scratch reachScratch
+		revEdges, err := st.scanSortedCallersLocked("megasym", "pkg.MegaSym", "otherseed", nil, DefaultCodeGraphReachCap, nil, revBudget, &scratch)
+		scratch.clear()
+		st.codeGraphMu.RUnlock()
+		if err != nil {
+			t.Fatalf("scanSortedCallersLocked(megasym): %v", err)
+		}
+		if len(revEdges) != 80 || revYields.Load() < 4 {
+			t.Fatalf("expected 80 reverse edges with >=4 mid-symbol yields, got edges=%d yields=%d", len(revEdges), revYields.Load())
+		}
+
+		// 2. End-to-end incremental update touching ONLY MegaSym: must yield
+		//    multiple times and match a forced full rebuild bit-for-bit.
+		var totalYields atomic.Int64
+		hook := func() { totalYields.Add(1) }
+		reachIncrementalRLockYieldHook.Store(&hook)
+
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:pkg/rev/r_new.go": {{
+				CallerName: "InNew", CallerLower: "innew", CallerQualifiedName: "pkg.InNew", CallerKind: "func",
+				CalleeName: "MegaSym", CalleeLower: "megasym", CalleeQualifiedName: "pkg.MegaSym",
+				Lang: "go", Path: "pkg/rev/r_new.go", TopDir: "pkg", ParentID: "file:pkg/rev/r_new.go", Line: 1,
+			}},
+		}, nil, nil); err != nil {
+			t.Fatalf("add InNew -> MegaSym: %v", err)
+		}
+
+		incStats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+		if err != nil {
+			t.Fatalf("incremental rebuild: %v", err)
+		}
+		if !incStats.Incremental || incStats.FallbackReason != "" {
+			t.Fatalf("expected Incremental=true FallbackReason=\"\", got %+v", incStats)
+		}
+		if totalYields.Load() < 10 {
+			t.Fatalf("expected >=10 mid-symbol RLock yields during end-to-end incremental update, got %d", totalYields.Load())
+		}
+
+		readAll := func(label string) map[string]NativeReachRecord {
+			v, err := st.AcquireNativeGraphSnapshot()
+			if err != nil {
+				t.Fatalf("%s AcquireNativeGraphSnapshot: %v", label, err)
+			}
+			defer func() { _ = v.Close() }()
+			out := make(map[string]NativeReachRecord, len(symbols))
+			for _, sym := range symbols {
+				rec, found, err := v.GetCodeGraphReach(sym)
+				if err != nil {
+					t.Fatalf("%s GetCodeGraphReach(%q): %v", label, sym, err)
+				}
+				if found {
+					out[sym] = rec
+				}
+			}
+			return out
+		}
+		gotInc := readAll("incremental")
+		if len(gotInc["megasym"].D1) != 81 {
+			t.Fatalf("expected megasym D1=81, got %d", len(gotInc["megasym"].D1))
+		}
+		if len(gotInc["out_00_0"].D2) != 81 {
+			t.Fatalf("expected out_00_0 D2=81, got %d", len(gotInc["out_00_0"].D2))
+		}
+
+		reachIncrementalRLockYieldHook.Store(nil)
+		st.codeGraphMu.Lock()
+		st.resetReachDirtyTrackingLocked()
+		st.codeGraphMu.Unlock()
+		if _, err := st.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
+			t.Fatalf("delete meta: %v", err)
+		}
+		fullStats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+		if err != nil {
+			t.Fatalf("forced full rebuild: %v", err)
+		}
+		if fullStats.Incremental {
+			t.Fatalf("expected forced full rebuild, got %+v", fullStats)
+		}
+		gotFull := readAll("full")
+		if !reflect.DeepEqual(gotInc, gotFull) {
+			t.Fatalf("mid-symbol yield incremental vs full reach parity mismatch")
+		}
+	})
+
+	t.Run("concurrent_mutation_during_mid_symbol_yield_aborts_cleanly", func(t *testing.T) {
+		prevItems := reachIncrementalRLockYieldItems
+		prevEdges := reachIncrementalRLockYieldEdges
+		reachIncrementalRLockYieldItems = 10000 // guarantee first yield happens mid-symbol
+		reachIncrementalRLockYieldEdges = 16
+		t.Cleanup(func() {
+			reachIncrementalRLockYieldItems = prevItems
+			reachIncrementalRLockYieldEdges = prevEdges
+			reachIncrementalRLockYieldHook.Store(nil)
+		})
+
+		st, _ := buildHighDegreeStore(t)
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+			"file:pkg/rev/r_dirty.go": {{
+				CallerName: "InDirty", CallerLower: "indirty", CallerQualifiedName: "pkg.InDirty", CallerKind: "func",
+				CalleeName: "MegaSym", CalleeLower: "megasym", CalleeQualifiedName: "pkg.MegaSym",
+				Lang: "go", Path: "pkg/rev/r_dirty.go", TopDir: "pkg", ParentID: "file:pkg/rev/r_dirty.go", Line: 1,
+			}},
+		}, nil, nil); err != nil {
+			t.Fatalf("dirty megasym: %v", err)
+		}
+
+		// Trigger concurrent mutation on the 2nd yield (inside the single MegaSym forward scan).
+		var yields atomic.Int64
+		var mutateErr error
+		var mutated atomic.Bool
+		hook := func() {
+			if yields.Add(1) == 2 && mutated.CompareAndSwap(false, true) {
+				mutateErr = st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+					"file:pkg/rev/r_concurrent.go": {{
+						CallerName: "InConcurrent", CallerLower: "inconcurrent", CallerQualifiedName: "pkg.InConcurrent", CallerKind: "func",
+						CalleeName: "MegaSym", CalleeLower: "megasym", CalleeQualifiedName: "pkg.MegaSym",
+						Lang: "go", Path: "pkg/rev/r_concurrent.go", TopDir: "pkg", ParentID: "file:pkg/rev/r_concurrent.go", Line: 1,
+					}},
+				}, nil, nil)
+			}
+		}
+		reachIncrementalRLockYieldHook.Store(&hook)
+
+		stats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+		if err != nil {
+			t.Fatalf("expected clean abort with err=nil, got %v", err)
+		}
+		if mutateErr != nil {
+			t.Fatalf("concurrent mutation failed: %v", mutateErr)
+		}
+		if !mutated.Load() {
+			t.Fatalf("expected concurrent mutation to fire during mid-symbol yield")
+		}
+		if stats != (NativeReachStats{}) {
+			t.Fatalf("expected empty NativeReachStats on mid-symbol abort, got %+v", stats)
+		}
+		if _, found, err := getIntoWithRetry(st.CodeGraphAdj, nativeCGReachMetaDocID); err != nil {
+			t.Fatalf("check readiness marker: %v", err)
+		} else if found {
+			t.Fatalf("aborted mid-symbol incremental rebuild must NOT publish readiness marker")
+		}
+	})
+}
