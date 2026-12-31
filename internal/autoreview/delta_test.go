@@ -310,17 +310,20 @@ func TestFindingAccumulator_LineRangeInvariantsAndIndexSanitization(t *testing.T
 		t.Fatalf("expected InDiffHunk preserved for equivalent normalized path, got %+v", re[3])
 	}
 
-	// Invalid non-empty severity values must preserve existing severity on update
-	// and be rejected on add with warnings.
+	// Unrecognized non-empty severity values normalize to high (matching
+	// FilterFindingsBySeverity) with warnings on both add and update.
 	sevStats := reloc.Apply(FindingDelta{
-		Update: []FindingPatch{{ID: "f1", Severity: strPtr("urgent"), Title: strPtr("should not apply")}},
-		Add:    []ReviewFinding{{Path: "e.go", Line: 1, Severity: "urgent", Title: "BadSev", Body: "bad"}},
+		Update: []FindingPatch{{ID: "f1", Severity: strPtr("urgent"), Title: strPtr("Normalized update")}},
+		Add:    []ReviewFinding{{Path: "e.go", Line: 1, Severity: "urgent", Title: "UrgentAdd", Body: "body"}},
 	})
-	if sevStats.Updated != 0 || sevStats.Added != 0 || len(sevStats.Warnings) != 2 {
-		t.Fatalf("expected invalid severities rejected with 2 warnings, got %+v", sevStats)
+	if sevStats.Updated != 1 || sevStats.Added != 1 || len(sevStats.Warnings) != 2 {
+		t.Fatalf("expected unrecognized severities normalized with 2 warnings, got %+v", sevStats)
 	}
-	if got := reloc.Entries()[0]; got.Severity != "high" || got.Title != "Moved" {
-		t.Fatalf("invalid severity patch mutated high-severity finding: %+v", got)
+	if got := reloc.Entries()[0]; got.Severity != "high" || got.Title != "Normalized update" {
+		t.Fatalf("expected updated finding severity normalized to high, got %+v", got)
+	}
+	if got := reloc.Entries(); got[len(got)-1].Severity != "high" || got[len(got)-1].Title != "UrgentAdd" {
+		t.Fatalf("expected added finding severity normalized to high, got %+v", got[len(got)-1])
 	}
 
 	// Delta additions must never retain caller- or model-supplied InDiffHunk flags.
@@ -556,8 +559,8 @@ func TestParseFindingDelta(t *testing.T) {
 			{"update missing id", `{"update":[{"severity":"low"}],"review_confirmed":true}`},
 			{"update negative line", `{"update":[{"id":"f1","line":-3}],"review_confirmed":true}`},
 			{"update inverted range", `{"update":[{"id":"f1","line":10,"end_line":5}],"review_confirmed":true}`},
-			{"add invalid severity", `{"add":[{"path":"a.go","line":1,"severity":"urgent"}],"review_confirmed":true}`},
-			{"update invalid severity", `{"update":[{"id":"f1","severity":"urgent"}],"review_confirmed":true}`},
+			{"add non-string severity", `{"add":[{"path":"a.go","line":1,"severity":123}],"review_confirmed":true}`},
+			{"update non-string severity", `{"update":[{"id":"f1","severity":true}],"review_confirmed":true}`},
 			{"remove missing id", `{"remove":[{"reason":"nope"}],"review_confirmed":true}`},
 			{"remove wrong type", `{"remove":["f1"],"review_confirmed":true}`},
 			{"summary wrong type", `{"summary":123,"review_confirmed":true}`},
@@ -653,5 +656,64 @@ func TestShouldStopFollowUp(t *testing.T) {
 	}
 	if !stagePolicy.ShouldStopAfterStage(1, FollowUpConfirm, "", empty, 2) {
 		t.Fatalf("empty delta with no next stage should still stop")
+	}
+}
+
+func TestParseFindingDelta_UnrecognizedSeverityNormalization(t *testing.T) {
+	raw := `{
+		"add": [
+			{"path": "a.go", "line": 1, "severity": "urgent", "title": "Urgent", "body": "needs fix"},
+			{"path": "b.go", "line": 2, "severity": "  P0  ", "title": "Custom", "body": "needs fix"},
+			{"path": "c.go", "line": 3, "severity": "", "title": "Empty", "body": "needs fix"}
+		],
+		"update": [
+			{"id": "f1", "severity": "blocker", "title": "Updated"},
+			{"id": "f2", "title": "Omitted severity"}
+		],
+		"review_confirmed": true
+	}`
+	d, err := ParseFindingDelta([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseFindingDelta rejected unrecognized nonempty severity: %v", err)
+	}
+	if len(d.Add) != 3 {
+		t.Fatalf("len(d.Add) = %d, want 3", len(d.Add))
+	}
+	if d.Add[0].Severity != "high" {
+		t.Fatalf("d.Add[0].Severity = %q, want high", d.Add[0].Severity)
+	}
+	if d.Add[1].Severity != "high" {
+		t.Fatalf("d.Add[1].Severity = %q, want high", d.Add[1].Severity)
+	}
+	if d.Add[2].Severity != "" {
+		t.Fatalf("d.Add[2].Severity = %q, want empty", d.Add[2].Severity)
+	}
+	if len(d.Update) != 2 {
+		t.Fatalf("len(d.Update) = %d, want 2", len(d.Update))
+	}
+	if d.Update[0].Severity == nil || *d.Update[0].Severity != "high" {
+		t.Fatalf("d.Update[0].Severity = %v, want high", d.Update[0].Severity)
+	}
+	if d.Update[1].Severity != nil {
+		t.Fatalf("d.Update[1].Severity = %q, want nil (omitted)", *d.Update[1].Severity)
+	}
+
+	acc := NewFindingAccumulator([]ReviewFinding{
+		{Path: "x.go", Line: 10, Severity: "low", Title: "Orig1", Body: "b1"},
+		{Path: "y.go", Line: 20, Severity: "medium", Title: "Orig2", Body: "b2"},
+	})
+	stats := acc.Apply(d)
+	if stats.Added != 3 || stats.Updated != 2 {
+		t.Fatalf("unexpected apply stats: %+v", stats)
+	}
+	entries := acc.Entries()
+	if entries[0].Severity != "high" || entries[0].Title != "Updated" {
+		t.Fatalf("expected f1 severity normalized to high, got %+v", entries[0])
+	}
+	if entries[1].Severity != "medium" || entries[1].Title != "Omitted severity" {
+		t.Fatalf("expected f2 severity unchanged (medium), got %+v", entries[1])
+	}
+	if entries[2].Severity != "high" || entries[3].Severity != "high" || entries[4].Severity != "" {
+		t.Fatalf("unexpected added severities: %q, %q, %q", entries[2].Severity, entries[3].Severity, entries[4].Severity)
 	}
 }

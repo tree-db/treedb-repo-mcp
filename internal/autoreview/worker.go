@@ -8204,13 +8204,33 @@ func (m *Manager) runOnceInternal(ctx context.Context, cand PRCandidate, wctx wo
 				touched = matched
 			}
 		}
+		// Preserve original verified severities for remediation eligibility so
+		// fallback-classified (""/unrecognized -> "high") findings remain
+		// blocking in the posted review/marker without auto-dispatching.
+		var remediationFindings []ReviewFinding
+		if len(verified) > 0 {
+			minRank := SeverityRank(minSev)
+			if minRank == 0 {
+				minRank = SeverityRank(config.DefaultAutoReviewMinSeverity)
+			}
+			remediationFindings = make([]ReviewFinding, 0, len(verified))
+			for _, f := range verified {
+				effSev := normalizeFindingSeverity(f.Severity)
+				if SeverityRank(effSev) == 0 {
+					effSev = config.AutoReviewSeverityHigh
+				}
+				if SeverityRank(effSev) >= minRank {
+					remediationFindings = append(remediationFindings, f)
+				}
+			}
+		}
 		if pkt, ok := BuildRemediationPacket(RemediationBuildInput{
 			Repo:              normRepo,
 			PRNumber:          cand.PRNumber,
 			HeadSHA:           headNorm,
 			BaseSHA:           baseNorm,
 			Summary:           out.Summary,
-			Findings:          filtered,
+			Findings:          remediationFindings,
 			TouchedInvariants: touched,
 		}); ok {
 			_, _ = DispatchRemediationPacket(ctx, m.remediationDispatcher, m.remediationRecipient, mode, pkt, m.log)
