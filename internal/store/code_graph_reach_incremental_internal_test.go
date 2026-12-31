@@ -1389,8 +1389,8 @@ func TestIncrementalCodeGraphReach_ExceedsLegacy32KBudgetWithParity(t *testing.T
 	if reachIncrementalMaxScannedEdges != 1<<20 {
 		t.Fatalf("reachIncrementalMaxScannedEdges = %d, want %d", reachIncrementalMaxScannedEdges, 1<<20)
 	}
-	if reachIncrementalMaxStagedBytes != 16<<20 {
-		t.Fatalf("reachIncrementalMaxStagedBytes = %d, want %d", reachIncrementalMaxStagedBytes, 16<<20)
+	if reachIncrementalMaxStagedBytes != 64<<20 {
+		t.Fatalf("reachIncrementalMaxStagedBytes = %d, want %d", reachIncrementalMaxStagedBytes, 64<<20)
 	}
 
 	cfg, err := config.DefaultConfig(t.TempDir())
@@ -1905,6 +1905,531 @@ func TestIncrementalCodeGraphReach_YieldsMidSingleHighDegreeSymbol(t *testing.T)
 			t.Fatalf("check readiness marker: %v", err)
 		} else if found {
 			t.Fatalf("aborted mid-symbol incremental rebuild must NOT publish readiness marker")
+		}
+	})
+}
+
+func TestIncrementalCodeGraphReach_DiffBeforeStageSkipsUnchangedRecords(t *testing.T) {
+	prevMaxStaged := reachIncrementalMaxStagedBytes
+	// 2 KiB cap is far smaller than the ~60 KiB of unchanged reach records in
+	// the 2-hop affected cone, so incremental update succeeds ONLY because
+	// diff-before-stage skips unchanged records with 0 staged bytes.
+	reachIncrementalMaxStagedBytes = 2048
+	t.Cleanup(func() { reachIncrementalMaxStagedBytes = prevMaxStaged })
+
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = t.TempDir()
+	st, err := Open(cfg, false)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	const numTargets = 40
+	longSnippet := strings.Repeat("x", 180)
+	byParent := make(map[string][]NativeCodeGraphEdge, 4)
+	symbols := make([]string, 0, numTargets+1)
+	symbols = append(symbols, "hub")
+
+	hubFwd := make([]NativeCodeGraphEdge, 0, numTargets)
+	targetCallers := make([]NativeCodeGraphEdge, 0, numTargets*6)
+	for i := 0; i < numTargets; i++ {
+		target := fmt.Sprintf("UnchangedTarget%02d", i)
+		targetLower := strings.ToLower(target)
+		symbols = append(symbols, targetLower)
+		hubFwd = append(hubFwd, NativeCodeGraphEdge{
+			CallerName: "Hub", CallerLower: "hub", CallerQualifiedName: "pkg.Hub", CallerKind: "func",
+			CalleeName: target, CalleeLower: targetLower, CalleeQualifiedName: "pkg." + target,
+			Lang: "go", Path: "pkg/hub.go", TopDir: "pkg", ParentID: "file:pkg/hub.go", Line: i + 1, Snippet: longSnippet,
+		})
+		for c := 0; c < 6; c++ {
+			caller := fmt.Sprintf("SteadyCaller_%02d_%d", i, c)
+			targetCallers = append(targetCallers, NativeCodeGraphEdge{
+				CallerName: caller, CallerLower: strings.ToLower(caller), CallerQualifiedName: "pkg." + caller, CallerKind: "func",
+				CalleeName: target, CalleeLower: targetLower, CalleeQualifiedName: "pkg." + target,
+				Lang: "go", Path: "pkg/steady.go", TopDir: "pkg", ParentID: "file:pkg/steady.go", Line: i*10 + c + 1, Snippet: longSnippet,
+			})
+		}
+	}
+	byParent["file:pkg/hub.go"] = hubFwd
+	byParent["file:pkg/steady.go"] = targetCallers
+	byParent["file:pkg/mid.go"] = []NativeCodeGraphEdge{{
+		CallerName: "Mid", CallerLower: "mid", CallerQualifiedName: "pkg.Mid", CallerKind: "func",
+		CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "pkg.Hub",
+		Lang: "go", Path: "pkg/mid.go", TopDir: "pkg", ParentID: "file:pkg/mid.go", Line: 5, Snippet: "Hub(first)",
+	}}
+	symbols = append(symbols, "smallsym")
+	if err := st.ReplaceFileCodeGraphEdgesBatch(byParent, nil, nil); err != nil {
+		t.Fatalf("seed graph: %v", err)
+	}
+	if err := st.MarkNativeCodeGraphReady(); err != nil {
+		t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+	}
+
+	// Verify the total on-disk bytes of the 40 target reach records vastly
+	// exceed the 2 KiB cap.
+	totalExistingBytes := 0
+	for _, sym := range symbols[1 : numTargets+1] {
+		doc, found, err := getIntoWithRetry(st.CodeGraphAdj, encodeNativeReachID(sym))
+		if err != nil || !found {
+			t.Fatalf("expected existing reach record for %q, found=%v err=%v", sym, found, err)
+		}
+		totalExistingBytes += len(doc)
+	}
+	if totalExistingBytes <= reachIncrementalMaxStagedBytes*10 {
+		t.Fatalf("expected unchanged affected cone (%d B) to exceed 10x cap (%d B)", totalExistingBytes, reachIncrementalMaxStagedBytes)
+	}
+
+	// Add a second (later-line) call from Mid -> Hub plus one small new edge
+	// Mid -> SmallSym:
+	// - Hub is dirtied (its reverse group changed), pulling all 40 downstream
+	//   UnchangedTarget00..39 symbols (~60 KiB) into affectedList.
+	// - Because Mid already called Hub at line 5 < line 20, Hub and all 40
+	//   UnchangedTarget00..39 reach records stay 100% byte-identical and are
+	//   diff-skipped with 0 staged bytes.
+	// - Only SmallSym (~200 B) is staged, staying well under the 2 KiB cap.
+	if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+		"file:pkg/mid.go": {
+			{
+				CallerName: "Mid", CallerLower: "mid", CallerQualifiedName: "pkg.Mid", CallerKind: "func",
+				CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "pkg.Hub",
+				Lang: "go", Path: "pkg/mid.go", TopDir: "pkg", ParentID: "file:pkg/mid.go", Line: 5, Snippet: "Hub(first)",
+			},
+			{
+				CallerName: "Mid", CallerLower: "mid", CallerQualifiedName: "pkg.Mid", CallerKind: "func",
+				CalleeName: "Hub", CalleeLower: "hub", CalleeQualifiedName: "pkg.Hub",
+				Lang: "go", Path: "pkg/mid.go", TopDir: "pkg", ParentID: "file:pkg/mid.go", Line: 20, Snippet: "Hub(second)",
+			},
+			{
+				CallerName: "Mid", CallerLower: "mid", CallerQualifiedName: "pkg.Mid", CallerKind: "func",
+				CalleeName: "SmallSym", CalleeLower: "smallsym", CalleeQualifiedName: "pkg.SmallSym",
+				Lang: "go", Path: "pkg/mid.go", TopDir: "pkg", ParentID: "file:pkg/mid.go", Line: 25, Snippet: "SmallSym()",
+			},
+		},
+	}, []string{"file:pkg/mid.go"}, nil); err != nil {
+		t.Fatalf("update pkg/mid.go: %v", err)
+	}
+
+	incStats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+	if err != nil {
+		t.Fatalf("incremental rebuild: %v", err)
+	}
+	if !incStats.Incremental || incStats.FallbackReason != "" {
+		t.Fatalf("expected Incremental=true FallbackReason=\"\" when unchanged cone is diff-skipped, got %+v", incStats)
+	}
+
+	readAll := func(label string) map[string]NativeReachRecord {
+		v, err := st.AcquireNativeGraphSnapshot()
+		if err != nil {
+			t.Fatalf("%s AcquireNativeGraphSnapshot: %v", label, err)
+		}
+		defer func() { _ = v.Close() }()
+		out := make(map[string]NativeReachRecord, len(symbols))
+		for _, sym := range symbols {
+			rec, found, err := v.GetCodeGraphReach(sym)
+			if err != nil {
+				t.Fatalf("%s GetCodeGraphReach(%q): %v", label, sym, err)
+			}
+			if found {
+				out[sym] = rec
+			}
+		}
+		return out
+	}
+	gotInc := readAll("incremental")
+	if len(gotInc["smallsym"].D1) != 1 || gotInc["smallsym"].D1[0].CallerName != "Mid" {
+		t.Fatalf("expected SmallSym D1=[Mid], got %+v", gotInc["smallsym"])
+	}
+
+	// Force full rebuild and assert exact parity across all symbols.
+	st.codeGraphMu.Lock()
+	st.resetReachDirtyTrackingLocked()
+	st.codeGraphMu.Unlock()
+	if _, err := st.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
+		t.Fatalf("delete meta: %v", err)
+	}
+	fullStats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+	if err != nil {
+		t.Fatalf("forced full rebuild: %v", err)
+	}
+	if fullStats.Incremental {
+		t.Fatalf("expected forced full rebuild, got %+v", fullStats)
+	}
+	gotFull := readAll("full")
+	if !reflect.DeepEqual(gotInc, gotFull) {
+		t.Fatalf("diff-before-stage incremental vs full reach parity mismatch")
+	}
+}
+
+func TestIncrementalCodeGraphReach_MultiBatchFlushParityAndConcurrentAbort(t *testing.T) {
+	setupMultiTargetStore := func(t *testing.T) (*Store, []string) {
+		t.Helper()
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("DefaultConfig: %v", err)
+		}
+		cfg.DataDir = t.TempDir()
+		st, err := Open(cfg, false)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		const n = 12
+		base := make([]NativeCodeGraphEdge, 0, n)
+		symbols := make([]string, 0, n)
+		for i := 0; i < n; i++ {
+			target := fmt.Sprintf("BatchSym%02d", i)
+			targetLower := strings.ToLower(target)
+			symbols = append(symbols, targetLower)
+			base = append(base, NativeCodeGraphEdge{
+				CallerName: "BaseCaller", CallerLower: "basecaller", CallerQualifiedName: "pkg.BaseCaller", CallerKind: "func",
+				CalleeName: target, CalleeLower: targetLower, CalleeQualifiedName: "pkg." + target,
+				Lang: "go", Path: "pkg/base.go", TopDir: "pkg", ParentID: "file:pkg/base.go", Line: i + 1, Snippet: target + "()",
+			})
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:pkg/base.go": base}, nil, nil); err != nil {
+			t.Fatalf("seed base: %v", err)
+		}
+		if err := st.MarkNativeCodeGraphReady(); err != nil {
+			t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+		}
+		return st, symbols
+	}
+
+	t.Run("multi_batch_flush_exact_parity", func(t *testing.T) {
+		prevFlush := reachIncrementalFlushBytes
+		// Larger than each individual ~170 B record yet small enough to force
+		// >= 4 batches across 12 changed symbols, proving pre-append flushing
+		// bounds every batch to <= reachIncrementalFlushBytes.
+		reachIncrementalFlushBytes = 350
+		t.Cleanup(func() {
+			reachIncrementalFlushBytes = prevFlush
+			reachIncrementalFlushHook.Store(nil)
+		})
+
+		st, symbols := setupMultiTargetStore(t)
+
+		// Modify all 12 symbols (add 10 new callers + delete callers for BatchSym10/11).
+		updated := make([]NativeCodeGraphEdge, 0, 20)
+		for i := 0; i < 10; i++ {
+			target := fmt.Sprintf("BatchSym%02d", i)
+			targetLower := strings.ToLower(target)
+			updated = append(updated,
+				NativeCodeGraphEdge{
+					CallerName: "BaseCaller", CallerLower: "basecaller", CallerQualifiedName: "pkg.BaseCaller", CallerKind: "func",
+					CalleeName: target, CalleeLower: targetLower, CalleeQualifiedName: "pkg." + target,
+					Lang: "go", Path: "pkg/base.go", TopDir: "pkg", ParentID: "file:pkg/base.go", Line: i + 1, Snippet: target + "()",
+				},
+				NativeCodeGraphEdge{
+					CallerName: "SecondCaller", CallerLower: "secondcaller", CallerQualifiedName: "pkg.SecondCaller", CallerKind: "func",
+					CalleeName: target, CalleeLower: targetLower, CalleeQualifiedName: "pkg." + target,
+					Lang: "go", Path: "pkg/base.go", TopDir: "pkg", ParentID: "file:pkg/base.go", Line: 100 + i, Snippet: target + "(2)",
+				},
+			)
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:pkg/base.go": updated}, []string{"file:pkg/base.go"}, nil); err != nil {
+			t.Fatalf("update base.go: %v", err)
+		}
+
+		var flushCount atomic.Int64
+		var maxBatchBytes atomic.Int64
+		var sawFinalPublish atomic.Bool
+		hook := func(batchIdx int, batchBytes int, publishMeta bool) {
+			flushCount.Add(1)
+			for {
+				cur := maxBatchBytes.Load()
+				if int64(batchBytes) <= cur || maxBatchBytes.CompareAndSwap(cur, int64(batchBytes)) {
+					break
+				}
+			}
+			if publishMeta {
+				sawFinalPublish.Store(true)
+			}
+		}
+		reachIncrementalFlushHook.Store(&hook)
+
+		incStats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+		if err != nil {
+			t.Fatalf("multi-batch incremental rebuild: %v", err)
+		}
+		if !incStats.Incremental || incStats.FallbackReason != "" {
+			t.Fatalf("expected Incremental=true FallbackReason=\"\", got %+v", incStats)
+		}
+		if flushCount.Load() < 4 || !sawFinalPublish.Load() {
+			t.Fatalf("expected >=4 flushes with final publishMeta=true, got flushes=%d finalPublish=%v", flushCount.Load(), sawFinalPublish.Load())
+		}
+		if maxBatchBytes.Load() > int64(reachIncrementalFlushBytes) {
+			t.Fatalf("pre-append flush failed to bound batch size: maxBatchBytes=%d > flushThreshold=%d", maxBatchBytes.Load(), reachIncrementalFlushBytes)
+		}
+
+		readAll := func(label string) map[string]NativeReachRecord {
+			v, err := st.AcquireNativeGraphSnapshot()
+			if err != nil {
+				t.Fatalf("%s AcquireNativeGraphSnapshot: %v", label, err)
+			}
+			defer func() { _ = v.Close() }()
+			out := make(map[string]NativeReachRecord, len(symbols))
+			for _, sym := range symbols {
+				rec, found, err := v.GetCodeGraphReach(sym)
+				if err != nil {
+					t.Fatalf("%s GetCodeGraphReach(%q): %v", label, sym, err)
+				}
+				if found {
+					out[sym] = rec
+				}
+			}
+			return out
+		}
+		gotInc := readAll("incremental")
+		if _, exists := gotInc["batchsym10"]; exists {
+			t.Fatalf("expected deleted batchsym10 reach record to be removed")
+		}
+		if _, exists := gotInc["batchsym11"]; exists {
+			t.Fatalf("expected deleted batchsym11 reach record to be removed")
+		}
+
+		reachIncrementalFlushHook.Store(nil)
+		st.codeGraphMu.Lock()
+		st.resetReachDirtyTrackingLocked()
+		st.codeGraphMu.Unlock()
+		if _, err := st.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
+			t.Fatalf("delete meta: %v", err)
+		}
+		fullStats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+		if err != nil {
+			t.Fatalf("forced full rebuild: %v", err)
+		}
+		if fullStats.Incremental {
+			t.Fatalf("expected forced full rebuild, got %+v", fullStats)
+		}
+		gotFull := readAll("full")
+		if !reflect.DeepEqual(gotInc, gotFull) {
+			t.Fatalf("multi-batch incremental vs full reach parity mismatch:\n inc=%+v\nfull=%+v", gotInc, gotFull)
+		}
+	})
+
+	t.Run("concurrent_mutation_between_batches_aborts_and_preserves_dirty_tracking", func(t *testing.T) {
+		prevFlush := reachIncrementalFlushBytes
+		reachIncrementalFlushBytes = 128
+		t.Cleanup(func() {
+			reachIncrementalFlushBytes = prevFlush
+			reachIncrementalFlushHook.Store(nil)
+		})
+
+		st, symbols := setupMultiTargetStore(t)
+
+		// Dirty all 12 symbols so multiple flushes occur.
+		extra := make([]NativeCodeGraphEdge, 0, len(symbols))
+		for i, sym := range symbols {
+			extra = append(extra, NativeCodeGraphEdge{
+				CallerName: "ExtraCaller", CallerLower: "extracaller", CallerQualifiedName: "pkg.ExtraCaller", CallerKind: "func",
+				CalleeName: fmt.Sprintf("BatchSym%02d", i), CalleeLower: sym, CalleeQualifiedName: fmt.Sprintf("pkg.BatchSym%02d", i),
+				Lang: "go", Path: "pkg/extra.go", TopDir: "pkg", ParentID: "file:pkg/extra.go", Line: i + 1, Snippet: "extra()",
+			})
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:pkg/extra.go": extra}, nil, nil); err != nil {
+			t.Fatalf("seed extra: %v", err)
+		}
+
+		// After batch 0 flushes (mutated == true) and right before batch 1
+		// acquires Lock, inject a concurrent mutation to BatchSym05.
+		var injected atomic.Bool
+		var injectErr error
+		hook := func(batchIdx int, _ int, publishMeta bool) {
+			if batchIdx == 1 && injected.CompareAndSwap(false, true) {
+				injectErr = st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{
+					"file:pkg/concurrent.go": {{
+						CallerName: "ConcurrentCaller", CallerLower: "concurrentcaller", CallerQualifiedName: "pkg.ConcurrentCaller", CallerKind: "func",
+						CalleeName: "BatchSym05", CalleeLower: "batchsym05", CalleeQualifiedName: "pkg.BatchSym05",
+						Lang: "go", Path: "pkg/concurrent.go", TopDir: "pkg", ParentID: "file:pkg/concurrent.go", Line: 1, Snippet: "concurrent()",
+					}},
+				}, nil, nil)
+			}
+		}
+		reachIncrementalFlushHook.Store(&hook)
+
+		stats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+		if err != nil {
+			t.Fatalf("expected clean abort with err=nil, got %v", err)
+		}
+		if injectErr != nil {
+			t.Fatalf("concurrent ReplaceFileCodeGraphEdgesBatch failed: %v", injectErr)
+		}
+		if !injected.Load() {
+			t.Fatalf("expected concurrent mutation to be injected between batch 0 and batch 1")
+		}
+		if stats != (NativeReachStats{}) {
+			t.Fatalf("expected empty NativeReachStats on concurrent-batch abort, got %+v", stats)
+		}
+		if _, found, err := getIntoWithRetry(st.CodeGraphAdj, nativeCGReachMetaDocID); err != nil {
+			t.Fatalf("check readiness marker: %v", err)
+		} else if found {
+			t.Fatalf("aborted multi-batch incremental rebuild must NOT publish stale readiness marker")
+		}
+
+		// Verify concurrent writer's dirty tracking was preserved (not clobbered
+		// by the aborted rebuild's defer!) and follow-up rebuild completes cleanly
+		// on the incremental path with exact parity vs full rebuild.
+		reachIncrementalFlushHook.Store(nil)
+		st.codeGraphMu.RLock()
+		baseValid := st.reachDirtyBaseValid
+		_, hasConcurrentSeed := st.reachDirtyCallees["batchsym05"]
+		st.codeGraphMu.RUnlock()
+		if !baseValid || !hasConcurrentSeed {
+			t.Fatalf("expected concurrent writer dirty tracking preserved (baseValid=%v hasConcurrentSeed=%v)", baseValid, hasConcurrentSeed)
+		}
+
+		followUpStats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+		if err != nil {
+			t.Fatalf("follow-up incremental rebuild: %v", err)
+		}
+		if !followUpStats.Incremental || followUpStats.FallbackReason != "" {
+			t.Fatalf("expected follow-up rebuild to run incrementally, got %+v", followUpStats)
+		}
+
+		readAll := func(label string) map[string]NativeReachRecord {
+			v, err := st.AcquireNativeGraphSnapshot()
+			if err != nil {
+				t.Fatalf("%s AcquireNativeGraphSnapshot: %v", label, err)
+			}
+			defer func() { _ = v.Close() }()
+			out := make(map[string]NativeReachRecord, len(symbols))
+			for _, sym := range symbols {
+				rec, found, err := v.GetCodeGraphReach(sym)
+				if err != nil {
+					t.Fatalf("%s GetCodeGraphReach(%q): %v", label, sym, err)
+				}
+				if found {
+					out[sym] = rec
+				}
+			}
+			return out
+		}
+		gotInc := readAll("follow-up incremental")
+		if len(gotInc["batchsym05"].D1) != 3 {
+			t.Fatalf("expected batchsym05 D1=3 (BaseCaller+ExtraCaller+ConcurrentCaller), got %d", len(gotInc["batchsym05"].D1))
+		}
+
+		st.codeGraphMu.Lock()
+		st.resetReachDirtyTrackingLocked()
+		st.codeGraphMu.Unlock()
+		if _, err := st.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
+			t.Fatalf("delete meta: %v", err)
+		}
+		if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
+			t.Fatalf("forced full rebuild: %v", err)
+		}
+		gotFull := readAll("full")
+		if !reflect.DeepEqual(gotInc, gotFull) {
+			t.Fatalf("follow-up incremental vs full reach parity mismatch after concurrent-batch abort")
+		}
+	})
+
+	t.Run("cancel_after_batch_commit_invalidates_base_without_gen_change", func(t *testing.T) {
+		prevFlush := reachIncrementalFlushBytes
+		reachIncrementalFlushBytes = 128
+		t.Cleanup(func() {
+			reachIncrementalFlushBytes = prevFlush
+			reachIncrementalFlushHook.Store(nil)
+		})
+
+		st, symbols := setupMultiTargetStore(t)
+
+		// Dirty all 12 symbols so batch 0 commits before batch 1 runs.
+		extra := make([]NativeCodeGraphEdge, 0, len(symbols))
+		for i, sym := range symbols {
+			extra = append(extra, NativeCodeGraphEdge{
+				CallerName: "CancelExtra", CallerLower: "cancelextra", CallerQualifiedName: "pkg.CancelExtra", CallerKind: "func",
+				CalleeName: fmt.Sprintf("BatchSym%02d", i), CalleeLower: sym, CalleeQualifiedName: fmt.Sprintf("pkg.BatchSym%02d", i),
+				Lang: "go", Path: "pkg/cancel_extra.go", TopDir: "pkg", ParentID: "file:pkg/cancel_extra.go", Line: i + 1, Snippet: "cancel_extra()",
+			})
+		}
+		if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]NativeCodeGraphEdge{"file:pkg/cancel_extra.go": extra}, nil, nil); err != nil {
+			t.Fatalf("seed cancel_extra: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		// Cancel context on batch 1 (after batch 0 has already committed) without
+		// mutating edges (nativeReachGen stays identical to startGen).
+		var canceled atomic.Bool
+		hook := func(batchIdx int, _ int, _ bool) {
+			if batchIdx == 1 && canceled.CompareAndSwap(false, true) {
+				cancel()
+			}
+		}
+		reachIncrementalFlushHook.Store(&hook)
+
+		_, err := st.RebuildCodeGraphReachIndexWithCapContext(ctx, DefaultCodeGraphReachCap)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled after batch 0 commit, got %v", err)
+		}
+		if !canceled.Load() {
+			t.Fatalf("expected cancel hook to fire on batch 1")
+		}
+		if _, found, err := getIntoWithRetry(st.CodeGraphAdj, nativeCGReachMetaDocID); err != nil {
+			t.Fatalf("check readiness marker: %v", err)
+		} else if found {
+			t.Fatalf("canceled incremental rebuild must NOT publish readiness marker")
+		}
+
+		// Same nativeReachGen + mutated && !published must fail closed by
+		// invalidating reachDirtyBaseValid.
+		reachIncrementalFlushHook.Store(nil)
+		st.codeGraphMu.RLock()
+		baseValid := st.reachDirtyBaseValid
+		st.codeGraphMu.RUnlock()
+		if baseValid {
+			t.Fatalf("expected reachDirtyBaseValid=false after mid-commit cancellation without gen change")
+		}
+
+		// Subsequent rebuild must fall back cleanly to full rebuild (base_invalid)
+		// and restore exact parity with a clean rebuild.
+		recoveryStats, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap)
+		if err != nil {
+			t.Fatalf("recovery rebuild: %v", err)
+		}
+		if recoveryStats.Incremental || recoveryStats.FallbackReason != "base_invalid" {
+			t.Fatalf("expected full recovery rebuild (Incremental=false, FallbackReason=base_invalid), got %+v", recoveryStats)
+		}
+
+		readAll := func(label string) map[string]NativeReachRecord {
+			v, err := st.AcquireNativeGraphSnapshot()
+			if err != nil {
+				t.Fatalf("%s AcquireNativeGraphSnapshot: %v", label, err)
+			}
+			defer func() { _ = v.Close() }()
+			out := make(map[string]NativeReachRecord, len(symbols))
+			for _, sym := range symbols {
+				rec, found, err := v.GetCodeGraphReach(sym)
+				if err != nil {
+					t.Fatalf("%s GetCodeGraphReach(%q): %v", label, sym, err)
+				}
+				if found {
+					out[sym] = rec
+				}
+			}
+			return out
+		}
+		gotRecovered := readAll("recovered")
+
+		st.codeGraphMu.Lock()
+		st.resetReachDirtyTrackingLocked()
+		st.codeGraphMu.Unlock()
+		if _, err := st.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
+			t.Fatalf("delete meta: %v", err)
+		}
+		if _, err := st.RebuildCodeGraphReachIndexWithCapContext(context.Background(), DefaultCodeGraphReachCap); err != nil {
+			t.Fatalf("clean rebuild: %v", err)
+		}
+		gotClean := readAll("clean")
+		if !reflect.DeepEqual(gotRecovered, gotClean) {
+			t.Fatalf("recovery vs clean rebuild parity mismatch after post-commit cancel")
 		}
 	})
 }

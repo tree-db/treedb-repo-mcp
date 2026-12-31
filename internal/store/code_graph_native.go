@@ -51,17 +51,20 @@ const (
 )
 
 // reachNoOpCheckMaxItems, reachIncrementalMaxStagedBytes,
-// reachIncrementalMaxScannedEdges, reachIncrementalRLockYieldItems, and
-// reachIncrementalRLockYieldEdges bound no-op prechecks, transient RAM, and
-// chunked RLock scan work during incremental reach updates before falling back
-// cleanly to the bounded full-rebuild path. Vars for test overrides.
+// reachIncrementalFlushBytes, reachIncrementalMaxScannedEdges,
+// reachIncrementalRLockYieldItems, and reachIncrementalRLockYieldEdges bound
+// no-op prechecks, transient RAM, batch flush sizes, and chunked RLock scan
+// work during incremental reach updates before falling back cleanly to the
+// bounded full-rebuild path. Vars for test overrides.
 var (
 	reachNoOpCheckMaxItems          = 2048
-	reachIncrementalMaxStagedBytes  = 16 << 20
+	reachIncrementalMaxStagedBytes  = 64 << 20
+	reachIncrementalFlushBytes      = reachBuildFlushBytes
 	reachIncrementalMaxScannedEdges = 1 << 20
 	reachIncrementalRLockYieldItems = 64
 	reachIncrementalRLockYieldEdges = 16384
 	reachIncrementalRLockYieldHook  atomic.Pointer[func()]
+	reachIncrementalFlushHook       atomic.Pointer[func(batchIndex int, batchBytes int, publishMeta bool)]
 )
 
 const nativeCGReachMetaFlagIncrementalSafe byte = 0x01
@@ -4140,7 +4143,21 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 			s.codeGraphMu.RUnlock()
 		}
 	}
-	defer unlockR()
+	mutated := false
+	published := false
+	defer func() {
+		unlockR()
+		if mutated && !published {
+			// If an error, cancel, or fallback aborted after flushing a partial
+			// batch, reset dirty tracking only while startGen is still current
+			// so a concurrent writer's dirty set is never clobbered.
+			s.codeGraphMu.Lock()
+			if s.nativeReachGen.Load() == startGen {
+				s.resetReachDirtyTrackingLocked()
+			}
+			s.codeGraphMu.Unlock()
+		}
+	}()
 
 	lockR()
 	if err := ctx.Err(); err != nil {
@@ -4302,11 +4319,126 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 	edgeCache := newReachEdgeCache(min(reachEdgeCacheMaxBytes, 8<<20), min(reachEdgeCacheMaxEntries, 4096))
 	var scratch reachScratch
 	defer scratch.clear()
-	upserts := make([]kvDoc, 0, len(affectedList))
-	var deleteIDs [][]byte
-	var payloadScratch []byte
-	stagedBytes := 0
+	var (
+		upserts           []kvDoc
+		deleteIDs         [][]byte
+		payloadScratch    []byte
+		docScratch        []byte
+		diffReadBuf       []byte
+		totalChangedBytes int
+		batchStagedBytes  int
+		batchIndex        int
+	)
 	maxStagedBytes := reachIncrementalMaxStagedBytes
+	flushThreshold := reachIncrementalFlushBytes
+
+	flushBatch := func(publishMeta bool) (bool, error) {
+		if !publishMeta && len(deleteIDs) == 0 && len(upserts) == 0 {
+			return false, nil
+		}
+		unlockR()
+		if hookPtr := reachIncrementalFlushHook.Load(); hookPtr != nil && *hookPtr != nil {
+			(*hookPtr)(batchIndex, batchStagedBytes, publishMeta)
+		}
+		batchIndex++
+
+		if len(deleteIDs) > 1 {
+			sort.Slice(deleteIDs, func(i, j int) bool {
+				return bytes.Compare(deleteIDs[i], deleteIDs[j]) < 0
+			})
+		}
+		if len(upserts) > 1 {
+			sort.Slice(upserts, func(i, j int) bool {
+				return bytes.Compare(upserts[i].id, upserts[j].id) < 0
+			})
+		}
+
+		s.codeGraphMu.Lock()
+		defer s.codeGraphMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if s.nativeReachGen.Load() != startGen {
+			return true, nil
+		}
+
+		if len(deleteIDs) > 0 {
+			mutated = true
+			if _, err := s.CodeGraphAdj.DeleteBatch(deleteIDs); err != nil {
+				return false, fmt.Errorf("incremental delete native reach records: %w", err)
+			}
+			clear(deleteIDs)
+			deleteIDs = deleteIDs[:0]
+		}
+		if len(upserts) > 0 {
+			mutated = true
+			updateItems := make([]collections.UpdateBatchItem, len(upserts))
+			for i := range upserts {
+				docCopy := upserts[i].doc
+				updateItems[i] = collections.UpdateBatchItem{
+					DocumentID: upserts[i].id,
+					Update: func(existing []byte) ([]byte, bool, error) {
+						if bytes.Equal(existing, docCopy) {
+							return nil, false, nil
+						}
+						return docCopy, true, nil
+					},
+				}
+			}
+			results, err := s.CodeGraphAdj.UpdateBatch(updateItems)
+			if err != nil {
+				return false, fmt.Errorf("incremental update native reach records: %w", err)
+			}
+			var insertIDs, insertDocs [][]byte
+			for i, res := range results {
+				if !res.Matched {
+					insertIDs = append(insertIDs, upserts[i].id)
+					insertDocs = append(insertDocs, upserts[i].doc)
+				}
+			}
+			if len(insertIDs) > 0 {
+				if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(insertIDs, insertDocs); err != nil {
+					return false, fmt.Errorf("incremental insert native reach records: %w", err)
+				}
+			}
+			clear(upserts)
+			upserts = upserts[:0]
+		}
+		batchStagedBytes = 0
+
+		if publishMeta {
+			metaPayload := encodeNativeReachMetaPayload(maxEntriesPerSymbol, true)
+			metaDoc := wrapBSONBinary(metaPayload)
+			if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs([][]byte{nativeCGReachMetaDocID}, [][]byte{metaDoc}); err != nil {
+				return false, fmt.Errorf("write native reach readiness marker: %w", err)
+			}
+			published = true
+			s.resetReachDirtyTrackingLocked()
+		}
+		return false, nil
+	}
+
+	flushIntermediate := func() (bool, error) {
+		aborted, fErr := flushBatch(false)
+		if fErr != nil || aborted {
+			return aborted, fErr
+		}
+		if budget != nil {
+			budget.sinceYield = 0
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		lockR()
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if s.nativeReachGen.Load() != startGen {
+			return true, nil
+		}
+		return false, nil
+	}
+
 	for i, seedLower := range affectedList {
 		if i > 0 && (i%yieldItems == 0 || budget.shouldYield()) {
 			aborted, yErr := yieldRLock()
@@ -4335,101 +4467,88 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 		}
 		id := encodeNativeReachID(seedLower)
 		if len(rec.D1) == 0 && len(rec.D2) == 0 && len(rec.D3) == 0 && !rec.Truncated {
-			stagedBytes += len(id)
-			if maxStagedBytes > 0 && stagedBytes > maxStagedBytes {
+			existing, found, gErr := getIntoWithRetryBuf(s.CodeGraphAdj, id, diffReadBuf)
+			if gErr != nil {
+				return stats, false, "", fmt.Errorf("incremental read existing reach record %q: %w", seedLower, gErr)
+			}
+			if !found {
+				continue
+			}
+			diffReadBuf = existing
+			changedBytes := len(id)
+			totalChangedBytes += changedBytes
+			if maxStagedBytes > 0 && totalChangedBytes > maxStagedBytes {
 				return NativeReachStats{}, false, "staged_bytes", nil
 			}
+			if flushThreshold > 0 && batchStagedBytes > 0 && batchStagedBytes+changedBytes > flushThreshold {
+				aborted, fErr := flushIntermediate()
+				if fErr != nil {
+					return stats, false, "", fErr
+				}
+				if aborted {
+					return NativeReachStats{}, true, "", nil
+				}
+			}
+			batchStagedBytes += changedBytes
 			deleteIDs = append(deleteIDs, id)
-			continue
+		} else {
+			stats.SymbolsIndexed++
+			stats.EntriesD1 += len(rec.D1)
+			stats.EntriesD2 += len(rec.D2)
+			stats.EntriesD3 += len(rec.D3)
+			if rec.Truncated {
+				stats.TruncatedSymbols++
+			}
+			payloadScratch = encodeNativeReachRecord(payloadScratch, rec)
+			docScratch = appendWrappedBSONBinary(docScratch[:0], payloadScratch)
+			existing, found, gErr := getIntoWithRetryBuf(s.CodeGraphAdj, id, diffReadBuf)
+			if gErr != nil {
+				return stats, false, "", fmt.Errorf("incremental read existing reach record %q: %w", seedLower, gErr)
+			}
+			if found {
+				diffReadBuf = existing
+				if bytes.Equal(existing, docScratch) {
+					continue
+				}
+			}
+			changedBytes := len(id) + len(docScratch)
+			totalChangedBytes += changedBytes
+			if maxStagedBytes > 0 && totalChangedBytes > maxStagedBytes {
+				return NativeReachStats{}, false, "staged_bytes", nil
+			}
+			if flushThreshold > 0 && batchStagedBytes > 0 && batchStagedBytes+changedBytes > flushThreshold {
+				aborted, fErr := flushIntermediate()
+				if fErr != nil {
+					return stats, false, "", fErr
+				}
+				if aborted {
+					return NativeReachStats{}, true, "", nil
+				}
+			}
+			batchStagedBytes += changedBytes
+			doc := make([]byte, len(docScratch))
+			copy(doc, docScratch)
+			upserts = append(upserts, kvDoc{id: id, doc: doc})
 		}
-		stats.SymbolsIndexed++
-		stats.EntriesD1 += len(rec.D1)
-		stats.EntriesD2 += len(rec.D2)
-		stats.EntriesD3 += len(rec.D3)
-		if rec.Truncated {
-			stats.TruncatedSymbols++
-		}
-		payloadScratch = encodeNativeReachRecord(payloadScratch, rec)
-		doc := wrapBSONBinary(payloadScratch)
-		stagedBytes += len(id) + len(doc)
-		if maxStagedBytes > 0 && stagedBytes > maxStagedBytes {
-			return NativeReachStats{}, false, "staged_bytes", nil
-		}
-		upserts = append(upserts, kvDoc{id: id, doc: doc})
-	}
-	unlockR()
 
-	sort.Slice(deleteIDs, func(i, j int) bool {
-		return bytes.Compare(deleteIDs[i], deleteIDs[j]) < 0
-	})
-	sort.Slice(upserts, func(i, j int) bool {
-		return bytes.Compare(upserts[i].id, upserts[j].id) < 0
-	})
-
-	s.codeGraphMu.Lock()
-	defer s.codeGraphMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return stats, false, "", err
+		if flushThreshold > 0 && batchStagedBytes >= flushThreshold && i+1 < len(affectedList) {
+			aborted, fErr := flushIntermediate()
+			if fErr != nil {
+				return stats, false, "", fErr
+			}
+			if aborted {
+				return NativeReachStats{}, true, "", nil
+			}
+		}
 	}
-	if s.nativeReachGen.Load() != startGen {
+
+	aborted, fErr := flushBatch(true)
+	if fErr != nil {
+		return stats, false, "", fErr
+	}
+	if aborted {
 		return NativeReachStats{}, true, "", nil
 	}
-
-	mutated := false
-	defer func() {
-		if mutated {
-			// If an error aborted mid-write before readiness was published,
-			// force a clean full rebuild on the next retry.
-			s.resetReachDirtyTrackingLocked()
-		}
-	}()
-
-	if len(deleteIDs) > 0 {
-		mutated = true
-		if _, err := s.CodeGraphAdj.DeleteBatch(deleteIDs); err != nil {
-			return stats, false, "", fmt.Errorf("incremental delete native reach records: %w", err)
-		}
-	}
-	if len(upserts) > 0 {
-		mutated = true
-		updateItems := make([]collections.UpdateBatchItem, len(upserts))
-		for i := range upserts {
-			docCopy := upserts[i].doc
-			updateItems[i] = collections.UpdateBatchItem{
-				DocumentID: upserts[i].id,
-				Update: func(existing []byte) ([]byte, bool, error) {
-					if bytes.Equal(existing, docCopy) {
-						return nil, false, nil
-					}
-					return docCopy, true, nil
-				},
-			}
-		}
-		results, err := s.CodeGraphAdj.UpdateBatch(updateItems)
-		if err != nil {
-			return stats, false, "", fmt.Errorf("incremental update native reach records: %w", err)
-		}
-		var insertIDs, insertDocs [][]byte
-		for i, res := range results {
-			if !res.Matched {
-				insertIDs = append(insertIDs, upserts[i].id)
-				insertDocs = append(insertDocs, upserts[i].doc)
-			}
-		}
-		if len(insertIDs) > 0 {
-			if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(insertIDs, insertDocs); err != nil {
-				return stats, false, "", fmt.Errorf("incremental insert native reach records: %w", err)
-			}
-		}
-	}
-
-	metaPayload := encodeNativeReachMetaPayload(maxEntriesPerSymbol, true)
-	metaDoc := wrapBSONBinary(metaPayload)
-	if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs([][]byte{nativeCGReachMetaDocID}, [][]byte{metaDoc}); err != nil {
-		return stats, false, "", fmt.Errorf("write native reach readiness marker: %w", err)
-	}
-	mutated = false
-	s.resetReachDirtyTrackingLocked()
 	return stats, true, "", nil
 }
 
