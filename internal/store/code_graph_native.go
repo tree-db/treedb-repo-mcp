@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 	"unsafe"
@@ -49,14 +50,18 @@ const (
 	reachIncrementalMaxAffected   = 8192
 )
 
-// reachNoOpCheckMaxItems, reachIncrementalMaxStagedBytes, and
-// reachIncrementalMaxScannedEdges bound no-op prechecks, transient RAM, and
-// RLock scan work during incremental reach updates before falling back cleanly
-// to the bounded full-rebuild path. Vars for test overrides.
+// reachNoOpCheckMaxItems, reachIncrementalMaxStagedBytes,
+// reachIncrementalMaxScannedEdges, reachIncrementalRLockYieldItems, and
+// reachIncrementalRLockYieldEdges bound no-op prechecks, transient RAM, and
+// chunked RLock scan work during incremental reach updates before falling back
+// cleanly to the bounded full-rebuild path. Vars for test overrides.
 var (
 	reachNoOpCheckMaxItems          = 2048
-	reachIncrementalMaxStagedBytes  = reachBuildFlushBytes
-	reachIncrementalMaxScannedEdges = 32768
+	reachIncrementalMaxStagedBytes  = 16 << 20
+	reachIncrementalMaxScannedEdges = 1 << 20
+	reachIncrementalRLockYieldItems = 64
+	reachIncrementalRLockYieldEdges = 16384
+	reachIncrementalRLockYieldHook  atomic.Pointer[func()]
 )
 
 const nativeCGReachMetaFlagIncrementalSafe byte = 0x01
@@ -1516,7 +1521,7 @@ func (v *NativeGraphView) scanCallerPartition(
 	maskedParents map[string]struct{},
 	fn func(NativeCodeGraphEdge) bool,
 ) (bool, error) {
-	return v.scanCallerPartitionFiltered(calleeLower, testByte, maskedParents, nil, nil, func(e NativeCodeGraphEdge, _ bool) bool {
+	return v.scanCallerPartitionFiltered(calleeLower, testByte, maskedParents, nil, nil, nil, func(e NativeCodeGraphEdge, _ bool) bool {
 		return fn(e)
 	})
 }
@@ -1525,6 +1530,7 @@ func (v *NativeGraphView) scanCallerPartitionFiltered(
 	calleeLower string,
 	testByte byte,
 	maskedParents map[string]struct{},
+	budget *reachScanBudget,
 	allowFilter func() bool,
 	filter func(isTest bool, line int, pathBytes, callerNameBytes, callerQualBytes, calleeQualBytes []byte) nativeEdgeFilterAction,
 	fn func(e NativeCodeGraphEdge, filtered bool) bool,
@@ -1539,58 +1545,78 @@ func (v *NativeGraphView) scanCallerPartitionFiltered(
 	copy(afterID, prefix)
 	afterID[len(afterID)-1] = nativeCGSepPrev
 
-	for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
+	var lastID []byte
+	for {
+		pausedForYield := false
 		cont := true
-		yielded := false
-		var wrappedFilter func(isTest bool, line int, pathBytes, callerNameBytes, callerQualBytes, calleeQualBytes []byte) nativeEdgeFilterAction
-		if filter != nil {
-			wrappedFilter = func(isTest bool, line int, pathBytes, callerNameBytes, callerQualBytes, calleeQualBytes []byte) nativeEdgeFilterAction {
-				yielded = true
-				return filter(isTest, line, pathBytes, callerNameBytes, callerQualBytes, calleeQualBytes)
+		for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
+			cont = true
+			pausedForYield = false
+			yielded := false
+			var wrappedFilter func(isTest bool, line int, pathBytes, callerNameBytes, callerQualBytes, calleeQualBytes []byte) nativeEdgeFilterAction
+			if filter != nil {
+				wrappedFilter = func(isTest bool, line int, pathBytes, callerNameBytes, callerQualBytes, calleeQualBytes []byte) nativeEdgeFilterAction {
+					yielded = true
+					return filter(isTest, line, pathBytes, callerNameBytes, callerQualBytes, calleeQualBytes)
+				}
 			}
-		}
-		_, err := v.col.ScanBorrowedDocumentsAfterFunc(afterID, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
-			if !bytes.HasPrefix(rec.ID, prefix) {
-				return false, nil
-			}
-			var parentID string
-			var parentIDBytes []byte
-			if len(maskedParents) > 0 {
-				parentID = unescapeKeyToken(string(rec.ID[len(prefix):]))
-				if _, skip := maskedParents[parentID]; skip {
+			_, err := v.col.ScanBorrowedDocumentsAfterFunc(afterID, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+				if !bytes.HasPrefix(rec.ID, prefix) {
+					return false, nil
+				}
+				lastID = append(lastID[:0], rec.ID...)
+				var parentID string
+				var parentIDBytes []byte
+				if len(maskedParents) > 0 {
+					parentID = unescapeKeyToken(string(rec.ID[len(prefix):]))
+					if _, skip := maskedParents[parentID]; skip {
+						return true, nil
+					}
+				} else {
+					parentIDBytes = rec.ID[len(prefix):]
+				}
+				payload, uErr := unwrapBSONBinary(rec.Document)
+				if uErr != nil {
 					return true, nil
 				}
-			} else {
-				parentIDBytes = rec.ID[len(prefix):]
-			}
-			payload, uErr := unwrapBSONBinary(rec.Document)
-			if uErr != nil {
+				keepGoing, decErr := decodeNativeEdgeGroupFiltered(
+					payload,
+					parentID,
+					parentIDBytes,
+					allowFilter,
+					wrappedFilter,
+					func(e NativeCodeGraphEdge, filtered bool) bool {
+						yielded = true
+						return fn(e, filtered)
+					},
+				)
+				if decErr == nil && !keepGoing {
+					cont = false
+					return false, nil
+				}
+				if budget != nil && budget.shouldYield() {
+					pausedForYield = true
+					return false, nil
+				}
 				return true, nil
+			})
+			if err != nil && !yielded && isTransientNativeScanErr(err) && attempt+1 < maxNativeReadRetryAttempts {
+				time.Sleep(nativeReadRetryBackoff(attempt))
+				continue
 			}
-			keepGoing, decErr := decodeNativeEdgeGroupFiltered(
-				payload,
-				parentID,
-				parentIDBytes,
-				allowFilter,
-				wrappedFilter,
-				func(e NativeCodeGraphEdge, filtered bool) bool {
-					yielded = true
-					return fn(e, filtered)
-				},
-			)
-			if decErr == nil && !keepGoing {
-				cont = false
-				return false, nil
+			if err != nil {
+				return cont, err
 			}
-			return true, nil
-		})
-		if err != nil && !yielded && isTransientNativeScanErr(err) && attempt+1 < maxNativeReadRetryAttempts {
-			time.Sleep(nativeReadRetryBackoff(attempt))
-			continue
+			break
 		}
-		return cont, err
+		if !pausedForYield {
+			return cont, nil
+		}
+		if !budget.maybeYield() {
+			return false, nil
+		}
+		afterID = append(afterID[:0], lastID...)
 	}
-	return true, nil
 }
 
 // ScanCallees performs a contiguous native TreeDB B+Tree prefix scan for
@@ -1598,6 +1624,15 @@ func (v *NativeGraphView) scanCallerPartitionFiltered(
 func (v *NativeGraphView) ScanCallees(
 	callerLower string,
 	maskedParents map[string]struct{},
+	fn func(NativeCodeGraphEdge) bool,
+) error {
+	return v.scanCalleesWithBudget(callerLower, maskedParents, nil, fn)
+}
+
+func (v *NativeGraphView) scanCalleesWithBudget(
+	callerLower string,
+	maskedParents map[string]struct{},
+	budget *reachScanBudget,
 	fn func(NativeCodeGraphEdge) bool,
 ) error {
 	if v == nil || v.col == nil || callerLower == "" || fn == nil {
@@ -1613,38 +1648,57 @@ func (v *NativeGraphView) ScanCallees(
 	copy(afterID, prefix)
 	afterID[len(afterID)-1] = nativeCGSepPrev
 
-	for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
-		yielded := false
-		_, err := v.col.ScanDocumentsAfterFunc(afterID, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
-			if !bytes.HasPrefix(rec.ID, prefix) {
-				return false, nil
-			}
-			parentID := unescapeKeyToken(string(rec.ID[len(prefix):]))
-			if len(maskedParents) > 0 {
-				if _, skip := maskedParents[parentID]; skip {
+	var lastID []byte
+	for {
+		pausedForYield := false
+		for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
+			pausedForYield = false
+			yielded := false
+			_, err := v.col.ScanBorrowedDocumentsAfterFunc(afterID, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+				if !bytes.HasPrefix(rec.ID, prefix) {
+					return false, nil
+				}
+				lastID = append(lastID[:0], rec.ID...)
+				parentID := unescapeKeyToken(string(rec.ID[len(prefix):]))
+				if len(maskedParents) > 0 {
+					if _, skip := maskedParents[parentID]; skip {
+						return true, nil
+					}
+				}
+				payload, uErr := unwrapBSONBinary(rec.Document)
+				if uErr != nil {
 					return true, nil
 				}
-			}
-			payload, uErr := unwrapBSONBinary(rec.Document)
-			if uErr != nil {
+				keepGoing, decErr := decodeNativeEdgeGroup(payload, parentID, func(e NativeCodeGraphEdge) bool {
+					yielded = true
+					return fn(e)
+				})
+				if decErr == nil && !keepGoing {
+					return false, nil
+				}
+				if budget != nil && budget.shouldYield() {
+					pausedForYield = true
+					return false, nil
+				}
 				return true, nil
-			}
-			keepGoing, decErr := decodeNativeEdgeGroup(payload, parentID, func(e NativeCodeGraphEdge) bool {
-				yielded = true
-				return fn(e)
 			})
-			if decErr == nil && !keepGoing {
-				return false, nil
+			if err != nil && !yielded && isTransientNativeScanErr(err) && attempt+1 < maxNativeReadRetryAttempts {
+				time.Sleep(nativeReadRetryBackoff(attempt))
+				continue
 			}
-			return true, nil
-		})
-		if err != nil && !yielded && isTransientNativeScanErr(err) && attempt+1 < maxNativeReadRetryAttempts {
-			time.Sleep(nativeReadRetryBackoff(attempt))
-			continue
+			if err != nil {
+				return err
+			}
+			break
 		}
-		return err
+		if !pausedForYield {
+			return nil
+		}
+		if !budget.maybeYield() {
+			return nil
+		}
+		afterID = append(afterID[:0], lastID...)
 	}
-	return nil
 }
 
 // NativeReachEntry is one compact precomputed incoming-reachability entry
@@ -2926,11 +2980,15 @@ func (rs *reachScratch) resetEdgesOut(keepLimit int) []NativeCodeGraphEdge {
 }
 
 type reachScanBudget struct {
-	ctx      context.Context
-	scanned  int
-	max      int
-	overflow bool
-	ctxErr   error
+	ctx        context.Context
+	scanned    int
+	max        int
+	overflow   bool
+	ctxErr     error
+	yieldEvery int
+	sinceYield int
+	yieldFn    func() (aborted bool, err error)
+	aborted    bool
 }
 
 func (b *reachScanBudget) charge() bool {
@@ -2938,6 +2996,7 @@ func (b *reachScanBudget) charge() bool {
 		return true
 	}
 	b.scanned++
+	b.sinceYield++
 	if b.max > 0 && b.scanned > b.max {
 		b.overflow = true
 		return false
@@ -2947,6 +3006,34 @@ func (b *reachScanBudget) charge() bool {
 			b.ctxErr = err
 			return false
 		}
+	}
+	return true
+}
+
+func (b *reachScanBudget) stopped() bool {
+	return b != nil && (b.overflow || b.ctxErr != nil || b.aborted)
+}
+
+func (b *reachScanBudget) shouldYield() bool {
+	return b != nil && b.yieldFn != nil && b.yieldEvery > 0 && b.sinceYield >= b.yieldEvery && !b.stopped()
+}
+
+// maybeYield releases and reacquires the caller's RLock via yieldFn when
+// sinceYield has reached yieldEvery. Returns false if the scan must stop due
+// to context cancellation or concurrent mutation abort.
+func (b *reachScanBudget) maybeYield() bool {
+	if !b.shouldYield() {
+		return !b.stopped()
+	}
+	b.sinceYield = 0
+	aborted, err := b.yieldFn()
+	if err != nil {
+		b.ctxErr = err
+		return false
+	}
+	if aborted {
+		b.aborted = true
+		return false
 	}
 	return true
 }
@@ -3070,6 +3157,9 @@ func (s *Store) scanSortedCallersLocked(
 				if !collect(cached[i]) {
 					break
 				}
+				if budget.shouldYield() && !budget.maybeYield() {
+					break
+				}
 			}
 			return nil
 		}
@@ -3077,7 +3167,7 @@ func (s *Store) scanSortedCallersLocked(
 		// when cache == nil or cacheOK == false (including checkOnly probes,
 		// where cacheOK is forced false so partial edges can never enter cache).
 		if cache == nil || checkOnly {
-			_, err := view.scanCallerPartitionFiltered(calleeLower, testByte, nil, alwaysFilter, filterRaw, func(e NativeCodeGraphEdge, _ bool) bool {
+			_, err := view.scanCallerPartitionFiltered(calleeLower, testByte, nil, budget, alwaysFilter, filterRaw, func(e NativeCodeGraphEdge, _ bool) bool {
 				return acceptFiltered(e)
 			})
 			return err
@@ -3097,7 +3187,7 @@ func (s *Store) scanSortedCallersLocked(
 			}
 			return false
 		}
-		_, err := view.scanCallerPartitionFiltered(calleeLower, testByte, nil, allowFilter, filterRaw, func(e NativeCodeGraphEdge, filtered bool) bool {
+		_, err := view.scanCallerPartitionFiltered(calleeLower, testByte, nil, budget, allowFilter, filterRaw, func(e NativeCodeGraphEdge, filtered bool) bool {
 			if filtered {
 				if !acceptFiltered(e) {
 					aborted = true
@@ -3124,7 +3214,7 @@ func (s *Store) scanSortedCallersLocked(
 			scratch.savePartBuf(partBuf)
 			return err
 		}
-		if cacheOK && !aborted {
+		if cacheOK && !aborted && !budget.stopped() {
 			var cached []NativeCodeGraphEdge
 			if len(partBuf) > 0 {
 				cached = make([]NativeCodeGraphEdge, len(partBuf))
@@ -3138,7 +3228,7 @@ func (s *Store) scanSortedCallersLocked(
 	if err := scanPartition('0'); err != nil {
 		return nil, err
 	}
-	if budget != nil && (budget.overflow || budget.ctxErr != nil) {
+	if budget.stopped() {
 		return nil, nil
 	}
 	// Non-test callers always sort strictly before test callers. If fresh
@@ -3153,7 +3243,7 @@ func (s *Store) scanSortedCallersLocked(
 			return nil, err
 		}
 	}
-	if budget != nil && (budget.overflow || budget.ctxErr != nil) {
+	if budget.stopped() {
 		return nil, nil
 	}
 	if checkOnly {
@@ -3239,7 +3329,7 @@ func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int
 		clear(scratch.nextFrontier)
 		scratch.nextFrontier = scratch.nextFrontier[:0]
 		for _, cur := range scratch.frontier {
-			if budget != nil && (budget.overflow || budget.ctxErr != nil) {
+			if budget.stopped() {
 				return rec, nil
 			}
 			curBareLower := strings.ToLower(nativeBareSymbolName(cur))
@@ -3247,7 +3337,7 @@ func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int
 			if scanErr != nil {
 				return rec, scanErr
 			}
-			if budget != nil && (budget.overflow || budget.ctxErr != nil) {
+			if budget.stopped() {
 				return rec, nil
 			}
 			if grow := min(len(edges), max(maxEntriesPerSymbol-totalEntries, 0)); grow > 0 {
@@ -4028,20 +4118,67 @@ func (s *Store) verifyStoredForwardKeysIncrementalSafe(ctx context.Context, star
 func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen uint64, dirtySeeds []string, maxEntriesPerSymbol int) (NativeReachStats, bool, string, error) {
 	var stats NativeReachStats
 	stats.Incremental = true
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	type kvDoc struct {
 		id  []byte
 		doc []byte
 	}
 
-	s.codeGraphMu.RLock()
+	rlocked := false
+	lockR := func() {
+		if !rlocked {
+			s.codeGraphMu.RLock()
+			rlocked = true
+		}
+	}
+	unlockR := func() {
+		if rlocked {
+			rlocked = false
+			s.codeGraphMu.RUnlock()
+		}
+	}
+	defer unlockR()
+
+	lockR()
 	if err := ctx.Err(); err != nil {
-		s.codeGraphMu.RUnlock()
 		return stats, false, "", err
 	}
 	if s.nativeReachGen.Load() != startGen {
-		s.codeGraphMu.RUnlock()
 		return NativeReachStats{}, true, "", nil
+	}
+
+	yieldItems := reachIncrementalRLockYieldItems
+	if yieldItems <= 0 {
+		yieldItems = 64
+	}
+	yieldEdges := reachIncrementalRLockYieldEdges
+	if yieldEdges <= 0 {
+		yieldEdges = 16384
+	}
+	var budget *reachScanBudget
+	yieldRLock := func() (aborted bool, err error) {
+		if budget != nil {
+			budget.sinceYield = 0
+		}
+		unlockR()
+		if hookPtr := reachIncrementalRLockYieldHook.Load(); hookPtr != nil && *hookPtr != nil {
+			(*hookPtr)()
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		lockR()
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if s.nativeReachGen.Load() != startGen {
+			unlockR()
+			return true, nil
+		}
+		return false, nil
 	}
 
 	affected := make(map[string]struct{}, len(dirtySeeds)*4)
@@ -4056,21 +4193,35 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 		}
 	}
 	if len(affected) > reachIncrementalMaxAffected {
-		s.codeGraphMu.RUnlock()
 		return NativeReachStats{}, false, "cone_overflow", nil
 	}
 
 	view := &NativeGraphView{col: s.CodeGraphAdj}
-	budget := &reachScanBudget{ctx: ctx, max: reachIncrementalMaxScannedEdges}
+	budget = &reachScanBudget{
+		ctx:        ctx,
+		max:        reachIncrementalMaxScannedEdges,
+		yieldEvery: yieldEdges,
+		yieldFn:    yieldRLock,
+	}
 	overflowed := false
-	for hop := 0; hop < 2 && len(frontier) > 0 && !overflowed && !budget.overflow && budget.ctxErr == nil; hop++ {
+	fwdItems := 0
+	for hop := 0; hop < 2 && len(frontier) > 0 && !overflowed && !budget.stopped(); hop++ {
 		nextFrontier := make([]string, 0, len(frontier)*2)
 		for _, caller := range frontier {
+			if fwdItems > 0 && (fwdItems%yieldItems == 0 || budget.shouldYield()) {
+				aborted, yErr := yieldRLock()
+				if yErr != nil {
+					return stats, false, "", yErr
+				}
+				if aborted {
+					return NativeReachStats{}, true, "", nil
+				}
+			}
+			fwdItems++
 			if err := ctx.Err(); err != nil {
-				s.codeGraphMu.RUnlock()
 				return stats, false, "", err
 			}
-			err := view.ScanCallees(caller, nil, func(e NativeCodeGraphEdge) bool {
+			err := view.scanCalleesWithBudget(caller, nil, budget, func(e NativeCodeGraphEdge) bool {
 				if !budget.charge() {
 					return false
 				}
@@ -4112,11 +4263,12 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 				return true
 			})
 			if budget.ctxErr != nil {
-				s.codeGraphMu.RUnlock()
 				return stats, false, "", budget.ctxErr
 			}
+			if budget.aborted {
+				return NativeReachStats{}, true, "", nil
+			}
 			if err != nil {
-				s.codeGraphMu.RUnlock()
 				return stats, false, "", fmt.Errorf("incremental reach forward scan: %w", err)
 			}
 			if overflowed || budget.overflow {
@@ -4126,12 +4278,19 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 		frontier = nextFrontier
 	}
 	if overflowed {
-		s.codeGraphMu.RUnlock()
 		return NativeReachStats{}, false, "cone_overflow", nil
 	}
 	if budget.overflow {
-		s.codeGraphMu.RUnlock()
 		return NativeReachStats{}, false, "scan_budget_fwd", nil
+	}
+	if budget.shouldYield() {
+		aborted, yErr := yieldRLock()
+		if yErr != nil {
+			return stats, false, "", yErr
+		}
+		if aborted {
+			return NativeReachStats{}, true, "", nil
+		}
 	}
 
 	affectedList := make([]string, 0, len(affected))
@@ -4148,29 +4307,36 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 	var payloadScratch []byte
 	stagedBytes := 0
 	maxStagedBytes := reachIncrementalMaxStagedBytes
-	for _, seedLower := range affectedList {
+	for i, seedLower := range affectedList {
+		if i > 0 && (i%yieldItems == 0 || budget.shouldYield()) {
+			aborted, yErr := yieldRLock()
+			if yErr != nil {
+				return stats, false, "", yErr
+			}
+			if aborted {
+				return NativeReachStats{}, true, "", nil
+			}
+		}
 		if err := ctx.Err(); err != nil {
-			s.codeGraphMu.RUnlock()
 			return stats, false, "", err
 		}
 		rec, err := s.computeSeedReachLocked(seedLower, maxEntriesPerSymbol, edgeCache, budget, &scratch)
 		if budget.ctxErr != nil {
-			s.codeGraphMu.RUnlock()
 			return stats, false, "", budget.ctxErr
 		}
+		if budget.aborted {
+			return NativeReachStats{}, true, "", nil
+		}
 		if budget.overflow {
-			s.codeGraphMu.RUnlock()
 			return NativeReachStats{}, false, "scan_budget_rev", nil
 		}
 		if err != nil {
-			s.codeGraphMu.RUnlock()
 			return stats, false, "", fmt.Errorf("incremental build native reach record %q: %w", seedLower, err)
 		}
 		id := encodeNativeReachID(seedLower)
 		if len(rec.D1) == 0 && len(rec.D2) == 0 && len(rec.D3) == 0 && !rec.Truncated {
 			stagedBytes += len(id)
 			if maxStagedBytes > 0 && stagedBytes > maxStagedBytes {
-				s.codeGraphMu.RUnlock()
 				return NativeReachStats{}, false, "staged_bytes", nil
 			}
 			deleteIDs = append(deleteIDs, id)
@@ -4187,12 +4353,11 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 		doc := wrapBSONBinary(payloadScratch)
 		stagedBytes += len(id) + len(doc)
 		if maxStagedBytes > 0 && stagedBytes > maxStagedBytes {
-			s.codeGraphMu.RUnlock()
 			return NativeReachStats{}, false, "staged_bytes", nil
 		}
 		upserts = append(upserts, kvDoc{id: id, doc: doc})
 	}
-	s.codeGraphMu.RUnlock()
+	unlockR()
 
 	sort.Slice(deleteIDs, func(i, j int) bool {
 		return bytes.Compare(deleteIDs[i], deleteIDs[j]) < 0
