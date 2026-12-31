@@ -1505,7 +1505,7 @@ func (e *Engine) computeReviewBlastRadius(
 	frontier := []string{sym}
 	var prodHits []CodeGraphEdgeHit
 	testSet := make(map[string]struct{})
-	impactedSyms := make(map[string]struct{})
+	impactedSyms := make(map[callerSymKey]struct{})
 	truncated := false
 
 	for hop := 1; hop <= maxDepth && len(frontier) > 0; hop++ {
@@ -1529,7 +1529,7 @@ func (e *Engine) computeReviewBlastRadius(
 				if strings.EqualFold(callerQual, seedLower) || (!isQualified && strings.EqualFold(c.CallerName, seedBareLower)) {
 					continue
 				}
-				symKey := callerQual + "@" + c.Path
+				symKey := callerSymKey{qual: callerQual, path: c.Path}
 				if _, seen := impactedSyms[symKey]; seen {
 					continue
 				}

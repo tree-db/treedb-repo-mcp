@@ -1804,7 +1804,7 @@ func (c *reachEdgeCache) put(key reachCacheKey, edges []NativeCodeGraphEdge) {
 // partitions into cache so hop-1 lookups avoid re-reading and re-decompressing
 // those frames.
 // Caller must hold s.codeGraphMu (RLock or Lock).
-func (s *Store) discoverNextCalleeBatchLocked(cursor []byte, limit int, cache *reachEdgeCache) ([]string, []byte, error) {
+func (s *Store) discoverNextCalleeBatchLocked(cursor []byte, limit int, cache *reachEdgeCache, scratch *reachScratch) ([]string, []byte, error) {
 	revPrefix := []byte{'r', nativeCGSep}
 	for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
 		seeds := make([]string, 0, limit)
@@ -1820,16 +1820,31 @@ func (s *Store) discoverNextCalleeBatchLocked(cursor []byte, limit int, cache *r
 			yielded         bool
 			hitLimit        bool
 		)
+		if scratch != nil {
+			curPartEdges = scratch.resetPartBuf()
+		}
 		flushPart := func() {
 			if hasCurPart && cache != nil {
 				if curPartOK {
-					cache.put(reachCacheKey{calleeLower: lastCalleeLower, testByte: curPartByte}, curPartEdges)
-				} else {
-					curPartEdges = nil
+					if scratch != nil {
+						var cached []NativeCodeGraphEdge
+						if len(curPartEdges) > 0 {
+							cached = make([]NativeCodeGraphEdge, len(curPartEdges))
+							copy(cached, curPartEdges)
+						}
+						cache.put(reachCacheKey{calleeLower: lastCalleeLower, testByte: curPartByte}, cached)
+					} else {
+						cache.put(reachCacheKey{calleeLower: lastCalleeLower, testByte: curPartByte}, curPartEdges)
+					}
 				}
 			}
 			hasCurPart = false
-			curPartEdges = nil
+			if scratch != nil {
+				clear(curPartEdges)
+				curPartEdges = curPartEdges[:0]
+			} else {
+				curPartEdges = nil
+			}
 			curPartOK = false
 		}
 		_, scanErr := s.CodeGraphAdj.ScanBorrowedDocumentsAfterFunc(cursor, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
@@ -1875,23 +1890,29 @@ func (s *Store) discoverNextCalleeBatchLocked(cursor []byte, limit int, cache *r
 				payload, uErr := unwrapBSONBinary(rec.Document)
 				if uErr != nil {
 					curPartOK = false
-					curPartEdges = nil
+					clear(curPartEdges)
+					curPartEdges = curPartEdges[:0]
 				} else if _, decErr := decodeNativeEdgeGroup(payload, parentID, func(e NativeCodeGraphEdge) bool {
-					curPartEdges = append(curPartEdges, e)
-					if len(curPartEdges) > reachEdgeCacheMaxEdgesPerPart {
+					if len(curPartEdges) >= reachEdgeCacheMaxEdgesPerPart {
 						curPartOK = false
-						curPartEdges = nil
+						clear(curPartEdges)
+						curPartEdges = curPartEdges[:0]
 						return false
 					}
+					curPartEdges = appendBoundedPartBuf(curPartEdges, e)
 					return true
 				}); decErr != nil {
 					curPartOK = false
-					curPartEdges = nil
+					clear(curPartEdges)
+					curPartEdges = curPartEdges[:0]
 				}
 			}
 			return true, nil
 		})
 		if scanErr != nil {
+			if scratch != nil {
+				scratch.savePartBuf(curPartEdges)
+			}
 			if !yielded && isTransientNativeScanErr(scanErr) && attempt+1 < maxNativeReadRetryAttempts {
 				time.Sleep(nativeReadRetryBackoff(attempt))
 				continue
@@ -1899,6 +1920,9 @@ func (s *Store) discoverNextCalleeBatchLocked(cursor []byte, limit int, cache *r
 			return nil, cursor, scanErr
 		}
 		flushPart()
+		if scratch != nil {
+			scratch.savePartBuf(curPartEdges)
+		}
 		if len(seeds) == 0 {
 			return nil, cursor, nil
 		}
@@ -1921,51 +1945,111 @@ func (s *Store) discoverNextCalleeBatchLocked(cursor []byte, limit int, cache *r
 	return nil, cursor, nil
 }
 
+type callerSymKey struct {
+	qual string
+	path string
+}
+
 type rankedCallerEdge struct {
 	edge   NativeCodeGraphEdge
-	symKey string
+	symKey callerSymKey
 	exact  bool
 	seq    uint64
+}
+
+// compareRankedCallerEdge defines the exact deterministic ordering expected by
+// search.Engine.lookupCallers: non-test before test, exact qualified callee
+// match before bare match, Path ascending, Line ascending, scan order tiebreak.
+func compareRankedCallerEdge(a, b rankedCallerEdge) int {
+	if a.edge.IsTest != b.edge.IsTest {
+		if !a.edge.IsTest {
+			return -1
+		}
+		return 1
+	}
+	if a.exact != b.exact {
+		if a.exact {
+			return -1
+		}
+		return 1
+	}
+	if c := strings.Compare(a.edge.Path, b.edge.Path); c != 0 {
+		return c
+	}
+	if a.edge.Line != b.edge.Line {
+		if a.edge.Line < b.edge.Line {
+			return -1
+		}
+		return 1
+	}
+	if a.seq < b.seq {
+		return -1
+	}
+	if a.seq > b.seq {
+		return 1
+	}
+	return 0
 }
 
 // callerEdgeLess defines the exact deterministic ordering expected by
 // search.Engine.lookupCallers: non-test before test, exact qualified callee
 // match before bare match, Path ascending, Line ascending, scan order tiebreak.
 func callerEdgeLess(a, b rankedCallerEdge) bool {
-	if a.edge.IsTest != b.edge.IsTest {
-		return !a.edge.IsTest
-	}
-	if a.exact != b.exact {
-		return a.exact
-	}
-	if a.edge.Path != b.edge.Path {
-		return a.edge.Path < b.edge.Path
-	}
-	if a.edge.Line != b.edge.Line {
-		return a.edge.Line < b.edge.Line
-	}
-	return a.seq < b.seq
+	return compareRankedCallerEdge(a, b) < 0
 }
 
+const (
+	reachScratchMaxTopKCap     = 4096
+	reachScratchMaxMapEntries  = 4096
+	reachScratchMaxFrontierCap = 256
+)
+
 // boundedCallerTopK retains at most limit distinct caller symbols (keyed by
-// CallerQualifiedName@Path) with the smallest (best) edge under callerEdgeLess.
-// Internally it maintains a max-heap rooted at the worst retained edge so
-// high-fan-in scans never materialize more than O(limit) edges in RAM.
+// callerSymKey{CallerQualifiedName, Path}) with the smallest (best) edge under
+// callerEdgeLess. Internally it maintains a max-heap rooted at the worst
+// retained edge so high-fan-in scans never materialize more than O(limit)
+// edges in RAM.
 type boundedCallerTopK struct {
 	limit int
 	items []rankedCallerEdge
-	bySym map[string]int
+	bySym map[callerSymKey]int
 }
 
 func newBoundedCallerTopK(limit int) boundedCallerTopK {
+	var h boundedCallerTopK
+	h.reset(limit)
+	return h
+}
+
+func (h *boundedCallerTopK) reset(limit int) {
 	if limit < 1 {
 		limit = 1
 	}
-	initCap := min(limit, 32)
-	return boundedCallerTopK{
-		limit: limit,
-		items: make([]rankedCallerEdge, 0, initCap),
-		bySym: make(map[string]int, initCap),
+	h.limit = limit
+	clear(h.items)
+	if h.items == nil || (cap(h.items) > reachScratchMaxTopKCap && limit <= reachScratchMaxTopKCap) {
+		h.items = make([]rankedCallerEdge, 0, min(limit, 32))
+	} else {
+		h.items = h.items[:0]
+	}
+	if h.bySym == nil || (len(h.bySym) > reachScratchMaxMapEntries && limit <= reachScratchMaxMapEntries) {
+		h.bySym = make(map[callerSymKey]int, min(limit, 32))
+	} else {
+		clear(h.bySym)
+	}
+}
+
+func (h *boundedCallerTopK) clearAndDropReferences() {
+	if cap(h.items) > reachScratchMaxTopKCap {
+		h.items = nil
+	} else {
+		clear(h.items)
+		h.items = h.items[:0]
+	}
+	if len(h.bySym) > reachScratchMaxTopKCap {
+		h.bySym = nil
+	} else {
+		clear(h.bySym)
 	}
 }
 
@@ -2037,18 +2121,120 @@ func (h *boundedCallerTopK) offer(cand rankedCallerEdge) {
 	h.siftDown(0)
 }
 
+func (h *boundedCallerTopK) sortedEdgesInto(dst []NativeCodeGraphEdge) []NativeCodeGraphEdge {
+	clear(dst)
+	n := len(h.items)
+	if n == 0 {
+		return dst[:0]
+	}
+	slices.SortFunc(h.items, compareRankedCallerEdge)
+	if cap(dst) < n {
+		dst = make([]NativeCodeGraphEdge, n)
+	} else {
+		dst = dst[:n]
+	}
+	for i, it := range h.items {
+		dst[i] = it.edge
+	}
+	return dst
+}
+
 func (h *boundedCallerTopK) sortedEdges() []NativeCodeGraphEdge {
 	if len(h.items) == 0 {
 		return nil
 	}
-	sort.Slice(h.items, func(i, j int) bool {
-		return callerEdgeLess(h.items[i], h.items[j])
-	})
-	out := make([]NativeCodeGraphEdge, len(h.items))
-	for i, it := range h.items {
-		out[i] = it.edge
+	return h.sortedEdgesInto(nil)
+}
+
+// reachScratch holds reusable, capacity-bounded working buffers shared across
+// seeds within a single streaming rebuild or incremental reachability pass.
+// All retained slice tails are zeroed and maps are cleared/shrunk between
+// seeds so stale strings and oversized buckets are never pinned.
+//
+// This is transient per-rebuild scratch exclusively for treedb-repo-mcp's AST
+// call-graph (NativeCodeGraphEdge ranking and reachability per AGENTS.md's
+// AST/symbol scope), not a generic TreeDB storage/query subsystem or persistent
+// sidecar cache.
+type reachScratch struct {
+	visitedSym   map[string]struct{}
+	seenCaller   map[callerSymKey]struct{}
+	frontier     []string
+	nextFrontier []string
+	top          boundedCallerTopK
+	partBuf      []NativeCodeGraphEdge
+	edgesOut     []NativeCodeGraphEdge
+}
+
+func (rs *reachScratch) resetForSeed(seedLower string) {
+	if rs.visitedSym == nil || len(rs.visitedSym) > reachScratchMaxMapEntries {
+		rs.visitedSym = make(map[string]struct{}, 16)
+	} else {
+		clear(rs.visitedSym)
 	}
-	return out
+	rs.visitedSym[seedLower] = struct{}{}
+
+	if rs.seenCaller == nil || len(rs.seenCaller) > reachScratchMaxMapEntries {
+		rs.seenCaller = make(map[callerSymKey]struct{}, 32)
+	} else {
+		clear(rs.seenCaller)
+	}
+
+	clear(rs.frontier)
+	if rs.frontier == nil || cap(rs.frontier) > reachScratchMaxFrontierCap {
+		rs.frontier = make([]string, 0, defaultReachFrontierCap)
+	} else {
+		rs.frontier = rs.frontier[:0]
+	}
+	rs.frontier = append(rs.frontier, seedLower)
+
+	clear(rs.nextFrontier)
+	if rs.nextFrontier == nil || cap(rs.nextFrontier) > reachScratchMaxFrontierCap {
+		rs.nextFrontier = make([]string, 0, defaultReachFrontierCap)
+	} else {
+		rs.nextFrontier = rs.nextFrontier[:0]
+	}
+}
+
+func (rs *reachScratch) resetPartBuf() []NativeCodeGraphEdge {
+	clear(rs.partBuf)
+	if cap(rs.partBuf) > reachEdgeCacheMaxEdgesPerPart {
+		rs.partBuf = nil
+	}
+	return rs.partBuf[:0]
+}
+
+func (rs *reachScratch) savePartBuf(buf []NativeCodeGraphEdge) {
+	clear(buf)
+	if cap(buf) > reachEdgeCacheMaxEdgesPerPart {
+		rs.partBuf = nil
+		return
+	}
+	rs.partBuf = buf[:0]
+}
+
+// appendBoundedPartBuf appends e to buf while capping slice growth at
+// reachEdgeCacheMaxEdgesPerPart so Go's growslice size-class rounding never
+// pushes cap(buf) past the retention bound and defeats scratch reuse.
+func appendBoundedPartBuf(buf []NativeCodeGraphEdge, e NativeCodeGraphEdge) []NativeCodeGraphEdge {
+	if len(buf) == cap(buf) {
+		nextCap := max(cap(buf)*2, 64)
+		if nextCap > reachEdgeCacheMaxEdgesPerPart {
+			nextCap = reachEdgeCacheMaxEdgesPerPart
+		}
+		next := make([]NativeCodeGraphEdge, len(buf), nextCap)
+		copy(next, buf)
+		clear(buf)
+		buf = next
+	}
+	return append(buf, e)
+}
+
+func (rs *reachScratch) resetEdgesOut(keepLimit int) []NativeCodeGraphEdge {
+	clear(rs.edgesOut)
+	if cap(rs.edgesOut) > reachScratchMaxTopKCap && keepLimit <= reachScratchMaxTopKCap {
+		rs.edgesOut = nil
+	}
+	return rs.edgesOut[:0]
 }
 
 type reachScanBudget struct {
@@ -2082,15 +2268,18 @@ func (b *reachScanBudget) charge() bool {
 // fresh callers in the exact deterministic order expected by
 // search.Engine.lookupCallers, using O(remainingCap) working memory regardless
 // of symbol fan-in.
+// The returned slice is backed by scratch.edgesOut when scratch != nil and is
+// valid until the next call sharing that scratch.
 // Caller must hold s.codeGraphMu (RLock or Lock).
 func (s *Store) scanSortedCallersLocked(
 	calleeLower string,
 	targetSym string,
 	seedLower string,
-	seenCaller map[string]struct{},
+	seenCaller map[callerSymKey]struct{},
 	remainingCap int,
 	cache *reachEdgeCache,
 	budget *reachScanBudget,
+	scratch *reachScratch,
 ) ([]NativeCodeGraphEdge, error) {
 	if targetSym == "" {
 		targetSym = calleeLower
@@ -2098,8 +2287,20 @@ func (s *Store) scanSortedCallersLocked(
 	if calleeLower == "" {
 		return nil, nil
 	}
+	if scratch == nil {
+		var local reachScratch
+		scratch = &local
+	}
 	keepLimit := max(remainingCap, 0) + 1
-	top := newBoundedCallerTopK(keepLimit)
+	checkOnly := remainingCap <= 0
+	var (
+		foundAny  bool
+		firstEdge NativeCodeGraphEdge
+	)
+	if !checkOnly {
+		scratch.top.reset(keepLimit)
+		defer scratch.top.clearAndDropReferences()
+	}
 	view := &NativeGraphView{col: s.CodeGraphAdj}
 	var seq uint64
 	collect := func(e NativeCodeGraphEdge) bool {
@@ -2113,24 +2314,26 @@ func (s *Store) scanSortedCallersLocked(
 		if strings.EqualFold(cq, seedLower) || strings.EqualFold(e.CallerName, seedLower) {
 			return true
 		}
-		symKey := cq + "@" + e.Path
+		symKey := callerSymKey{qual: cq, path: e.Path}
 		if _, already := seenCaller[symKey]; already {
 			return true
 		}
 		e.CallerQualifiedName = cq
+		// When remainingCap <= 0, computeSeedReachLocked only needs to know
+		// whether at least one fresh caller exists to mark truncation at this
+		// hop, so skip heap/map work and stop immediately on the first match.
+		if checkOnly {
+			foundAny = true
+			firstEdge = e
+			return false
+		}
 		seq++
-		top.offer(rankedCallerEdge{
+		scratch.top.offer(rankedCallerEdge{
 			edge:   e,
 			symKey: symKey,
 			exact:  strings.EqualFold(e.CalleeQualifiedName, targetSym),
 			seq:    seq,
 		})
-		// When remainingCap <= 0, computeSeedReachLocked only needs to know
-		// whether at least one fresh caller exists to mark truncation at this
-		// hop, so stop scanning immediately on the first eligible edge.
-		if remainingCap <= 0 && len(top.items) >= 1 {
-			return false
-		}
 		return true
 	}
 	scanPartition := func(testByte byte) error {
@@ -2147,17 +2350,17 @@ func (s *Store) scanSortedCallersLocked(
 			_, err := view.scanCallerPartition(calleeLower, testByte, nil, collect)
 			return err
 		}
-		var (
-			collected []NativeCodeGraphEdge
-			cacheOK   = true
-			aborted   = false
-		)
+		partBuf := scratch.resetPartBuf()
+		cacheOK := true
+		aborted := false
 		_, err := view.scanCallerPartition(calleeLower, testByte, nil, func(e NativeCodeGraphEdge) bool {
 			if cacheOK {
-				collected = append(collected, e)
-				if len(collected) > reachEdgeCacheMaxEdgesPerPart {
+				if len(partBuf) >= reachEdgeCacheMaxEdgesPerPart {
 					cacheOK = false
-					collected = nil
+					clear(partBuf)
+					partBuf = partBuf[:0]
+				} else {
+					partBuf = appendBoundedPartBuf(partBuf, e)
 				}
 			}
 			if !collect(e) {
@@ -2167,11 +2370,18 @@ func (s *Store) scanSortedCallersLocked(
 			return true
 		})
 		if err != nil {
+			scratch.savePartBuf(partBuf)
 			return err
 		}
 		if cacheOK && !aborted {
-			cache.put(key, collected)
+			var cached []NativeCodeGraphEdge
+			if len(partBuf) > 0 {
+				cached = make([]NativeCodeGraphEdge, len(partBuf))
+				copy(cached, partBuf)
+			}
+			cache.put(key, cached)
 		}
+		scratch.savePartBuf(partBuf)
 		return nil
 	}
 	if err := scanPartition('0'); err != nil {
@@ -2183,7 +2393,11 @@ func (s *Store) scanSortedCallersLocked(
 	// Non-test callers always sort strictly before test callers. If fresh
 	// non-test callers alone already fill keepLimit (remainingCap+1),
 	// partition '1' can never contribute an entry before truncation triggers.
-	if len(top.items) < keepLimit {
+	needTestPart := !foundAny
+	if !checkOnly {
+		needTestPart = len(scratch.top.items) < keepLimit
+	}
+	if needTestPart {
 		if err := scanPartition('1'); err != nil {
 			return nil, err
 		}
@@ -2191,39 +2405,80 @@ func (s *Store) scanSortedCallersLocked(
 	if budget != nil && (budget.overflow || budget.ctxErr != nil) {
 		return nil, nil
 	}
-	if remainingCap <= 0 {
-		if len(top.items) == 0 {
+	if checkOnly {
+		if !foundAny {
 			return nil, nil
 		}
-		return []NativeCodeGraphEdge{top.items[0].edge}, nil
+		out := scratch.resetEdgesOut(1)
+		out = append(out, firstEdge)
+		scratch.edgesOut = out
+		return out, nil
 	}
-	return top.sortedEdges(), nil
+	out := scratch.top.sortedEdgesInto(scratch.resetEdgesOut(keepLimit))
+	scratch.edgesOut = out
+	return out, nil
 }
 
 // computeSeedReachLocked computes the bounded depth-1/2/3 incoming reachability
 // record for seedLower directly from TreeDB reverse adjacency prefix scans.
+// Callers processing multiple seeds should pass a reusable *reachScratch to
+// avoid per-seed and per-hop map/slice churn; a nil scratch allocates a local
+// one for the call.
 // Caller must hold s.codeGraphMu (RLock or Lock).
-func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int, cache *reachEdgeCache, budget *reachScanBudget) (NativeReachRecord, error) {
-	visitedSym := map[string]struct{}{seedLower: {}}
-	seenCaller := make(map[string]struct{}, 16)
-	frontier := []string{seedLower}
+func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int, cache *reachEdgeCache, budget *reachScanBudget, scratch *reachScratch) (NativeReachRecord, error) {
+	if scratch == nil {
+		var local reachScratch
+		scratch = &local
+	}
+	defer func() {
+		if cap(scratch.edgesOut) > reachScratchMaxTopKCap {
+			scratch.edgesOut = nil
+		} else {
+			clear(scratch.edgesOut)
+			scratch.edgesOut = scratch.edgesOut[:0]
+		}
+		if len(scratch.seenCaller) > reachScratchMaxMapEntries {
+			scratch.seenCaller = nil
+		} else {
+			clear(scratch.seenCaller)
+		}
+		if len(scratch.visitedSym) > reachScratchMaxMapEntries {
+			scratch.visitedSym = nil
+		} else {
+			clear(scratch.visitedSym)
+		}
+	}()
+	scratch.resetForSeed(seedLower)
+	visitedSym := scratch.visitedSym
+	seenCaller := scratch.seenCaller
 	var rec NativeReachRecord
 	totalEntries := 0
 	capReached := false
 
-	for hop := 1; hop <= 3 && len(frontier) > 0; hop++ {
-		var nextFrontier []string
-		for _, cur := range frontier {
+	for hop := 1; hop <= 3 && len(scratch.frontier) > 0; hop++ {
+		clear(scratch.nextFrontier)
+		scratch.nextFrontier = scratch.nextFrontier[:0]
+		for _, cur := range scratch.frontier {
 			if budget != nil && (budget.overflow || budget.ctxErr != nil) {
 				return rec, nil
 			}
 			curBareLower := strings.ToLower(nativeBareSymbolName(cur))
-			edges, err := s.scanSortedCallersLocked(curBareLower, cur, seedLower, seenCaller, maxEntriesPerSymbol-totalEntries, cache, budget)
+			edges, err := s.scanSortedCallersLocked(curBareLower, cur, seedLower, seenCaller, maxEntriesPerSymbol-totalEntries, cache, budget, scratch)
 			if err != nil {
 				return rec, err
 			}
 			if budget != nil && (budget.overflow || budget.ctxErr != nil) {
 				return rec, nil
+			}
+			if grow := min(len(edges), max(maxEntriesPerSymbol-totalEntries, 0)); grow > 0 {
+				switch hop {
+				case 1:
+					rec.D1 = slices.Grow(rec.D1, grow)
+				case 2:
+					rec.D2 = slices.Grow(rec.D2, grow)
+				case 3:
+					rec.D3 = slices.Grow(rec.D3, grow)
+				}
 			}
 			for _, ed := range edges {
 				callerQual := ed.CallerQualifiedName
@@ -2233,7 +2488,7 @@ func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int
 				if strings.EqualFold(callerQual, seedLower) || strings.EqualFold(ed.CallerName, seedLower) {
 					continue
 				}
-				symKey := callerQual + "@" + ed.Path
+				symKey := callerSymKey{qual: callerQual, path: ed.Path}
 				if _, dup := seenCaller[symKey]; dup {
 					continue
 				}
@@ -2270,8 +2525,8 @@ func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int
 					nextKey := strings.ToLower(callerQual)
 					if _, seen := visitedSym[nextKey]; !seen && ed.CallerKind != "file" && !ed.IsTest {
 						visitedSym[nextKey] = struct{}{}
-						if len(nextFrontier) < defaultReachFrontierCap {
-							nextFrontier = append(nextFrontier, callerQual)
+						if len(scratch.nextFrontier) < defaultReachFrontierCap {
+							scratch.nextFrontier = append(scratch.nextFrontier, callerQual)
 						} else {
 							rec.markTruncatedAt(uint8(hop + 1))
 						}
@@ -2285,7 +2540,7 @@ func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int
 		if capReached {
 			break
 		}
-		frontier = nextFrontier
+		scratch.frontier, scratch.nextFrontier = scratch.nextFrontier, scratch.frontier
 	}
 	return rec, nil
 }
@@ -2710,6 +2965,7 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 	} else {
 		arena = nil
 		edgeCache := newReachEdgeCache(reachEdgeCacheMaxBytes, reachEdgeCacheMaxEntries)
+		var scratch reachScratch
 		cursor := []byte{'r', nativeCGSepPrev}
 		var pendingSeeds []string
 		for {
@@ -2728,7 +2984,7 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 				return NativeReachStats{}, nil
 			}
 			if len(pendingSeeds) == 0 {
-				batchSeeds, nextCursor, discErr := s.discoverNextCalleeBatchLocked(cursor, reachBuildBatchSize, edgeCache)
+				batchSeeds, nextCursor, discErr := s.discoverNextCalleeBatchLocked(cursor, reachBuildBatchSize, edgeCache, &scratch)
 				if discErr != nil {
 					s.codeGraphMu.RUnlock()
 					return stats, fmt.Errorf("scan native code graph reverse edges: %w", discErr)
@@ -2752,7 +3008,7 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 					buildErr = err
 					break
 				}
-				rec, err := s.computeSeedReachLocked(seedLower, maxEntriesPerSymbol, edgeCache, nil)
+				rec, err := s.computeSeedReachLocked(seedLower, maxEntriesPerSymbol, edgeCache, nil, &scratch)
 				if err != nil {
 					buildErr = err
 					break
@@ -3091,6 +3347,7 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 	sort.Strings(affectedList)
 
 	edgeCache := newReachEdgeCache(min(reachEdgeCacheMaxBytes, 8<<20), min(reachEdgeCacheMaxEntries, 4096))
+	var scratch reachScratch
 	upserts := make([]kvDoc, 0, len(affectedList))
 	var deleteIDs [][]byte
 	var payloadScratch []byte
@@ -3101,7 +3358,7 @@ func (s *Store) tryIncrementalCodeGraphReachUpdate(ctx context.Context, startGen
 			s.codeGraphMu.RUnlock()
 			return stats, false, "", err
 		}
-		rec, err := s.computeSeedReachLocked(seedLower, maxEntriesPerSymbol, edgeCache, budget)
+		rec, err := s.computeSeedReachLocked(seedLower, maxEntriesPerSymbol, edgeCache, budget, &scratch)
 		if budget.ctxErr != nil {
 			s.codeGraphMu.RUnlock()
 			return stats, false, "", budget.ctxErr
