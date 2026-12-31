@@ -7,6 +7,7 @@ import {
   AUTO_REVIEW_MODES,
   AUTO_REVIEW_RUNNERS,
   AUTO_REVIEW_SEVERITIES,
+  AUTO_REVIEW_STATIC_SANDBOXES,
   AUTO_REVIEW_VERIFY_CMD,
   type AutoReviewDraft,
   type AutoReviewsResponse,
@@ -25,10 +26,12 @@ export interface SetupPanelProps {
 }
 
 function liveConfigFingerprint(data: AutoReviewsResponse): string {
+  const cmdBin = (data.runner_readiness || []).find((r) => r.runner === 'command')?.binary || '';
   return JSON.stringify([
     data.enabled ?? false,
     data.mode || '',
     data.runner || '',
+    cmdBin,
     data.runner_provider || '',
     data.runner_model || '',
     data.runner_effort || '',
@@ -37,6 +40,7 @@ function liveConfigFingerprint(data: AutoReviewsResponse): string {
     data.config_summary?.min_severity || '',
     data.config_summary?.max_concurrency ?? 0,
     data.config_summary?.static_analysis_enabled ?? false,
+    data.config_summary?.static_analysis_sandbox || '',
   ]);
 }
 
@@ -70,6 +74,15 @@ export function SetupPanel({ data, admin, onClose, onToast }: SetupPanelProps) {
   const readiness = Array.isArray(data.runner_readiness) ? data.runner_readiness : [];
   const warnings = Array.isArray(data.preflight_warnings) ? data.preflight_warnings : [];
   const summary = data.config_summary;
+  const liveRunner = String(data.runner || '').trim().toLowerCase();
+
+  const selectRunner = (nextRunner: string) => {
+    const norm = nextRunner.trim().toLowerCase();
+    const cmdBin = norm === 'command'
+      ? String(readiness.find((r) => r.runner === 'command')?.binary || draft.runner_bin || '').trim()
+      : '';
+    updateDraft({ runner: norm, runner_bin: cmdBin });
+  };
 
   const runnerOptions = useMemo(() => {
     const list: string[] = [...AUTO_REVIEW_RUNNERS];
@@ -96,11 +109,11 @@ export function SetupPanel({ data, admin, onClose, onToast }: SetupPanelProps) {
   }, [draft.max_followup_rounds]);
 
   const issues = useMemo(
-    () => validateAutoReviewDraft(draft, readiness),
-    [draft, readiness],
+    () => validateAutoReviewDraft(draft, readiness, liveRunner),
+    [draft, liveRunner, readiness],
   );
   const errorCount = issues.filter((i) => i.severity === 'error').length;
-  const tomlSnippet = useMemo(() => buildAutoReviewTomlSnippet(draft), [draft]);
+  const tomlSnippet = useMemo(() => buildAutoReviewTomlSnippet(draft, liveRunner), [draft, liveRunner]);
 
   const handleCopy = async (text: string, okMsg: string) => {
     const ok = await copyToClipboard(text);
@@ -235,7 +248,7 @@ export function SetupPanel({ data, admin, onClose, onToast }: SetupPanelProps) {
                         className="btn btn-ghost btn-sm reviews-runner-btn"
                         data-action="select-runner"
                         data-runner={r.runner}
-                        onClick={() => updateDraft({ runner: r.runner })}
+                        onClick={() => selectRunner(r.runner)}
                       >
                         {isSelected ? 'Selected' : 'Use'}
                       </button>
@@ -263,19 +276,43 @@ export function SetupPanel({ data, admin, onClose, onToast }: SetupPanelProps) {
 
         <div className="reviews-builder-layout">
           <div className="reviews-builder-form">
+            <label className="repos-check-label reviews-builder-checkbox">
+              <input
+                id="setupEnabledCheckbox"
+                type="checkbox"
+                checked={draft.enabled}
+                onChange={(ev) => updateDraft({ enabled: ev.target.checked })}
+              />
+              <span>Enable automated PR reviews (<code className="mono">enabled = {draft.enabled ? 'true' : 'false'}</code>)</span>
+            </label>
+
             <label className="reviews-builder-field">
               <span>Runner</span>
               <select
                 id="setupRunnerSelect"
                 aria-label="Auto-review runner"
                 value={draft.runner}
-                onChange={(ev) => updateDraft({ runner: ev.target.value })}
+                onChange={(ev) => selectRunner(ev.target.value)}
               >
                 {runnerOptions.map((r) => (
                   <option key={r} value={r}>{r}</option>
                 ))}
               </select>
             </label>
+
+            {draft.runner === 'command' && (
+              <label className="reviews-builder-field">
+                <span>Runner Binary (required for command)</span>
+                <input
+                  id="setupRunnerBinInput"
+                  type="text"
+                  aria-label="Command runner binary"
+                  placeholder="e.g. /usr/local/bin/my-reviewer"
+                  value={draft.runner_bin || ''}
+                  onChange={(ev) => updateDraft({ runner_bin: ev.target.value })}
+                />
+              </label>
+            )}
 
             {draft.runner === 'pi' && (
               <label className="reviews-builder-field">
@@ -398,8 +435,24 @@ export function SetupPanel({ data, admin, onClose, onToast }: SetupPanelProps) {
                 checked={draft.static_analysis_enabled}
                 onChange={(ev) => updateDraft({ static_analysis_enabled: ev.target.checked })}
               />
-              <span>Enable static analysis pre-pass (<code className="mono">static_analysis_enabled = true</code>)</span>
+              <span>Enable static analysis pre-pass (<code className="mono">static_analysis_enabled = {draft.static_analysis_enabled ? 'true' : 'false'}</code>)</span>
             </label>
+
+            {(draft.static_analysis_enabled || Boolean(draft.static_analysis_sandbox)) && (
+              <label className="reviews-builder-field">
+                <span>Static Analysis Sandbox</span>
+                <select
+                  id="setupStaticSandboxSelect"
+                  aria-label="Static analysis sandbox"
+                  value={draft.static_analysis_sandbox || ''}
+                  onChange={(ev) => updateDraft({ static_analysis_sandbox: ev.target.value })}
+                >
+                  {AUTO_REVIEW_STATIC_SANDBOXES.map((sb) => (
+                    <option key={sb || '__default__'} value={sb}>{sb || 'Default'}</option>
+                  ))}
+                </select>
+              </label>
+            )}
           </div>
 
           <div className="reviews-builder-output">

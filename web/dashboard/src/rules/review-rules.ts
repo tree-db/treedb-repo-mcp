@@ -727,16 +727,19 @@ export const AUTO_REVIEW_MODES = ['shadow', 'comment', 'dry_run'] as const;
 export const AUTO_REVIEW_EFFORTS = ['', 'low', 'medium', 'high', 'xhigh'] as const;
 export const AUTO_REVIEW_SEVERITIES = ['critical', 'high', 'medium', 'low'] as const;
 export const AUTO_REVIEW_FOLLOWUP_ROUNDS = [0, 1, 2] as const;
+export const AUTO_REVIEW_STATIC_SANDBOXES = ['', 'none', 'bwrap'] as const;
 export const AUTO_REVIEW_VERIFY_CMD = 'treedb-repo-mcp doctor';
 
 const SUPPORTED_RUNNERS = new Set<string>([...AUTO_REVIEW_RUNNERS, 'command']);
 const SUPPORTED_MODES = new Set<string>(AUTO_REVIEW_MODES);
 const SUPPORTED_EFFORTS = new Set<string>(['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const SUPPORTED_SEVERITIES = new Set<string>(AUTO_REVIEW_SEVERITIES);
+const SUPPORTED_SANDBOXES = new Set<string>(AUTO_REVIEW_STATIC_SANDBOXES);
 
 export interface AutoReviewDraft {
   enabled: boolean;
   runner: string;
+  runner_bin?: string;
   runner_provider: string;
   runner_model: string;
   runner_effort: string;
@@ -745,6 +748,7 @@ export interface AutoReviewDraft {
   min_severity: string;
   max_concurrency: number;
   static_analysis_enabled: boolean;
+  static_analysis_sandbox?: string;
   allowlist: string[];
 }
 
@@ -779,6 +783,10 @@ export function draftFromAutoReviewsResponse(data?: AutoReviewsResponse | null):
     const firstReady = (data?.runner_readiness || []).find((r) => r.ready);
     runner = firstReady?.runner || 'codex';
   }
+  const commandEntry = runner === 'command'
+    ? (data?.runner_readiness || []).find((r) => r.runner === 'command')
+    : undefined;
+  const runnerBin = commandEntry ? String(commandEntry.binary || '').trim() : '';
   const rawMode = String(data?.mode || '').trim().toLowerCase();
   const mode = SUPPORTED_MODES.has(rawMode) ? rawMode : 'shadow';
   const rawSev = String(data?.config_summary?.min_severity || '').trim().toLowerCase();
@@ -787,9 +795,12 @@ export function draftFromAutoReviewsResponse(data?: AutoReviewsResponse | null):
   const maxConcurrency = typeof rawConc === 'number' && Number.isInteger(rawConc) && rawConc > 0 ? rawConc : 2;
   const rawFollowups = data?.max_followup_rounds;
   const maxFollowups = typeof rawFollowups === 'number' && Number.isInteger(rawFollowups) && rawFollowups >= 0 ? rawFollowups : 0;
+  const rawSandbox = String(data?.config_summary?.static_analysis_sandbox || '').trim().toLowerCase();
+  const staticAnalysisSandbox = SUPPORTED_SANDBOXES.has(rawSandbox) ? rawSandbox : '';
   return {
-    enabled: true,
+    enabled: Boolean(data?.enabled),
     runner,
+    runner_bin: runnerBin,
     runner_provider: String(data?.runner_provider || '').trim(),
     runner_model: String(data?.runner_model || '').trim(),
     runner_effort: String(data?.runner_effort || '').trim().toLowerCase(),
@@ -798,6 +809,7 @@ export function draftFromAutoReviewsResponse(data?: AutoReviewsResponse | null):
     min_severity: minSeverity,
     max_concurrency: maxConcurrency,
     static_analysis_enabled: Boolean(data?.config_summary?.static_analysis_enabled),
+    static_analysis_sandbox: staticAnalysisSandbox,
     allowlist: Array.isArray(data?.allowlist)
       ? data!.allowlist.map((s) => String(s || '').trim()).filter(Boolean)
       : [],
@@ -845,6 +857,53 @@ function normalizeAutoReviewPattern(raw: string): string {
   return s;
 }
 
+// Mirrors Go stdlib path.Match syntax checks (balanced character classes & escapes).
+function isValidPathMatchSyntax(pattern: string): boolean {
+  let i = 0;
+  const n = pattern.length;
+  while (i < n) {
+    const c = pattern[i];
+    if (c === '\\') {
+      if (i + 1 >= n) return false;
+      i += 2;
+      continue;
+    }
+    if (c === '[') {
+      i += 1;
+      if (i < n && pattern[i] === '^') i += 1;
+      let nrange = 0;
+      let closed = false;
+      while (i < n) {
+        if (pattern[i] === ']' && nrange > 0) {
+          i += 1;
+          closed = true;
+          break;
+        }
+        if (pattern[i] === '-' || pattern[i] === ']') return false;
+        if (pattern[i] === '\\') {
+          i += 1;
+          if (i >= n) return false;
+        }
+        i += 1;
+        nrange += 1;
+        if (i < n && pattern[i] === '-') {
+          i += 1;
+          if (i >= n || pattern[i] === '-' || pattern[i] === ']') return false;
+          if (pattern[i] === '\\') {
+            i += 1;
+            if (i >= n) return false;
+          }
+          i += 1;
+        }
+      }
+      if (!closed) return false;
+      continue;
+    }
+    i += 1;
+  }
+  return true;
+}
+
 function isValidRepoGlobPattern(raw: string): boolean {
   const norm = normalizeAutoReviewPattern(raw);
   const slash = norm.indexOf('/');
@@ -852,16 +911,18 @@ function isValidRepoGlobPattern(raw: string): boolean {
   const owner = norm.slice(0, slash);
   const repo = norm.slice(slash + 1);
   if (!owner || !repo || repo.includes('/')) return false;
-  return true;
+  return isValidPathMatchSyntax(norm);
 }
 
-export function buildAutoReviewTomlSnippet(draft: AutoReviewDraft): string {
+export function buildAutoReviewTomlSnippet(draft: AutoReviewDraft, liveRunner?: string): string {
   const runner = String(draft.runner || '').trim().toLowerCase() || 'codex';
+  const runnerBin = String(draft.runner_bin || '').trim();
   const mode = String(draft.mode || '').trim().toLowerCase() || 'shadow';
   const minSeverity = String(draft.min_severity || '').trim().toLowerCase() || 'medium';
   const provider = String(draft.runner_provider || '').trim();
   const model = String(draft.runner_model || '').trim();
   const effort = String(draft.runner_effort || '').trim().toLowerCase();
+  const sandbox = String(draft.static_analysis_sandbox || '').trim().toLowerCase();
   const maxConc = Number.isInteger(draft.max_concurrency) && draft.max_concurrency > 0
     ? draft.max_concurrency
     : 2;
@@ -869,14 +930,21 @@ export function buildAutoReviewTomlSnippet(draft: AutoReviewDraft): string {
     ? draft.max_followup_rounds
     : 0;
   const allowlist = (draft.allowlist || []).map((s) => String(s || '').trim()).filter(Boolean);
+  const prevRunner = String(liveRunner || '').trim().toLowerCase();
 
-  const lines: string[] = [
-    '[auto_review]',
+  const lines: string[] = ['[auto_review]'];
+  if (prevRunner && prevRunner !== runner) {
+    lines.push('# Note: when replacing an existing [auto_review] block after changing runner, remove any old runner_bin / runner_prefix_args / runner_args lines.');
+  }
+  lines.push(
     `enabled = ${draft.enabled ? 'true' : 'false'}`,
     `mode = ${tomlQuote(mode)}`,
     `allowlist = [${allowlist.map(tomlQuote).join(', ')}]`,
     `runner = ${tomlQuote(runner)}`,
-  ];
+  );
+  if (runnerBin) {
+    lines.push(`runner_bin = ${tomlQuote(runnerBin)}`);
+  }
   if (runner === 'pi' && provider) {
     lines.push(`runner_provider = ${tomlQuote(provider)}`);
   }
@@ -889,8 +957,9 @@ export function buildAutoReviewTomlSnippet(draft: AutoReviewDraft): string {
   lines.push(`max_followup_rounds = ${maxFollowups}`);
   lines.push(`min_severity = ${tomlQuote(minSeverity)}`);
   lines.push(`max_concurrency = ${maxConc}`);
-  if (draft.static_analysis_enabled) {
-    lines.push('static_analysis_enabled = true');
+  lines.push(`static_analysis_enabled = ${draft.static_analysis_enabled ? 'true' : 'false'}`);
+  if (sandbox) {
+    lines.push(`static_analysis_sandbox = ${tomlQuote(sandbox)}`);
   }
   return `${lines.join('\n')}\n`;
 }
@@ -898,14 +967,23 @@ export function buildAutoReviewTomlSnippet(draft: AutoReviewDraft): string {
 export function validateAutoReviewDraft(
   draft: AutoReviewDraft,
   readiness?: RunnerReadiness[],
+  liveRunner?: string,
 ): AutoReviewDraftIssue[] {
   const issues: AutoReviewDraftIssue[] = [];
   const runner = String(draft.runner || '').trim().toLowerCase();
+  const runnerBin = String(draft.runner_bin || '').trim();
   if (!SUPPORTED_RUNNERS.has(runner)) {
     issues.push({
       field: 'runner',
       severity: 'error',
       message: `Unsupported runner "${draft.runner || ''}".`,
+    });
+  }
+  if (runner === 'command' && !runnerBin) {
+    issues.push({
+      field: 'runner_bin',
+      severity: 'error',
+      message: 'runner_bin is required when runner = "command".',
     });
   }
   const mode = String(draft.mode || '').trim().toLowerCase();
@@ -930,6 +1008,14 @@ export function validateAutoReviewDraft(
       field: 'min_severity',
       severity: 'error',
       message: `Unsupported min_severity "${draft.min_severity || ''}" (want critical, high, medium, or low).`,
+    });
+  }
+  const sandbox = String(draft.static_analysis_sandbox || '').trim().toLowerCase();
+  if (!SUPPORTED_SANDBOXES.has(sandbox)) {
+    issues.push({
+      field: 'static_analysis_sandbox',
+      severity: 'error',
+      message: `Unsupported static_analysis_sandbox "${draft.static_analysis_sandbox || ''}" (want "", "none", or "bwrap").`,
     });
   }
   if (!Number.isInteger(draft.max_followup_rounds) || draft.max_followup_rounds < 0) {
@@ -959,7 +1045,7 @@ export function validateAutoReviewDraft(
       issues.push({
         field: 'allowlist',
         severity: 'error',
-        message: `Invalid allowlist pattern "${pat}" (expected "owner/repo" or "owner/*").`,
+        message: `Invalid allowlist pattern "${pat}" (expected valid "owner/repo" or "owner/*" glob pattern).`,
       });
     }
   }
@@ -968,6 +1054,14 @@ export function validateAutoReviewDraft(
       field: 'runner_provider',
       severity: 'warn',
       message: `runner_provider is only used when runner = "pi" and is omitted from the generated snippet for runner = "${runner || 'codex'}".`,
+    });
+  }
+  const prevRunner = String(liveRunner || '').trim().toLowerCase();
+  if (prevRunner && runner && prevRunner !== runner) {
+    issues.push({
+      field: 'runner',
+      severity: 'warn',
+      message: `Switching runner from "${prevRunner}" to "${runner}": remove any old runner_bin, runner_prefix_args, or runner_args keys when merging into an existing [auto_review] block.`,
     });
   }
   if (mode === 'comment') {
