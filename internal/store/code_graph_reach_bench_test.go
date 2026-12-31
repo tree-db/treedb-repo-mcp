@@ -10,7 +10,7 @@ import (
 
 // buildReachBenchStore populates a realistic multi-hop (depth 1/2/3) native
 // code graph with both normal-fan-in callees and a high-fan-in hub (>
-// reachEdgeCacheMaxEdgesPerPart = 2048) that exercises cache hits, cache misses
+// reachEdgeCacheMaxEdgesPerPart) that exercises cache hits, cache misses
 // over the per-partition limit, test/non-test partitions, duplicate caller
 // deduplication, and cap truncation (remainingCap <= 0).
 func buildReachBenchStore(tb testing.TB) (*Store, []string) {
@@ -32,9 +32,9 @@ func buildReachBenchStore(tb testing.TB) (*Store, []string) {
 		byParent[parentID] = append(byParent[parentID], e)
 	}
 
-	// 1. High-fan-in hub callee ("hot_hub") with 2,400 distinct callers across
-	//    24 files (> reachEdgeCacheMaxEdgesPerPart=2048) plus test callers.
-	const hubCallers = 2400
+	// 1. High-fan-in hub callee ("hot_hub") with distinct callers across
+	//    multiple files (> reachEdgeCacheMaxEdgesPerPart) plus test callers.
+	const hubCallers = ((reachEdgeCacheMaxEdgesPerPart / 100) + 4) * 100
 	for i := 0; i < hubCallers; i++ {
 		fileIdx := i / 100
 		path := fmt.Sprintf("pkg/hub/caller_%02d.go", fileIdx)
@@ -587,7 +587,7 @@ func TestScanSortedCallersLocked_CacheIntegrityAndFilteredDecodeParity(t *testin
 
 	// 2. Full parity between cache == nil (filtered decode throughout) and
 	//    cache != nil (including high-fan-in HotHub where cacheOK flips false
-	//    after reachEdgeCacheMaxEdgesPerPart=2048 edges).
+	//    after reachEdgeCacheMaxEdgesPerPart edges).
 	for _, seed := range seeds {
 		uncached, err := st.computeSeedReachLocked(seed, DefaultCodeGraphReachCap, nil, nil, nil)
 		if err != nil {
