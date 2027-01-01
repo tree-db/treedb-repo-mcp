@@ -1527,7 +1527,7 @@ func (v *NativeGraphView) scanCallerPartition(
 ) (bool, error) {
 	return v.scanCallerPartitionFiltered(calleeLower, testByte, maskedParents, nil, nil, nil, func(e NativeCodeGraphEdge, _ bool) bool {
 		return fn(e)
-	})
+	}, nil)
 }
 
 func (v *NativeGraphView) scanCallerPartitionFiltered(
@@ -1538,6 +1538,7 @@ func (v *NativeGraphView) scanCallerPartitionFiltered(
 	allowFilter func() bool,
 	filter func(isTest bool, line int, pathBytes, callerNameBytes, callerQualBytes, calleeQualBytes []byte) nativeEdgeFilterAction,
 	fn func(e NativeCodeGraphEdge, filtered bool) bool,
+	sawRecord *bool,
 ) (bool, error) {
 	c := sanitizeKeyToken(calleeLower)
 	prefix := make([]byte, 0, 5+len(c))
@@ -1567,6 +1568,9 @@ func (v *NativeGraphView) scanCallerPartitionFiltered(
 			_, err := v.col.ScanBorrowedDocumentsAfterFunc(afterID, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
 				if !bytes.HasPrefix(rec.ID, prefix) {
 					return false, nil
+				}
+				if sawRecord != nil {
+					*sawRecord = true
 				}
 				lastID = append(lastID[:0], rec.ID...)
 				var parentID string
@@ -2166,12 +2170,16 @@ type reachCacheEntry struct {
 // RebuildCodeGraphReachIndexWithCap invocation (discarded immediately on return).
 // It eliminates repeated full-frame zstd/lz4 decompression of hot helper and
 // hub reverse-edge partitions across depth-1/2/3 BFS traversals.
+const reachEdgeCacheMaxOversized = 4096
+
 type reachEdgeCache struct {
-	maxBytes   int
-	maxEntries int
-	curBytes   int
-	items      map[reachCacheKey]*list.Element
-	order      *list.List
+	maxBytes     int
+	maxEntries   int
+	curBytes     int
+	items        map[reachCacheKey]*list.Element
+	order        *list.List
+	oversized    map[reachCacheKey]struct{}
+	maxOversized int
 }
 
 func newReachEdgeCache(maxBytes, maxEntries int) *reachEdgeCache {
@@ -2179,11 +2187,36 @@ func newReachEdgeCache(maxBytes, maxEntries int) *reachEdgeCache {
 		return nil
 	}
 	return &reachEdgeCache{
-		maxBytes:   maxBytes,
-		maxEntries: maxEntries,
-		items:      make(map[reachCacheKey]*list.Element, min(maxEntries, 1024)),
-		order:      list.New(),
+		maxBytes:     maxBytes,
+		maxEntries:   maxEntries,
+		items:        make(map[reachCacheKey]*list.Element, min(maxEntries, 1024)),
+		order:        list.New(),
+		maxOversized: min(maxEntries, reachEdgeCacheMaxOversized),
 	}
+}
+
+func (c *reachEdgeCache) markOversized(key reachCacheKey) {
+	if c == nil || c.maxOversized <= 0 {
+		return
+	}
+	if _, ok := c.oversized[key]; ok {
+		return
+	}
+	if len(c.oversized) >= c.maxOversized {
+		return
+	}
+	if c.oversized == nil {
+		c.oversized = make(map[reachCacheKey]struct{}, 16)
+	}
+	c.oversized[key] = struct{}{}
+}
+
+func (c *reachEdgeCache) isOversized(key reachCacheKey) bool {
+	if c == nil || len(c.oversized) == 0 {
+		return false
+	}
+	_, ok := c.oversized[key]
+	return ok
 }
 
 func estimateEdgeSliceBytes(edges []NativeCodeGraphEdge) int {
@@ -2211,11 +2244,16 @@ func (c *reachEdgeCache) get(key reachCacheKey) ([]NativeCodeGraphEdge, bool) {
 }
 
 func (c *reachEdgeCache) put(key reachCacheKey, edges []NativeCodeGraphEdge) {
-	if c == nil || len(edges) > reachEdgeCacheMaxEdgesPerPart {
+	if c == nil {
+		return
+	}
+	if len(edges) > reachEdgeCacheMaxEdgesPerPart {
+		c.markOversized(key)
 		return
 	}
 	sz := estimateEdgeSliceBytes(edges)
 	if sz > c.maxBytes/4 {
+		c.markOversized(key)
 		return
 	}
 	if elem, ok := c.items[key]; ok {
@@ -2281,6 +2319,123 @@ func isCanonicalKeyTokenBytes(escaped []byte) bool {
 	return true
 }
 
+// equalToLowerString reports whether strings.ToLower(s) == lower without
+// allocating for pure ASCII inputs, falling back to strings.ToLower for
+// non-ASCII UTF-8.
+func equalToLowerString(s, lower string) bool {
+	if len(s) == len(lower) {
+		for i := 0; i < len(s); i++ {
+			sc, lc := s[i], lower[i]
+			if sc >= utf8.RuneSelf || lc >= utf8.RuneSelf {
+				return strings.ToLower(s) == lower
+			}
+			if sc >= 'A' && sc <= 'Z' {
+				sc += 'a' - 'A'
+			}
+			if sc != lc {
+				return false
+			}
+		}
+		return true
+	}
+	if isASCIIString(s) && isASCIIString(lower) {
+		return false
+	}
+	return strings.ToLower(s) == lower
+}
+
+// equalLowerStrings reports whether strings.ToLower(a) == strings.ToLower(b)
+// without allocating for pure ASCII inputs, falling back to strings.ToLower
+// for non-ASCII UTF-8.
+func equalLowerStrings(a, b string) bool {
+	if len(a) == len(b) {
+		for i := 0; i < len(a); i++ {
+			ac, bc := a[i], b[i]
+			if ac >= utf8.RuneSelf || bc >= utf8.RuneSelf {
+				return strings.ToLower(a) == strings.ToLower(b)
+			}
+			if ac >= 'A' && ac <= 'Z' {
+				ac += 'a' - 'A'
+			}
+			if bc >= 'A' && bc <= 'Z' {
+				bc += 'a' - 'A'
+			}
+			if ac != bc {
+				return false
+			}
+		}
+		return true
+	}
+	if isASCIIString(a) && isASCIIString(b) {
+		return false
+	}
+	return strings.ToLower(a) == strings.ToLower(b)
+}
+
+// reachEdgeMultisetDigest tracks an O(1)-memory, order-independent multiset
+// commitment over traversable (non-test, non-file) edges keyed by
+// (callerLower, parentEsc, calleeLower) so rebuilds can verify forward-row
+// `f\x1f` coverage for every traversable reverse edge without holding an
+// unbounded edge set in memory.
+type reachEdgeMultisetDigest struct {
+	count uint64
+	sum1  uint64
+	sum2  uint64
+}
+
+func (d *reachEdgeMultisetDigest) merge(other reachEdgeMultisetDigest) {
+	d.count += other.count
+	d.sum1 += other.sum1
+	d.sum2 += other.sum2
+}
+
+func digestMixBytePair(h1, h2 uint64, b byte) (uint64, uint64) {
+	h1 ^= uint64(b)
+	h1 *= 1099511628211
+	h2 ^= uint64(b)
+	h2 *= 0x9e3779b97f4a7c15
+	return h1, h2
+}
+
+func digestWriteLowerString(h1, h2 uint64, s string) (uint64, uint64) {
+	if isASCIIString(s) {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			h1, h2 = digestMixBytePair(h1, h2, c)
+		}
+		return h1, h2
+	}
+	ls := strings.ToLower(s)
+	for i := 0; i < len(ls); i++ {
+		h1, h2 = digestMixBytePair(h1, h2, ls[i])
+	}
+	return h1, h2
+}
+
+func (d *reachEdgeMultisetDigest) add(callerRaw string, parentEsc []byte, calleeRaw string) {
+	h1 := uint64(14695981039346656037)
+	h2 := uint64(0xcbf29ce484222325 ^ 0x517cc1b727220a95)
+	h1, h2 = digestWriteLowerString(h1, h2, callerRaw)
+	h1, h2 = digestMixBytePair(h1, h2, nativeCGSep)
+	for i := 0; i < len(parentEsc); i++ {
+		h1, h2 = digestMixBytePair(h1, h2, parentEsc[i])
+	}
+	h1, h2 = digestMixBytePair(h1, h2, nativeCGSep)
+	h1, h2 = digestWriteLowerString(h1, h2, calleeRaw)
+	z1 := (h1 ^ (h1 >> 30)) * 0xbf58476d1ce4e5b9
+	z1 = (z1 ^ (z1 >> 27)) * 0x94d049bb133111eb
+	z1 ^= z1 >> 31
+	z2 := (h2 ^ (h2 >> 30)) * 0x94d049bb133111eb
+	z2 = (z2 ^ (z2 >> 27)) * 0xbf58476d1ce4e5b9
+	z2 ^= z2 >> 31
+	d.count++
+	d.sum1 += z1
+	d.sum2 += z2
+}
+
 // nativeRevEdgeHasBareNameMismatch reports whether a stored reverse-adjacency
 // edge under key calleeLower violates the bare-name invariants required for
 // incremental reachability updates. Shared by compactReachArena and the
@@ -2292,13 +2447,12 @@ func nativeRevEdgeHasBareNameMismatch(calleeLower string, isTest bool, callerKin
 		if effCaller == "" {
 			effCaller = callerName
 		}
-		cnLower := strings.ToLower(callerName)
-		if strings.ToLower(nativeBareSymbolName(effCaller)) != cnLower ||
-			strings.ToLower(nativeBareSymbolName(callerName)) != cnLower {
+		if !equalLowerStrings(nativeBareSymbolName(effCaller), callerName) ||
+			!equalLowerStrings(nativeBareSymbolName(callerName), callerName) {
 			return true
 		}
 	}
-	return strings.ToLower(nativeBareSymbolName(calleeName)) != calleeLower
+	return !equalToLowerString(nativeBareSymbolName(calleeName), calleeLower)
 }
 
 // nativeEdgeGroupHasBareNameMismatch scans an encoded edge group without
@@ -2307,6 +2461,10 @@ func nativeRevEdgeHasBareNameMismatch(calleeLower string, isTest bool, callerKin
 // with isTest. Returns a non-nil error if raw is malformed/truncated or ctx is
 // canceled.
 func nativeEdgeGroupHasBareNameMismatch(ctx context.Context, raw []byte, calleeLower string, isTest bool) (bool, error) {
+	return nativeEdgeGroupHasBareNameMismatchWithDigest(ctx, raw, calleeLower, isTest, nil, nil)
+}
+
+func nativeEdgeGroupHasBareNameMismatchWithDigest(ctx context.Context, raw []byte, calleeLower string, isTest bool, digest *reachEdgeMultisetDigest, parentEsc []byte) (bool, error) {
 	if len(raw) < 2 {
 		return false, errors.New("short native code graph edge group")
 	}
@@ -2371,6 +2529,9 @@ func nativeEdgeGroupHasBareNameMismatch(ctx context.Context, raw []byte, calleeL
 		) {
 			return true, nil
 		}
+		if digest != nil && !isTest && transientBytesString(ckB) != "file" {
+			digest.add(transientBytesString(cnB), parentEsc, calleeLower)
+		}
 	}
 	return false, nil
 }
@@ -2385,6 +2546,10 @@ func nativeEdgeGroupHasBareNameMismatch(ctx context.Context, raw []byte, calleeL
 // into cache so hop-1 lookups avoid re-reading and re-decompressing those frames.
 // Caller must hold s.codeGraphMu (RLock or Lock).
 func (s *Store) discoverNextCalleeBatchLocked(ctx context.Context, cursor []byte, limit int, cache *reachEdgeCache, scratch *reachScratch) ([]string, []byte, bool, error) {
+	return s.discoverNextCalleeBatchWithDigestLocked(ctx, cursor, limit, cache, scratch, nil)
+}
+
+func (s *Store) discoverNextCalleeBatchWithDigestLocked(ctx context.Context, cursor []byte, limit int, cache *reachEdgeCache, scratch *reachScratch, revDigest *reachEdgeMultisetDigest) ([]string, []byte, bool, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, cursor, false, err
@@ -2403,6 +2568,7 @@ func (s *Store) discoverNextCalleeBatchLocked(ctx context.Context, cursor []byte
 			curPartEdges        []NativeCodeGraphEdge
 			curPartOK           bool
 			batchMismatch       bool
+			attemptDigest       reachEdgeMultisetDigest
 			scannedDocs         int
 			ctxErr              error
 			nextCur             []byte
@@ -2495,6 +2661,8 @@ func (s *Store) discoverNextCalleeBatchLocked(ctx context.Context, cursor []byte
 			}
 
 			isTest := testByte == '1'
+			var groupDigest reachEdgeMultisetDigest
+			wantDigest := revDigest != nil && !batchMismatch && !isTest && lastCalleeCanonical && isCanonicalKeyTokenBytes(parentEsc)
 			if curPartOK {
 				parentID := unescapeKeyToken(string(parentEsc))
 				payload, uErr := unwrapBSONBinary(rec.Document)
@@ -2509,7 +2677,11 @@ func (s *Store) discoverNextCalleeBatchLocked(ctx context.Context, cursor []byte
 						if !batchMismatch && nativeRevEdgeHasBareNameMismatch(lastCalleeLower, isTest, e.CallerKind, e.CallerName, e.CallerQualifiedName, e.CalleeName) {
 							batchMismatch = true
 						}
+						if wantDigest && !batchMismatch && e.CallerKind != "file" {
+							groupDigest.add(e.CallerName, parentEsc, lastCalleeLower)
+						}
 						if len(curPartEdges) >= reachEdgeCacheMaxEdgesPerPart {
+							cache.markOversized(reachCacheKey{calleeLower: lastCalleeLower, testByte: curPartByte})
 							curPartOK = false
 							hitCacheCutoff = true
 							clear(curPartEdges)
@@ -2525,7 +2697,12 @@ func (s *Store) discoverNextCalleeBatchLocked(ctx context.Context, cursor []byte
 						clear(curPartEdges)
 						curPartEdges = curPartEdges[:0]
 					} else if hitCacheCutoff && !batchMismatch {
-						mismatch, chkErr := nativeEdgeGroupHasBareNameMismatch(ctx, payload, lastCalleeLower, isTest)
+						groupDigest = reachEdgeMultisetDigest{}
+						var dPtr *reachEdgeMultisetDigest
+						if wantDigest {
+							dPtr = &groupDigest
+						}
+						mismatch, chkErr := nativeEdgeGroupHasBareNameMismatchWithDigest(ctx, payload, lastCalleeLower, isTest, dPtr, parentEsc)
 						if chkErr != nil {
 							if errors.Is(chkErr, context.Canceled) || errors.Is(chkErr, context.DeadlineExceeded) {
 								ctxErr = chkErr
@@ -2541,15 +2718,24 @@ func (s *Store) discoverNextCalleeBatchLocked(ctx context.Context, cursor []byte
 				payload, uErr := unwrapBSONBinary(rec.Document)
 				if uErr != nil || len(payload) < 2 || (payload[1]&nativeCGFlagIsTest != 0) != isTest {
 					batchMismatch = true
-				} else if mismatch, decErr := nativeEdgeGroupHasBareNameMismatch(ctx, payload, lastCalleeLower, isTest); decErr != nil {
-					if errors.Is(decErr, context.Canceled) || errors.Is(decErr, context.DeadlineExceeded) {
-						ctxErr = decErr
-						return false, nil
+				} else {
+					var dPtr *reachEdgeMultisetDigest
+					if wantDigest {
+						dPtr = &groupDigest
 					}
-					batchMismatch = true
-				} else if mismatch {
-					batchMismatch = true
+					if mismatch, decErr := nativeEdgeGroupHasBareNameMismatchWithDigest(ctx, payload, lastCalleeLower, isTest, dPtr, parentEsc); decErr != nil {
+						if errors.Is(decErr, context.Canceled) || errors.Is(decErr, context.DeadlineExceeded) {
+							ctxErr = decErr
+							return false, nil
+						}
+						batchMismatch = true
+					} else if mismatch {
+						batchMismatch = true
+					}
 				}
+			}
+			if wantDigest && !batchMismatch {
+				attemptDigest.merge(groupDigest)
 			}
 			return true, nil
 		})
@@ -2589,6 +2775,9 @@ func (s *Store) discoverNextCalleeBatchLocked(ctx context.Context, cursor []byte
 		} else {
 			// Exhausted reverse adjacency prefix; return a sentinel past all `r\x1f` keys.
 			nextCur = []byte{'r', nativeCGSep, 0xff}
+		}
+		if revDigest != nil && !batchMismatch {
+			revDigest.merge(attemptDigest)
 		}
 		return seeds, nextCur, batchMismatch, nil
 	}
@@ -3206,13 +3395,25 @@ func (s *Store) scanSortedCallersLocked(
 			return nil
 		}
 		// Cache-integrity invariant: only enable zero-alloc filtered decode
-		// when cache == nil or cacheOK == false (including checkOnly probes,
-		// where cacheOK is forced false so partial edges can never enter cache).
-		if cache == nil || checkOnly {
-			_, err := view.scanCallerPartitionFiltered(calleeLower, testByte, nil, budget, alwaysFilter, filterRaw, func(e NativeCodeGraphEdge, _ bool) bool {
+		// when cache == nil, cacheOK == false (including checkOnly probes,
+		// where cacheOK is forced false so partial edges can never enter cache),
+		// or the partition was previously marked oversized.
+		if cache == nil || checkOnly || cache.isOversized(key) {
+			var sawRecord bool
+			cont, err := view.scanCallerPartitionFiltered(calleeLower, testByte, nil, budget, alwaysFilter, filterRaw, func(e NativeCodeGraphEdge, _ bool) bool {
 				return acceptFiltered(e)
-			})
-			return err
+			}, &sawRecord)
+			if err != nil {
+				return err
+			}
+			// Cache confirmed-empty leaf/absent partitions after a complete,
+			// error-free capped probe with zero matching records so subsequent
+			// visits skip TreeDB prefix scans without mis-caching partitions
+			// whose records were skipped or malformed.
+			if cache != nil && checkOnly && !sawRecord && cont && !budget.stopped() {
+				cache.put(key, nil)
+			}
+			return nil
 		}
 		partBuf := scratch.resetPartBuf()
 		cacheOK := true
@@ -3222,6 +3423,7 @@ func (s *Store) scanSortedCallersLocked(
 				return true
 			}
 			if len(partBuf) >= reachEdgeCacheMaxEdgesPerPart {
+				cache.markOversized(key)
 				cacheOK = false
 				clear(partBuf)
 				partBuf = partBuf[:0]
@@ -3239,6 +3441,7 @@ func (s *Store) scanSortedCallersLocked(
 			}
 			if cacheOK {
 				if len(partBuf) >= reachEdgeCacheMaxEdgesPerPart {
+					cache.markOversized(key)
 					cacheOK = false
 					clear(partBuf)
 					partBuf = partBuf[:0]
@@ -3251,7 +3454,7 @@ func (s *Store) scanSortedCallersLocked(
 				return false
 			}
 			return true
-		})
+		}, nil)
 		if err != nil {
 			scratch.savePartBuf(partBuf)
 			return err
@@ -3549,6 +3752,15 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 	}
 	s.codeGraphMu.Unlock()
 
+	// Bound concurrent reachability rebuilds (both incremental and full
+	// fallback) across repositories so multi-repo syncs never saturate host CPU
+	// cores. When incremental falls back to a full rebuild, reuse the held slot.
+	releaseReachSlot, slotErr := acquireReachRebuildSlot(ctx)
+	if slotErr != nil {
+		return stats, slotErr
+	}
+	defer releaseReachSlot()
+
 	if len(incSeeds) > 0 {
 		incStats, done, incReason, incErr := s.tryIncrementalCodeGraphReachUpdate(ctx, startGen, incSeeds, maxEntriesPerSymbol)
 		if incErr != nil {
@@ -3562,14 +3774,6 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 		}
 	}
 	stats.FallbackReason = fallbackReason
-
-	// Bound concurrent full reachability rebuilds across repositories so a
-	// fallback full rebuild never saturates host CPU cores.
-	releaseReachSlot, slotErr := acquireReachRebuildSlot(ctx)
-	if slotErr != nil {
-		return stats, slotErr
-	}
-	defer releaseReachSlot()
 
 	// Step 1: Hide the readiness marker before mutating reach records so
 	// readers fall back to live BFS while the rebuild is in progress, without
@@ -3835,8 +4039,10 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 		}
 	}
 	revIncrementalSafe := false
+	var revDigest reachEdgeMultisetDigest
 	if withinBudget && arena != nil {
 		revIncrementalSafe = !arena.hasBareNameMismatch
+		revDigest = arena.revDigest
 		buildErr := arena.buildAll(ctx, maxEntriesPerSymbol, func(seedLower string, rec NativeReachRecord, tiers [3][]compactPickedEdge) error {
 			stats.SymbolsIndexed++
 			stats.EntriesD1 += len(tiers[0])
@@ -3898,7 +4104,11 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 				return NativeReachStats{}, nil
 			}
 			if len(pendingSeeds) == 0 {
-				batchSeeds, nextCursor, batchMismatch, discErr := s.discoverNextCalleeBatchLocked(ctx, cursor, reachBuildBatchSize, edgeCache, &scratch)
+				var dPtr *reachEdgeMultisetDigest
+				if !streamingHasBareNameMismatch {
+					dPtr = &revDigest
+				}
+				batchSeeds, nextCursor, batchMismatch, discErr := s.discoverNextCalleeBatchWithDigestLocked(ctx, cursor, reachBuildBatchSize, edgeCache, &scratch, dPtr)
 				if discErr != nil {
 					s.codeGraphMu.RUnlock()
 					if errors.Is(discErr, context.Canceled) || errors.Is(discErr, context.DeadlineExceeded) {
@@ -4006,7 +4216,7 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 
 	incrementalSafe := revIncrementalSafe
 	if incrementalSafe {
-		fwdSafe, fwdErr := s.verifyStoredForwardKeysIncrementalSafe(ctx, startGen)
+		fwdSafe, fwdErr := s.verifyStoredForwardKeysIncrementalSafeWithDigest(ctx, startGen, &revDigest)
 		if errors.Is(fwdErr, errReachBuildAborted) {
 			return NativeReachStats{}, nil
 		}
@@ -4046,9 +4256,14 @@ func (s *Store) RebuildCodeGraphReachIndexWithCapContext(ctx context.Context, ma
 // under the exact bare lowercase key that incremental forward traversal will
 // query. Stops immediately on the first mismatch.
 func (s *Store) verifyStoredForwardKeysIncrementalSafe(ctx context.Context, startGen uint64) (bool, error) {
+	return s.verifyStoredForwardKeysIncrementalSafeWithDigest(ctx, startGen, nil)
+}
+
+func (s *Store) verifyStoredForwardKeysIncrementalSafeWithDigest(ctx context.Context, startGen uint64, expectedRevDigest *reachEdgeMultisetDigest) (bool, error) {
 	const pageLimit = 4096
 	fwdPrefix := []byte{'f', nativeCGSep}
 	cursor := []byte{'f', nativeCGSepPrev}
+	var fwdDigest reachEdgeMultisetDigest
 	for {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -4059,11 +4274,12 @@ func (s *Store) verifyStoredForwardKeysIncrementalSafe(ctx context.Context, star
 			return false, errReachBuildAborted
 		}
 		var (
-			mismatch  bool
-			ctxErr    error
-			count     int
-			lastID    []byte
-			doneRange bool
+			mismatch   bool
+			ctxErr     error
+			count      int
+			lastID     []byte
+			doneRange  bool
+			pageDigest reachEdgeMultisetDigest
 		)
 		for attempt := 0; attempt < maxNativeReadRetryAttempts; attempt++ {
 			mismatch = false
@@ -4071,6 +4287,7 @@ func (s *Store) verifyStoredForwardKeysIncrementalSafe(ctx context.Context, star
 			count = 0
 			lastID = nil
 			doneRange = false
+			pageDigest = reachEdgeMultisetDigest{}
 			yielded := false
 			_, scanErr := s.CodeGraphAdj.ScanBorrowedDocumentsAfterFunc(cursor, pageLimit, func(rec collections.BorrowedDocumentRecord) (bool, error) {
 				if !bytes.HasPrefix(rec.ID, fwdPrefix) {
@@ -4093,7 +4310,8 @@ func (s *Store) verifyStoredForwardKeysIncrementalSafe(ctx context.Context, star
 					return false, nil
 				}
 				fwdKeyEsc := rest[:sepIdx]
-				if !isCanonicalKeyTokenBytes(fwdKeyEsc) {
+				parentEsc := rest[sepIdx+1:]
+				if !isCanonicalKeyTokenBytes(fwdKeyEsc) || !isCanonicalKeyTokenBytes(parentEsc) {
 					mismatch = true
 					return false, nil
 				}
@@ -4111,9 +4329,12 @@ func (s *Store) verifyStoredForwardKeysIncrementalSafe(ctx context.Context, star
 					if eff == "" {
 						eff = e.CallerName
 					}
-					if fwdKey != strings.ToLower(nativeBareSymbolName(eff)) {
+					if !equalToLowerString(nativeBareSymbolName(eff), fwdKey) {
 						mismatch = true
 						return false
+					}
+					if expectedRevDigest != nil {
+						pageDigest.add(fwdKey, parentEsc, nativeBareSymbolName(e.CalleeName))
 					}
 					return true
 				})
@@ -4140,7 +4361,13 @@ func (s *Store) verifyStoredForwardKeysIncrementalSafe(ctx context.Context, star
 		if mismatch {
 			return false, nil
 		}
+		if expectedRevDigest != nil {
+			fwdDigest.merge(pageDigest)
+		}
 		if doneRange || count < pageLimit || len(lastID) == 0 {
+			if expectedRevDigest != nil && fwdDigest != *expectedRevDigest {
+				return false, nil
+			}
 			return true, nil
 		}
 		cursor = lastID
@@ -4893,6 +5120,7 @@ type compactReachArena struct {
 	pathByRank          []string
 	calleeByLowerID     map[uint32]uint32
 	hasBareNameMismatch bool
+	revDigest           reachEdgeMultisetDigest
 }
 
 func (a *compactReachArena) approxBytes() int64 {
@@ -4914,7 +5142,7 @@ func (a *compactReachArena) eqLowerIDs(idA, idB uint32) bool {
 	return strings.EqualFold(a.strPool.str(idA), a.strPool.str(idB))
 }
 
-func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCallee *compactReachCallee, budget int64) bool {
+func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, parentEsc []byte, curCallee *compactReachCallee, budget int64) bool {
 	if len(raw) < 2 || raw[0] != nativeCGVersion {
 		a.hasBareNameMismatch = true
 		return true
@@ -5006,6 +5234,8 @@ func (a *compactReachArena) appendEncodedGroup(raw []byte, isTest byte, curCalle
 				transientBytesString(enB),
 			) {
 				a.hasBareNameMismatch = true
+			} else if isTest == '0' && transientBytesString(ckB) != "file" {
+				a.revDigest.add(transientBytesString(cnB), parentEsc, a.strPool.str(curCallee.calleeStrID))
 			}
 		}
 
@@ -5164,7 +5394,12 @@ func (s *Store) scanCompactReachArena(ctx context.Context, budget int64, startGe
 					return true, nil
 				}
 				testByte := afterCallee[0]
-				if !isCanonicalKeyTokenBytes(calleeEsc) || !isCanonicalKeyTokenBytes(afterCallee[2:]) {
+				parentEsc := afterCallee[2:]
+				if !isCanonicalKeyTokenBytes(calleeEsc) {
+					a.hasBareNameMismatch = true
+					return true, nil
+				}
+				if !isCanonicalKeyTokenBytes(parentEsc) {
 					a.hasBareNameMismatch = true
 				}
 
@@ -5208,7 +5443,7 @@ func (s *Store) scanCompactReachArena(ctx context.Context, budget int64, startGe
 					a.hasBareNameMismatch = true
 					return true, nil
 				}
-				if !a.appendEncodedGroup(payload, testByte, cur, budget) {
+				if !a.appendEncodedGroup(payload, testByte, parentEsc, cur, budget) {
 					overBudget = true
 					return false, nil
 				}

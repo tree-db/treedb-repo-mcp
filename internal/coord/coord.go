@@ -50,18 +50,38 @@ const (
 
 // SendMessageInput is the request payload for agent_message(action="send").
 type SendMessageInput struct {
-	FromAgentID   string `json:"from_agent_id"`
-	FromSessionID string `json:"from_session_id,omitempty"`
-	ToAgentID     string `json:"to_agent_id"` // target agent ID, "*" or "all" for broadcast, or topic
-	Subject       string `json:"subject,omitempty"`
-	Body          string `json:"body"`
-	Truncated     bool   `json:"-"`
-	OriginalRunes int    `json:"-"`
-	Repo          string `json:"repo,omitempty"`
-	TaskRef       string `json:"task_ref,omitempty"`
-	ThreadID      string `json:"thread_id,omitempty"`
-	Priority      string `json:"priority,omitempty"` // normal | high | urgent
-	TTLSec        int64  `json:"ttl_sec,omitempty"`
+	FromAgentID           string `json:"from_agent_id"`
+	FromSessionID         string `json:"from_session_id,omitempty"`
+	ToAgentID             string `json:"to_agent_id"` // target agent ID, "*" or "all" for broadcast, or topic
+	Subject               string `json:"subject,omitempty"`
+	Body                  string `json:"body"`
+	Truncated             bool   `json:"-"`
+	OriginalRunes         int    `json:"-"`
+	Repo                  string `json:"repo,omitempty"`
+	TaskRef               string `json:"task_ref,omitempty"`
+	ThreadID              string `json:"thread_id,omitempty"`
+	Priority              string `json:"priority,omitempty"` // normal | high | urgent
+	TTLSec                int64  `json:"ttl_sec,omitempty"`
+	ExpectedCanonicalRepo string `json:"expected_canonical_repo,omitempty"`
+}
+
+// ErrCanonicalRepoMismatch is returned when SendMessageInput.ExpectedCanonicalRepo
+// does not match the server's current canonical resolution for SendMessageInput.Repo.
+var ErrCanonicalRepoMismatch = errors.New("coord: canonical repository mismatch")
+
+// CanonicalRepoMismatchError carries both the caller-confirmed canonical repo
+// and the server's current canonical resolution.
+type CanonicalRepoMismatchError struct {
+	Expected string
+	Actual   string
+}
+
+func (e *CanonicalRepoMismatchError) Error() string {
+	return fmt.Sprintf("coord: repository %q now resolves to %q (expected %q)", e.Expected, e.Actual, e.Expected)
+}
+
+func (e *CanonicalRepoMismatchError) Unwrap() error {
+	return ErrCanonicalRepoMismatch
 }
 
 // MessageRecord is a persisted agent-to-agent message stored in TreeDB.
@@ -1467,6 +1487,13 @@ func (s *Service) SendMessage(_ context.Context, in SendMessageInput) (MessageRe
 			err = errors.New("coord: service closed")
 			return
 		}
+		canonRepo := trimRunes(s.canonicalizeRepo(in.Repo), 160)
+		if expected := strings.TrimSpace(in.ExpectedCanonicalRepo); expected != "" {
+			if !strings.EqualFold(expected, canonRepo) {
+				err = &CanonicalRepoMismatchError{Expected: expected, Actual: canonRepo}
+				return
+			}
+		}
 		rec, err = s.sendMessageLocked(SendMessageInput{
 			FromAgentID:   from,
 			FromSessionID: trimRunes(in.FromSessionID, 120),
@@ -1475,7 +1502,7 @@ func (s *Service) SendMessage(_ context.Context, in SendMessageInput) (MessageRe
 			Body:          body,
 			Truncated:     bodyTruncated,
 			OriginalRunes: origBodyRunes,
-			Repo:          trimRunes(s.canonicalizeRepo(in.Repo), 160),
+			Repo:          canonRepo,
 			TaskRef:       trimRunes(in.TaskRef, 160),
 			ThreadID:      trimRunes(in.ThreadID, 120),
 			Priority:      normalizePriority(in.Priority),
@@ -2457,8 +2484,11 @@ func visitCreatedAtWindowIDs(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if onBoundaryVisit := testOnCreatedAtBoundaryVisit; onBoundaryVisit != nil {
+			onBoundaryVisit()
+		}
 		if string(id) >= beforeID {
-			return nil
+			return errAllCandidatesMatched
 		}
 		cont, cErr := fn(id)
 		if cErr != nil {
@@ -2474,6 +2504,8 @@ func visitCreatedAtWindowIDs(
 	}
 	return err
 }
+
+var testOnCreatedAtBoundaryVisit func()
 
 var errBroadSelectorTimeFirst = errors.New("coord: broad selector exceeded out-of-window created_at lookup budget")
 
@@ -2534,7 +2566,10 @@ func (v *createdAtSecondVerifier) check(id string) (inWindow bool, resolved bool
 	if !parsed {
 		return false, false, nil
 	}
-	if !v.hasSec || ts != v.curSec || (v.cursor != nil && v.cursor.valid && v.cursor.cur > id) {
+	if v.hasSec && ts == v.curSec && v.cursor != nil && v.cursor.valid && v.cursor.cur > id {
+		return false, false, nil
+	}
+	if !v.hasSec || ts != v.curSec {
 		if v.cursor != nil {
 			v.cursor.close()
 		}

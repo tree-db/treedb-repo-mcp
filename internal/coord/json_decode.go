@@ -533,6 +533,8 @@ func DecodeSendMessageInput(data []byte, out *SendMessageInput) error {
 			out.Priority, err = jsoncodec.String(val, dt, &scratch)
 		case "ttl_sec":
 			out.TTLSec, err = jsoncodec.Int64(val, dt)
+		case "expected_canonical_repo":
+			out.ExpectedCanonicalRepo, err = jsoncodec.String(val, dt, &scratch)
 		}
 		return err
 	})
