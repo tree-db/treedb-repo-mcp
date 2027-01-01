@@ -1017,3 +1017,34 @@ func TestMessagesAPI_OmittedIncludeTotalIsBestEffortWhileExplicitTrueIsStrict(t 
 		t.Fatalf("explicit include_total=true status=%d body=%s, want 500", recStrict.Code, recStrict.Body.String())
 	}
 }
+
+func TestHandleSendMessage_CanonicalRepoMismatch409(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	svc.SetRepoCanonicalizer(func(repo string) string {
+		if repo == "org/old" {
+			return "org/new"
+		}
+		return repo
+	})
+
+	req := httptest.NewRequest(
+		http.MethodPost,
+		"/api/messages",
+		strings.NewReader(`{"from_agent_id":"owner","to_agent_id":"bob","body":"reply","repo":"org/old","expected_canonical_repo":"org/old"}`),
+	)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("POST /api/messages mismatch status=%d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode 409 body: %v", err)
+	}
+	if body["code"] != "canonical_repo_mismatch" || body["expected_canonical_repo"] != "org/old" || body["actual_canonical_repo"] != "org/new" {
+		t.Fatalf("unexpected 409 payload: %+v", body)
+	}
+}

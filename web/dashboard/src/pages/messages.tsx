@@ -792,6 +792,7 @@ function ThreadPanel({
     if (pendingKey) onReplySendStart?.(pendingKey);
     setSending(true);
     setReplyStatus({ text: 'Sending…', tone: 'neutral' });
+    let replyRepo = '';
     try {
       const replyRepoSet = new Map<string, string>();
       for (const m of thread.all) {
@@ -801,7 +802,6 @@ function ThreadPanel({
         if (canonical && !replyRepoSet.has(canonical)) replyRepoSet.set(canonical, raw);
       }
       const replyRepoKeys = [...replyRepoSet.keys()];
-      let replyRepo: string;
       if (resolvedScope?.kind === 'empty') {
         replyRepo = '';
       } else if (resolvedScope?.kind === 'repo') {
@@ -825,7 +825,12 @@ function ThreadPanel({
         body: text,
         thread_id: hasRoot ? thread.id : threadId,
       };
-      if (replyRepo) payload.repo = replyRepo;
+      if (replyRepo) {
+        payload.repo = replyRepo;
+        if (resolvedScope?.kind === 'repo') {
+          payload.expected_canonical_repo = replyRepo;
+        }
+      }
       if (replyTaskRef) payload.task_ref = replyTaskRef;
       if (hasRoot) {
         payload.subject = replySubject(thread.root);
@@ -849,7 +854,21 @@ function ThreadPanel({
       await onReplySent();
     } catch (err) {
       if (here.current && activeThreadIdRef.current === submittedThreadId) {
-        setReplyStatus({ text: (err as Error)?.message || 'Reply failed', tone: 'danger' });
+        const apiErr = err as {
+          status?: number;
+          body?: { code?: string; expected_canonical_repo?: string; actual_canonical_repo?: string };
+          message?: string;
+        };
+        if (apiErr?.status === 409 && apiErr?.body?.code === 'canonical_repo_mismatch') {
+          const expected = apiErr.body.expected_canonical_repo || replyRepo;
+          const actual = apiErr.body.actual_canonical_repo || '(none)';
+          setReplyStatus({
+            text: `Repository "${expected}" now resolves to "${actual}". Refresh and confirm the target repository before retrying.`,
+            tone: 'danger',
+          });
+        } else {
+          setReplyStatus({ text: apiErr?.message || 'Reply failed', tone: 'danger' });
+        }
       }
     } finally {
       busy.current = false;
@@ -1191,6 +1210,7 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
   const routeSearch = state.search || '';
   const activeSearch = routeSearch.trim();
   const [searchInput, setSearchInput] = useState(routeSearch);
+  const searchPending = searchInput.trim() !== activeSearch;
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState('');
   const [, setFilterRev] = useState(0);
@@ -2207,17 +2227,17 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
   }, resolveRepo), [allThreads, activeChannel, dmAgent, senderFilter, filters.priority, isCurrentFeed, activeSearch, resolveRepo]);
 
   useLayoutEffect(() => {
-    if (messages) {
-      if (isCurrentFeed && hasExplicitTotal) {
-        ui.setSearchSummary(allMessages.length, total, 'messages');
-      } else if (isCurrentFeed) {
-        ui.setSearchSummary(allMessages.length, hasMore ? null : allMessages.length, 'messages');
-      } else {
-        const shownMsgs = visibleThreads.reduce((sum, t) => sum + t.all.length, 0);
-        ui.setSearchSummary(shownMsgs, allMessages.length, 'messages');
-      }
-    } else {
+    if (!messages) {
       ui.setSearchSummary(0, null);
+    } else if (searchPending || (!isCurrentFeed && activeSearch && !error)) {
+      ui.setSearchSummary(0, null);
+    } else if (isCurrentFeed && hasExplicitTotal) {
+      ui.setSearchSummary(allMessages.length, total, 'messages');
+    } else if (isCurrentFeed) {
+      ui.setSearchSummary(allMessages.length, hasMore ? null : allMessages.length, 'messages');
+    } else {
+      const shownMsgs = visibleThreads.reduce((sum, t) => sum + t.all.length, 0);
+      ui.setSearchSummary(shownMsgs, allMessages.length, 'messages');
     }
   });
 
@@ -2736,6 +2756,7 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
       : activeChannel;
 
   const feedCountLabel = useMemo(() => {
+    if (searchPending && !error) return 'Searching…';
     if (!isCurrentFeed) return activeSearch && !error ? 'Searching…' : '';
     if (hasExplicitTotal && total > allMessages.length) {
       return `Showing ${allMessages.length} of ${total} messages`;
@@ -2747,7 +2768,7 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
       return `${total} matching ${total === 1 ? 'message' : 'messages'}`;
     }
     return '';
-  }, [isCurrentFeed, hasExplicitTotal, hasMore, total, allMessages.length, activeSearch, error]);
+  }, [searchPending, isCurrentFeed, hasExplicitTotal, hasMore, total, allMessages.length, activeSearch, error]);
 
   let feedContent: ReactNode;
   if (failure || (error && !messages)) {
@@ -2755,33 +2776,37 @@ function MessagesPage({ loaded, failure, replace }: PageProps<FeedData>) {
   } else if (!messages) {
     feedContent = <Skeleton rows={4} />;
   } else if (!visibleThreads.length) {
-    const hasFilter = Boolean(dmAgent || senderFilter || activeSearch || activeChannel !== '#all' || filters.priority !== 'all' || filters.includeExpired);
-    feedContent = (
-      <EmptyState
-        title="No matching conversations"
-        action={hasFilter ? (
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            onClick={() => {
-              filters = { ...DEFAULT_FILTERS };
-              setSearchInput('');
-              if (state.search) {
-                ui.navigate('messages', { repo: state.repo || '', search: '', params: state.params || {} });
-              } else {
-                again();
-              }
-            }}
-          >
-            Reset view filters
-          </button>
-        ) : undefined}
-      >
-        {activeSearch
-          ? `No messages matched "${activeSearch}" in this scope. Adjust filters or widen the time/expiry scope above.`
-          : 'No conversations match in this scope. Adjust filters or use the composer below.'}
-      </EmptyState>
-    );
+    if ((searchPending || (!isCurrentFeed && activeSearch)) && !error) {
+      feedContent = <Skeleton rows={4} />;
+    } else {
+      const hasFilter = Boolean(dmAgent || senderFilter || activeSearch || activeChannel !== '#all' || filters.priority !== 'all' || filters.includeExpired);
+      feedContent = (
+        <EmptyState
+          title="No matching conversations"
+          action={hasFilter ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => {
+                filters = { ...DEFAULT_FILTERS };
+                setSearchInput('');
+                if (state.search) {
+                  ui.navigate('messages', { repo: state.repo || '', search: '', params: state.params || {} });
+                } else {
+                  again();
+                }
+              }}
+            >
+              Reset view filters
+            </button>
+          ) : undefined}
+        >
+          {activeSearch
+            ? `No messages matched "${activeSearch}" in this scope. Adjust filters or widen the time/expiry scope above.`
+            : 'No conversations match in this scope. Adjust filters or use the composer below.'}
+        </EmptyState>
+      );
+    }
   } else {
     feedContent = (
       <div className="msgb-stream">

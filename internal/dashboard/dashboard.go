@@ -3250,6 +3250,16 @@ func (h *Handler) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	rec, err := coordSvc.SendMessage(r.Context(), req)
 	if err != nil {
+		var mismatch *coord.CanonicalRepoMismatchError
+		if errors.As(err, &mismatch) {
+			writeJSON(w, http.StatusConflict, map[string]string{
+				"error":                   err.Error(),
+				"code":                    "canonical_repo_mismatch",
+				"expected_canonical_repo": mismatch.Expected,
+				"actual_canonical_repo":   mismatch.Actual,
+			})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

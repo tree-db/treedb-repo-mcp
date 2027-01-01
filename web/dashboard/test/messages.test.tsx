@@ -364,6 +364,7 @@ test('keeps composer drafts per channel and posts messages + thread replies', as
     subject: 'Re: Investigate CI',
     thread_id: 'th1',
     repo: 'tree-db/repo',
+    expected_canonical_repo: 'tree-db/repo',
     task_ref: '#99',
   });
 
@@ -432,6 +433,7 @@ test('preserves repo and task_ref on synthetic pr-gate thread replies and clears
     body: 'Acknowledged',
     thread_id: 'pr-gate:tree-db/repo#77',
     repo: 'tree-db/repo',
+    expected_canonical_repo: 'tree-db/repo',
     task_ref: 'pr:tree-db/repo#77',
   });
 
@@ -3954,4 +3956,43 @@ test('server-backed full-history search, keyset cursor pagination, offset fallba
   await tick();
   const istURL = new URL((api.batch.mock.calls.at(-1)![0] as Array<{ id: string; path: string }>).find((x) => x.id === 'messages')!.path, 'http://localhost');
   expect(istURL.searchParams.get('repo')).toBe('team/İstanbul');
+});
+
+test('gates empty state and summary while search query is debouncing', async () => {
+  await show(answer([]), { search: '' });
+  ui.setSearchSummary.mockClear();
+
+  await setVal('msgQuickFilter', 'new-needle');
+  expect($('#msgFeedCount')?.textContent).toBe('Searching…');
+  expect($('.empty-state')).toBeNull();
+  expect(ui.setSearchSummary).toHaveBeenCalledWith(0, null);
+});
+
+test('surfaces canonical_repo_mismatch 409 on reply and preserves draft', async () => {
+  const root = message('mm-1', {
+    from_agent_id: 'worker-alpha',
+    to_agent_id: 'owner',
+    repo: 'org/old',
+    subject: 'Alias test',
+    created_at: NOW - 20,
+  });
+  api.get.mockResolvedValue({ messages: [root], has_more: false });
+  await show(answer([root]), { repo: 'org/old' });
+
+  $('[data-open-thread="mm-1"]').click();
+  await tick();
+  await setVal('msgReplyBody', 'Keep my draft');
+  api.post.mockRejectedValueOnce(Object.assign(new Error('HTTP 409'), {
+    status: 409,
+    body: {
+      code: 'canonical_repo_mismatch',
+      expected_canonical_repo: 'org/old',
+      actual_canonical_repo: 'org/new',
+    },
+  }));
+  $('#msgThreadReplyForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+
+  expect($<HTMLTextAreaElement>('#msgReplyBody').value).toBe('Keep my draft');
+  expect($('#msgThread').textContent).toContain('now resolves to "org/new"');
 });
