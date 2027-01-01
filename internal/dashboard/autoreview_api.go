@@ -157,6 +157,121 @@ func buildAutoReviewPreflightPayload(reg *config.RegistryConfig) ([]autoreview.R
 	return runners, warnings, buildAutoReviewConfigSummary(reg)
 }
 
+func isSecretCLIArgFlag(flag string) bool {
+	f := strings.ToLower(strings.TrimSpace(flag))
+	switch f {
+	case "--api-key", "--apikey", "--token", "--access-token", "--auth-token", "--bearer-token",
+		"--oauth-token", "--auth", "--authorization", "--header", "-h", "--http-header",
+		"--secret", "--password", "--pass", "--private-key", "--client-secret", "--key":
+		return true
+	}
+	return strings.Contains(f, "api-key") || strings.Contains(f, "api_key") ||
+		strings.Contains(f, "token") || strings.Contains(f, "secret") ||
+		strings.Contains(f, "password") || strings.Contains(f, "authorization")
+}
+
+func isSecretConfigKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	for _, needle := range []string{"token", "secret", "password", "authorization", "api_key", "apikey", "http_header", "bearer", "credential"} {
+		if strings.Contains(k, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func redactSecretArgValue(val string) string {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return val
+	}
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range []string{"authorization:", "proxy-authorization:", "x-api-key:", "bearer ", "basic "} {
+		if idx := strings.Index(lower, prefix); idx >= 0 {
+			return val[:idx+len(prefix)] + "[redacted]"
+		}
+	}
+	for _, tokPrefix := range []string{"sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"} {
+		if strings.Contains(trimmed, tokPrefix) {
+			return "[redacted]"
+		}
+	}
+	return val
+}
+
+func redactConfigKVArg(kv string) string {
+	k, v, ok := strings.Cut(kv, "=")
+	if !ok {
+		return redactSecretArgValue(kv)
+	}
+	if isSecretConfigKey(k) {
+		return k + "=[redacted]"
+	}
+	redactedV := redactSecretArgValue(v)
+	if redactedV != v {
+		return k + "=" + redactedV
+	}
+	return kv
+}
+
+// redactAutoReviewCLIArgs returns a non-nil copy of args with inline
+// secret-bearing flag values, headers, and token strings replaced by
+// "[redacted]" before exposing runner args in dashboard JSON responses.
+func redactAutoReviewCLIArgs(args []string) []string {
+	if len(args) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(args))
+	redactNext := false
+	redactNextConfig := false
+	afterDashDash := false
+	for i, raw := range args {
+		if afterDashDash {
+			out[i] = redactSecretArgValue(raw)
+			continue
+		}
+		if redactNext {
+			out[i] = "[redacted]"
+			redactNext = false
+			continue
+		}
+		if redactNextConfig {
+			out[i] = redactConfigKVArg(raw)
+			redactNextConfig = false
+			continue
+		}
+		if raw == "--" {
+			out[i] = raw
+			afterDashDash = true
+			continue
+		}
+		if raw == "-c" || raw == "--config" {
+			out[i] = raw
+			redactNextConfig = true
+			continue
+		}
+		if strings.HasPrefix(raw, "--config=") {
+			out[i] = "--config=" + redactConfigKVArg(strings.TrimPrefix(raw, "--config="))
+			continue
+		}
+		if strings.HasPrefix(raw, "-c=") {
+			out[i] = "-c=" + redactConfigKVArg(strings.TrimPrefix(raw, "-c="))
+			continue
+		}
+		if k, _, hasEq := strings.Cut(raw, "="); hasEq && isSecretCLIArgFlag(k) {
+			out[i] = k + "=[redacted]"
+			continue
+		}
+		if raw == "-H" || isSecretCLIArgFlag(raw) {
+			out[i] = raw
+			redactNext = true
+			continue
+		}
+		out[i] = redactSecretArgValue(raw)
+	}
+	return out
+}
+
 func (h *Handler) autoReviewSummary() map[string]any {
 	if h == nil || h.md == nil {
 		return map[string]any{
@@ -239,8 +354,8 @@ func (h *Handler) autoReviewSummary() map[string]any {
 		"running_low":                  quotaSnap.RunningLow,
 		"runner":                       cfg.EffectiveRunner(),
 		"runner_bin":                   cfg.RunnerBin,
-		"runner_prefix_args":           cfg.RunnerPrefixArgs,
-		"runner_args":                  cfg.RunnerArgs,
+		"runner_prefix_args":           redactAutoReviewCLIArgs(cfg.RunnerPrefixArgs),
+		"runner_args":                  redactAutoReviewCLIArgs(cfg.RunnerArgs),
 		"runner_provider":              cfg.RunnerProvider,
 		"runner_model":                 cfg.RunnerModel,
 		"runner_effort":                cfg.RunnerEffort,
@@ -636,8 +751,8 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		"running_low":                  quotaSnap.RunningLow,
 		"runner":                       cfg.EffectiveRunner(),
 		"runner_bin":                   cfg.RunnerBin,
-		"runner_prefix_args":           cfg.RunnerPrefixArgs,
-		"runner_args":                  cfg.RunnerArgs,
+		"runner_prefix_args":           redactAutoReviewCLIArgs(cfg.RunnerPrefixArgs),
+		"runner_args":                  redactAutoReviewCLIArgs(cfg.RunnerArgs),
 		"runner_provider":              cfg.RunnerProvider,
 		"runner_model":                 cfg.RunnerModel,
 		"runner_effort":                cfg.RunnerEffort,

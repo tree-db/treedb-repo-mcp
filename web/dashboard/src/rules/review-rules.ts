@@ -1041,11 +1041,20 @@ export function buildAutoReviewTomlSnippet(
   if (!runnerChanged) {
     const prefixArgs = Array.isArray(draft.runner_prefix_args) ? draft.runner_prefix_args : [];
     const runnerArgs = Array.isArray(draft.runner_args) ? draft.runner_args : [];
+    const hasRedacted = (list: string[]) => list.some((arg) => arg.includes('[redacted]'));
     if (prefixArgs.length > 0) {
-      lines.push(`runner_prefix_args = [${prefixArgs.map(tomlQuote).join(', ')}]`);
+      if (hasRedacted(prefixArgs)) {
+        lines.push('# Preserve your existing runner_prefix_args (some values were redacted in the API response).');
+      } else {
+        lines.push(`runner_prefix_args = [${prefixArgs.map(tomlQuote).join(', ')}]`);
+      }
     }
     if (runnerArgs.length > 0) {
-      lines.push(`runner_args = [${runnerArgs.map(tomlQuote).join(', ')}]`);
+      if (hasRedacted(runnerArgs)) {
+        lines.push('# Preserve your existing runner_args (some values were redacted in the API response).');
+      } else {
+        lines.push(`runner_args = [${runnerArgs.map(tomlQuote).join(', ')}]`);
+      }
     }
   }
   if (runner === 'pi' && provider) {

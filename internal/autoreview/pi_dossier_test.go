@@ -1166,3 +1166,46 @@ echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
 		t.Fatalf("unexpected summary: %q", out.Summary)
 	}
 }
+
+func TestCLIRunner_TightTimeoutFailsClosedOnMidSyncInvalidation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX sh script")
+	}
+	const syncMsg = "commit-pinned ref failed closed: base index at aaaaaaaaaaaa is invalidated by an in-progress or interrupted sync"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": syncMsg}}},
+		})
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	launchedMarker := filepath.Join(dir, "launched")
+	fakeCodex := filepath.Join(dir, "fake-codex")
+	script := fmt.Sprintf("#!/bin/sh\necho launched > %q\nexit 0\n", launchedMarker)
+	if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := &CLIRunner{
+		Runner:             config.AutoReviewRunnerCodex,
+		Bin:                fakeCodex,
+		MCPBaseURL:         srv.URL,
+		RealHome:           dir,
+		Timeout:            6 * time.Second, // leaves ~1s for prefetchCtx < dossierSyncWaitMax
+		dossierSyncWaitMax: 10 * time.Second,
+	}
+	_, err := r.Review(context.Background(), ReviewRequest{
+		Repo:     "tree-db/demo",
+		PRNumber: 1127,
+		BaseSHA:  strings.Repeat("a", 40),
+		HeadSHA:  strings.Repeat("b", 40),
+	})
+	if !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ErrRetryableRunner when prefetchCtx expires mid-sync, got: %v", err)
+	}
+	if _, statErr := os.Stat(launchedMarker); !os.IsNotExist(statErr) {
+		t.Fatalf("reviewer must NOT launch when base index is invalidated and prefetch times out (stat=%v)", statErr)
+	}
+}

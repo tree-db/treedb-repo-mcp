@@ -2083,3 +2083,71 @@ func TestAutoReviewsAPI_PreflightMTLSBlockerAndWebhookReadiness(t *testing.T) {
 		t.Fatalf("expected webhook_configured=true webhook_ready=false for empty secret env, got %+v", respEmpty.ConfigSummary)
 	}
 }
+
+func TestAutoReviewsAPI_RedactsRunnerArgsAndNonNilSlices(t *testing.T) {
+	tmp := t.TempDir()
+	rdir := filepath.Join(tmp, "repo")
+	cfg, err := config.DefaultConfig(rdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+
+	const (
+		secKey    = "sk-live-secret-key-999"
+		secTok    = "tok-secret-value-888"
+		secBearer = "bearer-secret-777"
+		secCfg    = "cfg-secret-666"
+	)
+	reg := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl"),
+		DisableTracesDB: true,
+		HTTPAddr:        "127.0.0.1:7337",
+		AutoReview: &config.AutoReviewConfig{
+			Enabled:    false,
+			Mode:       config.AutoReviewModeShadow,
+			Allowlist:  []string{"tree-db/demo"},
+			Runner:     config.AutoReviewRunnerCodex,
+			RunnerArgs: []string{"--color", "never", "--api-key", secKey, "--token=" + secTok, "-H", "Authorization: Bearer " + secBearer, "-c", `sandbox_mode="read-only"`, "-c", `mcp_servers.treedb.http_headers.Authorization="Bearer ` + secCfg + `"`},
+		},
+	}
+	md, err := daemon.NewMultiWithRegistry("", reg, []config.NamedRepoConfig{{Name: "tree-db/demo", Config: cfg}}, "", "127.0.0.1:7337", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() { _ = md.Close() }()
+	h := dashboard.New(md)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auto-reviews", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/auto-reviews status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, secret := range []string{secKey, secTok, secBearer, secCfg} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("secret %q leaked in /api/auto-reviews response: %s", secret, body)
+		}
+	}
+	if strings.Contains(body, `"runner_prefix_args":null`) {
+		t.Fatalf("expected non-null empty runner_prefix_args array, got: %s", body)
+	}
+	var resp struct {
+		RunnerPrefixArgs []string `json:"runner_prefix_args"`
+		RunnerArgs       []string `json:"runner_args"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.RunnerPrefixArgs == nil || len(resp.RunnerPrefixArgs) != 0 {
+		t.Fatalf("expected empty non-nil runner_prefix_args, got %#v", resp.RunnerPrefixArgs)
+	}
+	if !strings.Contains(strings.Join(resp.RunnerArgs, " "), `sandbox_mode="read-only"`) {
+		t.Fatalf("expected non-secret -c sandbox_mode preserved, got %#v", resp.RunnerArgs)
+	}
+	if !strings.Contains(strings.Join(resp.RunnerArgs, " "), "[redacted]") {
+		t.Fatalf("expected [redacted] placeholders in runner_args, got %#v", resp.RunnerArgs)
+	}
+}

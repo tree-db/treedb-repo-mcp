@@ -464,11 +464,51 @@ func writeShallowSnapshotFile(repoShallowPath string, set map[string]struct{}) e
 	return nil
 }
 
+func seedImportJournalEqual(a, b seedImportJournal) bool {
+	if a.pid != b.pid || a.prevExisted != b.prevExisted || a.startedAtSec != b.startedAtSec {
+		return false
+	}
+	if len(a.prevShallow) != len(b.prevShallow) || len(a.preShallow) != len(b.preShallow) {
+		return false
+	}
+	for i := range a.prevShallow {
+		if a.prevShallow[i] != b.prevShallow[i] {
+			return false
+		}
+	}
+	for i := range a.preShallow {
+		if a.preShallow[i] != b.preShallow[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // tryRecoverInterruptedSeedImport reconciles shallow metadata and removes a
 // stale shallow.lock ONLY when a matching treedb-seed-import.state journal
-// proves the lock belonged to a dead seed-import transaction.
+// proves the lock belonged to a dead seed-import transaction. Recovery is
+// serialized with a sidecar lock and re-verifies both journal contents and
+// shallow.lock file identity (os.SameFile) before mutating or unlinking.
 func tryRecoverInterruptedSeedImport(ctx context.Context, repoDir, repoShallowPath, lockPath string) (bool, error) {
 	journalPath := seedImportJournalPath(repoShallowPath)
+	recoverLockPath := journalPath + ".recover.lock"
+	recoverLock, err := os.OpenFile(recoverLockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	_ = recoverLock.Close()
+	defer func() { _ = os.Remove(recoverLockPath) }()
+
+	initialLockInfo, err := os.Stat(lockPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
 	journal, exists, err := readSeedImportJournal(journalPath)
 	if err != nil || !exists {
 		return false, nil
@@ -511,6 +551,16 @@ func tryRecoverInterruptedSeedImport(ctx context.Context, repoDir, repoShallowPa
 				}
 			}
 		}
+	}
+	// Re-verify journal and shallow.lock identity immediately before mutating
+	// or unlinking so a concurrent live owner can never be clobbered.
+	journalNow, existsNow, jErr := readSeedImportJournal(journalPath)
+	if jErr != nil || !existsNow || !seedImportJournalEqual(journal, journalNow) || seedImportOwnerActive(repoShallowPath, journalNow.pid) {
+		return false, nil
+	}
+	afterLockInfo, sErr := os.Stat(lockPath)
+	if sErr != nil || !os.SameFile(initialLockInfo, afterLockInfo) {
+		return false, nil
 	}
 	if err := writeShallowSnapshotFile(repoShallowPath, reconciled); err != nil {
 		return false, err
@@ -757,14 +807,15 @@ func importSeedObjectsIntoRepoOpts(ctx context.Context, seedDir, repoDir string,
 	defer releaseActive()
 	lockHeld := true
 	journalWritten := false
+	rollbackOK := true
 	defer func() {
 		if lockFile != nil {
 			_ = lockFile.Close()
 		}
-		if journalWritten {
+		if journalWritten && rollbackOK {
 			_ = os.Remove(journalPath)
 		}
-		if lockHeld {
+		if lockHeld && rollbackOK {
 			_ = os.Remove(lockPath)
 		}
 	}()
@@ -906,13 +957,19 @@ func importSeedObjectsIntoRepoOpts(ctx context.Context, seedDir, repoDir string,
 	// Exclude commits whose full seed-visible ancestry is already present in
 	// repoDir so successive 50/250/1250 seeds do not store duplicate overlapping
 	// packs until repack.
+	rollbackShallow := func(cause error) error {
+		if preChanged {
+			if rbErr := writeShallowSnapshot(repoShallowSet); rbErr != nil {
+				rollbackOK = false
+				return fmt.Errorf("%w (shallow rollback failed: %v)", cause, rbErr)
+			}
+		}
+		return cause
+	}
 	allSeedCommits := sortedShallowKeys(seedCommitSet)
 	existsInRepo, err := batchCheckCommitsExist(ctx, repoDir, allSeedCommits)
 	if err != nil {
-		if preChanged {
-			_ = writeShallowSnapshot(repoShallowSet)
-		}
-		return err
+		return rollbackShallow(err)
 	}
 	hasFull := computeFullSeedAncestry(seedCommitSet, seedParents, existsInRepo)
 	packInput, needPack := buildSeedPackInput(seedRefs, seedCommitSet, seedParents, hasFull)
@@ -934,10 +991,7 @@ func importSeedObjectsIntoRepoOpts(ctx context.Context, seedDir, repoDir string,
 		packCmd.Stderr = &packStderr
 		packStdout, err := packCmd.StdoutPipe()
 		if err != nil {
-			if preChanged {
-				_ = writeShallowSnapshot(repoShallowSet)
-			}
-			return err
+			return rollbackShallow(err)
 		}
 
 		idxCmd := exec.CommandContext(runCtx, "git", "-C", repoDir, "index-pack", "--stdin")
@@ -952,19 +1006,13 @@ func importSeedObjectsIntoRepoOpts(ctx context.Context, seedDir, repoDir string,
 
 		if err := packCmd.Start(); err != nil {
 			_ = packStdout.Close()
-			if preChanged {
-				_ = writeShallowSnapshot(repoShallowSet)
-			}
-			return err
+			return rollbackShallow(err)
 		}
 		if err := idxCmd.Start(); err != nil {
 			_ = packStdout.Close()
 			_ = packCmd.Process.Kill()
 			_ = packCmd.Wait()
-			if preChanged {
-				_ = writeShallowSnapshot(repoShallowSet)
-			}
-			return err
+			return rollbackShallow(err)
 		}
 		// Close the parent's read end so pack-objects receives SIGPIPE instead of
 		// blocking on a full pipe if index-pack exits early.
@@ -976,22 +1024,16 @@ func importSeedObjectsIntoRepoOpts(ctx context.Context, seedDir, repoDir string,
 				_ = packCmd.Process.Kill()
 			}
 			_ = packCmd.Wait()
-			if preChanged {
-				_ = writeShallowSnapshot(repoShallowSet)
-			}
 			if runCtx.Err() != nil {
-				return fmt.Errorf("git index-pack: %w: %w: %s", runCtx.Err(), idxErr, strings.TrimSpace(idxStderr.String()))
+				return rollbackShallow(fmt.Errorf("git index-pack: %w: %w: %s", runCtx.Err(), idxErr, strings.TrimSpace(idxStderr.String())))
 			}
-			return fmt.Errorf("git index-pack: %w: %s", idxErr, strings.TrimSpace(idxStderr.String()))
+			return rollbackShallow(fmt.Errorf("git index-pack: %w: %s", idxErr, strings.TrimSpace(idxStderr.String())))
 		}
 		if packErr := packCmd.Wait(); packErr != nil {
-			if preChanged {
-				_ = writeShallowSnapshot(repoShallowSet)
-			}
 			if runCtx.Err() != nil {
-				return fmt.Errorf("git pack-objects: %w: %w: %s", runCtx.Err(), packErr, strings.TrimSpace(packStderr.String()))
+				return rollbackShallow(fmt.Errorf("git pack-objects: %w: %w: %s", runCtx.Err(), packErr, strings.TrimSpace(packStderr.String())))
 			}
-			return fmt.Errorf("git pack-objects: %w: %s", packErr, strings.TrimSpace(packStderr.String()))
+			return rollbackShallow(fmt.Errorf("git pack-objects: %w: %s", packErr, strings.TrimSpace(packStderr.String())))
 		}
 	}
 

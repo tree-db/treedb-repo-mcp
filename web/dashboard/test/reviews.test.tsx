@@ -2007,5 +2007,30 @@ describe('Configure & Runner Setup panel (#1122)', () => {
     expect($<HTMLInputElement>('#setupModelInput').value).toBe('');
     expect($<HTMLButtonElement>('[data-action="copy-setup-toml"]').disabled).toBe(true);
     expect($('[data-setup-toml]').textContent).toContain('webhook_secret_env = "TREEDB_WEBHOOK_SECRET"');
+
+    // Clearing max concurrency keeps input empty instead of snapping to "0".
+    const concInput = $<HTMLInputElement>('#setupConcurrencyInput');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(concInput, '');
+    concInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await tick();
+    expect(concInput.value).toBe('');
+
+    // Redacted runner_args are omitted from copied TOML with a preservation comment.
+    const redactedToml = buildAutoReviewTomlSnippet({
+      enabled: true,
+      runner: 'codex',
+      runner_args: ['--api-key', '[redacted]'],
+      runner_provider: '',
+      runner_model: '',
+      runner_effort: '',
+      mode: 'shadow',
+      max_followup_rounds: 0,
+      min_severity: 'medium',
+      max_concurrency: 2,
+      static_analysis_enabled: false,
+      allowlist: ['tree-db/*'],
+    }, 'codex');
+    expect(redactedToml).not.toContain('runner_args =');
+    expect(redactedToml).toContain('redacted in the API response');
   });
 });

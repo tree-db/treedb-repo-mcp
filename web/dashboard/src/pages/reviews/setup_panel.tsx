@@ -449,7 +449,12 @@ export function SetupPanel({ data, admin, onClose, onToast }: SetupPanelProps) {
                 aria-label="Max concurrency"
                 value={Number.isFinite(draft.max_concurrency) ? String(draft.max_concurrency) : ''}
                 onChange={(ev) => {
-                  const n = Number(ev.target.value);
+                  const raw = ev.target.value.trim();
+                  if (raw === '') {
+                    updateDraft({ max_concurrency: Number.NaN });
+                    return;
+                  }
+                  const n = Number(raw);
                   updateDraft({ max_concurrency: Number.isFinite(n) ? n : Number.NaN });
                 }}
               />
