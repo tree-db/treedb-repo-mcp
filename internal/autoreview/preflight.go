@@ -164,14 +164,32 @@ func resolveCodexHome(env PreflightEnv) string {
 	return filepath.Join(env.HomeDir, ".codex")
 }
 
-func resolvePiAgentDir(env PreflightEnv) string {
-	if v, ok := env.LookupEnv("PI_CODING_AGENT_DIR"); ok && strings.TrimSpace(v) != "" {
-		return expandPreflightHomePath(v, env.HomeDir)
+// resolvePiAuthFilePath shares Pi auth.json resolution between preflight and
+// runtime CLIRunner.resolvePiAuthPath, applying explicit realHome precedence
+// and home expansion on PI_CODING_AGENT_DIR.
+func resolvePiAuthFilePath(realHome, homeDir string, lookupEnv func(string) (string, bool)) string {
+	if h := strings.TrimSpace(realHome); h != "" {
+		return filepath.Join(h, ".pi", "agent", "auth.json")
+	}
+	if lookupEnv != nil {
+		if v, ok := lookupEnv("PI_CODING_AGENT_DIR"); ok && strings.TrimSpace(v) != "" {
+			return filepath.Join(expandPreflightHomePath(v, homeDir), "auth.json")
+		}
+	}
+	if h := strings.TrimSpace(homeDir); h != "" {
+		return filepath.Join(h, ".pi", "agent", "auth.json")
+	}
+	return ""
+}
+
+func resolveOpenCodeDataDir(env PreflightEnv) string {
+	if v, ok := env.LookupEnv("XDG_DATA_HOME"); ok && strings.TrimSpace(v) != "" {
+		return filepath.Join(expandPreflightHomePath(v, env.HomeDir), "opencode")
 	}
 	if env.HomeDir == "" {
 		return ""
 	}
-	return filepath.Join(env.HomeDir, ".pi", "agent")
+	return filepath.Join(env.HomeDir, ".local", "share", "opencode")
 }
 
 func resolveClaudeConfigDir(env PreflightEnv) string {
@@ -264,8 +282,10 @@ func InspectRunnerReadinessWithProvider(runner, runnerBin, provider string, env 
 
 	binaryFound := false
 	// Match CLIRunner.Review / exec.CommandContext semantics: never expand "~/"
-	// on binary paths, and probe raw bin via LookPath directly.
-	if bin != "" && !hasLeadingTilde(bin) {
+	// on binary paths, probe raw bin via LookPath directly, and treat
+	// repository-relative paths (e.g. "./bin/review") as unverified because
+	// doctor does not know the review repository's working directory.
+	if bin != "" && !hasLeadingTilde(bin) && !IsRelativeRunnerBin(bin) {
 		if _, err := normEnv.LookPath(bin); err == nil {
 			binaryFound = true
 		}
@@ -292,8 +312,8 @@ func InspectRunnerReadinessWithProvider(runner, runnerBin, provider string, env 
 		res.Hint = buildRunnerHint(kind, bin, normProvider, customBin != "", res.BinaryFound, res.AuthReady)
 
 	case config.AutoReviewRunnerPi:
-		piDir := resolvePiAgentDir(normEnv)
-		if piDir != "" && statNonEmptyFile(normEnv.Stat, filepath.Join(piDir, "auth.json")) {
+		piAuthPath := resolvePiAuthFilePath("", normEnv.HomeDir, normEnv.LookupEnv)
+		if piAuthPath != "" && statNonEmptyFile(normEnv.Stat, piAuthPath) {
 			res.AuthReady = true
 			res.AuthSource = "pi_auth_file"
 		} else if allowedKeys := piAPIKeyEnvKeysForProvider(normProvider); len(allowedKeys) > 0 {
@@ -333,7 +353,11 @@ func InspectRunnerReadinessWithProvider(runner, runnerBin, provider string, env 
 		res.Hint = buildRunnerHint(kind, bin, normProvider, customBin != "", res.BinaryFound, res.AuthReady)
 
 	case config.AutoReviewRunnerOpenCode:
-		if envKey, ok := firstNonEmptyEnv(normEnv.LookupEnv,
+		openCodeDir := resolveOpenCodeDataDir(normEnv)
+		if openCodeDir != "" && statNonEmptyFile(normEnv.Stat, filepath.Join(openCodeDir, "auth.json")) {
+			res.AuthReady = true
+			res.AuthSource = "opencode_auth_file"
+		} else if envKey, ok := firstNonEmptyEnv(normEnv.LookupEnv,
 			"OPENAI_API_KEY",
 			"ANTHROPIC_API_KEY",
 			"GEMINI_API_KEY",
@@ -433,7 +457,7 @@ func buildRunnerHint(kind, bin, provider string, customBin, binaryFound, authRea
 		case config.AutoReviewRunnerGemini:
 			authHint = "Run 'gemini' to sign in (~/.gemini/oauth_creds.json) or export GEMINI_API_KEY"
 		case config.AutoReviewRunnerOpenCode:
-			authHint = "Export a provider API key (OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY)"
+			authHint = "Run 'opencode auth login' (~/.local/share/opencode/auth.json) or export a provider API key (OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY)"
 		case config.AutoReviewRunnerAgy:
 			authHint = "Sign in with 'agy' (~/.gemini/antigravity-cli) or export GEMINI_API_KEY"
 		}

@@ -1979,3 +1979,107 @@ func TestDashboardAutoReviewsPreflightAndConfigSummary(t *testing.T) {
 		})
 	}
 }
+
+func TestAutoReviewsAPI_PreflightMTLSBlockerAndWebhookReadiness(t *testing.T) {
+	tmp := t.TempDir()
+	const secretVal = "super-secret-webhook-hmac-value"
+	t.Setenv("TEST_WEBHOOK_READY_ENV", secretVal)
+	t.Setenv("TEST_WEBHOOK_EMPTY_ENV", "")
+
+	rdir := filepath.Join(tmp, "repo")
+	cfg, err := config.DefaultConfig(rdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+
+	reg := config.RegistryConfig{
+		ControlDBDir:    filepath.Join(tmp, "ctrl"),
+		DisableTracesDB: true,
+		HTTPAddr:        "127.0.0.1:7337",
+		TLS: &config.TLSConfig{
+			CertFile:          filepath.Join(tmp, "cert.pem"),
+			KeyFile:           filepath.Join(tmp, "key.pem"),
+			ClientCAFile:      filepath.Join(tmp, "ca.pem"),
+			RequireClientCert: true,
+		},
+		AutoReview: &config.AutoReviewConfig{
+			Enabled:          true,
+			Mode:             config.AutoReviewModeShadow,
+			Allowlist:        []string{"tree-db/demo"},
+			Runner:           config.AutoReviewRunnerCodex,
+			WebhookSecretEnv: "TEST_WEBHOOK_READY_ENV",
+		},
+	}
+	md, err := daemon.NewMultiWithRegistry("", reg, []config.NamedRepoConfig{{Name: "tree-db/demo", Config: cfg}}, "", "127.0.0.1:7337", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer func() { _ = md.Close() }()
+	h := dashboard.New(md)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auto-reviews", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/auto-reviews status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, secretVal) {
+		t.Fatalf("webhook secret value leaked into /api/auto-reviews response")
+	}
+	var resp struct {
+		PreflightWarnings []string `json:"preflight_warnings"`
+		ConfigSummary     struct {
+			WebhookConfigured bool   `json:"webhook_configured"`
+			WebhookReady      bool   `json:"webhook_ready"`
+			WebhookSecretEnv  string `json:"webhook_secret_env"`
+		} `json:"config_summary"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	foundMTLS := false
+	for _, w := range resp.PreflightWarnings {
+		if strings.Contains(w, "require_client_cert") {
+			foundMTLS = true
+			break
+		}
+	}
+	if !foundMTLS {
+		t.Fatalf("expected mTLS require_client_cert blocker in preflight_warnings, got %+v", resp.PreflightWarnings)
+	}
+	if !resp.ConfigSummary.WebhookConfigured || !resp.ConfigSummary.WebhookReady || resp.ConfigSummary.WebhookSecretEnv != "TEST_WEBHOOK_READY_ENV" {
+		t.Fatalf("unexpected webhook readiness summary: %+v", resp.ConfigSummary)
+	}
+
+	// Empty secret env -> configured=true, ready=false.
+	cfgEmpty := cfg
+	cfgEmpty.DataDir = filepath.Join(tmp, "data-empty")
+	regEmpty := reg
+	regEmpty.ControlDBDir = filepath.Join(tmp, "ctrl-empty")
+	arCopy := *reg.AutoReview
+	arCopy.WebhookSecretEnv = "TEST_WEBHOOK_EMPTY_ENV"
+	regEmpty.AutoReview = &arCopy
+	mdEmpty, err := daemon.NewMultiWithRegistry("", regEmpty, []config.NamedRepoConfig{{Name: "tree-db/demo", Config: cfgEmpty}}, "", "127.0.0.1:7337", daemon.Options{DisableTracesDB: true})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry empty: %v", err)
+	}
+	defer func() { _ = mdEmpty.Close() }()
+	hEmpty := dashboard.New(mdEmpty)
+	recEmpty := httptest.NewRecorder()
+	hEmpty.ServeHTTP(recEmpty, httptest.NewRequest(http.MethodGet, "/api/auto-reviews", nil))
+	var respEmpty struct {
+		ConfigSummary struct {
+			WebhookConfigured bool `json:"webhook_configured"`
+			WebhookReady      bool `json:"webhook_ready"`
+		} `json:"config_summary"`
+	}
+	if err := json.Unmarshal(recEmpty.Body.Bytes(), &respEmpty); err != nil {
+		t.Fatalf("unmarshal empty: %v", err)
+	}
+	if !respEmpty.ConfigSummary.WebhookConfigured || respEmpty.ConfigSummary.WebhookReady {
+		t.Fatalf("expected webhook_configured=true webhook_ready=false for empty secret env, got %+v", respEmpty.ConfigSummary)
+	}
+}

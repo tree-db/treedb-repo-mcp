@@ -1907,4 +1907,105 @@ describe('Configure & Runner Setup panel (#1122)', () => {
     await tick();
     expect($('[data-draft-issues]').textContent).toContain('runner_bin is required when runner = "command"');
   });
+
+  test('preserves denylist, org_discovery, webhook_secret_env, custom runner_bin/args, clears optional fields, and guards concurrency', () => {
+    const liveDraft: AutoReviewDraft = {
+      enabled: true,
+      runner: 'codex',
+      runner_bin: '/opt/bin/codex-wrapper',
+      runner_prefix_args: ['--no-daemon'],
+      runner_args: ['--color', 'never'],
+      runner_provider: '',
+      runner_model: '',
+      runner_effort: '',
+      mode: 'shadow',
+      max_followup_rounds: 1,
+      min_severity: 'medium',
+      max_concurrency: 2,
+      static_analysis_enabled: false,
+      static_analysis_sandbox: '',
+      allowlist: ['tree-db/*'],
+      denylist: ['tree-db/private-skip'],
+      org_discovery: true,
+      webhook_secret_env: 'TREEDB_GITHUB_WEBHOOK_SECRET',
+    };
+    const toml = buildAutoReviewTomlSnippet(liveDraft, 'codex', {
+      runner: 'codex',
+      runner_bin: '/opt/bin/codex-wrapper',
+      runner_model: 'gpt-5.4',
+      runner_effort: 'high',
+      static_analysis_sandbox: 'bwrap',
+    });
+    expect(toml).toContain('Merge these keys into your existing [auto_review] table');
+    expect(toml).toContain('denylist = ["tree-db/private-skip"]');
+    expect(toml).toContain('org_discovery = true');
+    expect(toml).toContain('webhook_secret_env = "TREEDB_GITHUB_WEBHOOK_SECRET"');
+    expect(toml).toContain('runner_bin = "/opt/bin/codex-wrapper"');
+    expect(toml).toContain('runner_prefix_args = ["--no-daemon"]');
+    expect(toml).toContain('runner_args = ["--color", "never"]');
+    expect(toml).toContain('runner_model = ""');
+    expect(toml).toContain('runner_effort = ""');
+    expect(toml).toContain('static_analysis_sandbox = ""');
+
+    // Reject unsafe/out-of-range concurrency (e.g. 1e21, 33, float).
+    for (const badConc of [1e21, 33, 0, 1.5, Number.NaN]) {
+      const concIssues = validateAutoReviewDraft({ ...liveDraft, max_concurrency: badConc });
+      expect(concIssues.some((i) => i.field === 'max_concurrency' && i.severity === 'error')).toBe(true);
+    }
+    const unsafeToml = buildAutoReviewTomlSnippet({ ...liveDraft, max_concurrency: 1e21 });
+    expect(unsafeToml).toContain('max_concurrency = 2');
+    expect(unsafeToml).not.toContain('1e+21');
+
+    // Mismatched Pi provider does not reuse unrelated probe readiness.
+    const piIssues = validateAutoReviewDraft(
+      { ...liveDraft, runner: 'pi', runner_bin: '', runner_provider: 'openai-codex' },
+      [{ runner: 'pi', binary: 'pi', binary_found: true, auth_ready: true, auth_source: 'env:ANTHROPIC_API_KEY', ready: true }],
+      'pi',
+      { runner: 'pi', runner_provider: 'anthropic' },
+    );
+    expect(piIssues.some((i) => i.field === 'runner' && i.severity === 'warn' && i.message.includes('differ from the live host probe'))).toBe(true);
+  });
+
+  test('SetupPanel offers command runner, resets model on runner switch, distinguishes webhook readiness, and gates Copy TOML on errors', async () => {
+    await show({
+      enabled: true,
+      running_manager: true,
+      mode: 'shadow',
+      runner: 'codex',
+      runner_model: 'gpt-5.4',
+      allowlist: ['tree-db/*'],
+      config_summary: {
+        timeout: '12m',
+        poll_interval: '5m',
+        min_severity: 'medium',
+        max_concurrency: 2,
+        static_analysis_enabled: false,
+        static_analysis_sandbox: '',
+        org_discovery: false,
+        github_auth_mode: 'pat',
+        webhook_configured: true,
+        webhook_ready: false,
+        webhook_secret_env: 'TREEDB_WEBHOOK_SECRET',
+        mcp_profile: 'review',
+      },
+      runner_readiness: sampleReadiness,
+      preflight_warnings: [],
+      items: [],
+      total: 0,
+    }, { overview: { allow_repo_admin: true }, params: {} });
+
+    await press($('[data-action="toggle-setup-panel"]'));
+    expect($('[data-config-summary]').textContent).toContain('webhook: configured (not live)');
+
+    // Switch runner to command -> offered in selector, resets model, requires binary, disables Copy TOML.
+    const sel = $<HTMLSelectElement>('#setupRunnerSelect');
+    expect(Array.from(sel.options).some((o) => o.value === 'command')).toBe(true);
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(sel, 'command');
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+
+    expect($<HTMLInputElement>('#setupModelInput').value).toBe('');
+    expect($<HTMLButtonElement>('[data-action="copy-setup-toml"]').disabled).toBe(true);
+    expect($('[data-setup-toml]').textContent).toContain('webhook_secret_env = "TREEDB_WEBHOOK_SECRET"');
+  });
 });

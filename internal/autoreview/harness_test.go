@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -847,5 +848,77 @@ exit 1
 	}
 	if got := ClassifyReviewError(err); got != ContentFilterRefusalCode {
 		t.Fatalf("expected ClassifyReviewError=%q, got %q", ContentFilterRefusalCode, got)
+	}
+}
+
+func TestMCPAuthHeaderForURL_BindsOriginAndPath(t *testing.T) {
+	r := &CLIRunner{
+		MCPBaseURL:    "http://127.0.0.1:7337/mcp",
+		MCPAuthHeader: "Bearer secret-tok",
+	}
+	for _, allowed := range []string{
+		"http://127.0.0.1:7337/mcp",
+		"http://127.0.0.1:7337/mcp/",
+		"http://127.0.0.1:7337/mcp?profile=review",
+		"http://127.0.0.1:7337/mcp?profile=default",
+	} {
+		if got := r.mcpAuthHeaderForURL(allowed); got != "Bearer secret-tok" {
+			t.Fatalf("expected auth forwarded for %q, got %q", allowed, got)
+		}
+	}
+	for _, blocked := range []string{
+		"https://127.0.0.1:7337/mcp",
+		"http://127.0.0.1:9999/mcp",
+		"http://attacker.example:7337/mcp",
+		"http://127.0.0.1:7337/other",
+		"http://127.0.0.1:7337/mcp?extra=1",
+		"",
+	} {
+		if got := r.mcpAuthHeaderForURL(blocked); got != "" {
+			t.Fatalf("expected auth withheld for %q, got %q", blocked, got)
+		}
+	}
+	// Default port normalization.
+	rHTTPS := &CLIRunner{
+		MCPBaseURL:    "https://mcp.example.com/mcp",
+		MCPAuthHeader: "Bearer tls-tok",
+	}
+	if got := rHTTPS.mcpAuthHeaderForURL("https://mcp.example.com:443/mcp?profile=review"); got != "Bearer tls-tok" {
+		t.Fatalf("expected default https port match, got %q", got)
+	}
+}
+
+func TestCodexNonZeroExit_PreservesBoundedStderrAfterStdoutError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX sh script")
+	}
+	dir := t.TempDir()
+	fakeCodex := filepath.Join(dir, "fake-codex")
+	script := `#!/bin/sh
+echo '{"type":"error","message":"reconnecting to stream"}'
+echo 'fatal: insufficient_quota exceeded' >&2
+exit 1
+`
+	if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := &CLIRunner{
+		Runner:   config.AutoReviewRunnerCodex,
+		Bin:      fakeCodex,
+		RealHome: dir,
+		Timeout:  5 * time.Second,
+	}
+	_, err := r.Review(context.Background(), ReviewRequest{
+		Repo:     "tree-db/demo",
+		PRNumber: 1125,
+		BaseSHA:  strings.Repeat("a", 40),
+		HeadSHA:  strings.Repeat("b", 40),
+	})
+	if err == nil {
+		t.Fatal("expected non-zero exit error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "reconnecting to stream") || !strings.Contains(msg, "insufficient_quota exceeded") {
+		t.Fatalf("expected both stdout error and stderr diagnostic preserved, got: %s", msg)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -72,6 +73,8 @@ type autoReviewConfigSummary struct {
 	OrgDiscovery          bool   `json:"org_discovery"`
 	GitHubAuthMode        string `json:"github_auth_mode"`
 	WebhookConfigured     bool   `json:"webhook_configured"`
+	WebhookReady          bool   `json:"webhook_ready"`
+	WebhookSecretEnv      string `json:"webhook_secret_env,omitempty"`
 	MCPProfile            string `json:"mcp_profile"`
 }
 
@@ -103,12 +106,16 @@ func buildAutoReviewConfigSummary(reg *config.RegistryConfig) autoReviewConfigSu
 	var (
 		staticEnabled     bool
 		sandbox           string
+		webhookSecretEnv  string
 		webhookConfigured bool
+		webhookReady      bool
 	)
 	if cfg != nil {
 		staticEnabled = cfg.StaticAnalysisEnabled
 		sandbox = strings.ToLower(strings.TrimSpace(cfg.StaticAnalysisSandbox))
-		webhookConfigured = strings.TrimSpace(cfg.WebhookSecretEnv) != ""
+		webhookSecretEnv = strings.TrimSpace(cfg.WebhookSecretEnv)
+		webhookConfigured = webhookSecretEnv != ""
+		webhookReady = cfg.Enabled && webhookConfigured && strings.TrimSpace(os.Getenv(webhookSecretEnv)) != ""
 	}
 	return autoReviewConfigSummary{
 		Timeout:               timeoutStr,
@@ -120,6 +127,8 @@ func buildAutoReviewConfigSummary(reg *config.RegistryConfig) autoReviewConfigSu
 		OrgDiscovery:          cfg.EffectiveOrgDiscovery(),
 		GitHubAuthMode:        ghAuth.EffectiveMode(),
 		WebhookConfigured:     webhookConfigured,
+		WebhookReady:          webhookReady,
+		WebhookSecretEnv:      webhookSecretEnv,
 		MCPProfile:            cfg.EffectiveMCPProfile(),
 	}
 }
@@ -130,7 +139,10 @@ func buildAutoReviewPreflightPayload(reg *config.RegistryConfig) ([]autoreview.R
 	if runners == nil {
 		runners = []autoreview.RunnerReadiness{}
 	}
-	warnings := make([]string, 0, len(pf.ConfigWarnings)+2)
+	warnings := make([]string, 0, len(pf.ConfigWarnings)+3)
+	if pf.HTTPError != "" {
+		warnings = append(warnings, pf.HTTPError)
+	}
 	if pf.HTTPWarning != "" {
 		warnings = append(warnings, pf.HTTPWarning)
 	}
@@ -226,9 +238,13 @@ func (h *Handler) autoReviewSummary() map[string]any {
 		"indeterminate_count":          quotaSnap.IndeterminateCount,
 		"running_low":                  quotaSnap.RunningLow,
 		"runner":                       cfg.EffectiveRunner(),
+		"runner_bin":                   cfg.RunnerBin,
+		"runner_prefix_args":           cfg.RunnerPrefixArgs,
+		"runner_args":                  cfg.RunnerArgs,
 		"runner_provider":              cfg.RunnerProvider,
 		"runner_model":                 cfg.RunnerModel,
 		"runner_effort":                cfg.RunnerEffort,
+		"webhook_secret_env":           cfg.WebhookSecretEnv,
 		"max_followup_rounds":          cfg.MaxFollowupRounds,
 		"skip_existing_before":         cfg.SkipExistingBefore,
 		"counts":                       summary.Counts,
@@ -619,9 +635,13 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		"indeterminate_count":          quotaSnap.IndeterminateCount,
 		"running_low":                  quotaSnap.RunningLow,
 		"runner":                       cfg.EffectiveRunner(),
+		"runner_bin":                   cfg.RunnerBin,
+		"runner_prefix_args":           cfg.RunnerPrefixArgs,
+		"runner_args":                  cfg.RunnerArgs,
 		"runner_provider":              cfg.RunnerProvider,
 		"runner_model":                 cfg.RunnerModel,
 		"runner_effort":                cfg.RunnerEffort,
+		"webhook_secret_env":           cfg.WebhookSecretEnv,
 		"max_followup_rounds":          cfg.MaxFollowupRounds,
 		"skip_existing_before":         cfg.SkipExistingBefore,
 		"counts":                       summary.Counts,

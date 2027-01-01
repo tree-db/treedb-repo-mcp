@@ -329,7 +329,13 @@ func pregatherPiReviewDossierWithOpts(
 			if cErr := ctx.Err(); cErr != nil {
 				return "", cErr
 			}
-			return "", nil
+			// After base-index invalidation was observed, treat inconclusive
+			// responses (e.g. HTTP 503) as not-yet-recovered and keep polling
+			// within the wait budget instead of falling through with no error.
+			if probe.errText != "" {
+				errText = probe.errText
+			}
+			continue
 		}
 	}
 

@@ -4,12 +4,14 @@ import { copyToClipboard } from '../../shared/format';
 import {
   AUTO_REVIEW_EFFORTS,
   AUTO_REVIEW_FOLLOWUP_ROUNDS,
+  AUTO_REVIEW_MAX_CONCURRENCY,
   AUTO_REVIEW_MODES,
   AUTO_REVIEW_RUNNERS,
   AUTO_REVIEW_SEVERITIES,
   AUTO_REVIEW_STATIC_SANDBOXES,
   AUTO_REVIEW_VERIFY_CMD,
   type AutoReviewDraft,
+  type AutoReviewLiveContext,
   type AutoReviewsResponse,
   buildAutoReviewTomlSnippet,
   draftFromAutoReviewsResponse,
@@ -26,17 +28,25 @@ export interface SetupPanelProps {
 }
 
 function liveConfigFingerprint(data: AutoReviewsResponse): string {
-  const cmdBin = (data.runner_readiness || []).find((r) => r.runner === 'command')?.binary || '';
+  const cmdBin = String(data.runner_bin || '').trim()
+    || (data.runner_readiness || []).find((r) => r.runner === 'command')?.binary
+    || '';
   return JSON.stringify([
     data.enabled ?? false,
     data.mode || '',
     data.runner || '',
     cmdBin,
+    data.runner_prefix_args || [],
+    data.runner_args || [],
     data.runner_provider || '',
     data.runner_model || '',
     data.runner_effort || '',
     data.max_followup_rounds ?? 0,
     data.allowlist || [],
+    data.denylist || [],
+    data.webhook_secret_env || data.config_summary?.webhook_secret_env || '',
+    data.config_summary?.webhook_ready ?? false,
+    data.config_summary?.org_discovery ?? false,
     data.config_summary?.min_severity || '',
     data.config_summary?.max_concurrency ?? 0,
     data.config_summary?.static_analysis_enabled ?? false,
@@ -75,17 +85,38 @@ export function SetupPanel({ data, admin, onClose, onToast }: SetupPanelProps) {
   const warnings = Array.isArray(data.preflight_warnings) ? data.preflight_warnings : [];
   const summary = data.config_summary;
   const liveRunner = String(data.runner || '').trim().toLowerCase();
+  const liveContext: AutoReviewLiveContext = useMemo(() => ({
+    runner: liveRunner,
+    runner_bin: String(data.runner_bin || '').trim()
+      || (liveRunner === 'command' ? String(readiness.find((r) => r.runner === 'command')?.binary || '').trim() : ''),
+    runner_prefix_args: Array.isArray(data.runner_prefix_args) ? data.runner_prefix_args : undefined,
+    runner_args: Array.isArray(data.runner_args) ? data.runner_args : undefined,
+    runner_provider: String(data.runner_provider || '').trim(),
+    runner_model: String(data.runner_model || '').trim(),
+    runner_effort: String(data.runner_effort || '').trim().toLowerCase(),
+    static_analysis_sandbox: String(data.config_summary?.static_analysis_sandbox || '').trim().toLowerCase(),
+  }), [data, liveRunner, readiness]);
 
   const selectRunner = (nextRunner: string) => {
     const norm = nextRunner.trim().toLowerCase();
-    const cmdBin = norm === 'command'
-      ? String(readiness.find((r) => r.runner === 'command')?.binary || draft.runner_bin || '').trim()
+    const sameAsCurrent = norm === draft.runner;
+    if (sameAsCurrent) return;
+    const isLive = Boolean(liveRunner && norm === liveRunner);
+    const nextBin = isLive
+      ? (liveContext.runner_bin || '')
       : '';
-    updateDraft({ runner: norm, runner_bin: cmdBin });
+    updateDraft({
+      runner: norm,
+      runner_bin: nextBin,
+      runner_prefix_args: isLive ? liveContext.runner_prefix_args : undefined,
+      runner_args: isLive ? liveContext.runner_args : undefined,
+      runner_model: isLive ? (liveContext.runner_model || '') : '',
+      runner_provider: norm === 'pi' ? (isLive ? (liveContext.runner_provider || '') : '') : '',
+    });
   };
 
   const runnerOptions = useMemo(() => {
-    const list: string[] = [...AUTO_REVIEW_RUNNERS];
+    const list: string[] = [...AUTO_REVIEW_RUNNERS, 'command'];
     if (draft.runner && !list.includes(draft.runner)) {
       list.push(draft.runner);
     }
@@ -109,11 +140,14 @@ export function SetupPanel({ data, admin, onClose, onToast }: SetupPanelProps) {
   }, [draft.max_followup_rounds]);
 
   const issues = useMemo(
-    () => validateAutoReviewDraft(draft, readiness, liveRunner),
-    [draft, liveRunner, readiness],
+    () => validateAutoReviewDraft(draft, readiness, liveRunner, liveContext),
+    [draft, liveContext, liveRunner, readiness],
   );
   const errorCount = issues.filter((i) => i.severity === 'error').length;
-  const tomlSnippet = useMemo(() => buildAutoReviewTomlSnippet(draft, liveRunner), [draft, liveRunner]);
+  const tomlSnippet = useMemo(
+    () => buildAutoReviewTomlSnippet(draft, liveRunner, liveContext),
+    [draft, liveContext, liveRunner],
+  );
 
   const handleCopy = async (text: string, okMsg: string) => {
     const ok = await copyToClipboard(text);
@@ -181,8 +215,17 @@ export function SetupPanel({ data, admin, onClose, onToast }: SetupPanelProps) {
           <span className="badge mono tabular">{`concurrency: ${summary.max_concurrency}`}</span>
           <span className="badge mono">{`github_auth: ${summary.github_auth_mode}`}</span>
           <span className="badge mono">{`mcp_profile: ${summary.mcp_profile}`}</span>
-          <span className={summary.webhook_configured ? 'badge badge-ok mono' : 'badge mono'}>
-            {summary.webhook_configured ? 'webhook: configured' : 'webhook: polling only'}
+          <span className={summary.webhook_configured
+            ? (summary.webhook_ready === true ? 'badge badge-ok mono' : 'badge badge-warn mono')
+            : 'badge mono'}
+          >
+            {summary.webhook_configured
+              ? (summary.webhook_ready === true
+                ? 'webhook: ready'
+                : summary.webhook_ready === false
+                  ? 'webhook: configured (not live)'
+                  : 'webhook: configured')
+              : 'webhook: polling only'}
           </span>
           <span className={summary.org_discovery ? 'badge badge-info mono' : 'badge mono'}>
             {summary.org_discovery ? 'org_discovery: on' : 'org_discovery: off'}
@@ -270,7 +313,7 @@ export function SetupPanel({ data, admin, onClose, onToast }: SetupPanelProps) {
         <div className="reviews-setup-section-head">
           <h4 className="reviews-setup-subtitle">Interactive [auto_review] Config Builder</h4>
           <span className="muted repos-subline">
-            Paste into <code className="mono">~/.config/treedb-mcp/repos.toml</code> and restart the daemon (no files are modified from the browser).
+            Merge generated keys into the existing <code className="mono">[auto_review]</code> table in <code className="mono">~/.config/treedb-mcp/repos.toml</code> (preserving unmanaged keys such as <code className="mono">denylist</code> and <code className="mono">webhook_secret_env</code>) and restart the daemon (no files are modified from the browser).
           </span>
         </div>
 
@@ -402,12 +445,12 @@ export function SetupPanel({ data, admin, onClose, onToast }: SetupPanelProps) {
                 id="setupConcurrencyInput"
                 type="number"
                 min={1}
-                max={32}
+                max={AUTO_REVIEW_MAX_CONCURRENCY}
                 aria-label="Max concurrency"
                 value={Number.isFinite(draft.max_concurrency) ? String(draft.max_concurrency) : ''}
                 onChange={(ev) => {
                   const n = Number(ev.target.value);
-                  updateDraft({ max_concurrency: Number.isFinite(n) ? Math.floor(n) : 0 });
+                  updateDraft({ max_concurrency: Number.isFinite(n) ? n : Number.NaN });
                 }}
               />
             </label>
@@ -463,6 +506,7 @@ export function SetupPanel({ data, admin, onClose, onToast }: SetupPanelProps) {
                   type="button"
                   className="btn btn-primary btn-sm"
                   data-action="copy-setup-toml"
+                  disabled={errorCount > 0}
                   onClick={() => void handleCopy(tomlSnippet, 'Copied [auto_review] TOML snippet')}
                 >
                   Copy TOML
