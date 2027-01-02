@@ -492,15 +492,14 @@ func seedImportJournalEqual(a, b seedImportJournal) bool {
 func tryRecoverInterruptedSeedImport(ctx context.Context, repoDir, repoShallowPath, lockPath string) (bool, error) {
 	journalPath := seedImportJournalPath(repoShallowPath)
 	recoverLockPath := journalPath + ".recover.lock"
-	recoverLock, err := os.OpenFile(recoverLockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	unlockRecover, acquired, err := tryLockSeedRecovery(recoverLockPath)
 	if err != nil {
-		if os.IsExist(err) {
-			return false, nil
-		}
 		return false, err
 	}
-	_ = recoverLock.Close()
-	defer func() { _ = os.Remove(recoverLockPath) }()
+	if !acquired {
+		return false, nil
+	}
+	defer unlockRecover()
 
 	initialLockInfo, err := os.Stat(lockPath)
 	if err != nil {

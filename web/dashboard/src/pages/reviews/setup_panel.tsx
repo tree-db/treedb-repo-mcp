@@ -36,8 +36,8 @@ function liveConfigFingerprint(data: AutoReviewsResponse): string {
     data.mode || '',
     data.runner || '',
     cmdBin,
-    data.runner_prefix_args || [],
-    data.runner_args || [],
+    Boolean(data.has_runner_prefix_args),
+    Boolean(data.has_runner_args),
     data.runner_provider || '',
     data.runner_model || '',
     data.runner_effort || '',
@@ -89,11 +89,12 @@ export function SetupPanel({ data, admin, onClose, onToast }: SetupPanelProps) {
     runner: liveRunner,
     runner_bin: String(data.runner_bin || '').trim()
       || (liveRunner === 'command' ? String(readiness.find((r) => r.runner === 'command')?.binary || '').trim() : ''),
-    runner_prefix_args: Array.isArray(data.runner_prefix_args) ? data.runner_prefix_args : undefined,
-    runner_args: Array.isArray(data.runner_args) ? data.runner_args : undefined,
+    has_runner_prefix_args: Boolean(data.has_runner_prefix_args),
+    has_runner_args: Boolean(data.has_runner_args),
     runner_provider: String(data.runner_provider || '').trim(),
     runner_model: String(data.runner_model || '').trim(),
     runner_effort: String(data.runner_effort || '').trim().toLowerCase(),
+    max_concurrency: data.config_summary?.max_concurrency,
     static_analysis_sandbox: String(data.config_summary?.static_analysis_sandbox || '').trim().toLowerCase(),
   }), [data, liveRunner, readiness]);
 
@@ -108,8 +109,8 @@ export function SetupPanel({ data, admin, onClose, onToast }: SetupPanelProps) {
     updateDraft({
       runner: norm,
       runner_bin: nextBin,
-      runner_prefix_args: isLive ? liveContext.runner_prefix_args : undefined,
-      runner_args: isLive ? liveContext.runner_args : undefined,
+      has_runner_prefix_args: isLive ? Boolean(liveContext.has_runner_prefix_args) : false,
+      has_runner_args: isLive ? Boolean(liveContext.has_runner_args) : false,
       runner_model: isLive ? (liveContext.runner_model || '') : '',
       runner_provider: norm === 'pi' ? (isLive ? (liveContext.runner_provider || '') : '') : '',
     });

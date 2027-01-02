@@ -2050,8 +2050,8 @@ func TestAutoReviewsAPI_PreflightMTLSBlockerAndWebhookReadiness(t *testing.T) {
 	if !foundMTLS {
 		t.Fatalf("expected mTLS require_client_cert blocker in preflight_warnings, got %+v", resp.PreflightWarnings)
 	}
-	if !resp.ConfigSummary.WebhookConfigured || !resp.ConfigSummary.WebhookReady || resp.ConfigSummary.WebhookSecretEnv != "TEST_WEBHOOK_READY_ENV" {
-		t.Fatalf("unexpected webhook readiness summary: %+v", resp.ConfigSummary)
+	if !resp.ConfigSummary.WebhookConfigured || resp.ConfigSummary.WebhookReady || resp.ConfigSummary.WebhookSecretEnv != "TEST_WEBHOOK_READY_ENV" {
+		t.Fatalf("expected webhook_configured=true webhook_ready=false when no manager is running, got: %+v", resp.ConfigSummary)
 	}
 
 	// Empty secret env -> configured=true, ready=false.
@@ -2084,7 +2084,7 @@ func TestAutoReviewsAPI_PreflightMTLSBlockerAndWebhookReadiness(t *testing.T) {
 	}
 }
 
-func TestAutoReviewsAPI_RedactsRunnerArgsAndNonNilSlices(t *testing.T) {
+func TestAutoReviewsAPI_OmitsRunnerArgsArraysAndExposesPresenceFlags(t *testing.T) {
 	tmp := t.TempDir()
 	rdir := filepath.Join(tmp, "repo")
 	cfg, err := config.DefaultConfig(rdir)
@@ -2097,6 +2097,7 @@ func TestAutoReviewsAPI_RedactsRunnerArgsAndNonNilSlices(t *testing.T) {
 
 	const (
 		secKey    = "sk-live-secret-key-999"
+		secPos    = "opaque-positional-secret-123"
 		secTok    = "tok-secret-value-888"
 		secBearer = "bearer-secret-777"
 		secCfg    = "cfg-secret-666"
@@ -2110,7 +2111,7 @@ func TestAutoReviewsAPI_RedactsRunnerArgsAndNonNilSlices(t *testing.T) {
 			Mode:       config.AutoReviewModeShadow,
 			Allowlist:  []string{"tree-db/demo"},
 			Runner:     config.AutoReviewRunnerCodex,
-			RunnerArgs: []string{"--color", "never", "--api-key", secKey, "--token=" + secTok, "-H", "Authorization: Bearer " + secBearer, "-c", `sandbox_mode="read-only"`, "-c", `mcp_servers.treedb.http_headers.Authorization="Bearer ` + secCfg + `"`},
+			RunnerArgs: []string{"--color", "never", secPos, "--api-key", secKey, "--token=" + secTok, "-H", "Authorization: Bearer " + secBearer, "-c", `mcp_servers.treedb.http_headers.Authorization="Bearer ` + secCfg + `"`},
 		},
 	}
 	md, err := daemon.NewMultiWithRegistry("", reg, []config.NamedRepoConfig{{Name: "tree-db/demo", Config: cfg}}, "", "127.0.0.1:7337", daemon.Options{DisableTracesDB: true})
@@ -2126,28 +2127,24 @@ func TestAutoReviewsAPI_RedactsRunnerArgsAndNonNilSlices(t *testing.T) {
 		t.Fatalf("GET /api/auto-reviews status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	for _, secret := range []string{secKey, secTok, secBearer, secCfg} {
+	for _, secret := range []string{secKey, secPos, secTok, secBearer, secCfg} {
 		if strings.Contains(body, secret) {
 			t.Fatalf("secret %q leaked in /api/auto-reviews response: %s", secret, body)
 		}
 	}
-	if strings.Contains(body, `"runner_prefix_args":null`) {
-		t.Fatalf("expected non-null empty runner_prefix_args array, got: %s", body)
+	var raw map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal raw: %v", err)
 	}
-	var resp struct {
-		RunnerPrefixArgs []string `json:"runner_prefix_args"`
-		RunnerArgs       []string `json:"runner_args"`
+	for _, forbidden := range []string{"runner_prefix_args", "runner_args"} {
+		if _, exists := raw[forbidden]; exists {
+			t.Fatalf("dashboard JSON must omit %q completely, got: %s", forbidden, body)
+		}
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("unmarshal: %v", err)
+	if hasPrefix, _ := raw["has_runner_prefix_args"].(bool); hasPrefix {
+		t.Fatalf("expected has_runner_prefix_args=false, got %#v", raw["has_runner_prefix_args"])
 	}
-	if resp.RunnerPrefixArgs == nil || len(resp.RunnerPrefixArgs) != 0 {
-		t.Fatalf("expected empty non-nil runner_prefix_args, got %#v", resp.RunnerPrefixArgs)
-	}
-	if !strings.Contains(strings.Join(resp.RunnerArgs, " "), `sandbox_mode="read-only"`) {
-		t.Fatalf("expected non-secret -c sandbox_mode preserved, got %#v", resp.RunnerArgs)
-	}
-	if !strings.Contains(strings.Join(resp.RunnerArgs, " "), "[redacted]") {
-		t.Fatalf("expected [redacted] placeholders in runner_args, got %#v", resp.RunnerArgs)
+	if hasArgs, _ := raw["has_runner_args"].(bool); !hasArgs {
+		t.Fatalf("expected has_runner_args=true, got %#v", raw["has_runner_args"])
 	}
 }

@@ -1594,30 +1594,33 @@ func TestTryRecoverInterruptedSeedImport_SerializedAndChecksLockIdentity(t *test
 		t.Fatal(err)
 	}
 
-	// 1. Existing recover.lock serializes concurrent recoverers -> returns false without touching state.
-	if err := os.WriteFile(recoverLockPath, []byte("busy"), 0o600); err != nil {
-		t.Fatal(err)
+	// 1. Held recovery flock serializes concurrent recoverers -> returns false without touching state.
+	unlockHeld, acquired, lErr := tryLockSeedRecovery(recoverLockPath)
+	if lErr != nil || !acquired {
+		t.Fatalf("expected test to acquire recovery lock, acquired=%v err=%v", acquired, lErr)
 	}
 	recovered, err := tryRecoverInterruptedSeedImport(ctx, repoDir, shallowPath, lockPath)
 	if err != nil || recovered {
+		unlockHeld()
 		t.Fatalf("expected recovery skipped while recover.lock held, got recovered=%v err=%v", recovered, err)
 	}
 	if _, err := os.Stat(lockPath); err != nil {
+		unlockHeld()
 		t.Fatalf("expected shallow.lock preserved while recover.lock held, err=%v", err)
 	}
 	if _, err := os.Stat(journalPath); err != nil {
+		unlockHeld()
 		t.Fatalf("expected journal preserved while recover.lock held, err=%v", err)
 	}
-	if err := os.Remove(recoverLockPath); err != nil {
-		t.Fatal(err)
-	}
+	unlockHeld()
 
-	// 2. Once recover.lock is clear, recovery succeeds and removes .recover.lock, journal, and stale lock.
+	// 2. Once recover.lock is released, recovery succeeds and removes journal and stale lock.
+	//    The .recover.lock inode is intentionally retained for flock stability.
 	recovered, err = tryRecoverInterruptedSeedImport(ctx, repoDir, shallowPath, lockPath)
 	if err != nil || !recovered {
 		t.Fatalf("expected recovery to succeed, got recovered=%v err=%v", recovered, err)
 	}
-	for _, p := range []string{recoverLockPath, journalPath, lockPath} {
+	for _, p := range []string{journalPath, lockPath} {
 		if _, statErr := os.Stat(p); !os.IsNotExist(statErr) {
 			t.Fatalf("expected %s removed after recovery, stat err=%v", p, statErr)
 		}

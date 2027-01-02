@@ -607,11 +607,11 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 			if deadline, ok := runCtx.Deadline(); ok {
 				remaining := time.Until(deadline)
 				reserve := timeout / 2
-				if reserve < 5*time.Second {
-					reserve = 5 * time.Second
-				}
 				if reserve > 30*time.Second {
 					reserve = 30 * time.Second
+				}
+				if timeout >= 10*time.Second && reserve < 5*time.Second {
+					reserve = 5 * time.Second
 				}
 				if reserve > remaining {
 					reserve = remaining

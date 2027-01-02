@@ -235,8 +235,8 @@ export interface AutoReviewsResponse {
   queue_matches?: QueueItem[];
   runner?: string;
   runner_bin?: string;
-  runner_prefix_args?: string[];
-  runner_args?: string[];
+  has_runner_prefix_args?: boolean;
+  has_runner_args?: boolean;
   runner_provider?: string;
   runner_model?: string;
   runner_effort?: string;
@@ -762,24 +762,31 @@ const SUPPORTED_EFFORTS = new Set<string>(['', 'minimal', 'low', 'medium', 'high
 const SUPPORTED_SEVERITIES = new Set<string>(AUTO_REVIEW_SEVERITIES);
 const SUPPORTED_SANDBOXES = new Set<string>(AUTO_REVIEW_STATIC_SANDBOXES);
 
-export function isValidAutoReviewConcurrency(value: unknown): value is number {
+export function isSafePositiveInt(value: unknown): value is number {
   return (
     typeof value === 'number' &&
     Number.isInteger(value) &&
     Number.isSafeInteger(value) &&
-    value >= 1 &&
-    value <= AUTO_REVIEW_MAX_CONCURRENCY
+    value >= 1
   );
+}
+
+export function isValidAutoReviewConcurrency(
+  value: unknown,
+  maxAllowed: number = AUTO_REVIEW_MAX_CONCURRENCY,
+): value is number {
+  return isSafePositiveInt(value) && value <= maxAllowed;
 }
 
 export interface AutoReviewLiveContext {
   runner?: string;
   runner_bin?: string;
-  runner_prefix_args?: string[];
-  runner_args?: string[];
+  has_runner_prefix_args?: boolean;
+  has_runner_args?: boolean;
   runner_provider?: string;
   runner_model?: string;
   runner_effort?: string;
+  max_concurrency?: number;
   static_analysis_sandbox?: string;
 }
 
@@ -787,8 +794,8 @@ export interface AutoReviewDraft {
   enabled: boolean;
   runner: string;
   runner_bin?: string;
-  runner_prefix_args?: string[];
-  runner_args?: string[];
+  has_runner_prefix_args?: boolean;
+  has_runner_args?: boolean;
   runner_provider: string;
   runner_model: string;
   runner_effort: string;
@@ -845,7 +852,7 @@ export function draftFromAutoReviewsResponse(data?: AutoReviewsResponse | null):
   const rawSev = String(data?.config_summary?.min_severity || '').trim().toLowerCase();
   const minSeverity = SUPPORTED_SEVERITIES.has(rawSev) ? rawSev : 'medium';
   const rawConc = data?.config_summary?.max_concurrency;
-  const maxConcurrency = isValidAutoReviewConcurrency(rawConc) ? rawConc : 2;
+  const maxConcurrency = isSafePositiveInt(rawConc) ? rawConc : 2;
   const rawFollowups = data?.max_followup_rounds;
   const maxFollowups = typeof rawFollowups === 'number' && Number.isInteger(rawFollowups) && rawFollowups >= 0 ? rawFollowups : 0;
   const rawSandbox = String(data?.config_summary?.static_analysis_sandbox || '').trim().toLowerCase();
@@ -854,18 +861,12 @@ export function draftFromAutoReviewsResponse(data?: AutoReviewsResponse | null):
     ? data!.denylist.map((s) => String(s || '').trim()).filter(Boolean)
     : undefined;
   const webhookSecretEnv = String(data?.webhook_secret_env || data?.config_summary?.webhook_secret_env || '').trim();
-  const prefixArgs = Array.isArray(data?.runner_prefix_args) && data!.runner_prefix_args.length > 0
-    ? [...data!.runner_prefix_args]
-    : undefined;
-  const runnerArgs = Array.isArray(data?.runner_args) && data!.runner_args.length > 0
-    ? [...data!.runner_args]
-    : undefined;
   return {
     enabled: Boolean(data?.enabled),
     runner,
     runner_bin: runnerBin,
-    runner_prefix_args: prefixArgs,
-    runner_args: runnerArgs,
+    has_runner_prefix_args: Boolean(data?.has_runner_prefix_args),
+    has_runner_args: Boolean(data?.has_runner_args),
     runner_provider: String(data?.runner_provider || '').trim(),
     runner_model: String(data?.runner_model || '').trim(),
     runner_effort: String(data?.runner_effort || '').trim().toLowerCase(),
@@ -997,7 +998,11 @@ export function buildAutoReviewTomlSnippet(
   const model = String(draft.runner_model || '').trim();
   const effort = String(draft.runner_effort || '').trim().toLowerCase();
   const sandbox = String(draft.static_analysis_sandbox || '').trim().toLowerCase();
-  const maxConc = isValidAutoReviewConcurrency(draft.max_concurrency) ? draft.max_concurrency : 2;
+  const effectiveMaxConc = Math.max(
+    AUTO_REVIEW_MAX_CONCURRENCY,
+    isSafePositiveInt(live?.max_concurrency) ? live.max_concurrency : 0,
+  );
+  const maxConc = isValidAutoReviewConcurrency(draft.max_concurrency, effectiveMaxConc) ? draft.max_concurrency : 2;
   const maxFollowups = Number.isInteger(draft.max_followup_rounds) && draft.max_followup_rounds >= 0
     ? draft.max_followup_rounds
     : 0;
@@ -1039,22 +1044,11 @@ export function buildAutoReviewTomlSnippet(
     lines.push('runner_bin = ""');
   }
   if (!runnerChanged) {
-    const prefixArgs = Array.isArray(draft.runner_prefix_args) ? draft.runner_prefix_args : [];
-    const runnerArgs = Array.isArray(draft.runner_args) ? draft.runner_args : [];
-    const hasRedacted = (list: string[]) => list.some((arg) => arg.includes('[redacted]'));
-    if (prefixArgs.length > 0) {
-      if (hasRedacted(prefixArgs)) {
-        lines.push('# Preserve your existing runner_prefix_args (some values were redacted in the API response).');
-      } else {
-        lines.push(`runner_prefix_args = [${prefixArgs.map(tomlQuote).join(', ')}]`);
-      }
+    if (draft.has_runner_prefix_args) {
+      lines.push('# Preserve your existing runner_prefix_args (omitted from the API response).');
     }
-    if (runnerArgs.length > 0) {
-      if (hasRedacted(runnerArgs)) {
-        lines.push('# Preserve your existing runner_args (some values were redacted in the API response).');
-      } else {
-        lines.push(`runner_args = [${runnerArgs.map(tomlQuote).join(', ')}]`);
-      }
+    if (draft.has_runner_args) {
+      lines.push('# Preserve your existing runner_args (omitted from the API response).');
     }
   }
   if (runner === 'pi' && provider) {
@@ -1144,11 +1138,15 @@ export function validateAutoReviewDraft(
       message: 'max_followup_rounds must be a non-negative integer (0, 1, or 2).',
     });
   }
-  if (!isValidAutoReviewConcurrency(draft.max_concurrency)) {
+  const effectiveMaxConc = Math.max(
+    AUTO_REVIEW_MAX_CONCURRENCY,
+    isSafePositiveInt(live?.max_concurrency) ? live.max_concurrency : 0,
+  );
+  if (!isValidAutoReviewConcurrency(draft.max_concurrency, effectiveMaxConc)) {
     issues.push({
       field: 'max_concurrency',
       severity: 'error',
-      message: `max_concurrency must be a safe integer between 1 and ${AUTO_REVIEW_MAX_CONCURRENCY}.`,
+      message: `max_concurrency must be a safe integer between 1 and ${effectiveMaxConc}.`,
     });
   }
   const allowlist = (draft.allowlist || []).map((s) => String(s || '').trim()).filter(Boolean);

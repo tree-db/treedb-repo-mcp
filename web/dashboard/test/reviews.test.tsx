@@ -1913,15 +1913,15 @@ describe('Configure & Runner Setup panel (#1122)', () => {
       enabled: true,
       runner: 'codex',
       runner_bin: '/opt/bin/codex-wrapper',
-      runner_prefix_args: ['--no-daemon'],
-      runner_args: ['--color', 'never'],
+      has_runner_prefix_args: true,
+      has_runner_args: true,
       runner_provider: '',
       runner_model: '',
       runner_effort: '',
       mode: 'shadow',
       max_followup_rounds: 1,
       min_severity: 'medium',
-      max_concurrency: 2,
+      max_concurrency: 64,
       static_analysis_enabled: false,
       static_analysis_sandbox: '',
       allowlist: ['tree-db/*'],
@@ -1934,6 +1934,7 @@ describe('Configure & Runner Setup panel (#1122)', () => {
       runner_bin: '/opt/bin/codex-wrapper',
       runner_model: 'gpt-5.4',
       runner_effort: 'high',
+      max_concurrency: 64,
       static_analysis_sandbox: 'bwrap',
     });
     expect(toml).toContain('Merge these keys into your existing [auto_review] table');
@@ -1941,11 +1942,32 @@ describe('Configure & Runner Setup panel (#1122)', () => {
     expect(toml).toContain('org_discovery = true');
     expect(toml).toContain('webhook_secret_env = "TREEDB_GITHUB_WEBHOOK_SECRET"');
     expect(toml).toContain('runner_bin = "/opt/bin/codex-wrapper"');
-    expect(toml).toContain('runner_prefix_args = ["--no-daemon"]');
-    expect(toml).toContain('runner_args = ["--color", "never"]');
+    expect(toml).toContain('Preserve your existing runner_prefix_args');
+    expect(toml).toContain('Preserve your existing runner_args');
+    expect(toml).toContain('max_concurrency = 64');
     expect(toml).toContain('runner_model = ""');
     expect(toml).toContain('runner_effort = ""');
     expect(toml).toContain('static_analysis_sandbox = ""');
+
+    // Preserves valid live max_concurrency > 32 during hydration and validation.
+    const hydratedHigh = draftFromAutoReviewsResponse({
+      enabled: true,
+      runner: 'codex',
+      config_summary: {
+        timeout: '12m',
+        poll_interval: '5m',
+        min_severity: 'medium',
+        max_concurrency: 64,
+        static_analysis_enabled: false,
+        static_analysis_sandbox: '',
+        org_discovery: false,
+        github_auth_mode: 'token',
+        webhook_configured: false,
+        mcp_profile: 'review',
+      },
+    });
+    expect(hydratedHigh.max_concurrency).toBe(64);
+    expect(validateAutoReviewDraft(hydratedHigh, undefined, 'codex', { max_concurrency: 64 }).some((i) => i.field === 'max_concurrency')).toBe(false);
 
     // Reject unsafe/out-of-range concurrency (e.g. 1e21, 33, float).
     for (const badConc of [1e21, 33, 0, 1.5, Number.NaN]) {
@@ -2015,11 +2037,11 @@ describe('Configure & Runner Setup panel (#1122)', () => {
     await tick();
     expect(concInput.value).toBe('');
 
-    // Redacted runner_args are omitted from copied TOML with a preservation comment.
-    const redactedToml = buildAutoReviewTomlSnippet({
+    // Boolean presence flags emit preservation comments without exposing arg values.
+    const argsNoteToml = buildAutoReviewTomlSnippet({
       enabled: true,
       runner: 'codex',
-      runner_args: ['--api-key', '[redacted]'],
+      has_runner_args: true,
       runner_provider: '',
       runner_model: '',
       runner_effort: '',
@@ -2030,7 +2052,7 @@ describe('Configure & Runner Setup panel (#1122)', () => {
       static_analysis_enabled: false,
       allowlist: ['tree-db/*'],
     }, 'codex');
-    expect(redactedToml).not.toContain('runner_args =');
-    expect(redactedToml).toContain('redacted in the API response');
+    expect(argsNoteToml).not.toContain('runner_args =');
+    expect(argsNoteToml).toContain('Preserve your existing runner_args');
   });
 });
