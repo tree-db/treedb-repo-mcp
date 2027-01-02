@@ -266,11 +266,20 @@ func pregatherPiReviewDossierWithOpts(
 
 	waitForSyncClear := func(initialErr string) (string, error) {
 		errText := initialErr
+		ctxErrOrRetryable := func(cErr error) error {
+			// A deadline expiring while waiting on a known base-index invalidation
+			// (including a bounded child prefetchCtx) MUST fail closed as retryable
+			// so callers never launch a reviewer against an invalidated index.
+			if errors.Is(cErr, context.DeadlineExceeded) {
+				return fmt.Errorf("%w: %s", ErrRetryableRunner, truncateErrSnippet(errText, 300))
+			}
+			return cErr
+		}
 		if syncWaitMax <= 0 {
 			return "", fmt.Errorf("%w: %s", ErrRetryableRunner, truncateErrSnippet(errText, 300))
 		}
 		if cErr := ctx.Err(); cErr != nil {
-			return "", cErr
+			return "", ctxErrOrRetryable(cErr)
 		}
 		if logf != nil {
 			logf("autoreview: base index mid-sync for %s#%d@%s; waiting up to %s for sync to clear", repo, req.PRNumber, shortSHA(headSHA), syncWaitMax)
@@ -286,7 +295,7 @@ func pregatherPiReviewDossierWithOpts(
 				delay = remaining
 			}
 			if sErr := sleepWithContext(ctx, delay); sErr != nil {
-				return "", sErr
+				return "", ctxErrOrRetryable(sErr)
 			}
 			probeTimeout := time.Until(deadline)
 			if probeTimeout <= 0 {
@@ -307,7 +316,7 @@ func pregatherPiReviewDossierWithOpts(
 			}
 			if probeTimedOut {
 				if cErr := ctx.Err(); cErr != nil {
-					return "", cErr
+					return "", ctxErrOrRetryable(cErr)
 				}
 				continue
 			}
@@ -327,9 +336,15 @@ func pregatherPiReviewDossierWithOpts(
 				return dossier, nil
 			}
 			if cErr := ctx.Err(); cErr != nil {
-				return "", cErr
+				return "", ctxErrOrRetryable(cErr)
 			}
-			return "", nil
+			// After base-index invalidation was observed, treat inconclusive
+			// responses (e.g. HTTP 503) as not-yet-recovered and keep polling
+			// within the wait budget instead of falling through with no error.
+			if probe.errText != "" {
+				errText = probe.errText
+			}
+			continue
 		}
 	}
 

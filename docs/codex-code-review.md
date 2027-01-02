@@ -88,12 +88,13 @@ url = "http://127.0.0.1:7337/mcp?profile=review"
 
 ### Step 3: Run a Commit-Pinned PR Review in Codex
 
-Resolve the verified merge base of the PR target branch and head first (for example, `MERGE_BASE_SHA=$(git merge-base <target> <head>)` and `HEAD_SHA=$(git rev-parse <head>)`), then launch `codex` inside your workspace and invoke the bundled `treedb-code-review` workflow:
+First obtain a **candidate** merge base of the PR target branch and head (for example, `MERGE_BASE_SHA=$(git merge-base <target> <head>)` and `HEAD_SHA=$(git rev-parse <head>)`), then launch `codex` inside your workspace and invoke the bundled `treedb-code-review` workflow:
 
 ```text
 Use the treedb-code-review skill to review <OWNER/REPO> from base_ref=<MERGE_BASE_SHA> to ref=<HEAD_SHA>.
-If <MERGE_BASE_SHA> has not already been verified as the PR merge base, follow the skill's merge-base
-verification step first before relying on base_ref.
+Unless trusted metadata already attests that <MERGE_BASE_SHA> is verified, run the skill's fail-closed
+merge-base verification first (trusted target/head SHAs, unique merge base, no active grafts, and no
+reachable shallow boundary) before relying on base_ref for the first paged review_context call.
 Call review_context(repo="<OWNER/REPO>", base_ref="<MERGE_BASE_SHA>", ref="<HEAD_SHA>", view="outline")
 and review_context(..., view="evidence") in parallel first.
 Inspect changed hunks via review_context(..., view="hunks") and read relevant changed code,
@@ -119,6 +120,8 @@ codex login                       # ChatGPT Plus/Pro/Team/Enterprise (~/.codex/a
 gh auth login                     # Local gh CLI token (zero tunnel needed)
 # OR: export GITHUB_TOKEN="ghp_..."
 ```
+
+> **Private repositories:** `gh auth login` / `GITHUB_TOKEN` authenticates GitHub API requests, while PR source fetches separately run `git fetch --no-tags origin` using the Git credentials available to the daemon account. For private repositories, configure an HTTPS Git credential helper or SSH credentials for `origin` under the daemon account (see the private-repository prerequisite in [`docs/github-app-and-webhooks.md`](github-app-and-webhooks.md)).
 
 ### Step 2: Configure `repos.toml` (Starter Template: `repos.codex.example.toml`)
 
@@ -174,7 +177,7 @@ treedb-repo-mcp doctor --config ~/.config/treedb-mcp/repos.toml
 `doctor` checks four `[auto_review]` gates automatically:
 - `auto_review_http` — confirms `http_addr` is configured in `repos.toml` (warns if unset, reminding you to pass `--http 127.0.0.1:7337`).
 - `auto_review_runner` — confirms `codex` (or your configured `runner_bin`) is executable on `PATH`.
-- `auto_review_auth` — confirms `$CODEX_HOME/auth.json` / `~/.codex/auth.json` (non-empty) or `OPENAI_API_KEY` / `CODEX_API_KEY` is present (reporting only a non-secret source label such as `codex_oauth_file` or `env:OPENAI_API_KEY`).
+- `auto_review_auth` — selects one Codex home (nonblank `CODEX_HOME`, otherwise `~/.codex`), checks for a non-empty `auth.json` in that selected directory (without retrying `~/.codex/auth.json` when `CODEX_HOME` is set), and otherwise checks `OPENAI_API_KEY` / `CODEX_API_KEY` (reporting only a non-secret source label such as `codex_oauth_file` or `env:OPENAI_API_KEY`).
 - `auto_review_config` — catches misconfigurations such as setting `runner_provider` on `runner = "codex"` or enabling `org_discovery` without `allow_repo_admin = true`.
 
 ### Step 4: Start the Daemon and Run a 1-PR Shadow Smoke Test
@@ -201,7 +204,7 @@ Inspect the completed review record, grounded findings, and token/cache telemetr
 curl -sS "http://127.0.0.1:7337/api/auto-reviews?repo=your-org/your-repo&pr=123" | jq .
 ```
 
-Once you are happy with the shadow findings on `/dashboard?view=reviews`, change `mode = "comment"` in `repos.toml` and restart the daemon.
+Once you are happy with the individual shadow findings returned in `items[].findings` by the API query above (the reviews dashboard displays finding counts and a summary rather than rendering individual findings), change `mode = "comment"` in `repos.toml` and restart the daemon.
 
 ---
 
@@ -212,7 +215,7 @@ Open **`http://127.0.0.1:7337/dashboard?view=reviews`** to operate and inspect C
 - **Live Host Runner Readiness Badges:** See at a glance which CLI runners (`codex`, `pi`, `claude`, `gemini`, `opencode`, `agy`) are `Ready`, `Needs auth`, or `Missing binary` on the daemon host, along with non-secret auth sources (`codex_oauth_file`, `env:OPENAI_API_KEY`, etc.) and actionable setup hints.
 - **Collapsible "Configure & Setup" Panel:** Auto-expanded when `[auto_review]` is disabled and tucked behind a header toggle once active. Interactively switch runner, model, `runner_effort`, `mode`, `max_followup_rounds`, `min_severity`, `max_concurrency`, and `allowlist` to copy a validated `[auto_review]` TOML snippet plus the `treedb-repo-mcp doctor` preflight command.
 - **Queue Operations & Freshness Controls:** Inspect active and queued PRs, **Pause / Resume** the queue, **Move-to-Top** urgent PRs or tune `high_priority_repos` / `low_priority_repos`, **Cancel** queued runs, and use **`Check HEAD`** / **`Queue HEAD`** to detect stale reviewed SHAs and enqueue the latest commit.
-- **Shadow → Comment Promotion & Telemetry Rollups:** Review grounded findings stored in `shadow` mode before enabling GitHub comments, and monitor per-runner/model rollups including `input_tokens`, `cache_read_tokens` (Codex `cached_input_tokens`), `output_tokens`, `turns`, and `tool_calls`.
+- **Shadow → Comment Promotion & Telemetry Rollups:** Inspect finding counts and summaries stored in `shadow` mode (fetch individual findings via `/api/auto-reviews` `items[].findings`) before enabling GitHub comments, and monitor per-runner/model rollups including `input_tokens`, `cache_read_tokens` (Codex `cached_input_tokens`), `output_tokens`, `turns`, and `tool_calls`.
 
 ---
 
@@ -222,7 +225,7 @@ Open **`http://127.0.0.1:7337/dashboard?view=reviews`** to operate and inspect C
 `StartAutoReview` fails closed when the daemon has no HTTP listener because the Codex subprocess connects to loopback Streamable HTTP MCP (`/mcp?profile=review`). Fix by setting `http_addr = "127.0.0.1:7337"` in `repos.toml` or starting the daemon with `--http 127.0.0.1:7337`.
 
 ### `CODEX_HOME` and session isolation
-- Auth lookup checks `$CODEX_HOME/auth.json` first, then `~/.codex/auth.json` (falling back to `OPENAI_API_KEY` or `CODEX_API_KEY`).
+- Preflight and the warm-session runner select **one** Codex home: a nonblank `CODEX_HOME`, otherwise `~/.codex`. When `CODEX_HOME` is set, they do **not** fall back to `~/.codex/auth.json` — place a non-empty `auth.json` in that selected directory, unset `CODEX_HOME`, or supply `OPENAI_API_KEY` / `CODEX_API_KEY`.
 - When `max_followup_rounds = 0`, the daemon runs `codex exec --ephemeral` without writing session files.
 - When `max_followup_rounds > 0`, the daemon creates a temporary `0700` `CODEX_HOME` per review, symlinks your `auth.json` (and `config.toml` only when you explicitly pass `-p`/`--profile` in `runner_args`), runs `codex exec` + `codex exec resume`, and deletes the temp directory on exit so daemon reviews never clutter your personal `~/.codex` history.
 - If running under `systemd`, ensure the service user's `HOME` points to its home directory (so Codex reads `$HOME/.codex/auth.json`), or set `CODEX_HOME` directly to the directory containing `auth.json` (for example `CODEX_HOME=/var/lib/treedb-mcp/.codex`), or pass `OPENAI_API_KEY` / `CODEX_API_KEY` via `EnvironmentFile=`.

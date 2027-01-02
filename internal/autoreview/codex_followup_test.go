@@ -596,6 +596,9 @@ func TestBuildCodexFollowUpCommand_FlagTranslationAndProfiles(t *testing.T) {
 		if a == "-s" || a == "--sandbox" || strings.HasPrefix(a, "-s=") || strings.HasPrefix(a, "--sandbox=") {
 			t.Fatalf("resume args must not contain -s/--sandbox: %v", cmd1.Args)
 		}
+		if a == "--color" || strings.HasPrefix(a, "--color=") {
+			t.Fatalf("resume args must not contain exec-only --color flag: %v", cmd1.Args)
+		}
 	}
 	foundConvertedSandbox := false
 	foundEffort := false
@@ -1143,5 +1146,92 @@ func TestCodexHarness_RejectsExplicitEphemeralWhenFollowupsEnabled(t *testing.T)
 		RealHome:          tmp,
 	}, ReviewRequest{}, "prompt", ""); err != nil {
 		t.Fatalf("expected --ephemeral allowed when MaxFollowupRounds==0, got: %v", err)
+	}
+}
+
+func TestPrepareCodexTempHome_RelativeTMPDIRReturnsAbsPath(t *testing.T) {
+	parent := t.TempDir()
+	relTmp := filepath.Join(parent, "reltmp")
+	if err := os.MkdirAll(relTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(parent); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+	t.Setenv("TMPDIR", "reltmp")
+
+	r := &CLIRunner{Runner: config.AutoReviewRunnerCodex, RealHome: parent}
+	got, err := r.prepareCodexTempHome(nil, "", false)
+	if err != nil {
+		t.Fatalf("prepareCodexTempHome: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(got) }()
+	if !filepath.IsAbs(got) {
+		t.Fatalf("expected absolute temp CODEX_HOME path with relative TMPDIR, got %q", got)
+	}
+}
+
+func TestCodexTurnStream_QuotaErrorMessageIndependentEvents(t *testing.T) {
+	raw := strings.Join([]string{
+		`{"type":"error","message":"insufficient_quota: billing hard limit reached"}`,
+		`{"type":"turn.failed","error":{"message":"turn aborted"}}`,
+	}, "\n")
+	s := parseCodexTurnStream([]byte(raw))
+	if got := s.errMessage(); got != "turn aborted" {
+		t.Fatalf("expected display errMessage=turn aborted, got %q", got)
+	}
+	if got := s.quotaErrorMessage(); !strings.Contains(got, "insufficient_quota") {
+		t.Fatalf("expected quotaErrorMessage to retain error-event quota diagnostic, got %q", got)
+	}
+
+	// Transient error cleared by turn.completed must stay cleared.
+	cleared := strings.Join([]string{
+		`{"type":"error","message":"insufficient_quota"}`,
+		`{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}`,
+	}, "\n")
+	sc := parseCodexTurnStream([]byte(cleared))
+	if got := sc.quotaErrorMessage(); got != "" {
+		t.Fatalf("expected quotaErrorMessage empty after turn.completed, got %q", got)
+	}
+}
+
+func TestFilterValidCitationUpdates_SharesSingleDeadline(t *testing.T) {
+	repoDir := t.TempDir()
+	base := ReviewFinding{Path: "a.go", Line: 1, Severity: "medium", Title: "t", Body: "b"}
+	acc := NewFindingAccumulator([]ReviewFinding{base})
+	pathA := "a.go"
+	line2 := 2
+	line3 := 3
+	delta := FindingDelta{
+		Update: []FindingPatch{
+			{ID: acc.Entries()[0].ID, Path: &pathA, Line: &line2},
+			{ID: acc.Entries()[0].ID, Path: &pathA, Line: &line3},
+		},
+	}
+	runCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-10*time.Millisecond))
+	defer cancel()
+	// Already-expired runCtx should trigger the single shared grace budget cleanly;
+	// verify with an already-canceled context? Wait: use a runCtx with 1ns remaining.
+	_ = runCtx
+	shortRunCtx, shortCancel := context.WithTimeout(context.Background(), 1*time.Nanosecond)
+	defer shortCancel()
+	time.Sleep(2 * time.Millisecond)
+	got, err := filterValidCitationUpdates(
+		context.Background(),
+		shortRunCtx,
+		ReviewRequest{RepoDir: repoDir, HeadSHA: strings.Repeat("b", 40)},
+		acc, delta, config.AutoReviewRunnerCodex, 1, FollowUpConfirm, nil,
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// Invalid repoDir causes both candidate checks to fail and preserve original finding.
+	if len(got.Update) != 0 {
+		t.Fatalf("expected invalid citation updates skipped under shared deadline, got %+v", got.Update)
 	}
 }

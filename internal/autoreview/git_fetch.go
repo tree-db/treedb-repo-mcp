@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path"
@@ -14,6 +15,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -255,6 +258,396 @@ func seedBoundedTargetBranchIntoShallowRepo(ctx context.Context, repoDir, target
 // and reconciles shallow boundaries directly via pack-objects | index-pack so
 // local import works even when protocol.file.allow=never.
 var errSeedImportFailed = errors.New("seed import failed")
+var errRepoNoLongerShallow = errors.New("autoreview: destination mirror is no longer shallow")
+var errSeedQuotaExceeded = errors.New("autoreview: seed fetch exceeded temporary storage budget")
+
+var (
+	// maxSeedTempBytes bounds peak disk usage inside the isolated bare seed repo
+	// during bounded --depth=<N> fetches (independent of commit depth).
+	maxSeedTempBytes int64 = 512 * 1024 * 1024
+	// seedTempQuotaPollInterval controls how frequently seed temp dir size is polled.
+	seedTempQuotaPollInterval = 100 * time.Millisecond
+
+	activeSeedImportsMu sync.Mutex
+	activeSeedImports   = make(map[string]struct{})
+)
+
+type seedImportJournal struct {
+	pid          int
+	prevExisted  bool
+	prevShallow  []string
+	preShallow   []string
+	startedAtSec int64
+}
+
+func seedImportJournalPath(repoShallowPath string) string {
+	return filepath.Join(filepath.Dir(repoShallowPath), "treedb-seed-import.state")
+}
+
+func writeSeedImportJournal(path string, j seedImportJournal) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "pid=%d\n", j.pid)
+	if j.prevExisted {
+		b.WriteString("prev_existed=1\n")
+	} else {
+		b.WriteString("prev_existed=0\n")
+	}
+	fmt.Fprintf(&b, "started_at=%d\n", j.startedAtSec)
+	for _, sha := range j.prevShallow {
+		b.WriteString("prev=")
+		b.WriteString(sha)
+		b.WriteByte('\n')
+	}
+	for _, sha := range j.preShallow {
+		b.WriteString("pre=")
+		b.WriteString(sha)
+		b.WriteByte('\n')
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "treedb-seed-import-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.WriteString(b.String()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func readSeedImportJournal(path string) (seedImportJournal, bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return seedImportJournal{}, false, nil
+		}
+		return seedImportJournal{}, false, err
+	}
+	var j seedImportJournal
+	hasPID := false
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			return seedImportJournal{}, false, fmt.Errorf("malformed seed import journal line")
+		}
+		switch k {
+		case "pid":
+			pid, pErr := strconv.Atoi(v)
+			if pErr != nil || pid <= 0 {
+				return seedImportJournal{}, false, fmt.Errorf("invalid pid in seed import journal")
+			}
+			j.pid = pid
+			hasPID = true
+		case "prev_existed":
+			if v == "1" {
+				j.prevExisted = true
+			} else if v == "0" {
+				j.prevExisted = false
+			} else {
+				return seedImportJournal{}, false, fmt.Errorf("invalid prev_existed in seed import journal")
+			}
+		case "started_at":
+			ts, tErr := strconv.ParseInt(v, 10, 64)
+			if tErr != nil {
+				return seedImportJournal{}, false, fmt.Errorf("invalid started_at in seed import journal")
+			}
+			j.startedAtSec = ts
+		case "prev":
+			if IsValidCommitSHA(v) {
+				j.prevShallow = append(j.prevShallow, strings.ToLower(v))
+			}
+		case "pre":
+			if IsValidCommitSHA(v) {
+				j.preShallow = append(j.preShallow, strings.ToLower(v))
+			}
+		}
+	}
+	if !hasPID {
+		return seedImportJournal{}, false, fmt.Errorf("missing pid in seed import journal")
+	}
+	return j, true, nil
+}
+
+func seedImportOwnerActive(repoShallowPath string, pid int) bool {
+	if pid == os.Getpid() {
+		activeSeedImportsMu.Lock()
+		_, active := activeSeedImports[repoShallowPath]
+		activeSeedImportsMu.Unlock()
+		return active
+	}
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	// ESRCH means no such process; nil or EPERM means a live process exists.
+	return !errors.Is(err, syscall.ESRCH)
+}
+
+func markSeedImportActive(repoShallowPath string) func() {
+	activeSeedImportsMu.Lock()
+	activeSeedImports[repoShallowPath] = struct{}{}
+	activeSeedImportsMu.Unlock()
+	return func() {
+		activeSeedImportsMu.Lock()
+		delete(activeSeedImports, repoShallowPath)
+		activeSeedImportsMu.Unlock()
+	}
+}
+
+func sortedShallowKeys(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for sha := range set {
+		out = append(out, sha)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func writeShallowSnapshotFile(repoShallowPath string, set map[string]struct{}) error {
+	if len(set) == 0 {
+		if err := os.Remove(repoShallowPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	sorted := sortedShallowKeys(set)
+	tmpFile, tErr := os.CreateTemp(filepath.Dir(repoShallowPath), "shallow-*")
+	if tErr != nil {
+		return tErr
+	}
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, wErr := tmpFile.WriteString(strings.Join(sorted, "\n") + "\n"); wErr != nil {
+		_ = tmpFile.Close()
+		return wErr
+	}
+	if sErr := tmpFile.Sync(); sErr != nil {
+		_ = tmpFile.Close()
+		return sErr
+	}
+	if cErr := tmpFile.Close(); cErr != nil {
+		return cErr
+	}
+	if rErr := os.Rename(tmpPath, repoShallowPath); rErr != nil {
+		return rErr
+	}
+	committed = true
+	return nil
+}
+
+func seedImportJournalEqual(a, b seedImportJournal) bool {
+	if a.pid != b.pid || a.prevExisted != b.prevExisted || a.startedAtSec != b.startedAtSec {
+		return false
+	}
+	if len(a.prevShallow) != len(b.prevShallow) || len(a.preShallow) != len(b.preShallow) {
+		return false
+	}
+	for i := range a.prevShallow {
+		if a.prevShallow[i] != b.prevShallow[i] {
+			return false
+		}
+	}
+	for i := range a.preShallow {
+		if a.preShallow[i] != b.preShallow[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// tryRecoverInterruptedSeedImport reconciles shallow metadata and removes a
+// stale shallow.lock ONLY when a matching treedb-seed-import.state journal
+// proves the lock belonged to a dead seed-import transaction. Recovery is
+// serialized with a sidecar lock and re-verifies both journal contents and
+// shallow.lock file identity (os.SameFile) before mutating or unlinking.
+func tryRecoverInterruptedSeedImport(ctx context.Context, repoDir, repoShallowPath, lockPath string) (bool, error) {
+	journalPath := seedImportJournalPath(repoShallowPath)
+	recoverLockPath := journalPath + ".recover.lock"
+	unlockRecover, acquired, err := tryLockSeedRecovery(recoverLockPath)
+	if err != nil {
+		return false, err
+	}
+	if !acquired {
+		return false, nil
+	}
+	defer unlockRecover()
+
+	initialLockInfo, err := os.Stat(lockPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	journal, exists, err := readSeedImportJournal(journalPath)
+	if err != nil || !exists {
+		return false, nil
+	}
+	if seedImportOwnerActive(repoShallowPath, journal.pid) {
+		return false, nil
+	}
+	currentShallow, _, err := readShallowSetFile(repoShallowPath)
+	if err != nil {
+		return false, err
+	}
+	// Check every marker currently in shallow plus prev_shallow against objects
+	// actually installed in repoDir; drop markers for absent commits so a
+	// subsequent import never fails trying to inspect a missing commit.
+	allMarkers := make([]string, 0, len(currentShallow)+len(journal.prevShallow))
+	for sha := range currentShallow {
+		allMarkers = append(allMarkers, sha)
+	}
+	for _, sha := range journal.prevShallow {
+		if _, ok := currentShallow[sha]; !ok {
+			allMarkers = append(allMarkers, sha)
+		}
+	}
+	var reconciled map[string]struct{}
+	if len(allMarkers) > 0 {
+		present, bErr := batchCheckCommitsExist(ctx, repoDir, allMarkers)
+		if bErr != nil {
+			return false, bErr
+		}
+		reconciled = make(map[string]struct{}, len(currentShallow))
+		for sha := range currentShallow {
+			if present[sha] {
+				reconciled[sha] = struct{}{}
+			}
+		}
+		if journal.prevExisted {
+			for _, sha := range journal.prevShallow {
+				if present[sha] {
+					reconciled[sha] = struct{}{}
+				}
+			}
+		}
+	}
+	// Re-verify journal and shallow.lock identity immediately before mutating
+	// or unlinking so a concurrent live owner can never be clobbered.
+	journalNow, existsNow, jErr := readSeedImportJournal(journalPath)
+	if jErr != nil || !existsNow || !seedImportJournalEqual(journal, journalNow) || seedImportOwnerActive(repoShallowPath, journalNow.pid) {
+		return false, nil
+	}
+	afterLockInfo, sErr := os.Stat(lockPath)
+	if sErr != nil || !os.SameFile(initialLockInfo, afterLockInfo) {
+		return false, nil
+	}
+	if err := writeShallowSnapshotFile(repoShallowPath, reconciled); err != nil {
+		return false, err
+	}
+	_ = os.Remove(journalPath)
+	if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	return true, nil
+}
+
+func seedDirSizeBytes(dir string) int64 {
+	var total int64
+	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, iErr := d.Info(); iErr == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+func computeFullSeedAncestry(seedCommitSet map[string]struct{}, seedParents map[string][]string, existsInRepo map[string]bool) map[string]bool {
+	// Start optimistic for commits present in repoDir, then propagate false
+	// upward whenever a parent inside seedCommitSet is absent or incomplete.
+	full := make(map[string]bool, len(seedCommitSet))
+	for sha := range seedCommitSet {
+		full[sha] = existsInRepo[sha]
+	}
+	changed := true
+	for changed {
+		changed = false
+		for sha := range seedCommitSet {
+			if !full[sha] {
+				continue
+			}
+			for _, p := range seedParents[sha] {
+				if _, inSeed := seedCommitSet[p]; inSeed && !full[p] {
+					full[sha] = false
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return full
+}
+
+func buildSeedPackInput(seedRefs []string, seedCommitSet map[string]struct{}, seedParents map[string][]string, hasFull map[string]bool) (input string, needPack bool) {
+	allPresent := len(seedCommitSet) > 0
+	for sha := range seedCommitSet {
+		if !hasFull[sha] {
+			allPresent = false
+			break
+		}
+	}
+	if allPresent {
+		return "", false
+	}
+	// Mark commits with at least one incomplete child in seedCommitSet so we
+	// emit only the frontier exclusions rather than every existing ancestor.
+	excludeFrontier := make(map[string]struct{})
+	for sha := range seedCommitSet {
+		if hasFull[sha] {
+			continue
+		}
+		for _, p := range seedParents[sha] {
+			if _, inSeed := seedCommitSet[p]; inSeed && hasFull[p] {
+				excludeFrontier[p] = struct{}{}
+			}
+		}
+	}
+	sortedExcl := sortedShallowKeys(excludeFrontier)
+	var b strings.Builder
+	for _, ref := range seedRefs {
+		b.WriteString(ref)
+		b.WriteByte('\n')
+	}
+	for _, sha := range sortedExcl {
+		b.WriteByte('^')
+		b.WriteString(sha)
+		b.WriteByte('\n')
+	}
+	return b.String(), true
+}
 
 func readShallowSetFile(shallowPath string) (map[string]struct{}, bool, error) {
 	set := make(map[string]struct{})
@@ -334,6 +727,10 @@ func batchCheckCommitsExist(ctx context.Context, repoDir string, shas []string) 
 }
 
 func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, seedRefs []string) error {
+	return importSeedObjectsIntoRepoOpts(ctx, seedDir, repoDir, seedRefs, false)
+}
+
+func importSeedObjectsIntoRepoOpts(ctx context.Context, seedDir, repoDir string, seedRefs []string, requireShallow bool) error {
 	if len(seedRefs) == 0 {
 		return nil
 	}
@@ -380,20 +777,44 @@ func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, see
 
 	// Acquire Git's shallow.lock before reading, reconciling, and publishing
 	// destination shallow metadata so concurrent fetches cannot clobber edits.
+	// If a prior seed-import process crashed mid-transaction (leaving both
+	// shallow.lock and treedb-seed-import.state), reconcile absent markers and
+	// clear the stale lock once before retrying.
 	lockPath := repoShallowPath + ".lock"
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		if os.IsExist(err) {
-			return fmt.Errorf("fatal: Unable to create '%s': File exists.: %w", lockPath, err)
+	journalPath := seedImportJournalPath(repoShallowPath)
+	var lockFile *os.File
+	for attempt := 0; attempt < 2; attempt++ {
+		lockFile, err = os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			break
 		}
-		return err
+		if !os.IsExist(err) {
+			return err
+		}
+		if attempt == 0 {
+			recovered, rErr := tryRecoverInterruptedSeedImport(ctx, repoDir, repoShallowPath, lockPath)
+			if rErr != nil {
+				return fmt.Errorf("recover interrupted seed import: %w", rErr)
+			}
+			if recovered {
+				continue
+			}
+		}
+		return fmt.Errorf("fatal: Unable to create '%s': File exists.: %w", lockPath, err)
 	}
+	releaseActive := markSeedImportActive(repoShallowPath)
+	defer releaseActive()
 	lockHeld := true
+	journalWritten := false
+	rollbackOK := true
 	defer func() {
 		if lockFile != nil {
 			_ = lockFile.Close()
 		}
-		if lockHeld {
+		if journalWritten && rollbackOK {
+			_ = os.Remove(journalPath)
+		}
+		if lockHeld && rollbackOK {
 			_ = os.Remove(lockPath)
 		}
 	}()
@@ -401,6 +822,9 @@ func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, see
 	repoShallowSet, repoShallowExisted, err := readShallowSetFile(repoShallowPath)
 	if err != nil {
 		return err
+	}
+	if requireShallow && !repoShallowExisted {
+		return errRepoNoLongerShallow
 	}
 	needReconcile := repoShallowExisted || len(seedShallowSet) > 0
 	var (
@@ -421,44 +845,7 @@ func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, see
 		return false
 	}
 	writeShallowSnapshot := func(set map[string]struct{}) error {
-		if len(set) == 0 {
-			if err := os.Remove(repoShallowPath); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-			return nil
-		}
-		sorted := make([]string, 0, len(set))
-		for sha := range set {
-			sorted = append(sorted, sha)
-		}
-		sort.Strings(sorted)
-		tmpFile, tErr := os.CreateTemp(filepath.Dir(repoShallowPath), "shallow-*")
-		if tErr != nil {
-			return tErr
-		}
-		tmpPath := tmpFile.Name()
-		committed := false
-		defer func() {
-			if !committed {
-				_ = os.Remove(tmpPath)
-			}
-		}()
-		if _, wErr := tmpFile.WriteString(strings.Join(sorted, "\n") + "\n"); wErr != nil {
-			_ = tmpFile.Close()
-			return wErr
-		}
-		if sErr := tmpFile.Sync(); sErr != nil {
-			_ = tmpFile.Close()
-			return sErr
-		}
-		if cErr := tmpFile.Close(); cErr != nil {
-			return cErr
-		}
-		if rErr := os.Rename(tmpPath, repoShallowPath); rErr != nil {
-			return rErr
-		}
-		committed = true
-		return nil
+		return writeShallowSnapshotFile(repoShallowPath, set)
 	}
 	if needReconcile {
 		// Check every existing destination shallow marker independently of seed
@@ -539,6 +926,21 @@ func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, see
 		}
 		preChanged = shallowSetChanged(repoShallowSet, preImportShallow)
 		postChanged = shallowSetChanged(preImportShallow, nextShallow)
+		if preChanged || postChanged {
+			// Record transaction state before Phase 1 / index-pack so a hard stop
+			// anywhere before Phase 2 completion can recover shallow.lock and
+			// reconcile markers against installed objects.
+			if err := writeSeedImportJournal(journalPath, seedImportJournal{
+				pid:          os.Getpid(),
+				prevExisted:  repoShallowExisted,
+				prevShallow:  sortedShallowKeys(repoShallowSet),
+				preShallow:   sortedShallowKeys(preImportShallow),
+				startedAtSec: time.Now().Unix(),
+			}); err != nil {
+				return err
+			}
+			journalWritten = true
+		}
 		if preChanged {
 			if err := writeShallowSnapshot(preImportShallow); err != nil {
 				return err
@@ -551,80 +953,87 @@ func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, see
 	}
 	lockFile = nil
 
-	// Stream objects directly from seedDir into repoDir via pack-objects |
-	// index-pack so no Git file:// transport is required. New shallow boundaries
-	// (preImportShallow) are already live, and old markers are only removed after
-	// index-pack succeeds.
-	runCtx, cancel := withDefaultTimeout(ctx, defaultGitCommandTimeout)
-	defer cancel()
-	packArgs := []string{"-C", seedDir, "pack-objects", "--revs", "--stdout", "-q"}
-	packCmd := exec.CommandContext(runCtx, "git", packArgs...)
-	packCmd.Env = gitEnvNonInteractive()
-	configureProcessGroup(packCmd)
-	packCmd.Stdin = strings.NewReader(strings.Join(seedRefs, "\n") + "\n")
-	var packStderr limitedBuffer
-	packStderr.limit = maxGitStderrBytes
-	packCmd.Stderr = &packStderr
-	packStdout, err := packCmd.StdoutPipe()
+	// Exclude commits whose full seed-visible ancestry is already present in
+	// repoDir so successive 50/250/1250 seeds do not store duplicate overlapping
+	// packs until repack.
+	rollbackShallow := func(cause error) error {
+		if preChanged {
+			if rbErr := writeShallowSnapshot(repoShallowSet); rbErr != nil {
+				rollbackOK = false
+				return fmt.Errorf("%w (shallow rollback failed: %v)", cause, rbErr)
+			}
+		}
+		return cause
+	}
+	allSeedCommits := sortedShallowKeys(seedCommitSet)
+	existsInRepo, err := batchCheckCommitsExist(ctx, repoDir, allSeedCommits)
 	if err != nil {
-		if preChanged {
-			_ = writeShallowSnapshot(repoShallowSet)
-		}
-		return err
+		return rollbackShallow(err)
 	}
+	hasFull := computeFullSeedAncestry(seedCommitSet, seedParents, existsInRepo)
+	packInput, needPack := buildSeedPackInput(seedRefs, seedCommitSet, seedParents, hasFull)
 
-	idxCmd := exec.CommandContext(runCtx, "git", "-C", repoDir, "index-pack", "--stdin")
-	idxCmd.Env = gitEnvNonInteractive()
-	configureProcessGroup(idxCmd)
-	idxCmd.Stdin = packStdout
-	var idxStdout bytes.Buffer
-	var idxStderr limitedBuffer
-	idxStderr.limit = maxGitStderrBytes
-	idxCmd.Stdout = &idxStdout
-	idxCmd.Stderr = &idxStderr
-
-	if err := packCmd.Start(); err != nil {
-		_ = packStdout.Close()
-		if preChanged {
-			_ = writeShallowSnapshot(repoShallowSet)
+	if needPack {
+		// Stream objects directly from seedDir into repoDir via pack-objects |
+		// index-pack so no Git file:// transport is required. New shallow boundaries
+		// (preImportShallow) are already live, and old markers are only removed after
+		// index-pack succeeds.
+		runCtx, cancel := withDefaultTimeout(ctx, defaultGitCommandTimeout)
+		defer cancel()
+		packArgs := []string{"-C", seedDir, "pack-objects", "--revs", "--stdout", "-q"}
+		packCmd := exec.CommandContext(runCtx, "git", packArgs...)
+		packCmd.Env = gitEnvNonInteractive()
+		configureProcessGroup(packCmd)
+		packCmd.Stdin = strings.NewReader(packInput)
+		var packStderr limitedBuffer
+		packStderr.limit = maxGitStderrBytes
+		packCmd.Stderr = &packStderr
+		packStdout, err := packCmd.StdoutPipe()
+		if err != nil {
+			return rollbackShallow(err)
 		}
-		return err
-	}
-	if err := idxCmd.Start(); err != nil {
-		_ = packStdout.Close()
-		_ = packCmd.Process.Kill()
-		_ = packCmd.Wait()
-		if preChanged {
-			_ = writeShallowSnapshot(repoShallowSet)
-		}
-		return err
-	}
-	// Close the parent's read end so pack-objects receives SIGPIPE instead of
-	// blocking on a full pipe if index-pack exits early.
-	_ = packStdout.Close()
 
-	idxErr := idxCmd.Wait()
-	if idxErr != nil {
-		if packCmd.Process != nil {
+		idxCmd := exec.CommandContext(runCtx, "git", "-C", repoDir, "index-pack", "--stdin")
+		idxCmd.Env = gitEnvNonInteractive()
+		configureProcessGroup(idxCmd)
+		idxCmd.Stdin = packStdout
+		var idxStdout bytes.Buffer
+		var idxStderr limitedBuffer
+		idxStderr.limit = maxGitStderrBytes
+		idxCmd.Stdout = &idxStdout
+		idxCmd.Stderr = &idxStderr
+
+		if err := packCmd.Start(); err != nil {
+			_ = packStdout.Close()
+			return rollbackShallow(err)
+		}
+		if err := idxCmd.Start(); err != nil {
+			_ = packStdout.Close()
 			_ = packCmd.Process.Kill()
+			_ = packCmd.Wait()
+			return rollbackShallow(err)
 		}
-		_ = packCmd.Wait()
-		if preChanged {
-			_ = writeShallowSnapshot(repoShallowSet)
+		// Close the parent's read end so pack-objects receives SIGPIPE instead of
+		// blocking on a full pipe if index-pack exits early.
+		_ = packStdout.Close()
+
+		idxErr := idxCmd.Wait()
+		if idxErr != nil {
+			if packCmd.Process != nil {
+				_ = packCmd.Process.Kill()
+			}
+			_ = packCmd.Wait()
+			if runCtx.Err() != nil {
+				return rollbackShallow(fmt.Errorf("git index-pack: %w: %w: %s", runCtx.Err(), idxErr, strings.TrimSpace(idxStderr.String())))
+			}
+			return rollbackShallow(fmt.Errorf("git index-pack: %w: %s", idxErr, strings.TrimSpace(idxStderr.String())))
 		}
-		if runCtx.Err() != nil {
-			return fmt.Errorf("git index-pack: %w: %w: %s", runCtx.Err(), idxErr, strings.TrimSpace(idxStderr.String()))
+		if packErr := packCmd.Wait(); packErr != nil {
+			if runCtx.Err() != nil {
+				return rollbackShallow(fmt.Errorf("git pack-objects: %w: %w: %s", runCtx.Err(), packErr, strings.TrimSpace(packStderr.String())))
+			}
+			return rollbackShallow(fmt.Errorf("git pack-objects: %w: %s", packErr, strings.TrimSpace(packStderr.String())))
 		}
-		return fmt.Errorf("git index-pack: %w: %s", idxErr, strings.TrimSpace(idxStderr.String()))
-	}
-	if packErr := packCmd.Wait(); packErr != nil {
-		if preChanged {
-			_ = writeShallowSnapshot(repoShallowSet)
-		}
-		if runCtx.Err() != nil {
-			return fmt.Errorf("git pack-objects: %w: %w: %s", runCtx.Err(), packErr, strings.TrimSpace(packStderr.String()))
-		}
-		return fmt.Errorf("git pack-objects: %w: %s", packErr, strings.TrimSpace(packStderr.String()))
 	}
 
 	// Phase 2: remove old shallow markers now that their parents are visible.
@@ -632,6 +1041,10 @@ func importSeedObjectsIntoRepo(ctx context.Context, seedDir, repoDir string, see
 		if err := writeShallowSnapshot(nextShallow); err != nil {
 			return err
 		}
+	}
+	if journalWritten {
+		_ = os.Remove(journalPath)
+		journalWritten = false
 	}
 	_ = os.Remove(lockPath)
 	lockHeld = false
@@ -665,12 +1078,58 @@ func seedBoundedRefsIntoShallowRepo(ctx context.Context, repoDir string, depth i
 	}
 	// Run the origin fetch with repoDir as working directory while selecting
 	// seedDir via --git-dir so relative transport paths (e.g. core.sshCommand
-	// referencing ./deploy_key) still resolve against repoDir.
+	// referencing ./deploy_key) still resolve against repoDir. Enforce a
+	// temp-storage byte budget independently of commit depth.
 	seedCtx := withIsolatedSeedGitConfig(ctx, seedDir)
-	if _, err := runGitFetchFn(seedCtx, repoDir, fetchArgs...); err != nil {
-		return err
+	fetchCtx, fetchCancel := context.WithCancel(seedCtx)
+	var quotaExceeded atomic.Bool
+	var quotaObserved atomic.Int64
+	quotaDone := make(chan struct{})
+	budget := maxSeedTempBytes
+	pollInterval := seedTempQuotaPollInterval
+	if budget > 0 {
+		if pollInterval <= 0 {
+			pollInterval = 100 * time.Millisecond
+		}
+		go func() {
+			defer close(quotaDone)
+			ticker := time.NewTicker(pollInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-fetchCtx.Done():
+					return
+				case <-ticker.C:
+					if sz := seedDirSizeBytes(seedDir); sz > budget {
+						quotaObserved.Store(sz)
+						quotaExceeded.Store(true)
+						fetchCancel()
+						return
+					}
+				}
+			}
+		}()
+	} else {
+		close(quotaDone)
 	}
-	if err := importSeedObjectsIntoRepo(ctx, seedDir, repoDir, seedRefs); err != nil {
+	_, fetchErr := runGitFetchFn(fetchCtx, repoDir, fetchArgs...)
+	fetchCancel()
+	<-quotaDone
+	if quotaExceeded.Load() {
+		return fmt.Errorf("%w: seed temp dir reached %d bytes (limit %d)", errSeedQuotaExceeded, quotaObserved.Load(), budget)
+	}
+	if budget > 0 {
+		if sz := seedDirSizeBytes(seedDir); sz > budget {
+			return fmt.Errorf("%w: seed temp dir reached %d bytes (limit %d)", errSeedQuotaExceeded, sz, budget)
+		}
+	}
+	if fetchErr != nil {
+		return fetchErr
+	}
+	if err := importSeedObjectsIntoRepoOpts(ctx, seedDir, repoDir, seedRefs, true); err != nil {
+		if errors.Is(err, errRepoNoLongerShallow) {
+			return err
+		}
 		return fmt.Errorf("%w: %w", errSeedImportFailed, err)
 	}
 	return nil
@@ -720,7 +1179,20 @@ func ensureBaseCommitAvailableWithRef(ctx context.Context, repoDir, baseNorm, ba
 								if cErr := ctx.Err(); cErr != nil {
 									return cErr
 								}
-								if IsRetryableInfraError(seedErr) || errors.Is(seedErr, errSeedImportFailed) {
+								if errors.Is(seedErr, errRepoNoLongerShallow) {
+									// Mirror became complete concurrently; verify locally or fetch directly.
+									if _, vErr2 := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr2 == nil {
+										return nil
+									}
+									_, refErr := runGitFetchFn(ctx, repoDir, "fetch", "--no-tags", "origin", targetRef)
+									if _, vErr2 := runGitCommand(ctx, repoDir, "cat-file", "-e", baseNorm+"^{commit}"); vErr2 == nil {
+										return nil
+									} else if refErr != nil && IsRetryableInfraError(refErr) {
+										return fmt.Errorf("autoreview: base commit %s not available locally: %w (branch fetch failed: %w)", baseNorm, vErr2, refErr)
+									}
+									break
+								}
+								if IsRetryableInfraError(seedErr) || errors.Is(seedErr, errSeedImportFailed) || errors.Is(seedErr, errSeedQuotaExceeded) {
 									return fmt.Errorf("autoreview: base commit %s not available locally: %w (branch seed failed: %w)", baseNorm, vErr, seedErr)
 								}
 								break
@@ -1208,6 +1680,17 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 				if cErr := ctx.Err(); cErr != nil {
 					return "", cErr
 				}
+				if errors.Is(dErr, errSeedQuotaExceeded) {
+					return "", fmt.Errorf("autoreview: deepen managed mirror %s: %w", cleanDir, dErr)
+				}
+				if errors.Is(dErr, errRepoNoLongerShallow) {
+					// Mirror became complete concurrently; jump straight to verification.
+					if retryMB, retryErr := search.ResolveUniqueMergeBase(ctx, cleanDir, baseNorm, headNorm); retryErr == nil {
+						return retryMB, nil
+					} else {
+						return "", retryErr
+					}
+				}
 				if errors.Is(dErr, errSeedImportFailed) {
 					seedImportErr = dErr
 				}
@@ -1230,6 +1713,16 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 						if cErr := ctx.Err(); cErr != nil {
 							return "", cErr
 						}
+						if errors.Is(sErr, errSeedQuotaExceeded) {
+							return "", fmt.Errorf("autoreview: deepen managed mirror %s: %w", cleanDir, sErr)
+						}
+						if errors.Is(sErr, errRepoNoLongerShallow) {
+							if retryMB, retryErr := search.ResolveUniqueMergeBase(ctx, cleanDir, baseNorm, headNorm); retryErr == nil {
+								return retryMB, nil
+							} else {
+								return "", retryErr
+							}
+						}
 						if errors.Is(sErr, errSeedImportFailed) {
 							seedImportErr = sErr
 						}
@@ -1237,6 +1730,16 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 							if s2Err := seedBoundedRefsIntoShallowRepo(ctx, cleanDir, cumulativeDepth, prRef); s2Err != nil {
 								if cErr := ctx.Err(); cErr != nil {
 									return "", cErr
+								}
+								if errors.Is(s2Err, errSeedQuotaExceeded) {
+									return "", fmt.Errorf("autoreview: deepen managed mirror %s: %w", cleanDir, s2Err)
+								}
+								if errors.Is(s2Err, errRepoNoLongerShallow) {
+									if retryMB, retryErr := search.ResolveUniqueMergeBase(ctx, cleanDir, baseNorm, headNorm); retryErr == nil {
+										return retryMB, nil
+									} else {
+										return "", retryErr
+									}
 								}
 								if errors.Is(s2Err, errSeedImportFailed) {
 									seedImportErr = s2Err
@@ -1256,6 +1759,16 @@ func deepenManagedMirrorForMergeBase(ctx context.Context, repoDir string, prNumb
 					if tErr := seedBoundedRefsIntoShallowRepo(ctx, cleanDir, cumulativeDepth, targetBranchRef); tErr != nil {
 						if cErr := ctx.Err(); cErr != nil {
 							return "", cErr
+						}
+						if errors.Is(tErr, errSeedQuotaExceeded) {
+							return "", fmt.Errorf("autoreview: deepen managed mirror %s: %w", cleanDir, tErr)
+						}
+						if errors.Is(tErr, errRepoNoLongerShallow) {
+							if retryMB, retryErr := search.ResolveUniqueMergeBase(ctx, cleanDir, baseNorm, headNorm); retryErr == nil {
+								return retryMB, nil
+							} else {
+								return "", retryErr
+							}
 						}
 						if errors.Is(tErr, errSeedImportFailed) {
 							seedImportErr = tErr

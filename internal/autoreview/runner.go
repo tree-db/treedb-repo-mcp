@@ -599,18 +599,52 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 			if syncWaitMax <= 0 {
 				syncWaitMax = piDossierSyncWaitMax
 			}
-			var syncErr error
-			dossier, syncErr = pregatherPiReviewDossierWithWait(runCtx, mcpURL, r.MCPAuthHeader, traceID, req, syncWaitMax, r.Logf)
-			if syncErr != nil {
-				if errors.Is(ctx.Err(), context.Canceled) {
-					return ReviewOutput{}, ctx.Err()
+			// Reserve review execution budget so tight timeouts (<= 6s) cannot
+			// be completely consumed by optional dossier prefetch before launch.
+			prefetchCtx := runCtx
+			prefetchCancel := func() {}
+			useBoundedPrefetch := false
+			if deadline, ok := runCtx.Deadline(); ok {
+				remaining := time.Until(deadline)
+				reserve := timeout / 2
+				if reserve > 30*time.Second {
+					reserve = 30 * time.Second
 				}
-				return ReviewOutput{
-					Runner:   kind,
-					Provider: strings.TrimSpace(r.Provider),
-					Model:    strings.TrimSpace(r.Model),
-					Effort:   strings.ToLower(strings.TrimSpace(r.Effort)),
-				}, syncErr
+				if timeout >= 10*time.Second && reserve < 5*time.Second {
+					reserve = 5 * time.Second
+				}
+				if reserve > remaining {
+					reserve = remaining
+				}
+				budget := remaining - reserve
+				if budget <= 0 {
+					prefetchCtx = nil
+				} else {
+					prefetchCtx, prefetchCancel = context.WithTimeout(runCtx, budget)
+					useBoundedPrefetch = true
+				}
+			}
+			if prefetchCtx != nil {
+				var syncErr error
+				dossier, syncErr = pregatherPiReviewDossierWithWait(prefetchCtx, mcpURL, r.mcpAuthHeaderForURL(mcpURL), traceID, req, syncWaitMax, r.Logf)
+				prefetchTimedOut := useBoundedPrefetch && errors.Is(prefetchCtx.Err(), context.DeadlineExceeded) && runCtx.Err() == nil
+				prefetchCancel()
+				if syncErr != nil {
+					if errors.Is(ctx.Err(), context.Canceled) {
+						return ReviewOutput{}, ctx.Err()
+					}
+					if !prefetchTimedOut || errors.Is(syncErr, ErrRetryableRunner) {
+						return ReviewOutput{
+							Runner:   kind,
+							Provider: strings.TrimSpace(r.Provider),
+							Model:    strings.TrimSpace(r.Model),
+							Effort:   strings.ToLower(strings.TrimSpace(r.Effort)),
+						}, syncErr
+					}
+					dossier = ""
+				}
+			} else {
+				prefetchCancel()
 			}
 			if dossier != "" {
 				if kind == config.AutoReviewRunnerPi {
@@ -753,10 +787,14 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (retOut Revie
 		}
 		if kind == config.AutoReviewRunnerCodex || kind == config.AutoReviewRunnerCodexAlpha {
 			if streamMsg := extractCodexStreamError(stdout.buf.Bytes()); streamMsg != "" {
-				if isContentFilterRefusalMsg(streamMsg) {
-					return failOut, fmt.Errorf("autoreview: %s runner failed: %w: %v: %s", kind, ErrContentFilterRefusal, runErr, truncateErrSnippet(streamMsg, 512))
+				detail := truncateErrSnippet(streamMsg, 512)
+				if errText != "" && !strings.Contains(streamMsg, errText) {
+					detail += " (stderr: " + truncateErrSnippet(errText, 512) + ")"
 				}
-				return failOut, fmt.Errorf("autoreview: %s runner failed: %w: %s", kind, runErr, truncateErrSnippet(streamMsg, 512))
+				if isContentFilterRefusalMsg(streamMsg) || (errText != "" && isContentFilterRefusalMsg(errText)) {
+					return failOut, fmt.Errorf("autoreview: %s runner failed: %w: %v: %s", kind, ErrContentFilterRefusal, runErr, detail)
+				}
+				return failOut, fmt.Errorf("autoreview: %s runner failed: %w: %s", kind, runErr, detail)
 			}
 		}
 		if errText != "" {
@@ -918,7 +956,7 @@ func (r *CLIRunner) prepareClaudeMCPConfig(mcpURL string) (string, string, error
 			Type: "http",
 			URL:  mcpURL,
 		}
-		if auth := strings.TrimSpace(r.MCPAuthHeader); auth != "" {
+		if auth := r.mcpAuthHeaderForURL(mcpURL); auth != "" {
 			entry.Headers = map[string]string{"Authorization": auth}
 		}
 		cfg.MCPServers["treedb"] = entry

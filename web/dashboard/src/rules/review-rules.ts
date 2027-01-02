@@ -203,6 +203,8 @@ export interface AutoReviewConfigSummary {
   org_discovery: boolean;
   github_auth_mode: string;
   webhook_configured: boolean;
+  webhook_ready?: boolean;
+  webhook_secret_env?: string;
   mcp_profile: string;
 }
 
@@ -232,9 +234,13 @@ export interface AutoReviewsResponse {
   indeterminate_count?: number;
   queue_matches?: QueueItem[];
   runner?: string;
+  runner_bin?: string;
+  has_runner_prefix_args?: boolean;
+  has_runner_args?: boolean;
   runner_provider?: string;
   runner_model?: string;
   runner_effort?: string;
+  webhook_secret_env?: string;
   max_followup_rounds?: number;
   skip_existing_before?: string;
   runner_readiness?: RunnerReadiness[];
@@ -748,6 +754,7 @@ export const AUTO_REVIEW_SEVERITIES = ['critical', 'high', 'medium', 'low'] as c
 export const AUTO_REVIEW_FOLLOWUP_ROUNDS = [0, 1, 2] as const;
 export const AUTO_REVIEW_STATIC_SANDBOXES = ['', 'none', 'bwrap'] as const;
 export const AUTO_REVIEW_VERIFY_CMD = 'treedb-repo-mcp doctor';
+export const AUTO_REVIEW_MAX_CONCURRENCY = 32;
 
 const SUPPORTED_RUNNERS = new Set<string>([...AUTO_REVIEW_RUNNERS, 'command']);
 const SUPPORTED_MODES = new Set<string>(AUTO_REVIEW_MODES);
@@ -755,10 +762,40 @@ const SUPPORTED_EFFORTS = new Set<string>(['', 'minimal', 'low', 'medium', 'high
 const SUPPORTED_SEVERITIES = new Set<string>(AUTO_REVIEW_SEVERITIES);
 const SUPPORTED_SANDBOXES = new Set<string>(AUTO_REVIEW_STATIC_SANDBOXES);
 
+export function isSafePositiveInt(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    Number.isSafeInteger(value) &&
+    value >= 1
+  );
+}
+
+export function isValidAutoReviewConcurrency(
+  value: unknown,
+  maxAllowed: number = AUTO_REVIEW_MAX_CONCURRENCY,
+): value is number {
+  return isSafePositiveInt(value) && value <= maxAllowed;
+}
+
+export interface AutoReviewLiveContext {
+  runner?: string;
+  runner_bin?: string;
+  has_runner_prefix_args?: boolean;
+  has_runner_args?: boolean;
+  runner_provider?: string;
+  runner_model?: string;
+  runner_effort?: string;
+  max_concurrency?: number;
+  static_analysis_sandbox?: string;
+}
+
 export interface AutoReviewDraft {
   enabled: boolean;
   runner: string;
   runner_bin?: string;
+  has_runner_prefix_args?: boolean;
+  has_runner_args?: boolean;
   runner_provider: string;
   runner_model: string;
   runner_effort: string;
@@ -769,6 +806,9 @@ export interface AutoReviewDraft {
   static_analysis_enabled: boolean;
   static_analysis_sandbox?: string;
   allowlist: string[];
+  denylist?: string[];
+  org_discovery?: boolean;
+  webhook_secret_env?: string;
 }
 
 export interface AutoReviewDraftIssue {
@@ -802,24 +842,31 @@ export function draftFromAutoReviewsResponse(data?: AutoReviewsResponse | null):
     const firstReady = (data?.runner_readiness || []).find((r) => r.ready);
     runner = firstReady?.runner || 'codex';
   }
+  const explicitRunnerBin = String(data?.runner_bin || '').trim();
   const commandEntry = runner === 'command'
     ? (data?.runner_readiness || []).find((r) => r.runner === 'command')
     : undefined;
-  const runnerBin = commandEntry ? String(commandEntry.binary || '').trim() : '';
+  const runnerBin = explicitRunnerBin || (commandEntry ? String(commandEntry.binary || '').trim() : '');
   const rawMode = String(data?.mode || '').trim().toLowerCase();
   const mode = SUPPORTED_MODES.has(rawMode) ? rawMode : 'shadow';
   const rawSev = String(data?.config_summary?.min_severity || '').trim().toLowerCase();
   const minSeverity = SUPPORTED_SEVERITIES.has(rawSev) ? rawSev : 'medium';
   const rawConc = data?.config_summary?.max_concurrency;
-  const maxConcurrency = typeof rawConc === 'number' && Number.isInteger(rawConc) && rawConc > 0 ? rawConc : 2;
+  const maxConcurrency = isSafePositiveInt(rawConc) ? rawConc : 2;
   const rawFollowups = data?.max_followup_rounds;
   const maxFollowups = typeof rawFollowups === 'number' && Number.isInteger(rawFollowups) && rawFollowups >= 0 ? rawFollowups : 0;
   const rawSandbox = String(data?.config_summary?.static_analysis_sandbox || '').trim().toLowerCase();
   const staticAnalysisSandbox = SUPPORTED_SANDBOXES.has(rawSandbox) ? rawSandbox : '';
+  const denylist = Array.isArray(data?.denylist)
+    ? data!.denylist.map((s) => String(s || '').trim()).filter(Boolean)
+    : undefined;
+  const webhookSecretEnv = String(data?.webhook_secret_env || data?.config_summary?.webhook_secret_env || '').trim();
   return {
     enabled: Boolean(data?.enabled),
     runner,
     runner_bin: runnerBin,
+    has_runner_prefix_args: Boolean(data?.has_runner_prefix_args),
+    has_runner_args: Boolean(data?.has_runner_args),
     runner_provider: String(data?.runner_provider || '').trim(),
     runner_model: String(data?.runner_model || '').trim(),
     runner_effort: String(data?.runner_effort || '').trim().toLowerCase(),
@@ -832,6 +879,11 @@ export function draftFromAutoReviewsResponse(data?: AutoReviewsResponse | null):
     allowlist: Array.isArray(data?.allowlist)
       ? data!.allowlist.map((s) => String(s || '').trim()).filter(Boolean)
       : [],
+    denylist,
+    org_discovery: typeof data?.config_summary?.org_discovery === 'boolean'
+      ? data!.config_summary!.org_discovery
+      : undefined,
+    webhook_secret_env: webhookSecretEnv || undefined,
   };
 }
 
@@ -933,7 +985,11 @@ function isValidRepoGlobPattern(raw: string): boolean {
   return isValidPathMatchSyntax(norm);
 }
 
-export function buildAutoReviewTomlSnippet(draft: AutoReviewDraft, liveRunner?: string): string {
+export function buildAutoReviewTomlSnippet(
+  draft: AutoReviewDraft,
+  liveRunner?: string,
+  live?: AutoReviewLiveContext,
+): string {
   const runner = String(draft.runner || '').trim().toLowerCase() || 'codex';
   const runnerBin = String(draft.runner_bin || '').trim();
   const mode = String(draft.mode || '').trim().toLowerCase() || 'shadow';
@@ -942,36 +998,71 @@ export function buildAutoReviewTomlSnippet(draft: AutoReviewDraft, liveRunner?: 
   const model = String(draft.runner_model || '').trim();
   const effort = String(draft.runner_effort || '').trim().toLowerCase();
   const sandbox = String(draft.static_analysis_sandbox || '').trim().toLowerCase();
-  const maxConc = Number.isInteger(draft.max_concurrency) && draft.max_concurrency > 0
-    ? draft.max_concurrency
-    : 2;
+  const effectiveMaxConc = Math.max(
+    AUTO_REVIEW_MAX_CONCURRENCY,
+    isSafePositiveInt(live?.max_concurrency) ? live.max_concurrency : 0,
+  );
+  const maxConc = isValidAutoReviewConcurrency(draft.max_concurrency, effectiveMaxConc) ? draft.max_concurrency : 2;
   const maxFollowups = Number.isInteger(draft.max_followup_rounds) && draft.max_followup_rounds >= 0
     ? draft.max_followup_rounds
     : 0;
   const allowlist = (draft.allowlist || []).map((s) => String(s || '').trim()).filter(Boolean);
-  const prevRunner = String(liveRunner || '').trim().toLowerCase();
+  const denylist = (draft.denylist || []).map((s) => String(s || '').trim()).filter(Boolean);
+  const webhookSecretEnv = String(draft.webhook_secret_env || '').trim();
+  const prevRunner = String(liveRunner || live?.runner || '').trim().toLowerCase();
+  const runnerChanged = Boolean(prevRunner && prevRunner !== runner);
+  const liveModel = String(live?.runner_model || '').trim();
+  const liveEffort = String(live?.runner_effort || '').trim().toLowerCase();
+  const liveSandbox = String(live?.static_analysis_sandbox || '').trim().toLowerCase();
+  const liveBin = String(live?.runner_bin || '').trim();
 
-  const lines: string[] = ['[auto_review]'];
-  if (prevRunner && prevRunner !== runner) {
-    lines.push('# Note: when replacing an existing [auto_review] block after changing runner, remove any old runner_bin / runner_prefix_args / runner_args lines.');
+  const lines: string[] = [
+    '# Merge these keys into your existing [auto_review] table (do not add a duplicate header). Preserve unmanaged keys such as denylist and webhook_secret_env.',
+    '[auto_review]',
+  ];
+  if (runnerChanged) {
+    lines.push('# Note: when merging into an existing [auto_review] block after changing runner, remove any old runner_bin / runner_prefix_args / runner_args lines.');
   }
   lines.push(
     `enabled = ${draft.enabled ? 'true' : 'false'}`,
     `mode = ${tomlQuote(mode)}`,
     `allowlist = [${allowlist.map(tomlQuote).join(', ')}]`,
-    `runner = ${tomlQuote(runner)}`,
   );
+  if (denylist.length > 0) {
+    lines.push(`denylist = [${denylist.map(tomlQuote).join(', ')}]`);
+  }
+  if (draft.org_discovery === true) {
+    lines.push('org_discovery = true');
+  }
+  if (webhookSecretEnv) {
+    lines.push(`webhook_secret_env = ${tomlQuote(webhookSecretEnv)}`);
+  }
+  lines.push(`runner = ${tomlQuote(runner)}`);
   if (runnerBin) {
     lines.push(`runner_bin = ${tomlQuote(runnerBin)}`);
+  } else if (liveBin && !runnerChanged) {
+    lines.push('runner_bin = ""');
+  }
+  if (!runnerChanged) {
+    if (draft.has_runner_prefix_args) {
+      lines.push('# Preserve your existing runner_prefix_args (omitted from the API response).');
+    }
+    if (draft.has_runner_args) {
+      lines.push('# Preserve your existing runner_args (omitted from the API response).');
+    }
   }
   if (runner === 'pi' && provider) {
     lines.push(`runner_provider = ${tomlQuote(provider)}`);
   }
   if (model) {
     lines.push(`runner_model = ${tomlQuote(model)}`);
+  } else if (liveModel) {
+    lines.push('runner_model = ""');
   }
   if (effort) {
     lines.push(`runner_effort = ${tomlQuote(effort)}`);
+  } else if (liveEffort) {
+    lines.push('runner_effort = ""');
   }
   lines.push(`max_followup_rounds = ${maxFollowups}`);
   lines.push(`min_severity = ${tomlQuote(minSeverity)}`);
@@ -979,6 +1070,8 @@ export function buildAutoReviewTomlSnippet(draft: AutoReviewDraft, liveRunner?: 
   lines.push(`static_analysis_enabled = ${draft.static_analysis_enabled ? 'true' : 'false'}`);
   if (sandbox) {
     lines.push(`static_analysis_sandbox = ${tomlQuote(sandbox)}`);
+  } else if (liveSandbox) {
+    lines.push('static_analysis_sandbox = ""');
   }
   return `${lines.join('\n')}\n`;
 }
@@ -987,6 +1080,7 @@ export function validateAutoReviewDraft(
   draft: AutoReviewDraft,
   readiness?: RunnerReadiness[],
   liveRunner?: string,
+  live?: AutoReviewLiveContext,
 ): AutoReviewDraftIssue[] {
   const issues: AutoReviewDraftIssue[] = [];
   const runner = String(draft.runner || '').trim().toLowerCase();
@@ -1044,11 +1138,15 @@ export function validateAutoReviewDraft(
       message: 'max_followup_rounds must be a non-negative integer (0, 1, or 2).',
     });
   }
-  if (!Number.isInteger(draft.max_concurrency) || draft.max_concurrency < 1) {
+  const effectiveMaxConc = Math.max(
+    AUTO_REVIEW_MAX_CONCURRENCY,
+    isSafePositiveInt(live?.max_concurrency) ? live.max_concurrency : 0,
+  );
+  if (!isValidAutoReviewConcurrency(draft.max_concurrency, effectiveMaxConc)) {
     issues.push({
       field: 'max_concurrency',
       severity: 'error',
-      message: 'max_concurrency must be a positive integer (>= 1).',
+      message: `max_concurrency must be a safe integer between 1 and ${effectiveMaxConc}.`,
     });
   }
   const allowlist = (draft.allowlist || []).map((s) => String(s || '').trim()).filter(Boolean);
@@ -1075,7 +1173,7 @@ export function validateAutoReviewDraft(
       message: `runner_provider is only used when runner = "pi" and is omitted from the generated snippet for runner = "${runner || 'codex'}".`,
     });
   }
-  const prevRunner = String(liveRunner || '').trim().toLowerCase();
+  const prevRunner = String(liveRunner || live?.runner || '').trim().toLowerCase();
   if (prevRunner && runner && prevRunner !== runner) {
     issues.push({
       field: 'runner',
@@ -1092,7 +1190,22 @@ export function validateAutoReviewDraft(
   }
   if (Array.isArray(readiness) && runner) {
     const match = readiness.find((r) => r.runner === runner);
-    if (match && !match.ready) {
+    const liveBin = String(live?.runner_bin || '').trim();
+    const liveProvider = String(live?.runner_provider || '').trim().toLowerCase();
+    const draftProvider = String(draft.runner_provider || '').trim().toLowerCase();
+    const binMatchesProbe = !runnerBin
+      ? (!liveBin || runner !== prevRunner)
+      : (match ? match.binary === runnerBin : false);
+    const providerMatchesProbe = runner !== 'pi'
+      ? true
+      : (runner === prevRunner ? draftProvider === liveProvider : draftProvider === '');
+    if (match && (!binMatchesProbe || !providerMatchesProbe)) {
+      issues.push({
+        field: 'runner',
+        severity: 'warn',
+        message: `Draft settings for "${runner}" differ from the live host probe; run "${AUTO_REVIEW_VERIFY_CMD}" after updating repos.toml to verify readiness.`,
+      });
+    } else if (match && !match.ready) {
       issues.push({
         field: 'runner',
         severity: 'warn',

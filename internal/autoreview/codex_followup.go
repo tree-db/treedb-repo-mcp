@@ -267,6 +267,11 @@ func (r *CLIRunner) prepareCodexTempHome(baseEnv []string, workDir string, linkC
 		_ = os.RemoveAll(tempHome)
 		return "", cause
 	}
+	if absTemp, absErr := filepath.Abs(tempHome); absErr != nil {
+		return cleanup(fmt.Errorf("autoreview: resolve codex temp home path: %w", absErr))
+	} else {
+		tempHome = absTemp
+	}
 	if err := os.Chmod(tempHome, 0o700); err != nil {
 		return cleanup(fmt.Errorf("autoreview: chmod codex temp home: %w", err))
 	}
@@ -337,6 +342,13 @@ func buildCodexFollowUpCommand(r *CLIRunner, kind, mcpURL, threadID, followUpPro
 			}
 		case strings.HasPrefix(arg, "--profile=") || strings.HasPrefix(arg, "-p="):
 			resumePreExec = append(resumePreExec, arg)
+		case arg == "--color":
+			// codex exec resume rejects exec-only --color <COLOR>.
+			if i+1 < len(opts.execExtra) {
+				i++
+			}
+		case strings.HasPrefix(arg, "--color="):
+			// codex exec resume rejects exec-only --color=<COLOR>.
 		default:
 			resumeFlags = append(resumeFlags, arg)
 		}
@@ -351,7 +363,7 @@ func buildCodexFollowUpCommand(r *CLIRunner, kind, mcpURL, threadID, followUpPro
 	var extraEnv map[string]string
 	if mcpURL != "" {
 		args = append(args, "-c", fmt.Sprintf("mcp_servers.treedb.url=%s", strconv.Quote(mcpURL)))
-		authArgs, authEnv := codexMCPAuthArgsAndEnv(r.MCPAuthHeader)
+		authArgs, authEnv := codexMCPAuthArgsAndEnv(r.mcpAuthHeaderForURL(mcpURL))
 		args = append(args, authArgs...)
 		if len(authEnv) > 0 {
 			extraEnv = authEnv
@@ -406,6 +418,18 @@ func (s codexTurnStream) errMessage() string {
 		return s.TurnFailedErr
 	}
 	return s.StreamErr
+}
+
+// quotaErrorMessage checks both retained failure diagnostics independently so a
+// generic turn.failed event cannot mask a quota-exhaustion error event.
+func (s codexTurnStream) quotaErrorMessage() string {
+	if s.TurnFailedErr != "" && isProviderQuotaExhaustedMsg(s.TurnFailedErr) {
+		return s.TurnFailedErr
+	}
+	if s.StreamErr != "" && isProviderQuotaExhaustedMsg(s.StreamErr) {
+		return s.StreamErr
+	}
+	return ""
 }
 
 // parseCodexTurnStream parses Codex `--json` NDJSON output from a single turn
@@ -514,6 +538,7 @@ func filterValidCitationUpdates(
 	}
 
 	filtered := make([]FindingPatch, 0, len(delta.Update))
+	var verifyDeadline time.Time
 	for _, patch := range delta.Update {
 		id := strings.TrimSpace(patch.ID)
 		cur, ok := activeByID[id]
@@ -536,7 +561,22 @@ func filterValidCitationUpdates(
 		if runCtx.Err() != nil {
 			verifyBase = context.WithoutCancel(ctx)
 		}
-		verifyCtx, verifyCancel := context.WithTimeout(verifyBase, 15*time.Second)
+		if verifyDeadline.IsZero() {
+			verifyDeadline = time.Now().Add(15 * time.Second)
+			if runCtx.Err() == nil {
+				if d, hasDeadline := runCtx.Deadline(); hasDeadline && d.Before(verifyDeadline) {
+					verifyDeadline = d
+				}
+			}
+		}
+		if time.Until(verifyDeadline) <= 0 {
+			if logf != nil {
+				logf("autoreview: %s follow-up round %d (%s) skipping citation update for %s: verification deadline exhausted; preserving original finding",
+					kind, round, stage, id)
+			}
+			continue
+		}
+		verifyCtx, verifyCancel := context.WithDeadline(verifyBase, verifyDeadline)
 		verified, dropped, vErr := VerifyFindingCitations(verifyCtx, req.RepoDir, req.HeadSHA, []ReviewFinding{candidate}, req.DiffHunks)
 		verifyCancel()
 		if vErr != nil {
@@ -654,17 +694,18 @@ func runCodexFollowUpRounds(
 		}
 
 		streamErrMsg := stream.errMessage()
+		quotaErrMsg := stream.quotaErrorMessage()
 		stderrMsg := strings.TrimSpace(stderr.String())
 		if runErr != nil {
 			// Classify full untruncated diagnostics before truncating for display
 			// so quota markers past byte 512 still trip the circuit breaker.
-			if streamErrMsg != "" && isProviderQuotaExhaustedMsg(streamErrMsg) {
+			if quotaErrMsg != "" {
 				return out, &codexFollowUpQuotaError{
 					kind:    kind,
 					round:   round,
 					stage:   stage,
 					cause:   runErr,
-					snippet: truncateErrSnippet(streamErrMsg, 512),
+					snippet: truncateErrSnippet(quotaErrMsg, 512),
 				}
 			}
 			if stderrMsg != "" && isProviderQuotaExhaustedMsg(stderrMsg) {
@@ -712,12 +753,12 @@ func runCodexFollowUpRounds(
 		}
 
 		if streamErrMsg != "" {
-			if isProviderQuotaExhaustedMsg(streamErrMsg) {
+			if quotaErrMsg != "" {
 				return out, &codexFollowUpQuotaError{
 					kind:    kind,
 					round:   round,
 					stage:   stage,
-					snippet: truncateErrSnippet(streamErrMsg, 512),
+					snippet: truncateErrSnippet(quotaErrMsg, 512),
 				}
 			}
 			if isContentFilterRefusalMsg(streamErrMsg) {

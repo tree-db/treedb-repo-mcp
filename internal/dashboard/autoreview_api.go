@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -72,10 +73,12 @@ type autoReviewConfigSummary struct {
 	OrgDiscovery          bool   `json:"org_discovery"`
 	GitHubAuthMode        string `json:"github_auth_mode"`
 	WebhookConfigured     bool   `json:"webhook_configured"`
+	WebhookReady          bool   `json:"webhook_ready"`
+	WebhookSecretEnv      string `json:"webhook_secret_env,omitempty"`
 	MCPProfile            string `json:"mcp_profile"`
 }
 
-func buildAutoReviewConfigSummary(reg *config.RegistryConfig) autoReviewConfigSummary {
+func buildAutoReviewConfigSummary(reg *config.RegistryConfig, runningManager bool) autoReviewConfigSummary {
 	var (
 		cfg    *config.AutoReviewConfig
 		ghAuth *config.GitHubAuthConfig
@@ -103,12 +106,16 @@ func buildAutoReviewConfigSummary(reg *config.RegistryConfig) autoReviewConfigSu
 	var (
 		staticEnabled     bool
 		sandbox           string
+		webhookSecretEnv  string
 		webhookConfigured bool
+		webhookReady      bool
 	)
 	if cfg != nil {
 		staticEnabled = cfg.StaticAnalysisEnabled
 		sandbox = strings.ToLower(strings.TrimSpace(cfg.StaticAnalysisSandbox))
-		webhookConfigured = strings.TrimSpace(cfg.WebhookSecretEnv) != ""
+		webhookSecretEnv = strings.TrimSpace(cfg.WebhookSecretEnv)
+		webhookConfigured = webhookSecretEnv != ""
+		webhookReady = runningManager && cfg.Enabled && webhookConfigured && strings.TrimSpace(os.Getenv(webhookSecretEnv)) != ""
 	}
 	return autoReviewConfigSummary{
 		Timeout:               timeoutStr,
@@ -120,17 +127,22 @@ func buildAutoReviewConfigSummary(reg *config.RegistryConfig) autoReviewConfigSu
 		OrgDiscovery:          cfg.EffectiveOrgDiscovery(),
 		GitHubAuthMode:        ghAuth.EffectiveMode(),
 		WebhookConfigured:     webhookConfigured,
+		WebhookReady:          webhookReady,
+		WebhookSecretEnv:      webhookSecretEnv,
 		MCPProfile:            cfg.EffectiveMCPProfile(),
 	}
 }
 
-func buildAutoReviewPreflightPayload(reg *config.RegistryConfig) ([]autoreview.RunnerReadiness, []string, autoReviewConfigSummary) {
+func buildAutoReviewPreflightPayload(reg *config.RegistryConfig, runningManager bool) ([]autoreview.RunnerReadiness, []string, autoReviewConfigSummary) {
 	pf := autoreview.InspectAutoReviewPreflight(reg, autoreview.PreflightEnv{})
 	runners := pf.Runners
 	if runners == nil {
 		runners = []autoreview.RunnerReadiness{}
 	}
-	warnings := make([]string, 0, len(pf.ConfigWarnings)+2)
+	warnings := make([]string, 0, len(pf.ConfigWarnings)+3)
+	if pf.HTTPError != "" {
+		warnings = append(warnings, pf.HTTPError)
+	}
 	if pf.HTTPWarning != "" {
 		warnings = append(warnings, pf.HTTPWarning)
 	}
@@ -142,7 +154,7 @@ func buildAutoReviewPreflightPayload(reg *config.RegistryConfig) ([]autoreview.R
 		}
 	}
 	warnings = append(warnings, pf.ConfigWarnings...)
-	return runners, warnings, buildAutoReviewConfigSummary(reg)
+	return runners, warnings, buildAutoReviewConfigSummary(reg, runningManager)
 }
 
 func (h *Handler) autoReviewSummary() map[string]any {
@@ -226,9 +238,13 @@ func (h *Handler) autoReviewSummary() map[string]any {
 		"indeterminate_count":          quotaSnap.IndeterminateCount,
 		"running_low":                  quotaSnap.RunningLow,
 		"runner":                       cfg.EffectiveRunner(),
+		"runner_bin":                   cfg.RunnerBin,
+		"has_runner_prefix_args":       len(cfg.RunnerPrefixArgs) > 0,
+		"has_runner_args":              len(cfg.RunnerArgs) > 0,
 		"runner_provider":              cfg.RunnerProvider,
 		"runner_model":                 cfg.RunnerModel,
 		"runner_effort":                cfg.RunnerEffort,
+		"webhook_secret_env":           cfg.WebhookSecretEnv,
 		"max_followup_rounds":          cfg.MaxFollowupRounds,
 		"skip_existing_before":         cfg.SkipExistingBefore,
 		"counts":                       summary.Counts,
@@ -467,7 +483,7 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 			resp["queue_matches"] = []autoreview.QueueEntrySnapshot{}
 		}
 		if !rollupsOnly {
-			runners, warnings, cfgSummary := buildAutoReviewPreflightPayload(nil)
+			runners, warnings, cfgSummary := buildAutoReviewPreflightPayload(nil, false)
 			resp["runner_readiness"] = runners
 			resp["preflight_warnings"] = warnings
 			resp["config_summary"] = cfgSummary
@@ -619,9 +635,13 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 		"indeterminate_count":          quotaSnap.IndeterminateCount,
 		"running_low":                  quotaSnap.RunningLow,
 		"runner":                       cfg.EffectiveRunner(),
+		"runner_bin":                   cfg.RunnerBin,
+		"has_runner_prefix_args":       len(cfg.RunnerPrefixArgs) > 0,
+		"has_runner_args":              len(cfg.RunnerArgs) > 0,
 		"runner_provider":              cfg.RunnerProvider,
 		"runner_model":                 cfg.RunnerModel,
 		"runner_effort":                cfg.RunnerEffort,
+		"webhook_secret_env":           cfg.WebhookSecretEnv,
 		"max_followup_rounds":          cfg.MaxFollowupRounds,
 		"skip_existing_before":         cfg.SkipExistingBefore,
 		"counts":                       summary.Counts,
@@ -640,7 +660,7 @@ func (h *Handler) handleAutoReviews(w http.ResponseWriter, r *http.Request) {
 				reg.HTTPAddr = bound
 			}
 		}
-		runners, warnings, cfgSummary := buildAutoReviewPreflightPayload(&reg)
+		runners, warnings, cfgSummary := buildAutoReviewPreflightPayload(&reg, mgr != nil)
 		resp["runner_readiness"] = runners
 		resp["preflight_warnings"] = warnings
 		resp["config_summary"] = cfgSummary

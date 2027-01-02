@@ -1086,7 +1086,7 @@ func (r *CLIRunner) preparePiTempAgentDir(mcpURL, traceID string, baseEnv []stri
 			Exposure: "direct",
 		}
 		headers := make(map[string]string)
-		if auth := strings.TrimSpace(r.MCPAuthHeader); auth != "" {
+		if auth := r.mcpAuthHeaderForURL(mcpURL); auth != "" {
 			headers["Authorization"] = auth
 		}
 		if tid := strings.ToLower(strings.TrimSpace(traceID)); tid != "" {
@@ -1111,16 +1111,14 @@ func (r *CLIRunner) preparePiTempAgentDir(mcpURL, traceID string, baseEnv []stri
 }
 
 func (r *CLIRunner) resolvePiAuthPath(baseEnv []string) string {
-	if h := strings.TrimSpace(r.RealHome); h != "" {
-		return filepath.Join(h, ".pi", "agent", "auth.json")
+	homeDir := strings.TrimSpace(lookupEnvValue(baseEnv, "HOME"))
+	if homeDir == "" {
+		homeDir = r.effectiveRealHome()
 	}
-	if piDir := lookupEnvValue(baseEnv, "PI_CODING_AGENT_DIR"); piDir != "" {
-		return filepath.Join(piDir, "auth.json")
-	}
-	if home := r.effectiveRealHome(); home != "" {
-		return filepath.Join(home, ".pi", "agent", "auth.json")
-	}
-	return ""
+	return resolvePiAuthFilePath(r.RealHome, homeDir, func(key string) (string, bool) {
+		val := lookupEnvValue(baseEnv, key)
+		return val, val != ""
+	})
 }
 
 func lookupEnvValue(env []string, key string) string {

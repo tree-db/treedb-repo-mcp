@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -515,7 +516,8 @@ func TestPregatherPiReviewDossierWithWait_MidSyncRecoveryTimeoutAndCancel(t *tes
 		t.Fatalf("expected context.Canceled during mid-sync wait, got: %v", err)
 	}
 
-	// 4. Mid-sync followed by a non-sync tool error degrades gracefully to ("", nil).
+	// 4. Mid-sync followed by an inconclusive non-sync HTTP 500 keeps polling within
+	//    the wait budget and fails closed with ErrRetryableRunner on expiry.
 	var switched atomic.Bool
 	nonSyncSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if switched.CompareAndSwap(false, true) {
@@ -528,9 +530,9 @@ func TestPregatherPiReviewDossierWithWait_MidSyncRecoveryTimeoutAndCancel(t *tes
 	if d, err := pregatherPiReviewDossierWithOpts(
 		context.Background(), nonSyncSrv.URL, "", "",
 		ReviewRequest{Repo: "tree-db/demo", PRNumber: 827, BaseSHA: baseSHA, HeadSHA: headSHA},
-		2*time.Second, pollBase, piDossierTimeout, nil,
-	); d != "" || err != nil {
-		t.Fatalf("expected graceful degradation on non-sync error after wait, got dossier=%q err=%v", d, err)
+		60*time.Millisecond, pollBase, piDossierTimeout, nil,
+	); d != "" || !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ErrRetryableRunner on inconclusive HTTP 500 after invalidation, got dossier=%q err=%v", d, err)
 	}
 
 	// 5. Probe timeout during wait MUST NOT abandon a known invalidation: returns ErrRetryableRunner on budget expiry.
@@ -1082,5 +1084,128 @@ EOF
 	rawCmdStdin, _ := os.ReadFile(cmdStdinDump)
 	if strings.Contains(string(rawCmdStdin), "<treedb-review-dossier ") || strings.Contains(string(rawCmdStdin), "</treedb-review-dossier>") || strings.Contains(string(rawCmdStdin), "## Execution Efficiency") {
 		t.Fatalf("non-dossier runner stdin must not be augmented with Turn-0 dossier or efficiency prompt:\n%s", rawCmdStdin)
+	}
+}
+
+func TestPregatherPiReviewDossierWithOpts_HTTP503AfterInvalidationKeepsPolling(t *testing.T) {
+	t.Parallel()
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	const syncMsg = "commit-pinned ref failed closed: base index at aaaaaaaaaaaa is invalidated by an in-progress or interrupted sync"
+
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		if n <= 3 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": syncMsg}}},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("service unavailable"))
+	}))
+	defer srv.Close()
+
+	_, err := pregatherPiReviewDossierWithOpts(
+		context.Background(), srv.URL, "", "",
+		ReviewRequest{Repo: "tree-db/demo", PRNumber: 1127, BaseSHA: baseSHA, HeadSHA: headSHA},
+		80*time.Millisecond, 10*time.Millisecond, 100*time.Millisecond, nil,
+	)
+	if !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ErrRetryableRunner when HTTP 503 persists after invalidation, got: %v", err)
+	}
+	if got := atomic.LoadInt32(&calls); got < 4 {
+		t.Fatalf("expected polling to continue past initial invalidation, calls=%d", got)
+	}
+}
+
+func TestCLIRunner_TightTimeoutReservesReviewBudgetAfterPrefetch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX sh script")
+	}
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(10 * time.Second):
+		case <-r.Context().Done():
+		}
+	}))
+	defer slowSrv.Close()
+
+	dir := t.TempDir()
+	fakeCodex := filepath.Join(dir, "fake-codex")
+	script := `#!/bin/sh
+cat >/dev/null
+echo '{"type":"thread.started","thread_id":"th_budget"}'
+echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"{\"summary\":\"ok\",\"findings\":[]}"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
+`
+	if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := &CLIRunner{
+		Runner:             config.AutoReviewRunnerCodex,
+		Bin:                fakeCodex,
+		MCPBaseURL:         slowSrv.URL,
+		RealHome:           dir,
+		Timeout:            4 * time.Second,
+		dossierSyncWaitMax: 10 * time.Second,
+	}
+	out, err := r.Review(context.Background(), ReviewRequest{
+		Repo:     "tree-db/demo",
+		PRNumber: 1127,
+		BaseSHA:  strings.Repeat("a", 40),
+		HeadSHA:  strings.Repeat("b", 40),
+	})
+	if err != nil {
+		t.Fatalf("expected reviewer to still launch and succeed with tight timeout, got: %v", err)
+	}
+	if out.Summary != "ok" {
+		t.Fatalf("unexpected summary: %q", out.Summary)
+	}
+}
+
+func TestCLIRunner_TightTimeoutFailsClosedOnMidSyncInvalidation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX sh script")
+	}
+	const syncMsg = "commit-pinned ref failed closed: base index at aaaaaaaaaaaa is invalidated by an in-progress or interrupted sync"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": syncMsg}}},
+		})
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	launchedMarker := filepath.Join(dir, "launched")
+	fakeCodex := filepath.Join(dir, "fake-codex")
+	script := fmt.Sprintf("#!/bin/sh\necho launched > %q\nexit 0\n", launchedMarker)
+	if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := &CLIRunner{
+		Runner:             config.AutoReviewRunnerCodex,
+		Bin:                fakeCodex,
+		MCPBaseURL:         srv.URL,
+		RealHome:           dir,
+		Timeout:            6 * time.Second, // leaves ~1s for prefetchCtx < dossierSyncWaitMax
+		dossierSyncWaitMax: 10 * time.Second,
+	}
+	_, err := r.Review(context.Background(), ReviewRequest{
+		Repo:     "tree-db/demo",
+		PRNumber: 1127,
+		BaseSHA:  strings.Repeat("a", 40),
+		HeadSHA:  strings.Repeat("b", 40),
+	})
+	if !errors.Is(err, ErrRetryableRunner) {
+		t.Fatalf("expected ErrRetryableRunner when prefetchCtx expires mid-sync, got: %v", err)
+	}
+	if _, statErr := os.Stat(launchedMarker); !os.IsNotExist(statErr) {
+		t.Fatalf("reviewer must NOT launch when base index is invalidated and prefetch times out (stat=%v)", statErr)
 	}
 }

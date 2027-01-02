@@ -3,6 +3,7 @@ package autoreview
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -206,7 +207,7 @@ func (c codexHarness) BuildCommand(r *CLIRunner, req ReviewRequest, prompt, mcpU
 	}
 	if mcpURL != "" {
 		args = append(args, "-c", fmt.Sprintf("mcp_servers.treedb.url=%s", strconv.Quote(mcpURL)))
-		authArgs, authEnv := codexMCPAuthArgsAndEnv(r.MCPAuthHeader)
+		authArgs, authEnv := codexMCPAuthArgsAndEnv(r.mcpAuthHeaderForURL(mcpURL))
 		args = append(args, authArgs...)
 		if len(authEnv) > 0 {
 			if extraEnv == nil {
@@ -280,6 +281,83 @@ func hasCodexConfigKey(args []string, key string) bool {
 		}
 	}
 	return false
+}
+
+func normalizeURLPort(scheme, host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if strings.EqualFold(scheme, "http") && strings.HasSuffix(h, ":80") {
+		return strings.TrimSuffix(h, ":80")
+	}
+	if strings.EqualFold(scheme, "https") && strings.HasSuffix(h, ":443") {
+		return strings.TrimSuffix(h, ":443")
+	}
+	return h
+}
+
+func normalizeMCPURLPath(p string) string {
+	trimmed := strings.TrimRight(p, "/")
+	if trimmed == "" {
+		return "/"
+	}
+	return trimmed
+}
+
+func mcpQueriesMatchIgnoringProfile(baseRaw, targetRaw string) bool {
+	baseQ, err := url.ParseQuery(baseRaw)
+	if err != nil {
+		return false
+	}
+	targetQ, err := url.ParseQuery(targetRaw)
+	if err != nil {
+		return false
+	}
+	baseQ.Del("profile")
+	targetQ.Del("profile")
+	return baseQ.Encode() == targetQ.Encode()
+}
+
+// mcpAuthHeaderForURL binds MCPAuthHeader forwarding to the runner's configured
+// MCPBaseURL origin, path, and non-profile query parameters so a ReviewRequest.MCPURL
+// override cannot exfiltrate credentials to a different host or endpoint.
+// When MCPBaseURL is empty (e.g. direct harness unit tests), the configured
+// header is forwarded as-is.
+func (r *CLIRunner) mcpAuthHeaderForURL(targetMCPURL string) string {
+	if r == nil {
+		return ""
+	}
+	auth := strings.TrimSpace(r.MCPAuthHeader)
+	if auth == "" {
+		return ""
+	}
+	base := strings.TrimSpace(r.MCPBaseURL)
+	if base == "" {
+		return auth
+	}
+	target := strings.TrimSpace(targetMCPURL)
+	if target == "" {
+		return ""
+	}
+	baseU, err := url.Parse(base)
+	if err != nil || baseU.Scheme == "" || baseU.Host == "" {
+		return ""
+	}
+	targetU, err := url.Parse(target)
+	if err != nil || targetU.Scheme == "" || targetU.Host == "" {
+		return ""
+	}
+	if !strings.EqualFold(baseU.Scheme, targetU.Scheme) {
+		return ""
+	}
+	if normalizeURLPort(baseU.Scheme, baseU.Host) != normalizeURLPort(targetU.Scheme, targetU.Host) {
+		return ""
+	}
+	if normalizeMCPURLPath(baseU.Path) != normalizeMCPURLPath(targetU.Path) {
+		return ""
+	}
+	if !mcpQueriesMatchIgnoringProfile(baseU.RawQuery, targetU.RawQuery) {
+		return ""
+	}
+	return auth
 }
 
 func codexMCPAuthArgsAndEnv(authHeader string) ([]string, map[string]string) {
@@ -483,7 +561,7 @@ func (r *CLIRunner) prepareOpenCodeConfig(mcpURL string) (string, string, error)
 			URL:     mcpURL,
 			Enabled: true,
 		}
-		if auth := strings.TrimSpace(r.MCPAuthHeader); auth != "" {
+		if auth := r.mcpAuthHeaderForURL(mcpURL); auth != "" {
 			entry.Headers = map[string]string{"Authorization": auth}
 		}
 		cfg.MCP["treedb"] = entry

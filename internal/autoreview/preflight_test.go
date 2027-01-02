@@ -531,4 +531,69 @@ func TestPreflight_BinaryPathSemanticsAndMTLSBlocker(t *testing.T) {
 			t.Fatalf("expected HTTPError to mention require_client_cert, got %q", pf.HTTPError)
 		}
 	})
+
+	t.Run("pi_auth_path_shared_expansion_and_realhome_precedence", func(t *testing.T) {
+		customPi := filepath.Join(home, "custom-pi")
+		lookup := func(k string) (string, bool) {
+			if k == "PI_CODING_AGENT_DIR" {
+				return "~/custom-pi", true
+			}
+			return "", false
+		}
+		wantExpanded := filepath.Join(customPi, "auth.json")
+		if got := resolvePiAuthFilePath("", home, lookup); got != wantExpanded {
+			t.Fatalf("preflight resolvePiAuthFilePath=%q, want %q", got, wantExpanded)
+		}
+		r := &CLIRunner{}
+		env := []string{"HOME=" + home, "PI_CODING_AGENT_DIR=~/custom-pi"}
+		if got := r.resolvePiAuthPath(env); got != wantExpanded {
+			t.Fatalf("runtime resolvePiAuthPath=%q, want %q", got, wantExpanded)
+		}
+		overrideHome := filepath.Join(t.TempDir(), "real-home")
+		rOverride := &CLIRunner{RealHome: overrideHome}
+		wantOverride := filepath.Join(overrideHome, ".pi", "agent", "auth.json")
+		if got := rOverride.resolvePiAuthPath(env); got != wantOverride {
+			t.Fatalf("RealHome precedence resolvePiAuthPath=%q, want %q", got, wantOverride)
+		}
+	})
+
+	t.Run("relative_runner_bin_not_probed_via_lookpath", func(t *testing.T) {
+		lookPathCalled := false
+		env := PreflightEnv{
+			HomeDir:   home,
+			LookupEnv: func(k string) (string, bool) { return "", false },
+			LookPath: func(bin string) (string, error) {
+				lookPathCalled = true
+				return "/cwd/" + bin, nil
+			},
+			Stat: func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+		}
+		res := InspectRunnerReadiness("command", "./bin/review", env)
+		if lookPathCalled {
+			t.Fatal("expected LookPath NOT to be called for repo-relative runner_bin")
+		}
+		if res.BinaryFound || res.Ready {
+			t.Fatalf("expected relative runner_bin unverified (BinaryFound=false, Ready=false), got %+v", res)
+		}
+		if !strings.Contains(res.Hint, "relative path") {
+			t.Fatalf("expected relative path hint, got %q", res.Hint)
+		}
+	})
+
+	t.Run("opencode_auth_json_xdg_and_default_home", func(t *testing.T) {
+		defaultAuth := filepath.Join(home, ".local", "share", "opencode", "auth.json")
+		envDefault := makeTestPreflightEnv(home, nil, map[string]string{"opencode": "/usr/local/bin/opencode"}, map[string]fakeFileInfo{defaultAuth: {name: "auth.json", size: 42}})
+		resDefault := InspectRunnerReadiness("opencode", "", envDefault)
+		if !resDefault.Ready || !resDefault.AuthReady || resDefault.AuthSource != "opencode_auth_file" {
+			t.Fatalf("expected opencode ready from default auth.json, got %+v", resDefault)
+		}
+
+		xdgData := filepath.Join(t.TempDir(), "xdg-data")
+		xdgAuth := filepath.Join(xdgData, "opencode", "auth.json")
+		envXDG := makeTestPreflightEnv(home, map[string]string{"XDG_DATA_HOME": xdgData}, map[string]string{"opencode": "/usr/local/bin/opencode"}, map[string]fakeFileInfo{xdgAuth: {name: "auth.json", size: 42}})
+		resXDG := InspectRunnerReadiness("opencode", "", envXDG)
+		if !resXDG.Ready || !resXDG.AuthReady || resXDG.AuthSource != "opencode_auth_file" {
+			t.Fatalf("expected opencode ready from XDG auth.json, got %+v", resXDG)
+		}
+	})
 }

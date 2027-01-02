@@ -1407,3 +1407,222 @@ func TestSeedBoundedRefs_GitConfigUnsetFileProtocolAndRelativeCWD(t *testing.T) 
 		t.Fatalf("expected seed origin fetch subprocess to run with mirror CWD (REL_MARKER_FOUND), got: %v", err)
 	}
 }
+
+func TestImportSeedObjects_CrashRecoveryAndUnshallowRecheck(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	originDir := filepath.Join(tmp, "origin.git")
+	workDir := filepath.Join(tmp, "work")
+	runGitTest(t, tmp, "init", "--bare", originDir)
+	runGitTest(t, tmp, "init", workDir)
+	runGitTest(t, workDir, "config", "user.email", "test@example.com")
+	runGitTest(t, workDir, "config", "user.name", "Test User")
+	runGitTest(t, workDir, "checkout", "-b", "main")
+	for i := 0; i < 4; i++ {
+		f := filepath.Join(workDir, fmt.Sprintf("f%d.txt", i))
+		if err := os.WriteFile(f, []byte(fmt.Sprintf("v%d\n", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, workDir, "add", f)
+		runGitTest(t, workDir, "commit", "-m", fmt.Sprintf("c%d", i))
+	}
+	runGitTest(t, workDir, "push", originDir, "refs/heads/main:refs/heads/main")
+	c0 := strings.TrimSpace(runGitTest(t, workDir, "rev-parse", "HEAD~3"))
+	c3 := strings.TrimSpace(runGitTest(t, workDir, "rev-parse", "HEAD"))
+
+	// 1. Crash recovery removes dead-owner shallow.lock + journal and drops
+	//    absent commit markers while preserving valid installed markers.
+	mirrorDir := filepath.Join(tmp, "mirror-recover")
+	runGitTest(t, tmp, "clone", "--depth=1", "--single-branch", "--branch", "main", "file://"+filepath.ToSlash(originDir), mirrorDir)
+	shallowPath := resolveGitShallowFilePath(ctx, mirrorDir)
+	lockPath := shallowPath + ".lock"
+	journalPath := seedImportJournalPath(shallowPath)
+	absentSHA := strings.Repeat("d", 40)
+	if err := os.WriteFile(shallowPath, []byte(c3+"\n"+absentSHA+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockPath, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSeedImportJournal(journalPath, seedImportJournal{
+		pid:          999999,
+		prevExisted:  true,
+		prevShallow:  []string{c3},
+		preShallow:   []string{c3, absentSHA},
+		startedAtSec: time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedDir := filepath.Join(tmp, "seed.git")
+	runGitTest(t, tmp, "init", "--bare", seedDir)
+	runGitTest(t, seedDir, "fetch", "--no-tags", "--depth=10", "file://"+filepath.ToSlash(originDir), "refs/heads/main:refs/heads/seed-0")
+
+	if err := importSeedObjectsIntoRepo(ctx, seedDir, mirrorDir, []string{"refs/heads/seed-0"}); err != nil {
+		t.Fatalf("expected crash recovery + import to succeed, got: %v", err)
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("expected stale lock removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(journalPath); !os.IsNotExist(err) {
+		t.Fatalf("expected recovery journal removed, stat err=%v", err)
+	}
+	if _, err := runGitCommand(ctx, mirrorDir, "cat-file", "-e", c0+"^{commit}"); err != nil {
+		t.Fatalf("expected c0 imported after crash recovery: %v", err)
+	}
+	runGitTest(t, mirrorDir, "fsck", "--connectivity-only")
+
+	// 2. Concurrent unshallow recheck under shallow.lock refuses to recreate
+	//    shallow metadata when requireShallow=true.
+	completeDir := filepath.Join(tmp, "complete-mirror")
+	runGitTest(t, tmp, "clone", "--single-branch", "--branch", "main", "file://"+filepath.ToSlash(originDir), completeDir)
+	err := importSeedObjectsIntoRepoOpts(ctx, seedDir, completeDir, []string{"refs/heads/seed-0"}, true)
+	if !errors.Is(err, errRepoNoLongerShallow) {
+		t.Fatalf("expected errRepoNoLongerShallow on complete repo, got: %v", err)
+	}
+	if _, statErr := os.Stat(resolveGitShallowFilePath(ctx, completeDir)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no shallow file created on complete repo, stat err=%v", statErr)
+	}
+}
+
+func TestBuildSeedPackInput_ExcludesExistingObjects(t *testing.T) {
+	c1 := strings.Repeat("1", 40)
+	c2 := strings.Repeat("2", 40)
+	c3 := strings.Repeat("3", 40)
+	seedCommits := map[string]struct{}{c1: {}, c2: {}, c3: {}}
+	parents := map[string][]string{
+		c3: {c2},
+		c2: {c1},
+		c1: {},
+	}
+
+	// Partial overlap: c1 and c2 present, c3 missing -> exclude only frontier ^c2.
+	fullPartial := computeFullSeedAncestry(seedCommits, parents, map[string]bool{c1: true, c2: true, c3: false})
+	in, need := buildSeedPackInput([]string{"refs/heads/seed-0"}, seedCommits, parents, fullPartial)
+	if !need {
+		t.Fatal("expected needPack=true for partial overlap")
+	}
+	if !strings.Contains(in, "^"+c2+"\n") || strings.Contains(in, "^"+c1+"\n") {
+		t.Fatalf("expected only frontier exclusion ^%s, got:\n%s", c2, in)
+	}
+
+	// Shallow gap: c3 present as boundary, c2 missing, c1 present -> c3 is NOT full.
+	fullGap := computeFullSeedAncestry(seedCommits, parents, map[string]bool{c1: true, c2: false, c3: true})
+	if fullGap[c3] {
+		t.Fatal("expected c3 to be incomplete when its seed parent c2 is missing in repo")
+	}
+	inGap, needGap := buildSeedPackInput([]string{"refs/heads/seed-0"}, seedCommits, parents, fullGap)
+	if !needGap || strings.Contains(inGap, "^"+c3) || !strings.Contains(inGap, "^"+c1+"\n") {
+		t.Fatalf("unexpected pack input for shallow gap:\n%s", inGap)
+	}
+
+	// Full overlap: all seed commits present -> skip packing completely.
+	fullAll := computeFullSeedAncestry(seedCommits, parents, map[string]bool{c1: true, c2: true, c3: true})
+	if _, needAll := buildSeedPackInput([]string{"refs/heads/seed-0"}, seedCommits, parents, fullAll); needAll {
+		t.Fatal("expected needPack=false when all seed commits already exist")
+	}
+}
+
+func TestSeedBoundedRefs_TempStorageQuota(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	mirrorDir := filepath.Join(tmp, "mirror")
+	runGitTest(t, tmp, "init", "--bare", mirrorDir)
+	runGitTest(t, mirrorDir, "remote", "add", "origin", "https://example.invalid/repo.git")
+
+	prevBudget := maxSeedTempBytes
+	prevPoll := seedTempQuotaPollInterval
+	prevFetch := runGitFetchFn
+	defer func() {
+		maxSeedTempBytes = prevBudget
+		seedTempQuotaPollInterval = prevPoll
+		runGitFetchFn = prevFetch
+	}()
+	maxSeedTempBytes = 1024
+	seedTempQuotaPollInterval = 10 * time.Millisecond
+	runGitFetchFn = func(fetchCtx context.Context, _ string, _ ...string) ([]byte, error) {
+		seedDir := isolatedSeedGitDir(fetchCtx)
+		if seedDir == "" {
+			t.Error("missing seedDir in context")
+			return nil, errors.New("missing seedDir")
+		}
+		if err := os.WriteFile(filepath.Join(seedDir, "big.pack"), bytes.Repeat([]byte("x"), 4096), 0o600); err != nil {
+			return nil, err
+		}
+		select {
+		case <-fetchCtx.Done():
+			return nil, fetchCtx.Err()
+		case <-time.After(250 * time.Millisecond):
+			return nil, nil
+		}
+	}
+
+	err := seedBoundedRefsIntoShallowRepo(ctx, mirrorDir, 1, "refs/heads/main")
+	if !errors.Is(err, errSeedQuotaExceeded) {
+		t.Fatalf("expected errSeedQuotaExceeded, got: %v", err)
+	}
+	if IsRetryableInfraError(err) {
+		t.Fatalf("expected quota error not to be retryable, got: %v", err)
+	}
+}
+
+func TestTryRecoverInterruptedSeedImport_SerializedAndChecksLockIdentity(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	runGitTest(t, tmp, "init", repoDir)
+	shallowPath := resolveGitShallowFilePath(ctx, repoDir)
+	lockPath := shallowPath + ".lock"
+	journalPath := seedImportJournalPath(shallowPath)
+	recoverLockPath := journalPath + ".recover.lock"
+
+	absentSHA := strings.Repeat("e", 40)
+	if err := os.WriteFile(shallowPath, []byte(absentSHA+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockPath, []byte("owner"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSeedImportJournal(journalPath, seedImportJournal{
+		pid:          999999,
+		prevExisted:  true,
+		prevShallow:  []string{absentSHA},
+		preShallow:   []string{absentSHA},
+		startedAtSec: time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Held recovery flock serializes concurrent recoverers -> returns false without touching state.
+	unlockHeld, acquired, lErr := tryLockSeedRecovery(recoverLockPath)
+	if lErr != nil || !acquired {
+		t.Fatalf("expected test to acquire recovery lock, acquired=%v err=%v", acquired, lErr)
+	}
+	recovered, err := tryRecoverInterruptedSeedImport(ctx, repoDir, shallowPath, lockPath)
+	if err != nil || recovered {
+		unlockHeld()
+		t.Fatalf("expected recovery skipped while recover.lock held, got recovered=%v err=%v", recovered, err)
+	}
+	if _, err := os.Stat(lockPath); err != nil {
+		unlockHeld()
+		t.Fatalf("expected shallow.lock preserved while recover.lock held, err=%v", err)
+	}
+	if _, err := os.Stat(journalPath); err != nil {
+		unlockHeld()
+		t.Fatalf("expected journal preserved while recover.lock held, err=%v", err)
+	}
+	unlockHeld()
+
+	// 2. Once recover.lock is released, recovery succeeds and removes journal and stale lock.
+	//    The .recover.lock inode is intentionally retained for flock stability.
+	recovered, err = tryRecoverInterruptedSeedImport(ctx, repoDir, shallowPath, lockPath)
+	if err != nil || !recovered {
+		t.Fatalf("expected recovery to succeed, got recovered=%v err=%v", recovered, err)
+	}
+	for _, p := range []string{journalPath, lockPath} {
+		if _, statErr := os.Stat(p); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %s removed after recovery, stat err=%v", p, statErr)
+		}
+	}
+}
